@@ -1,8 +1,9 @@
 fn main() {
-    assert_eq!(
-        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("windows"),
-        "Farwing currently supports Windows only; other platform backends were removed"
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+    let windows = target_os == "windows";
+    assert!(
+        windows || target_os == "linux",
+        "Farwing has no build configuration for {target_os}"
     );
     windows_resources();
     #[cfg(feature = "controller")]

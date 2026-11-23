@@ -30,6 +30,7 @@ pub(crate) struct DecoderPool {
     callback_result: Option<VideoDecodeResult>,
     blocked_reason: Option<String>,
 
+    #[cfg(windows)]
     software_slot: Option<std::rc::Rc<crate::media::decoder::software_slot::SoftwareSlot>>,
 
     target: PlaybackTarget,
@@ -65,6 +66,7 @@ impl DecoderPool {
             .position(|entry| entry.kind == decoder.candidate())
             .expect("opened decoder belongs to the configured candidate list");
         Self {
+            #[cfg(windows)]
             software_slot: decoder.software_slot(),
 
             target: decoder.target().clone(),
@@ -104,9 +106,10 @@ impl DecoderPool {
     }
 
     pub(crate) fn label(&self) -> &str {
-        self.decoder
-            .as_ref()
-            .map_or(crate::i18n::t().session.waiting_for_decoder, NativeVideoDecoder::label)
+        self.decoder.as_ref().map_or(
+            crate::i18n::t().session.waiting_for_decoder,
+            NativeVideoDecoder::label,
+        )
     }
 
     pub(crate) fn decoder(&mut self) -> Option<&mut NativeVideoDecoder> {
@@ -237,9 +240,14 @@ impl DecoderPool {
                 result: Some(result),
             };
         }
-        let enabled_count = self.candidates.iter().filter(|entry| entry.enabled).count();
         let failed_index = self.active;
-        let failed = self.candidates[self.active].kind;
+        let Some(failed) = self.candidates.get(failed_index).map(|entry| entry.kind) else {
+            return DecoderTransition {
+                replaced: false,
+                result: Some(VideoDecodeResult::Error),
+            };
+        };
+        let enabled_count = self.candidates.iter().filter(|entry| entry.enabled).count();
         if enabled_count > 1 {
             self.candidates[self.active].enabled = false;
         }
@@ -330,10 +338,12 @@ impl DecoderPool {
                 self.software_slot.clone(),
             ) {
                 Ok(mut decoder) => {
+                    #[cfg(windows)]
                     decoder.describe_selection(
                         self.preference,
                         self.candidates.iter().any(|c| !c.enabled),
                     );
+                    #[cfg(windows)]
                     {
                         self.software_slot = decoder.software_slot();
                     }
@@ -345,6 +355,7 @@ impl DecoderPool {
                     return true;
                 }
                 Err(error) => {
+                    #[cfg(windows)]
                     if error.is::<crate::media::decoder::software_slot::SoftwarePlaybackBusy>() {
                         self.blocked_reason = Some(error.to_string());
                     }
@@ -354,6 +365,7 @@ impl DecoderPool {
             }
         }
 
+        #[cfg(windows)]
         {
             self.software_slot = None;
         }

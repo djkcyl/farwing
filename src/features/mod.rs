@@ -4,8 +4,11 @@
 pub(crate) mod chat;
 #[cfg(all(feature = "controller", feature = "publish"))]
 pub(crate) mod voice;
+#[cfg(windows)]
 pub(crate) mod clipboard;
+#[cfg(windows)]
 pub(crate) mod drag_drop;
+#[cfg(windows)]
 pub(crate) mod file_transfer;
 #[cfg(feature = "host")]
 pub(crate) mod host;

@@ -200,41 +200,6 @@ struct DecodedVideoFrame {
 mod present_queue;
 use present_queue::{PresentQueue, catch_up_override};
 
-// Presentation owns the pending decoded pictures (normally one; see
-// `present_queue`). Replacing a picture releases its display lease; the
-// decoder retains its own references.
-type FrameQueue = Arc<Mutex<PresentQueue>>;
-
-/// The presentation clock must not throttle decoding of reference pictures.
-fn take_next_frame(
-    queue: &mut PresentQueue,
-    performance: &PerformanceMonitor,
-) -> Option<DecodedVideoFrame> {
-    let frame = queue.take();
-    performance.set_presentation_queue_frames(queue.len());
-    frame
-}
-
-#[derive(Clone, Default)]
-struct FrameWake {
-    visible: Arc<AtomicBool>,
-
-    render_thread: Arc<Mutex<Option<std::thread::Thread>>>,
-}
-
-impl FrameWake {
-    fn install_render_thread(&self, thread: std::thread::Thread) {
-        *mutex_lock(&self.render_thread) = Some(thread);
-        self.visible.store(true, Ordering::Release);
-    }
-
-    fn notify(&self) {
-        if let Some(thread) = mutex_lock(&self.render_thread).as_ref() {
-            thread.unpark();
-        }
-    }
-}
-
 pub struct NativeViewerSession {
     // A negotiated track may be reassigned after a display topology change.
     screen_binding: std::sync::atomic::AtomicU64,
