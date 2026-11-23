@@ -1,7 +1,7 @@
 //! Shared control appearance for the center, viewer menus and node editor.
 use super::theme::{self, HOVER, LINE, MUTED, TEXT};
 use crate::i18n::t;
-use egui::{Color32, RichText, Stroke, vec2};
+use egui::{Color32, FontId, RichText, Sense, Stroke, vec2};
 mod audio_quality;
 #[cfg(feature = "desktop")]
 mod diagnostics;
@@ -20,6 +20,7 @@ mod host_notice;
 #[cfg(feature = "desktop")]
 pub(crate) use host_notice::host_notice;
 mod input_rate;
+#[cfg(windows)]
 pub(crate) use input_rate::input_rate_warning;
 mod notices;
 #[cfg(feature = "desktop")]
@@ -48,10 +49,12 @@ pub(crate) use farwing_ui::viewer::{
 pub(crate) use mapping::{
     MappingRow, MappingRowAction, mapping_empty, mapping_row, mapping_table_header,
 };
+#[cfg(windows)]
 pub(crate) use performance::{
     PerformanceTrace, metric_pair, metric_pair_colored, performance_frame, performance_header,
     performance_trace,
 };
+#[cfg(windows)]
 pub(crate) use updates::update_actions;
 pub(crate) use viewer_caption::{
     connection_details_header, device_menu_header, screen_add, screen_tab, viewer_caption_button,
@@ -649,6 +652,7 @@ pub fn setting_row(
 }
 mod annotation;
 mod annotation_color;
+#[cfg(windows)]
 pub(crate) use annotation::{
     annotation_board, annotation_button, annotation_clear_dialog, annotation_color,
     annotation_frame, annotation_header, annotation_tool_button, annotation_tool_frame,
