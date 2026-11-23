@@ -42,6 +42,10 @@ pub(crate) enum ViewerCaptionIcon {
     OneToOne,
     MiniWindow,
     Mouse,
+    #[cfg(target_os = "linux")]
+    AskControl,
+    #[cfg(target_os = "linux")]
+    Audio { muted: bool },
     Microphone,
     Quality,
     Participants,
@@ -62,6 +66,21 @@ pub(crate) fn viewer_caption_button(
         egui::Sense::click(),
     );
     paint_caption_button(ui, rect, &response, icon, selected);
+    #[cfg(target_os = "linux")]
+    if !tooltip.is_empty() {
+        response.widget_info(|| match icon {
+            ViewerCaptionIcon::Mouse | ViewerCaptionIcon::Audio { .. } => egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                selected,
+                match icon {
+                    ViewerCaptionIcon::Mouse => t().app.cap_control,
+                    _ => t().viewer.mute,
+                },
+            ),
+            _ => egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip),
+        });
+    }
     if tooltip.is_empty() {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -132,6 +151,15 @@ fn paint_caption_button(
         egui::Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
+    #[cfg(target_os = "linux")]
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            theme::CONTROL_RADIUS,
+            egui::Stroke::new(1.0, theme::BORDER_FOCUS),
+            egui::StrokeKind::Inside,
+        );
+    }
     let color = if !ui.is_enabled() {
         theme::DISABLED
     } else if selected {
@@ -186,7 +214,7 @@ fn paint_caption_icon(
         ViewerCaptionIcon::Annotation => super::annotation::paint_annotation_icon(
             painter,
             egui::Rect::from_center_size(center, egui::vec2(16., 16.)),
-            super::AnnotationIcon::Pen,
+            super::annotation::AnnotationIcon::Pen,
             color,
         ),
         #[cfg(feature = "plugins")]
@@ -329,4 +357,23 @@ fn paint_caption_icon(
             );
         }
     }
+}
+
+fn paint_mouse(painter: &egui::Painter, center: egui::Pos2, stroke: egui::Stroke) {
+    let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));
+    painter.rect_stroke(body, 5.0, stroke, egui::StrokeKind::Inside);
+    painter.line_segment(
+        [
+            center + egui::vec2(0.0, -6.0),
+            center + egui::vec2(0.0, -2.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            center + egui::vec2(-4.5, -1.0),
+            center + egui::vec2(4.5, -1.0),
+        ],
+        stroke,
+    );
 }
