@@ -113,8 +113,11 @@ impl DataChannels {
                 let mapping = Arc::clone(&port_mapping);
                 workers.spawn(async move { mapping.bind(&channel).await });
             }
+            #[cfg(windows)]
             stream_control.file_transfer().bind(channel);
+            #[cfg(windows)]
             stream_control.drag_drop().bind(channel);
+            #[cfg(windows)]
             stream_control.diagnostics().bind(channel);
             Self::install_handlers(
                 channel,
@@ -216,6 +219,7 @@ impl DataChannels {
         let closed_channel = channel.downgrade();
         let close_mapping = Arc::clone(&port_mapping);
         channel.on_close(Box::new(move || {
+            #[cfg(windows)]
             if matches!(label.as_str(), label::SESSION | label::BULK) {
                 close_stream_control.file_transfer().close();
                 if let Some(channel) = closed_channel.upgrade() {
@@ -341,10 +345,12 @@ async fn route_message(
 
 /// The clipboard exchange of this connection: the viewer's, or the one
 /// `dev clipboard` installed.
+#[cfg(windows)]
 fn clipboard_of(stream_control: &StreamControlHandle) -> crate::features::clipboard::Clipboard {
     crate::features::clipboard::dev_exchange().unwrap_or_else(|| stream_control.clipboard().clone())
 }
 
+#[cfg(windows)]
 fn receive_clipboard(
     stream_control: &StreamControlHandle,
     data: &Bytes,

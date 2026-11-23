@@ -4,10 +4,9 @@ use crate::account::power::{PowerAction, PowerReceipt};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::{
-    ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, VideoCodec,
-    detect_local_display,
-};
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, VideoCodec};
+#[cfg(windows)]
+use crate::media::detect_local_display;
 use crate::transport::rtc::{
     ForwardedTrack, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
     VideoFrameSink,
@@ -16,6 +15,7 @@ use crate::transport::signal::{NegotiationEvent, SignalRole, SignalSession};
 use anyhow::{Context, Result};
 use farwing_client_core::session::controller::video::{preferred_track, video_format};
 use connection::ResolvedConnection;
+#[cfg(windows)]
 pub use connection::{connect_saved_alias, connect_saved_alias_with_progress};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,10 +47,12 @@ pub(crate) fn gui_connection_activity(
             != crate::features::remote_input::MouseMode::View,
     })
 }
+#[cfg(windows)]
 mod assist;
 mod channels;
 mod forwarding;
 pub(crate) mod direct;
+#[cfg(windows)]
 mod record;
 use farwing_client_core::session::controller::shared;
 static SESSIONS: std::sync::LazyLock<shared::Pool<NativePeer, RtpForwarder>> =
@@ -255,6 +257,8 @@ impl ControllerConnection {
         let key = shared::key(&client.device_id(), &device.device_id);
         let _gate = SESSIONS.acquire_connection(&key, cancel).await?;
         let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
+        #[cfg(target_os = "linux")]
+        let display = LocalDisplayInfo::FALLBACK;
         let mut profile = options.resolve(display)?;
         profile.camera_only = purpose == crate::session::negotiation::ControlPurpose::Camera;
         profile.headless = matches!(

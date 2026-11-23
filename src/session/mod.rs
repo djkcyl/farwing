@@ -7,6 +7,7 @@ pub(crate) mod device_session;
 pub(crate) mod host;
 #[cfg(feature = "host")]
 pub(crate) mod host_client;
+#[cfg(windows)]
 pub(crate) mod presence;
 pub(crate) use farwing_client_core::session::reconnect;
 #[cfg(feature = "host")]

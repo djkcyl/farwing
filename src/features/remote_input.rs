@@ -296,14 +296,17 @@ impl RemoteInput {
         if s.throttle == throttle {
             return Ok(());
         }
+        #[cfg(windows)]
         if enabled && s.deadline_timer.is_none() {
             s.deadline_timer = Some(crate::platform::deadline::Timer::new(
                 self.wake.clone(),
             )?);
         }
+        #[cfg(windows)]
         if let Some(timer) = &mut s.deadline_timer {
             timer.disarm();
         }
+        #[cfg(windows)]
         let retired = if enabled {
             None
         } else {
@@ -317,6 +320,7 @@ impl RemoteInput {
         // Keep pending motion and button order when changing the user's policy.
         drop(s);
         // Joining a retiring callback must never hold the input queue lock.
+        #[cfg(windows)]
         drop(retired);
         self.wake.notify_one();
         self.repaint();
@@ -612,6 +616,7 @@ impl RemoteInput {
     fn advance_epoch(s: &mut State) {
         s.transport_recovery = None;
         s.next_motion_at = None;
+        #[cfg(windows)]
         if let Some(timer) = &mut s.deadline_timer {
             timer.disarm();
         }
@@ -1042,6 +1047,7 @@ impl RemoteInput {
                 }
                 let now = Instant::now();
                 deadline = Self::motion_deadline(&s, now);
+                #[cfg(windows)]
                 if let Some(timer) = &mut s.deadline_timer {
                     if let Some(deadline) = deadline {
                         if let Err(error) = timer.arm(deadline) {
@@ -1110,8 +1116,15 @@ impl RemoteInput {
                     });
                 }
             }
-            // Physical input, cancellation and the one-shot native timer all
-            // use the same wakeup. No periodic work while the queue is empty.
+            // No periodic wakeups while the queue is empty.
+            #[cfg(target_os = "linux")]
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    _ = &mut wake => {},
+                    _ = tokio::time::sleep_until(deadline.into()) => {},
+                }
+                continue;
+            }
             wake.await;
         }
     }

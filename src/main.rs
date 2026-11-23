@@ -1,10 +1,8 @@
-#![windows_subsystem = "windows"]
-#![allow(
-    non_snake_case,
-    reason = "The executable uses the Farwing product name."
-)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+#[cfg(windows)]
+#[path = "main_windows.rs"]
+mod windows_entry;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

@@ -275,6 +275,7 @@ impl StreamControlHandle {
                     tracks = forward.tracks.len(), "host forwarding instruction");
                 self.forward.send_replace(Some(forward));
             }
+            #[cfg(windows)]
             SessionBody::ClipboardFiles(permission) => {
                 state.clipboard_files_allowed = permission.enabled;
             }
@@ -329,6 +330,7 @@ impl StreamControlHandle {
         match event.kind {
             kind::UPDATING => {
                 // The host installs a locally confirmed update and comes back.
+                #[cfg(windows)]
                 if let Some(upgrade) = &state.remote_upgrade {
                     upgrade.host_updating();
                 }

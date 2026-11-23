@@ -13,6 +13,8 @@ pub use peer::NativePeer;
 pub(crate) use tracks::{
     EncodedVideoFrame, FrameSenderTiming, VideoFrameSink, VideoTrackSource,
 };
+#[cfg(windows)]
+pub(crate) use tracks::VideoTrackSource;
 pub use tracks::{ForwardedTrack, MediaKind, RtpForwardConfig, RtpForwarder};
 
 pub(crate) fn std_mutex_lock<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
