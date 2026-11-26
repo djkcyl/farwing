@@ -49,7 +49,6 @@ pub(crate) use farwing_ui::viewer::{
 pub(crate) use mapping::{
     MappingRow, MappingRowAction, mapping_empty, mapping_row, mapping_table_header,
 };
-#[cfg(windows)]
 pub(crate) use performance::{
     PerformanceTrace, metric_pair, metric_pair_colored, performance_frame, performance_header,
     performance_trace,
@@ -652,7 +651,6 @@ pub fn setting_row(
 }
 mod annotation;
 mod annotation_color;
-#[cfg(windows)]
 pub(crate) use annotation::{
     annotation_board, annotation_button, annotation_clear_dialog, annotation_color,
     annotation_frame, annotation_header, annotation_tool_button, annotation_tool_frame,

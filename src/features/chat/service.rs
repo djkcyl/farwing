@@ -279,11 +279,21 @@ async fn preview_loop(chat: ChatService) {
     }
 }
 
+#[cfg(windows)]
 fn downloads_dir() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE")
         .map(|p| std::path::PathBuf::from(p).join("Downloads"))
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(target_os = "linux")]
+fn downloads_dir() -> std::path::PathBuf {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return std::env::temp_dir();
+    };
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
 }
 
 fn unique(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
