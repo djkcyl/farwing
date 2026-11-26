@@ -47,12 +47,10 @@ pub(crate) fn gui_connection_activity(
             != crate::features::remote_input::MouseMode::View,
     })
 }
-#[cfg(windows)]
 mod assist;
 mod channels;
 mod forwarding;
 pub(crate) mod direct;
-#[cfg(windows)]
 mod record;
 use farwing_client_core::session::controller::shared;
 static SESSIONS: std::sync::LazyLock<shared::Pool<NativePeer, RtpForwarder>> =
@@ -123,6 +121,8 @@ pub struct ControllerConnection {
     profile: ConnectionMediaProfile,
     preference_writer: Option<crate::features::viewing_settings::PreferenceWriter>,
     local_preference_writer: Option<crate::features::viewing_settings::PreferenceWriter>,
+    #[cfg(target_os = "linux")]
+    linux_account: Option<Arc<AuthenticatedClient>>,
 }
 
 pub struct ConnectionSummary {
@@ -246,6 +246,7 @@ impl ControllerConnection {
         )
         .await
     }
+
     async fn connect_business(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -329,6 +330,8 @@ impl ControllerConnection {
             profile,
             preference_writer: None,
             local_preference_writer: None,
+            #[cfg(target_os = "linux")]
+            linux_account: None,
         })
     }
     /// A camera session shows the host's first camera that can be opened.
@@ -519,6 +522,21 @@ impl ControllerConnection {
         .await
     }
 
+    async fn open_signal(
+        room: &RealtimeTicket,
+        local: &crate::transport::signal::identity::Local,
+        cancel: &CancellationToken,
+    ) -> Result<SignalSession> {
+        if room.via_presence {
+            let sid = room.session_id.as_deref().context(t().session.error_session_without_id)?;
+            SignalSession::carried(&local.identity.device_id, sid)
+                .context("signal over the presence connection")
+        } else {
+            SignalSession::connect_cancellable(room.clone(), SignalRole::Controller, cancel)
+                .await.context("connect controller signaling")
+        }
+    }
+
     /// Negotiate a session on an open signalling connection: the server's,
     /// or a host's direct endpoint (`docs/protocol/v2-design.md` §12).
     #[allow(clippy::too_many_arguments)]
@@ -680,6 +698,11 @@ impl ControllerConnection {
         Self::from_shared(session, profile, purpose.needs_media())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_linux_account(&mut self, client: Arc<AuthenticatedClient>) {
+        self.linux_account = Some(client);
+    }
+
     pub async fn keep_alive(mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
         let result = tokio::select! {
             result = self.forwarder.session.ended() => result,
@@ -721,6 +744,10 @@ impl ControllerConnection {
         }
         if let Some(writer) = &mut self.local_preference_writer {
             writer.finish().await;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(client) = self.linux_account.take() {
+            client.close().await;
         }
         result
     }

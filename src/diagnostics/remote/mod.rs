@@ -43,8 +43,7 @@ struct Request {
 struct Progress {
     #[prost(uint32, tag = "1")]
     stream: u32,
-    /// The step's key ([`crate::diagnostics::bundle::Step::key`]); the
-    /// receiver words it.
+    /// The step's wire key; the receiver localizes it.
     #[prost(string, tag = "2")]
     stage: String,
     #[prost(uint64, tag = "3")]

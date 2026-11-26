@@ -36,6 +36,7 @@ pub(crate) enum Step {
 
 impl Step {
     /// The key sent for this step, and its log numbers.
+    #[cfg(windows)]
     pub(crate) fn key(self) -> (&'static str, u32, u32) {
         match self {
             Self::Other => ("", 0, 0),
@@ -81,7 +82,7 @@ impl Progress {
 }
 
 pub(crate) fn output_directory() -> Result<PathBuf> {
-    let snapshot = super::logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
+    let snapshot = logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
     Ok(snapshot
         .directory
         .parent()

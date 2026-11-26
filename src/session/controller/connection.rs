@@ -30,6 +30,7 @@ pub(super) struct ResolvedConnection {
     pub(super) preferences: Option<crate::features::stream_control::StreamControlPreferences>,
     pub(super) audio_preferences: Option<crate::media::audio::AudioSettings>,
     pub(super) target_platform: farwing_protocol::Platform,
+    #[cfg(windows)]
     pub(super) refresh_after_upgrade: bool,
     pub(super) wallpaper_url: Option<String>,
 }
@@ -86,11 +87,14 @@ impl ResolvedConnection {
                         .feature_catalog()
                         .policy(&self.target_device_id),
                 );
+                #[cfg(windows)]
                 if self.target_platform == farwing_protocol::Platform::Windows {
                     handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
                 }
                 store.restore_device(&handle).await;
                 connection.preference_writer = Some(store.clone().bind(handle.clone()));
+                #[cfg(target_os = "linux")]
+                handle.mouse().set_host_input_allowed(self.target_device_id != self.controller_device_id);
                 connection.local_preference_writer = Some(store.bind_local_preferences(handle));
                 if !self.profile.camera_only {
                     connection.activate_viewing().await?;
@@ -122,8 +126,7 @@ impl ResolvedConnection {
         }
         tracing::info!("creating server session");
         report_progress(reporter, 3, t().session.progress_creating_session, "");
-        let mut pake_key = None;
-        let room = if let Some(assist) = &mut self.assist {
+        let (room, pake_key, expected_host) = if let Some(assist) = &mut self.assist {
             let reply = assist
                 .join(
                     &*self.client,
@@ -134,19 +137,19 @@ impl ResolvedConnection {
                     &crate::transport::direct::client::ProfileHistory,
                 )
                 .await?;
-            pake_key = reply.pake_key;
             self.target_device_id = reply.host.device_id.clone();
             self.target_platform = reply.host.platform;
             if !reply.host.alias.is_empty() {
                 self.summary.alias = reply.host.alias.clone();
             }
-            reply.ticket
+            (reply.ticket, reply.pake_key, Some((reply.host.device_id, reply.host.public_key)))
         } else {
             target::join(
                 &*self.client, &self.target_device_id, ControlPurpose::media(self.profile),
                 &self.visit, retries, cancel, reporter,
             ).await?
         };
+        #[cfg(windows)]
         if self.refresh_after_upgrade {
             // Rejoining the room establishes that the target is back online.
             // Refresh its real version before rebuilding feature policy.
@@ -245,8 +248,15 @@ impl ResolvedConnection {
             t().session.error_local_identity_changed
         );
         let session_id = room.session_id.clone();
-        let mut connection = ControllerConnection::establish(
-            room,
+        tracing::info!(profile = ?self.profile, transport = ?self.transport, via_presence = room.via_presence, "establishing controller connection");
+        report_progress(reporter, 4, t().session.progress_connecting_server, "");
+        let mut signal = ControllerConnection::open_signal(&room, &local, cancel).await?;
+        if let Some((device_id, public_key)) = expected_host {
+            signal.expect_host(&device_id, &public_key);
+        }
+        report_progress(reporter, 4, t().session.progress_server_connected, "");
+        let mut connection = ControllerConnection::establish_on(
+            signal,
             local,
             self.profile,
             self.client
@@ -265,10 +275,13 @@ impl ResolvedConnection {
         if self.assist.is_none() {
             SESSIONS.register(key, &connection.forwarder.session, self.client.ended());
         }
+        #[cfg(windows)]
         if self.assist.is_none() && self.target_platform == farwing_protocol::Platform::Windows {
             handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
         }
         handle.mouse().set_keyboard_platform(self.target_platform);
+        #[cfg(target_os = "linux")]
+        handle.mouse().set_host_input_allowed(self.target_device_id != self.controller_device_id);
         handle.set_persistence_error(persistence_error);
         handle.set_audio_persistence_error(audio_persistence_error);
         connection.preference_writer = store.clone().map(|store| store.bind(handle.clone()));
@@ -287,6 +300,7 @@ impl ResolvedConnection {
     }
 }
 
+#[cfg(windows)]
 pub async fn connect_saved_alias(
     alias: &str,
     options: ConnectionMediaOptions,
@@ -294,6 +308,7 @@ pub async fn connect_saved_alias(
     connect_saved_alias_with_progress(alias, options, None).await
 }
 
+#[cfg(windows)]
 pub async fn connect_saved_alias_with_progress(
     alias: &str,
     options: ConnectionMediaOptions,
@@ -308,6 +323,7 @@ pub async fn connect_saved_alias_with_progress(
     Ok((connection?, resolved.summary))
 }
 
+#[cfg(windows)]
 pub(super) async fn resolve_saved_connection(
     alias: &str,
     options: ConnectionMediaOptions,
@@ -322,6 +338,7 @@ pub(super) async fn resolve_saved_connection(
     result
 }
 
+#[cfg(windows)]
 pub(super) async fn resolve_connection_with_client(
     client: Arc<AuthenticatedClient>,
     alias: &str,
@@ -337,7 +354,7 @@ pub(super) async fn resolve_connection_with_client(
         .lock_owned()
         .await;
 
-    let display = detect_local_display().unwrap_or_else(|error| {
+    let display = crate::media::detect_local_display().unwrap_or_else(|error| {
         tracing::warn!(error = %format!("{error:#}"), "local display not detected; using 1080p60");
         LocalDisplayInfo::FALLBACK
     });

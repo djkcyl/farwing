@@ -117,7 +117,6 @@ impl DataChannels {
             stream_control.file_transfer().bind(channel);
             #[cfg(windows)]
             stream_control.drag_drop().bind(channel);
-            #[cfg(windows)]
             stream_control.diagnostics().bind(channel);
             Self::install_handlers(
                 channel,

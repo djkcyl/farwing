@@ -26,8 +26,7 @@ mod input_rate;
 pub(crate) use input_rate::input_rate_warning;
 mod notices;
 pub(crate) use inputs::{number_input, singleline};
-pub(crate) use notices::observe_notice;
-#[cfg(windows)]
+pub(crate) use notices::{notice, observe_notice, show_notices};
 pub(crate) use notices::{
     clear_notice, notice, notice_answer, notice_with_action, observe_notice,
     observe_notice_action,
@@ -49,7 +48,6 @@ mod viewer_caption;
 pub(crate) use mapping::{
     MappingRow, MappingRowAction, mapping_empty, mapping_row, mapping_table_header,
 };
-#[cfg(windows)]
 pub(crate) use performance::{
     PerformanceTrace, metric_pair, metric_pair_colored, performance_frame, performance_header,
     performance_trace,
@@ -57,7 +55,6 @@ pub(crate) use performance::{
 #[cfg(windows)]
 pub(crate) use updates::update_actions;
 pub(crate) use viewer_caption::{ViewerCaptionIcon, viewer_caption_button};
-#[cfg(windows)]
 pub(crate) use viewer_caption::{viewer_fullscreen_handle, viewer_participants_button};
 
 pub const HEIGHT: f32 = theme::CONTROL_HEIGHT;
@@ -1432,7 +1429,6 @@ pub fn setting_row(
 }
 mod annotation;
 mod annotation_color;
-#[cfg(windows)]
 pub(crate) use annotation::{
     AnnotationIcon, annotation_board, annotation_button, annotation_clear_dialog, annotation_color,
     annotation_frame, annotation_header, annotation_tool_button, annotation_tool_frame,

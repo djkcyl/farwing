@@ -21,10 +21,12 @@ pub(super) async fn resolve(
         tracing::warn!(%error, "local display not detected; using 1080p60");
         LocalDisplayInfo::FALLBACK
     });
+    #[cfg(target_os = "linux")]
+    let display = LocalDisplayInfo::FALLBACK;
     let profile = options.resolve(display)?;
     Ok(ResolvedConnection {
         client,
-        visit: super::record::new_visit(),
+        visit: uuid::Uuid::new_v4().simple().to_string(),
         target_device_id: String::new(),
         controller_device_id,
         profile,
@@ -37,6 +39,7 @@ pub(super) async fn resolve(
         preferences: None,
         audio_preferences: None,
         target_platform: farwing_protocol::Platform::Unknown,
+        #[cfg(windows)]
         refresh_after_upgrade: false,
         wallpaper_url: None,
     })

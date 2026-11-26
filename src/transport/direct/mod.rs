@@ -11,7 +11,6 @@
 pub(crate) mod client;
 #[cfg(feature = "host")]
 pub(crate) mod host;
-#[cfg(windows)]
 pub(crate) mod lan;
 #[cfg(feature = "host")]
 pub(crate) mod managed;

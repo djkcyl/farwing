@@ -13,7 +13,6 @@ pub use peer::NativePeer;
 pub(crate) use tracks::{
     EncodedVideoFrame, FrameSenderTiming, VideoFrameSink, VideoTrackSource,
 };
-#[cfg(windows)]
 pub(crate) use tracks::VideoTrackSource;
 pub use tracks::{ForwardedTrack, MediaKind, RtpForwardConfig, RtpForwarder};
 
