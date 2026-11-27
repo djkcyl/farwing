@@ -1,58 +1,18 @@
 use super::*;
-use crate::diagnostics::logging::{self, Level, Settings};
-use crate::i18n::t;
+use crate::ui::log_settings::LogSettings;
 
 #[derive(Default)]
 pub(super) struct LogUi {
     pub(super) export: super::diagnostic_export::ExportUi,
-    draft: Option<Settings>,
-    baseline: Option<Settings>,
-    search: String,
-    message: Option<(bool, String)>,
-}
-
-fn level_picker(ui: &mut egui::Ui, id: &str, level: &mut Level) {
-    egui::ComboBox::from_id_salt(id)
-        .width(148.0)
-        .height(320.0)
-        .selected_text(level.label())
-        .show_ui(ui, |ui| {
-            for choice in Level::ALL {
-                ui.selectable_value(level, choice, choice.label());
-            }
-        });
+    settings: LogSettings,
 }
 
 impl DeviceCenterApp {
-    /// Opens the log folder; for the page's title row.
     pub(super) fn log_folder_button(&mut self, ui: &mut egui::Ui) {
-        let Some(snapshot) = logging::snapshot() else {
-            return;
-        };
-        if ui
-            .button(t().settings.open_log_folder)
-            .on_hover_text(snapshot.directory.display().to_string())
-            .clicked()
-            && let Err(e) = logging::open_directory()
-        {
-            self.center_ui.logs.message = Some((false, format!("{e:#}")));
-        }
+        self.center_ui.logs.settings.folder_button(ui);
     }
 
     pub(super) fn logs_page(&mut self, ui: &mut egui::Ui) {
-        let text = &t().settings;
-        let Some(snapshot) = logging::snapshot() else {
-            ui.label(text.logging_not_ready);
-            return;
-        };
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
-        let state = &mut self.center_ui.logs;
-        let dirty = state.draft != state.baseline;
-        if state.draft.is_none() || (!dirty && state.baseline.as_ref() != Some(&snapshot.settings))
-        {
-            state.draft = Some(snapshot.settings.clone());
-            state.baseline = Some(snapshot.settings.clone());
-        }
         self.diagnostic_export_status(ui);
         let state = &mut self.center_ui.logs;
         ui.horizontal(|ui| {
