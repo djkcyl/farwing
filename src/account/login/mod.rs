@@ -14,7 +14,6 @@ pub(crate) use login::error_message;
 pub(crate) type PreparedLogin = login::PreparedLogin<KeyringSessionStore>;
 
 /// Command-line login: prompts for anything not given on the command line.
-#[cfg(windows)]
 pub async fn interactive_login(
     server: Option<String>,
     username: Option<String>,
@@ -26,6 +25,16 @@ pub async fn interactive_login(
         println!("服务器已设置为 {}", config.origin());
     }
     let server = ServerConfig::require()?;
+    #[cfg(target_os = "linux")]
+    let password_stdin = {
+        use std::io::IsTerminal as _;
+        let terminal = std::io::stdin().is_terminal();
+        anyhow::ensure!(
+            terminal || password_stdin,
+            "Use --password-stdin with redirected input"
+        );
+        !terminal
+    };
     let username = match username {
         Some(username) => username,
         None => prompt("用户名：")?,
@@ -50,7 +59,6 @@ pub async fn interactive_login(
     .await
 }
 
-#[cfg(windows)]
 fn prompt(label: &str) -> Result<String> {
     use std::io::Write as _;
     print!("{label}");

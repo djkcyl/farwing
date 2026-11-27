@@ -89,7 +89,9 @@ impl ResolvedConnection {
                 );
                 #[cfg(windows)]
                 if self.target_platform == farwing_protocol::Platform::Windows {
-                    handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
+                    handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(
+                        cancel.child_token(),
+                    ));
                 }
                 store.restore_device(&handle).await;
                 connection.preference_writer = Some(store.clone().bind(handle.clone()));
@@ -277,7 +279,9 @@ impl ResolvedConnection {
         }
         #[cfg(windows)]
         if self.assist.is_none() && self.target_platform == farwing_protocol::Platform::Windows {
-            handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
+            handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(
+                cancel.child_token(),
+            ));
         }
         handle.mouse().set_keyboard_platform(self.target_platform);
         #[cfg(target_os = "linux")]
