@@ -40,13 +40,11 @@ extern "C" fn retry_callout(timer: core_foundation_sys::runloop::CFRunLoopTimerR
         return;
     }
     use objc2_app_kit::NSApplicationPresentationOptions as Opts;
-    // AutoHide* 的语义就是「贴边浮现」,压不住 hover;真隐藏要用 Hide*——
-    // 它只许在已进入全屏 Space 后设置,重试定时器等的就是这个时机,异常
-    // 由 catch 兜住、落位由读回确认。
-    if apply_options(Opts::FullScreen | Opts::HideMenuBar | Opts::HideDock) {
-        unsafe { CFRunLoopTimerInvalidate(timer as *mut c_void) };
-        *RETRY_TIMER.lock().unwrap() = 0;
-    }
+    // 真隐藏要用 Hide*(AutoHide* 的语义就是贴边浮现)。全屏 Space 在切换
+    // 和动画时会把 presentationOptions 清掉,所以成功后定时器也不停,
+    // 持续重申(幂等),被系统改掉就补回来。
+    // 不计失败次数:唯一停表条件是 WANT_HIDDEN 翻回 false(回调开头处理)
+    let _ = apply_options(Opts::FullScreen | Opts::HideMenuBar | Opts::HideDock);
 }
 
 fn start_retry_timer() {
@@ -56,7 +54,7 @@ fn start_retry_timer() {
     let fire = unsafe { CFAbsoluteTimeGetCurrent() } + 0.4;
     let timer = CFRunLoopTimer::new(
         fire,
-        0.25,
+        0.5,
         0,
         0,
         retry_callout,
