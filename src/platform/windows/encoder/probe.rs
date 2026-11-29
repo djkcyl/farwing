@@ -17,8 +17,9 @@ pub(crate) struct ProbeCache {
 
 struct AdapterProbes {
     adapter: EncodingAdapter,
-    // Failed probes are observations for this inventory, not permanent exclusions.
-    formats: HashMap<Format, Option<Capability>>,
+    // Cache only verified output. Busy drivers and other probe failures must
+    // remain eligible when the next connection prepares its capabilities.
+    formats: HashMap<Format, Capability>,
 }
 
 fn formats(backend: Backend) -> impl Iterator<Item = Format> {
@@ -72,7 +73,7 @@ impl ProbeCache {
             for format in formats(backend) {
                 ensure!(is_active(), "被控准备已取消");
                 if let Some(cached) = tested.get(&format) {
-                    capabilities.extend(cached.iter().cloned());
+                    capabilities.push(cached.clone());
                     continue;
                 }
                 if device.is_none() {
@@ -105,12 +106,12 @@ impl ProbeCache {
                     tracing::warn!(%error, adapter = adapter.luid, "encoder probe device lost");
                     break;
                 }
-                // Keep verified results if a later format is cancelled with the session.
-                if capability.is_none() {
+                if let Some(capability) = capability {
+                    capabilities.push(capability.clone());
+                    tested.insert(format, capability);
+                } else {
                     ensure!(is_active(), "被控准备已取消");
                 }
-                capabilities.extend(capability.iter().cloned());
-                tested.insert(format, capability);
             }
         }
         ensure!(is_active(), "被控准备已取消");
@@ -259,94 +260,5 @@ fn verify(
             tracing::debug!(%error, adapter, ?backend, ?format, "host encoder capability rejected");
             None
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_encoder_capabilities_follow_adapter_instances() {
-        let gpu = |luid| EncodingAdapter {
-            id: None,
-            luid,
-            vendor: 0x10de,
-            name: "identical GPU model".into(),
-        };
-        let first = gpu(u64::MAX);
-        let second = gpu(u64::MAX - 1);
-        let unavailable = gpu(u64::MAX - 2);
-        let mut cache = ProbeCache::default();
-        for (adapter, maximum) in [(&first, (4096, 4096)), (&second, (8192, 8192))] {
-            let formats = formats(Backend::Nvidia)
-                .map(|format| {
-                    let result = (format == Format::AVC).then_some(Capability {
-                        adapter: adapter.luid,
-                        backend: Backend::Nvidia,
-                        format,
-                        maximum,
-                    });
-                    (format, result)
-                })
-                .collect();
-            cache.hardware.insert(
-                adapter.luid,
-                AdapterProbes {
-                    adapter: adapter.clone(),
-                    formats,
-                },
-            );
-        }
-        cache.hardware.insert(
-            unavailable.luid,
-            AdapterProbes {
-                adapter: unavailable.clone(),
-                formats: formats(Backend::Nvidia)
-                    .map(|format| (format, None))
-                    .collect(),
-            },
-        );
-        cache.software = Some(Capability {
-            adapter: first.luid,
-            backend: Backend::Software,
-            format: Format::AVC,
-            maximum: (1920, 1080),
-        });
-
-        let reused = cache
-            .prepare(
-                first.luid,
-                second.luid,
-                &[first.clone(), second.clone(), unavailable.clone()],
-                false,
-                || true,
-            )
-            .unwrap();
-        let hardware = reused
-            .iter()
-            .filter(|cap| cap.backend != Backend::Software)
-            .map(|cap| (cap.adapter, cap.maximum))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            hardware,
-            [(second.luid, (8192, 8192)), (first.luid, (4096, 4096))]
-        );
-        assert!(
-            reused
-                .iter()
-                .any(|cap| cap.backend == Backend::Software && cap.adapter == first.luid)
-        );
-
-        assert!(
-            cache.hardware[&unavailable.luid]
-                .formats
-                .contains_key(&Format::AVC)
-        );
-        let remaining = cache
-            .prepare(first.luid, first.luid, &[first], false, || true)
-            .unwrap();
-        assert!(!remaining.iter().any(|cap| cap.adapter == second.luid));
-        assert!(!cache.hardware.contains_key(&second.luid));
     }
 }

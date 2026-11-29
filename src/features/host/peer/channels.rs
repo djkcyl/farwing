@@ -684,6 +684,10 @@ pub(super) async fn publish_state(
             }
         }
     }
+    // Dropping a JoinSet cannot stop an already running native blocking read.
+    // Retire it before the peer restores displays or starts another session.
+    // Results are discarded: cancelled owners must not publish old inventory.
+    inventory_reads.shutdown().await;
 }
 
 fn microphone_event(
