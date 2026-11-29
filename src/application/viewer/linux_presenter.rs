@@ -2470,6 +2470,14 @@ impl Player {
             let height = size.height;
             (size.width, height)
         });
+        // mac 分区工具栏:控件排在右上区,菜单直接挂它正下方;其余平台
+        // 维持居中浮动栏时代的几何。
+        #[cfg(target_os = "macos")]
+        let anchor_offset = egui::vec2(-8.0, 36.0);
+        #[cfg(not(target_os = "macos"))]
+        let anchor_offset = egui::vec2(-114.0 - menu_inset, 52.0);
+        #[cfg(target_os = "macos")]
+        let _ = menu_inset;
         show_stream_control_window(
             ui.ctx(),
             &self.session.stream_control,
@@ -2477,7 +2485,7 @@ impl Player {
             &mut view,
             screen_id,
             local_size,
-            egui::vec2(-114.0 - menu_inset, 52.0),
+            anchor_offset,
         );
         self.set_performance_mode(view.performance_mode);
         self.session
