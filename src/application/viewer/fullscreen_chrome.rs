@@ -264,7 +264,7 @@ impl FullscreenChrome {
             let _ = (relative, menu_open, pending);
             self.expanded = true;
             self.last_used = Some(now);
-            let screen = ctx.content_rect();
+            let screen = ctx.input(|i| i.viewport().inner_rect).unwrap_or_else(|| ctx.content_rect());
             let fill = egui::Color32::from_rgba_unmultiplied(
                 theme::BG.r(),
                 theme::BG.g(),
