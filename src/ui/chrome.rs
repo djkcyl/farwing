@@ -334,6 +334,15 @@ pub(crate) fn handle_title_drag(window: &Window, response: &egui::Response) -> b
                 .enabled_buttons()
                 .contains(winit::window::WindowButtons::MAXIMIZE)
         {
+            // macOS 上「最大化」的概念就是全屏(原生绿钮同义),不留双击放大
+            #[cfg(target_os = "macos")]
+            super::chrome::set_fullscreen(
+                window,
+                window.fullscreen().is_none().then(|| {
+                    winit::window::Fullscreen::Borderless(window.current_monitor())
+                }),
+            );
+            #[cfg(not(target_os = "macos"))]
             window.set_maximized(!window.is_maximized());
         }
         false
@@ -382,6 +391,14 @@ fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bo
             if window.fullscreen().is_some() {
                 set_fullscreen(window, None);
             } else {
+                // macOS 的「最大化」语义就是全屏(原生绿钮同行为),自绘按钮
+                // 与之一致,不做窗口化的 zoom。
+                #[cfg(target_os = "macos")]
+                set_fullscreen(
+                    window,
+                    Some(winit::window::Fullscreen::Borderless(window.current_monitor())),
+                );
+                #[cfg(not(target_os = "macos"))]
                 if window.is_resizable()
                     && window
                         .enabled_buttons()

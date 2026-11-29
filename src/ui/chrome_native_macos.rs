@@ -40,9 +40,10 @@ extern "C" fn retry_callout(timer: core_foundation_sys::runloop::CFRunLoopTimerR
         return;
     }
     use objc2_app_kit::NSApplicationPresentationOptions as Opts;
-    // AppKit 规定 FullScreen 只能与 AutoHideDock / AutoHideMenuBar 组合
-    // (HideMenuBar|HideDock 是 manual-only 选项,混用会抛异常)。
-    if apply_options(Opts::FullScreen | Opts::AutoHideMenuBar | Opts::AutoHideDock) {
+    // AutoHide* 的语义就是「贴边浮现」,压不住 hover;真隐藏要用 Hide*——
+    // 它只许在已进入全屏 Space 后设置,重试定时器等的就是这个时机,异常
+    // 由 catch 兜住、落位由读回确认。
+    if apply_options(Opts::FullScreen | Opts::HideMenuBar | Opts::HideDock) {
         unsafe { CFRunLoopTimerInvalidate(timer as *mut c_void) };
         *RETRY_TIMER.lock().unwrap() = 0;
     }
