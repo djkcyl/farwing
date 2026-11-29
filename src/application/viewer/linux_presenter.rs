@@ -241,11 +241,28 @@ fn draw_window_chrome(
     // 切屏、切设备期间浮动栏不收起，等待态一直看得见（Windows 传的是
     // `screen_tabs.is_pending()`，同一个判断）。
     let pending = player.is_pending();
-    floating.show(&ctx, relative, menu_open, pending, |ui| {
-        let bar = ui.available_rect_before_wrap();
-        let close = caption(ui, None, true);
-        player.title_bar_controls(ui, bar, window);
-        close
+    // mac 全屏左右分区:左区贴左放设备别名与屏标签,右区贴右放控件按钮;
+    // 其他平台还是居中一整条(标题栏 + 控件)。
+    floating.show(&ctx, relative, menu_open, pending, |ui, left| {
+        #[cfg(target_os = "macos")]
+        if left {
+            player.fullscreen_left_controls(ui, title, switcher.as_ref(), window);
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let bar = ui.available_rect_before_wrap();
+            player.title_bar_controls_strip(ui, bar, window);
+            false
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = left;
+            let bar = ui.available_rect_before_wrap();
+            let close = caption(ui, None, true);
+            player.title_bar_controls(ui, bar, window);
+            close
+        }
     })
 }
 
@@ -2648,6 +2665,35 @@ impl Player {
                 bar.top() + crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT,
             ),
         );
+        self.caption_buttons(ui, rect, bar, window, true);
+    }
+
+    /// mac 全屏右区:整条宽度都给控件按钮;屏标签和别名在左区,不在这里画。
+    #[cfg(target_os = "macos")]
+    pub(super) fn title_bar_controls_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        bar: egui::Rect,
+        window: &Arc<Window>,
+    ) {
+        let rect = egui::Rect::from_min_max(
+            bar.min,
+            egui::pos2(
+                bar.right(),
+                bar.top() + crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT,
+            ),
+        );
+        self.caption_buttons(ui, rect, bar, window, false);
+    }
+
+    fn caption_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        bar: egui::Rect,
+        window: &Arc<Window>,
+        screens: bool,
+    ) {
         let mut row = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -2829,10 +2875,56 @@ impl Player {
         }
 
         // 这里没有常驻的错误文字：屏标签要用这排按钮左边的全部宽度，错误一律走
-        // 可关闭的弹窗（见 `publish_error`）。
+        // 可关闭的弹窗（见 `publish_error`）。mac 全屏右区不画屏标签（在左区）。
+        if screens {
+            let free = egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2((row.min_rect().left() - 6.0).max(rect.min.x), rect.max.y),
+            );
+            self.title_bar_screens(ui, free, bar, window);
+        }
+    }
+
+    /// mac 全屏左区:设备别名(可点的设备切换菜单)+ 屏标签,占满左区剩余宽度。
+    #[cfg(target_os = "macos")]
+    pub(super) fn fullscreen_left_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        switcher: Option<&super::device_switch::DeviceSwitcher>,
+        window: &Arc<Window>,
+    ) {
+        let bar = ui.available_rect_before_wrap();
+        let height = crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT;
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(
+                    bar.min,
+                    egui::vec2(ui.available_width(), height),
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row.set_clip_rect(row.max_rect());
+        let alias = title.trim_start_matches(crate::VIEWER_TITLE_PREFIX);
+        match switcher {
+            Some(switcher) => {
+                let response = crate::ui::controls::viewer_device_button(&mut row, alias);
+                switcher.menu(&response, window.id());
+            }
+            None => {
+                row.add(
+                    egui::Label::new(
+                        egui::RichText::new(alias)
+                            .size(crate::ui::theme::SMALL)
+                            .color(crate::ui::theme::TEXT),
+                    )
+                    .truncate(),
+                );
+            }
+        }
         let free = egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2((row.min_rect().left() - 6.0).max(rect.min.x), rect.max.y),
+            egui::pos2((row.min_rect().right() + 6.0).max(bar.min.x), bar.min.y),
+            egui::pos2(bar.right(), bar.min.y + height),
         );
         self.title_bar_screens(ui, free, bar, window);
     }

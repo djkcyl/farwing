@@ -134,16 +134,18 @@ impl FullscreenChrome {
                 .is_some_and(|p| outside_controls(ctx, p))
     }
 
+    /// `caption(ui, left)` 画浮动栏内容；macOS 上会被调两次（left=true 是贴左
+    /// 的别名与屏标签区，false 是贴右的控件区），其他平台只调 false 那一路。
     pub(in crate::application::viewer) fn show<R: Default>(
         &mut self,
         ctx: &egui::Context,
         relative: bool,
         menu_open: bool,
         pending: bool,
-        caption: impl FnOnce(&mut egui::Ui) -> R,
+        mut caption: impl FnMut(&mut egui::Ui, bool) -> R,
     ) -> R {
         if self.ball_enabled {
-            return self.show_ball(ctx, caption);
+            return self.show_ball(ctx, &mut caption);
         }
         self.show_strip(ctx, relative, menu_open, pending, caption)
     }
@@ -152,7 +154,7 @@ impl FullscreenChrome {
     fn show_ball<R: Default>(
         &mut self,
         ctx: &egui::Context,
-        caption: impl FnOnce(&mut egui::Ui) -> R,
+        caption: &mut dyn FnMut(&mut egui::Ui, bool) -> R,
     ) -> R {
         let screen = ctx.content_rect();
         let size = 44.0;
@@ -221,7 +223,7 @@ impl FullscreenChrome {
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.set_width(width - 16.0);
-                        action = caption(ui);
+                        action = caption(ui, false);
                     });
             });
         self.rect = Some(toolbar.response.rect);
@@ -236,7 +238,7 @@ impl FullscreenChrome {
         relative: bool,
         menu_open: bool,
         pending: bool,
-        caption: impl FnOnce(&mut egui::Ui) -> R,
+        mut caption: impl FnMut(&mut egui::Ui, bool) -> R,
     ) -> R {
         {
             self.ball_rect = None;
@@ -255,11 +257,57 @@ impl FullscreenChrome {
         let now = Instant::now();
         // mac 全屏:工具栏常驻展开在刘海那行(菜单栏已被 presentationOptions
         // 收掉,顶部条本来就是被刘海遮挡的死区),不收成手柄、不自动收起。
+        // 左右摊开:左区贴左放别名与屏标签,右区贴右放控件,中间留空走刘海
+        // (居中会被刘海物理挡住,~210pt 宽)。
         #[cfg(target_os = "macos")]
         {
+            let _ = (relative, menu_open, pending);
             self.expanded = true;
             self.last_used = Some(now);
+            let screen = ctx.content_rect();
+            let fill = egui::Color32::from_rgba_unmultiplied(
+                theme::BG.r(),
+                theme::BG.g(),
+                theme::BG.b(),
+                217,
+            );
+            let margin = egui::Margin::symmetric(8, 2);
+            let mut action = R::default();
+            let left_width = (screen.width() / 2.0 - 24.0).clamp(160.0, 520.0);
+            let left = egui::Area::new(egui::Id::new("viewer-fullscreen-left"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(screen.left() + 8.0, screen.top()))
+                .movable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(fill)
+                        .corner_radius(theme::PANEL_RADIUS)
+                        .inner_margin(margin)
+                        .show(ui, |ui| {
+                            ui.set_max_width(left_width);
+                            action = caption(ui, true);
+                        });
+                });
+            let right_width = 440.0;
+            let right = egui::Area::new(egui::Id::new("viewer-fullscreen-toolbar"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 0.0))
+                .movable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(fill)
+                        .corner_radius(theme::PANEL_RADIUS)
+                        .inner_margin(margin)
+                        .show(ui, |ui| {
+                            ui.set_width(right_width - 16.0);
+                            action = caption(ui, false);
+                        });
+                });
+            self.rect = Some(left.response.rect.union(right.response.rect));
+            return action;
         }
+        #[cfg(not(target_os = "macos"))]
+        {
         let hovering = self.owns_pointer(ctx, relative);
         let menu_open = menu_open || ctx.any_popup_open();
         let busy = menu_open || pending || ctx.input(|i| i.pointer.any_down());
@@ -286,28 +334,13 @@ impl FullscreenChrome {
         // when switching between the narrow handle and the full toolbar.
         let response = egui::Area::new(egui::Id::new(("viewer-fullscreen-toolbar", self.expanded)))
             .order(egui::Order::Foreground)
-            .fixed_pos({
-                #[cfg(target_os = "macos")]
-                {
-                    // 钉进刘海条:y=0 起、整体高约 32pt;居中会被刘海物理
-                    // 挡住,靠右摆(退出全屏等按钮也符合右上习惯)。
-                    let right = ctx.content_rect().right();
-                    egui::pos2(right - surface_width - 8.0, ctx.content_rect().top())
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    egui::pos2(
-                        ctx.content_rect().center().x - surface_width / 2.0,
-                        ctx.content_rect().top(),
-                    )
-                }
-            })
+            .fixed_pos(egui::pos2(
+                ctx.content_rect().center().x - surface_width / 2.0,
+                ctx.content_rect().top(),
+            ))
             .movable(false)
             .show(ctx, |ui| {
                 if self.expanded {
-                    #[cfg(target_os = "macos")]
-                    let (fill, margin) = (egui::Color32::from_rgba_unmultiplied(theme::BG.r(), theme::BG.g(), theme::BG.b(), 217), egui::Margin::symmetric(8, 2));
-                    #[cfg(not(target_os = "macos"))]
                     let (fill, margin) = (theme::BG, egui::Margin::symmetric(8, 4));
                     egui::Frame::popup(ui.style())
                         .fill(fill)
@@ -315,8 +348,8 @@ impl FullscreenChrome {
                         .inner_margin(margin)
                         .show(ui, |ui| {
                             ui.set_width(width - 16.0);
-                            if let Some(caption) = caption.take() {
-                                action = caption(ui);
+                            if let Some(mut caption) = caption.take() {
+                                action = caption(ui, false);
                             }
                         });
                 } else {
@@ -344,6 +377,7 @@ impl FullscreenChrome {
             ctx.request_repaint_after(until.saturating_duration_since(now));
         }
         action
+        }
     }
 }
 
@@ -513,7 +547,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                chrome.show(ui.ctx(), relative, false, false, |ui| {
+                chrome.show(ui.ctx(), relative, false, false, |ui, _| {
                     ui.label("toolbar");
                 });
             },
