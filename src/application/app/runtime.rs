@@ -120,14 +120,19 @@ pub(super) async fn gui_worker_loop(
             let _ = events.send(GuiEvent::Warning(format!("后台启动失败：{error:#}")));
         }
     }
-    let device_runtime = match crate::session::device_session::DeviceRuntime::start() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let _ = events.send(GuiEvent::SessionUnavailable(format!(
-                "无法打开本机设备身份：{error:#}"
-            )));
-            tracing::warn!(error = %format!("{error:#}"), "gui worker: device identity failed, exiting");
-            return;
+    // macOS 的 Keychain 对换了签名的二进制会弹授权框，后台线程等不到交互就
+    // 失败。不退出：隔几秒重试，用户在弹窗上点「始终允许」后下一轮就通。
+    // shortcut: 无限重试对真正的永久故障(盘满等)只是空转，等真出现再加退避上限
+    let device_runtime = loop {
+        match crate::session::device_session::DeviceRuntime::start() {
+            Ok(runtime) => break runtime,
+            Err(error) => {
+                let _ = events.send(GuiEvent::SessionUnavailable(format!(
+                    "无法打开本机设备身份：{error:#}（将自动重试，若系统弹出钥匙串授权请点「始终允许」）"
+                )));
+                tracing::warn!(error = %format!("{error:#}"), "gui worker: device identity failed, retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
         }
     };
     let _ = events.send(GuiEvent::Startup(0, StartupStage::Credentials));

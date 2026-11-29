@@ -299,10 +299,12 @@ impl DeviceCenterApp {
                     self.exit_pending = false;
                     match result {
                         Ok(()) => {
+                            tracing::info!(target: "openuuyc", "后台已确认退出，关闭窗口");
                             self.exit_ready = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(error) => {
+                            tracing::warn!(target: "openuuyc", error = %format!("{error:#}"), "后台尚未退出");
                             self.exit_requested = false;
                             self.status = StatusMessage::error(format!("后台尚未退出：{error}"));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1179,6 +1181,7 @@ impl DeviceCenterApp {
         }
         self.exit_pending = self.worker.commands.send(GuiCommand::PrepareExit).is_ok();
         if !self.exit_pending {
+            tracing::warn!(target: "openuuyc", "后台命令通道已关闭，无法请求退出");
             self.exit_requested = false;
             self.status = StatusMessage::error("后台线程已停止，无法确认被控是否退出");
         }
