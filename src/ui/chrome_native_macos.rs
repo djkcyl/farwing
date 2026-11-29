@@ -18,7 +18,11 @@ use core_foundation::runloop::{CFRunLoopTimer, kCFRunLoopCommonModes};
 use winit::window::{Fullscreen, Window};
 
 pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
-    window.set_fullscreen(fullscreen.clone());
+    // kiosk 式全屏:窗口直接铺满 screen.frame()(含刘海条,Space 全屏只会给
+    // visibleFrame,黑条根本不在窗口里),标题栏由 winit 藏掉,无 Space 动画。
+    use winit::platform::macos::WindowExtMacOS as _;
+    window.set_simple_fullscreen(fullscreen.is_some());
+    let _ = fullscreen;
     // AppKit 只许在真正进入全屏 Space 之后设置 FullScreen|HideMenuBar,
     // 转场动画中设置会抛 NSException 直接 abort。置位意图,由主 RunLoop 的
     // 重试定时器在 Space 就绪后应用;退出全屏立即清空(清空总是合法)。

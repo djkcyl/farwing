@@ -637,7 +637,7 @@ impl DesktopWindow {
             });
             if self.notification.is_none()
                 && !self.floating
-                && self.window.fullscreen().is_none()
+                && !crate::ui::chrome::is_fullscreen(&self.window)
                 && !cfg!(target_os = "macos")
             {
                 super::chrome::title_bar_panel_alert(

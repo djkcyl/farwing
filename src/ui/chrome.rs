@@ -23,6 +23,20 @@ pub(crate) use native::{
 #[cfg(windows)]
 pub(crate) use native::constrain_drag_position;
 
+/// 平台一致的全屏判定:macOS 走 simple_fullscreen(kiosk),winit 的
+/// `Window::fullscreen()` 不反映它。
+pub(crate) fn is_fullscreen(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS as _;
+        window.fullscreen().is_some() || window.simple_fullscreen()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.fullscreen().is_some()
+    }
+}
+
 pub(crate) struct TitleBarAlert {
     pub source: String,
     pub duration: String,
@@ -325,7 +339,7 @@ pub(crate) fn paint_brand_logo(ui: &mut egui::Ui) {
 }
 
 pub(crate) fn handle_title_drag(window: &Window, response: &egui::Response) -> bool {
-    if window.fullscreen().is_some() {
+    if is_fullscreen(window) {
         return false;
     }
     if response.double_clicked() {
@@ -338,7 +352,7 @@ pub(crate) fn handle_title_drag(window: &Window, response: &egui::Response) -> b
             #[cfg(target_os = "macos")]
             super::chrome::set_fullscreen(
                 window,
-                window.fullscreen().is_none().then(|| {
+                (!is_fullscreen(window)).then(|| {
                     winit::window::Fullscreen::Borderless(window.current_monitor())
                 }),
             );
@@ -355,7 +369,7 @@ pub(crate) fn window_buttons(ui: &mut egui::Ui, window: &Window) -> bool {
     window_buttons_impl(ui, window, true)
 }
 fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bool {
-    let expanded = window.is_maximized() || window.fullscreen().is_some();
+    let expanded = window.is_maximized() || is_fullscreen(window);
     let minimize = title_icon_button(
         ui,
         TitleIcon::Minimize,
@@ -379,7 +393,7 @@ fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bo
             false,
             if !tooltips {
                 ""
-            } else if window.fullscreen().is_some() {
+            } else if is_fullscreen(window) {
                 "退出全屏"
             } else if expanded {
                 "还原"
@@ -388,7 +402,7 @@ fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bo
             },
         );
         if maximize.clicked() {
-            if window.fullscreen().is_some() {
+            if is_fullscreen(window) {
                 set_fullscreen(window, None);
             } else {
                 // macOS 的「最大化」语义就是全屏(原生绿钮同行为),自绘按钮
@@ -415,7 +429,7 @@ fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bo
         false,
         if !tooltips {
             ""
-        } else if window.fullscreen().is_some() {
+        } else if is_fullscreen(window) {
             // Only a player window goes fullscreen.
             "关闭当前串流窗口"
         } else {
@@ -430,7 +444,7 @@ pub(crate) fn resize_regions(
     window: &Window,
     mut handle: impl FnMut(&egui::Response, ResizeDirection),
 ) {
-    if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
+    if !window.is_resizable() || window.is_maximized() || is_fullscreen(window) {
         return;
     }
     let rect = ui.max_rect();
@@ -516,7 +530,7 @@ pub(crate) fn resize_regions(
 }
 
 pub(crate) fn title_bar_height_pixels(window: &Window) -> u32 {
-    if window.fullscreen().is_some() {
+    if is_fullscreen(window) {
         0
     } else {
         // Include the egui frame's padding and stroke. Round outward so a

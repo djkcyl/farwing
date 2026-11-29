@@ -187,7 +187,7 @@ fn draw_window_chrome(
     resize_regions(ui, window, |response, direction| {
         update_nonmodal_window_resize(&ctx, window, response, direction, resize_state, None);
     });
-    let fullscreen = window.fullscreen().is_some();
+    let fullscreen = crate::ui::chrome::is_fullscreen(window);
     floating.sync(fullscreen);
     if let Some(player) = player.as_deref_mut() {
         // 用上一帧的浮动栏矩形判断，和 Windows 的 display_transition 一样；
@@ -2395,7 +2395,7 @@ impl Player {
         // push the first rows of the picture underneath it.
         let content = ui.available_rect_before_wrap();
         self.video_rect = None;
-        let fullscreen = window.fullscreen().is_some();
+        let fullscreen = crate::ui::chrome::is_fullscreen(window);
         if self.fullscreen != fullscreen {
             // Entering or leaving fullscreen hands input back and closes the
             // stream menu, as the Windows fullscreen shortcut does.
@@ -2713,7 +2713,7 @@ impl Player {
         // 全屏放在最右：没有键盘（触屏、游戏模式）也能进出全屏。Windows 同位置。
         // macOS 的原生绿钮（最大化）就是全屏，进入不再单独给按钮；退出按钮
         // 保留——全屏里菜单栏被藏掉，工具栏是唯一的退出通道。
-        let fullscreen = window.fullscreen().is_some();
+        let fullscreen = crate::ui::chrome::is_fullscreen(window);
         #[cfg(target_os = "macos")]
         let render_fullscreen_button = fullscreen;
         #[cfg(not(target_os = "macos"))]
@@ -4251,7 +4251,7 @@ impl Drop for FrameWakeBridge {
 }
 
 fn toggle_fullscreen(window: &Arc<Window>) {
-    if window.fullscreen().is_some() {
+    if crate::ui::chrome::is_fullscreen(window) {
         set_fullscreen(window, None);
     } else {
         set_fullscreen(window, Some(winit::window::Fullscreen::Borderless(None)));
