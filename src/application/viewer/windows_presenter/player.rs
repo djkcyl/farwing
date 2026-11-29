@@ -298,6 +298,9 @@ impl ThreadedWindowsApp {
             window.request_redraw();
         }
         match event {
+            WindowEvent::ScaleFactorChanged { .. } => {
+                window.set_min_inner_size(Some(super::chrome::video_window_minimum(window)));
+            }
             WindowEvent::Resized(size) => {
                 self.enforce_aspect_after_resize(window, *size);
                 self.resize_targets(window, *size)?;

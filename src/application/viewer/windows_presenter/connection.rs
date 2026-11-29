@@ -153,6 +153,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             Ok(window) => {
                 crate::ui::branding::set_taskbar_icon(&window);
                 configure_dwm_window(&window);
+                super::chrome::fit_window_in_work_area(&window, true);
                 let progress = self
                     .connections
                     .get_mut(&self.connection_key)
@@ -816,6 +817,7 @@ impl ConnectingWindowsRunner {
         {
             let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
         }
+        super::chrome::fit_window_in_work_area(&window, false);
         let connecting = self
             .connecting
             .take()
@@ -1019,5 +1021,5 @@ fn restore_video_window_constraints(window: &Window) {
     window.set_max_inner_size(None::<LogicalSize<f32>>);
     window.set_resizable(true);
     window.set_enabled_buttons(winit::window::WindowButtons::all());
-    window.set_min_inner_size(Some(LogicalSize::new(760.0, 520.0)));
+    window.set_min_inner_size(Some(super::chrome::video_window_minimum(window)));
 }

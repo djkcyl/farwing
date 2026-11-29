@@ -18,7 +18,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
-use winit::dpi::PhysicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::window::{ResizeDirection, Window};
 
 pub(in crate::application::viewer) struct PlayerTitleBar<'a> {
@@ -502,6 +502,99 @@ pub(in crate::application::viewer) fn monitor_work_area(window: &Window) -> Opti
         .then_some(info.rcWork)
 }
 
+fn work_area_size(work: RECT) -> PhysicalSize<u32> {
+    PhysicalSize::new(
+        (i64::from(work.right) - i64::from(work.left)).max(1) as u32,
+        (i64::from(work.bottom) - i64::from(work.top)).max(1) as u32,
+    )
+}
+
+fn client_limit(window: &Window, work: RECT) -> PhysicalSize<u32> {
+    let outer = window.outer_size();
+    let inner = window.inner_size();
+    let available = work_area_size(work);
+    PhysicalSize::new(
+        available
+            .width
+            .saturating_sub(outer.width.saturating_sub(inner.width))
+            .max(1),
+        available
+            .height
+            .saturating_sub(outer.height.saturating_sub(inner.height))
+            .max(1),
+    )
+}
+
+fn bounded_video_minimum(scale: f64, maximum: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    let minimum = LogicalSize::new(760.0, 520.0).to_physical::<u32>(scale);
+    PhysicalSize::new(
+        minimum.width.min(maximum.width),
+        minimum.height.min(maximum.height),
+    )
+}
+
+pub(super) fn video_window_minimum(window: &Window) -> PhysicalSize<u32> {
+    let maximum = monitor_work_area(window).map_or(PhysicalSize::new(u32::MAX, u32::MAX), |work| {
+        client_limit(window, work)
+    });
+    bounded_video_minimum(window.scale_factor(), maximum)
+}
+
+fn contained_position(
+    work: RECT,
+    size: PhysicalSize<u32>,
+    center: (i64, i64),
+) -> PhysicalPosition<i32> {
+    // The center is doubled to retain half-pixel centers while resizing. Work
+    // areas may start at negative coordinates or below a top/left taskbar.
+    let x = (center.0 - i64::from(size.width)) / 2;
+    let y = (center.1 - i64::from(size.height)) / 2;
+    PhysicalPosition::new(
+        x.clamp(
+            i64::from(work.left),
+            (i64::from(work.right) - i64::from(size.width)).max(i64::from(work.left)),
+        ) as i32,
+        y.clamp(
+            i64::from(work.top),
+            (i64::from(work.bottom) - i64::from(size.height)).max(i64::from(work.top)),
+        ) as i32,
+    )
+}
+
+pub(super) fn fit_window_in_work_area(window: &Window, centered: bool) {
+    if window.is_maximized() || window.fullscreen().is_some() {
+        return;
+    }
+    let Some(work) = monitor_work_area(window) else {
+        return;
+    };
+    let outer = window.outer_size();
+    let center = if centered {
+        (
+            i64::from(work.left) + i64::from(work.right),
+            i64::from(work.top) + i64::from(work.bottom),
+        )
+    } else if let Ok(origin) = window.outer_position() {
+        (
+            2 * i64::from(origin.x) + i64::from(outer.width),
+            2 * i64::from(origin.y) + i64::from(outer.height),
+        )
+    } else {
+        return;
+    };
+    let maximum = client_limit(window, work);
+    window.set_min_inner_size(Some(bounded_video_minimum(window.scale_factor(), maximum)));
+    let size = window.inner_size();
+    let target = PhysicalSize::new(
+        size.width.min(maximum.width),
+        size.height.min(maximum.height),
+    );
+    if target != size {
+        let _ = window.request_inner_size(target);
+    }
+    window.set_outer_position(contained_position(work, window.outer_size(), center));
+}
+
 pub(in crate::application::viewer) fn constrain_window_aspect(
     window: &Window,
     size: PhysicalSize<u32>,
@@ -509,6 +602,11 @@ pub(in crate::application::viewer) fn constrain_window_aspect(
     last_window_size: &mut PhysicalSize<u32>,
     pending_aspect_size: &mut Option<PhysicalSize<u32>>,
 ) {
+    // Programmatic size changes can leave older WM_SIZE events queued. They
+    // must not undo a later size that has already been fitted to the work area.
+    if size != window.inner_size() {
+        return;
+    }
     if size.width == 0 || size.height == 0 || window.is_maximized() || window.fullscreen().is_some()
     {
         *last_window_size = size;
@@ -517,6 +615,9 @@ pub(in crate::application::viewer) fn constrain_window_aspect(
     if *pending_aspect_size == Some(size) {
         *pending_aspect_size = None;
         *last_window_size = size;
+        return;
+    }
+    if *last_window_size == size {
         return;
     }
     let Some((video_width, video_height)) = video_size else {
@@ -558,26 +659,37 @@ pub(in crate::application::viewer) fn fit_window_to_aspect(
     }
     let current = window.inner_size();
     let title_height = title_bar_height_pixels(window);
-    let mut desired = PhysicalSize::new(
-        current.width,
-        ((u64::from(current.width) * u64::from(video_height) + u64::from(video_width) / 2)
-            / u64::from(video_width)) as u32
-            + title_height,
+    let Some(work) = monitor_work_area(window) else {
+        return;
+    };
+    let Ok(origin) = window.outer_position() else {
+        return;
+    };
+    let outer = window.outer_size();
+    let center = (
+        2 * i64::from(origin.x) + i64::from(outer.width),
+        2 * i64::from(origin.y) + i64::from(outer.height),
     );
-    if let Some(work) = monitor_work_area(window) {
-        let max_width = (work.right - work.left).max(1) as u32;
-        let max_height = (work.bottom - work.top).max(1) as u32;
-        if desired.width > max_width || desired.height > max_height {
-            let content_height = max_height.saturating_sub(title_height).max(1);
-            desired = PhysicalSize::new(
-                ((u64::from(content_height) * u64::from(video_width) + u64::from(video_height) / 2)
-                    / u64::from(video_height)) as u32,
-                max_height,
-            );
-        }
-    }
+    let maximum = client_limit(window, work);
+    let minimum = bounded_video_minimum(window.scale_factor(), maximum);
+    let scale = (f64::from(current.width.min(maximum.width)) / f64::from(video_width.max(1))).min(
+        f64::from(maximum.height.saturating_sub(title_height).max(1))
+            / f64::from(video_height.max(1)),
+    );
+    // When the UI minimum is wider/taller than the fitted video, keep the UI
+    // usable and let the presenter letterbox instead of growing off-screen.
+    let desired = PhysicalSize::new(
+        ((f64::from(video_width) * scale).round() as u32).clamp(minimum.width, maximum.width),
+        ((f64::from(video_height) * scale).round() as u32)
+            .saturating_add(title_height)
+            .clamp(minimum.height, maximum.height),
+    );
+    window.set_min_inner_size(Some(minimum));
     *pending_aspect_size = Some(desired);
-    let _ = window.request_inner_size(desired);
+    if desired != window.inner_size() {
+        let _ = window.request_inner_size(desired);
+    }
+    window.set_outer_position(contained_position(work, window.outer_size(), center));
 }
 
 pub(in crate::application::viewer) fn resize_window_one_to_one(
