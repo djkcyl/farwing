@@ -2432,6 +2432,19 @@ impl Player {
         }
         let scale = ui.ctx().pixels_per_point();
         self.scale = scale;
+        // kiosk 全屏的窗口含刘海条,工具栏住在那里;画面从条下面开始铺,
+        // 才不会顶进刘海。33pt 与 detect_local_display 的扣除一致。
+        #[cfg(target_os = "macos")]
+        let content = if fullscreen {
+            egui::Rect::from_min_size(
+                content.min + egui::vec2(0.0, 33.0),
+                content.size() - egui::vec2(0.0, 33.0),
+            )
+        } else {
+            content
+        };
+        #[cfg(not(target_os = "macos"))]
+        let content = content;
         let placement = self.display_size().map(|(width, height)| {
             let available = content.size();
             let video_aspect = (width as f32).max(1.0) / (height as f32).max(1.0);
