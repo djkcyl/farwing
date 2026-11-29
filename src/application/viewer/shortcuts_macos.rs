@@ -163,6 +163,11 @@ unsafe extern "C" fn callback(
     if event_type != KEY_DOWN {
         return event;
     }
+    // 自己 repost 回来的事件直接放行:它只会到达本进程的窗口,由 winit
+    // 转成键盘事件发给远端。kCGEventSourceUserData = 41。
+    if unsafe { CGEventGetIntegerValueField(event, 41) } == REPOST_MAGIC {
+        return event;
+    }
     // Safe because user_info is the AtomicBool inside an Arc that outlives
     // the tap (removed and released in Drop before the Arc drops), and the
     // tap calls back on the same run loop that calls `update`.
@@ -194,10 +199,26 @@ unsafe extern "C" fn callback(
         _ => false,
     };
     if swallow {
+        // 吞掉系统的这份,repost 一份只给本进程:远端才能收到完整组合键
+        // (否则 Win+Tab 只剩 Win,Windows 弹出开始菜单)。
+        let copy = unsafe { CGEventCreateCopy(event) };
+        if !copy.is_null() {
+            unsafe { CGEventSetIntegerValueField(copy, 41, REPOST_MAGIC) };
+            unsafe { CGEventPostToPid(std::process::id() as libc::pid_t, copy) };
+            unsafe { CFRelease(copy) };
+        }
         std::ptr::null()
     } else {
         event
     }
+}
+
+const REPOST_MAGIC: i64 = 0x4F50454E55555943; // "OPENUUYC"
+unsafe extern "C" {
+    fn CGEventCreateCopy(event: *const c_void) -> *mut c_void;
+    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    fn CGEventPostToPid(pid: libc::pid_t, event: *const c_void);
+    fn CFRelease(cf: *mut c_void);
 }
 
 impl Drop for Shortcuts {
