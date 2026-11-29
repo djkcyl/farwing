@@ -2441,9 +2441,18 @@ impl Player {
         };
         let screen_id = self.session.screen_id();
         // "Follow local" asks for this monitor's size, as on Windows.
-        let local_size = window
-            .current_monitor()
-            .map(|monitor| (monitor.size().width, monitor.size().height));
+        let local_size = window.current_monitor().map(|monitor| {
+            let size = monitor.size();
+            // macOS 的刘海条同样要从「跟随本机」里扣掉:官方按 33pt × scale
+            // 减(2940×1912 → 2940×1846),画面填刘海以下、工具栏住刘海条。
+            #[cfg(target_os = "macos")]
+            let height = size
+                .height
+                .saturating_sub((33.0 * monitor.scale_factor()).round() as u32);
+            #[cfg(not(target_os = "macos"))]
+            let height = size.height;
+            (size.width, height)
+        });
         show_stream_control_window(
             ui.ctx(),
             &self.session.stream_control,

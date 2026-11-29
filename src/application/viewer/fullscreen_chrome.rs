@@ -253,6 +253,13 @@ impl FullscreenChrome {
             }
         }
         let now = Instant::now();
+        // mac 全屏:工具栏常驻展开在刘海那行(菜单栏已被 presentationOptions
+        // 收掉,顶部条本来就是被刘海遮挡的死区),不收成手柄、不自动收起。
+        #[cfg(target_os = "macos")]
+        {
+            self.expanded = true;
+            self.last_used = Some(now);
+        }
         let hovering = self.owns_pointer(ctx, relative);
         let menu_open = menu_open || ctx.any_popup_open();
         let busy = menu_open || pending || ctx.input(|i| i.pointer.any_down());

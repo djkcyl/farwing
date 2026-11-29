@@ -13,11 +13,13 @@ impl StreamControlHandle {
     }
     pub(crate) fn display_aspect(&self, track: i32) -> Option<(u32, u32)> {
         let state = lock(&self.shared);
-        let preferred = state
-            .screens
-            .iter()
-            .find(|s| s.video_track_index == track)
-            .and_then(|s| s.display.preferred);
+        let screen = state.screens.iter().find(|s| s.video_track_index == track);
+        // 虚拟屏/超级屏就是它配置出的几何本身：画面按物理面板比例适配只会
+        // 给它加 letterbox。视频自身的尺寸才是它的形状。
+        if screen.is_some_and(|s| matches!(s.display.screen_type, 1 | 2)) {
+            return None;
+        }
+        let preferred = screen.and_then(|s| s.display.preferred);
         state.device_preferences.display_aspect.ratio(preferred)
     }
     #[cfg_attr(

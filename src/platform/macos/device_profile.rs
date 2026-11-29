@@ -57,11 +57,15 @@ fn machine_id() -> Result<String> {
 impl Hardware {
     pub fn read() -> Result<Self> {
         let machine = machine_id()?;
+        let screen = crate::platform::display::detect_local_display()
+            .map(|display| format!("{}x{}", display.width, display.height))
+            .unwrap_or_default();
         Ok(Self {
             name: computer_name()?,
             system_uuid: machine.to_uppercase(),
             machine_guid: machine,
             os: "macOS".into(),
+            screen,
             ..Self::default()
         })
     }
