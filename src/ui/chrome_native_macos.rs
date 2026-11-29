@@ -21,9 +21,12 @@ pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
     // kiosk 式全屏:窗口直接铺满 screen.frame()(含刘海条,Space 全屏只会给
     // visibleFrame,黑条根本不在窗口里),标题栏由 winit 藏掉,无 Space 动画。
     use winit::platform::macos::WindowExtMacOS as _;
+    // kiosk 对原生(Space)全屏是 no-op:先退出原生全屏再进 kiosk,退出时
+    // 确保两边都清。转场中的一步 winit 自己会排队,不必等。
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+    }
     let applied = window.set_simple_fullscreen(fullscreen.is_some());
-    // shortcut: 定位 kiosk 生效细节,确认后移除
-    tracing::debug!(applied, native = ?window.fullscreen(), "set_simple_fullscreen");
     let _ = fullscreen;
     // simple_fullscreen 自己设置 presentation 选项(Hide*,见 winit 的
     // 实现);重复覆盖反而会用非法组合把它改坏。只有它没接手时才兜底。
