@@ -40,7 +40,9 @@ extern "C" fn retry_callout(timer: core_foundation_sys::runloop::CFRunLoopTimerR
         return;
     }
     use objc2_app_kit::NSApplicationPresentationOptions as Opts;
-    if apply_options(Opts::FullScreen | Opts::HideMenuBar | Opts::HideDock) {
+    // AppKit 规定 FullScreen 只能与 AutoHideDock / AutoHideMenuBar 组合
+    // (HideMenuBar|HideDock 是 manual-only 选项,混用会抛异常)。
+    if apply_options(Opts::FullScreen | Opts::AutoHideMenuBar | Opts::AutoHideDock) {
         unsafe { CFRunLoopTimerInvalidate(timer as *mut c_void) };
         *RETRY_TIMER.lock().unwrap() = 0;
     }
@@ -76,9 +78,12 @@ fn apply_options(options: objc2_app_kit::NSApplicationPresentationOptions) -> bo
     let app = std::panic::AssertUnwindSafe(objc2_app_kit::NSApplication::sharedApplication(mtm));
     let options = std::panic::AssertUnwindSafe(options);
     objc2::exception::catch(move || {
-        let _ = unsafe { app.setPresentationOptions(*options) };
+        let app = &*app;
+        unsafe { app.setPresentationOptions(*options) };
+        // 读回确认:AppKit 可能静默丢弃无效位,落位才停止重试
+        unsafe { app.presentationOptions() }.contains(*options)
     })
-    .is_ok()
+    .unwrap_or(false)
 }
 
 unsafe extern "C" {
