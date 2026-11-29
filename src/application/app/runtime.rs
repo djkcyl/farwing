@@ -126,6 +126,7 @@ pub(super) async fn gui_worker_loop(
             let _ = events.send(GuiEvent::SessionUnavailable(format!(
                 "无法打开本机设备身份：{error:#}"
             )));
+            tracing::warn!(error = %format!("{error:#}"), "gui worker: device identity failed, exiting");
             return;
         }
     };
@@ -168,10 +169,16 @@ pub(super) async fn gui_worker_loop(
             biased;
             command = commands.recv() => match command {
                 Some(command) => Some(command),
-                None => break,
+                None => {
+                    tracing::warn!("gui worker: command channel closed");
+                    break;
+                }
             },
             changed = foreground.changed() => {
-                if changed.is_err() { break; }
+                if changed.is_err() {
+                    tracing::warn!("gui worker: focus watch sender dropped");
+                    break;
+                }
                 None
             },
             _ = tick.tick() => None,
@@ -556,7 +563,10 @@ pub(super) async fn gui_worker_loop(
                     };
                     let _ = events.send(GuiEvent::ExitReady(result));
                 }
-                GuiCommand::Shutdown => break,
+                GuiCommand::Shutdown => {
+                    tracing::info!("gui worker: shutdown requested");
+                    break;
+                }
                 GuiCommand::Refresh => {
                     device_sync.refresh(false);
                     allow_load = true;

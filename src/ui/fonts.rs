@@ -67,9 +67,21 @@ fn system_cjk_candidates() -> Vec<PathBuf> {
             .map(|name| directory.join(name))
             .collect()
     }
+    #[cfg(target_os = "macos")]
+    {
+        [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
     // Distributions place CJK fonts under a few well-known names; fontconfig
     // is not linked in, so the list is walked directly.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         [
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",

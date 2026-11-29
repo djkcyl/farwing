@@ -109,6 +109,11 @@ impl Placement {
             (right - size.width as i32 - margin).max(origin.x),
             (bottom - size.height as i32 - margin).max(origin.y),
         );
+        // Same rect-convention fight as the control-center window: an explicit
+        // position on an undecorated window ping-pongs Moved events forever.
+        // shortcut: notifications appear where the system puts the window
+        let _ = position;
+        #[cfg(not(target_os = "macos"))]
         if window.outer_position().ok() != Some(position) {
             window.set_outer_position(position);
         }

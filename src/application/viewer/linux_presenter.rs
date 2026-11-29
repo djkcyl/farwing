@@ -398,10 +398,12 @@ impl ConnectingWindowsRunner {
         let (requests, request_rx) = std_mpsc::channel();
         Self {
             attributes: WindowAttributes::default()
-                .with_visible(false)
+                // macOS 的 CAMetalLayer 不给不可见窗口发 drawable，等首帧再显示会死锁，
+// 见 ui/windows.rs 的控制中心窗口。
+.with_visible(!cfg!(target_os = "macos"))
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
                 .with_window_icon(Some(crate::ui::branding::window_icon()))
-                .with_decorations(false)
+                .with_decorations(cfg!(target_os = "macos"))
                 .with_inner_size(LogicalSize::new(1280.0, 760.0))
                 .with_min_inner_size(LogicalSize::new(760.0, 520.0)),
             alias: config.alias.clone(),
@@ -859,10 +861,10 @@ impl ConnectingWindowsRunner {
             .map_or_else(String::new, |screen| screen.label(&catalog));
 
         let attributes = WindowAttributes::default()
-            .with_visible(false)
+            .with_visible(!cfg!(target_os = "macos"))
             .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias))
             .with_window_icon(Some(crate::ui::branding::window_icon()))
-            .with_decorations(false)
+            .with_decorations(cfg!(target_os = "macos"))
             .with_inner_size(source.inner_size())
             .with_min_inner_size(LogicalSize::new(760.0, 520.0));
         let window = Arc::new(

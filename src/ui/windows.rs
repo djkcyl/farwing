@@ -352,7 +352,10 @@ impl Runner {
         // WindowConfig sizes describe page content; the shared caption occupies
         // client space now, so preserve the page's requested and minimum size.
         let mut viewport_builder = self.config.viewport.clone();
-        let caption_height = if self.config.notification || self.config.floating {
+        // macOS 用原生标题栏：无边框窗口会触发 winit/AppKit 的幻影 Moved
+        // 风暴并吞掉 mouseUp（点击全部失效），原生装饰下输入完全正常。
+        // shortcut: 自绘 caption 在 macOS 不画，等 winit 修好再换回无边框
+        let caption_height = if self.config.notification || self.config.floating || cfg!(target_os = "macos") {
             0.0
         } else {
             super::chrome::title_bar_height()
@@ -367,7 +370,48 @@ impl Runner {
             size.y += caption_height;
         }
         let min_inner_size = viewport_builder.min_inner_size;
-        let viewport_builder = viewport_builder.with_visible(false).with_decorations(false);
+        // macOS 的 CAMetalLayer 不给不可见窗口发 drawable：等首帧 present 再
+        // 显示会互相等死（窗口等着 present，drawable 等着窗口可见）。直接可见
+        // 创建，代价只是首帧前的一瞬空底色。
+        // macOS 试验:保留原生装饰,验证无边框 frame/content 之争是否是
+        // Moved 风暴的根源(32 逻辑点恰为标题栏高度)。确认后换正式方案。
+        // shortcut: 双标题栏,仅诊断用
+        #[cfg(target_os = "macos")]
+        let mut viewport_builder = viewport_builder.with_visible(true).with_decorations(true);
+        #[cfg(not(target_os = "macos"))]
+        let mut viewport_builder = viewport_builder.with_visible(false).with_decorations(false);
+        let (restore_size, restore_position) = restore.unwrap_or_default();
+        // 尺寸与位置在创建前折进 attributes：创建后再 request_inner_size/
+        // set_outer_position 在 macOS 上会与 winit 的 didMove 重放互相乒乓
+        // （窗口在两个 y 之间无限抖动，Moved 风暴堵死事件队列，连 mouseUp
+        // 都送不到）。无边框窗口 outer == inner，居中用内尺寸即可。
+        let scale =
+            event_loop.primary_monitor().map_or(1.0, |monitor| monitor.scale_factor()) as f32;
+        if let Some(size) = restore_size {
+            // 还原记录的是物理像素，attributes 用的是 egui 逻辑点。
+            // shortcut: 按主屏 scale 换算，跨不同 DPI 的多屏还原会偏，等真机报告再修
+            viewport_builder = viewport_builder
+                .with_inner_size(egui::vec2(size.width as f32 / scale, size.height as f32 / scale));
+        }
+        // macOS 上不能给无边框窗口设显式位置：winit 按 content rect 记、
+        // AppKit 按 frame rect 报，两边差一个标题栏高度，互纠成无限 Moved
+        // 风暴（事件队列被堵死，mouseUp 送不到，点击全部丢失）。位置交给
+        // 系统摆放；shortcut: 恢复上次位置在 macOS 上不生效，等 winit 修好
+        // rect 约定再放开。
+        #[cfg(not(target_os = "macos"))]
+        if let Some(position) = restore_position {
+            viewport_builder = viewport_builder
+                .with_position(egui::pos2(position.x as f32 / scale, position.y as f32 / scale));
+        } else if self.config.centered && let Some(monitor) = event_loop.primary_monitor() {
+            let size = monitor.size();
+            let origin = monitor.position();
+            if let Some(inner) = viewport_builder.inner_size {
+                viewport_builder = viewport_builder.with_position(egui::pos2(
+                    origin.x as f32 + (size.width as f32 - inner.x).max(0.0) / 2.0,
+                    origin.y as f32 + (size.height as f32 - inner.y).max(0.0) / 2.0,
+                ));
+            }
+        }
         // A window rebuilt for a second start takes that start's token. The
         // first control center window takes the token its launcher left in
         // the environment, so it gets focus and the launch feedback ends. The
@@ -393,24 +437,6 @@ impl Runner {
         } else {
             None
         };
-        let (restore_size, restore_position) = restore.unwrap_or_default();
-        if let Some(size) = restore_size {
-            // 还原用物理像素，不经过缩放换算。
-            let _ = window.request_inner_size(size);
-        }
-        if let Some(position) = restore_position {
-            window.set_outer_position(position);
-        } else if self.config.centered
-            && let Some(monitor) = window.current_monitor()
-        {
-            let outer = window.outer_size();
-            let size = monitor.size();
-            let origin = monitor.position();
-            window.set_outer_position(PhysicalPosition::new(
-                origin.x + (size.width as i64 - outer.width as i64).max(0) as i32 / 2,
-                origin.y + (size.height as i64 - outer.height as i64).max(0) as i32 / 2,
-            ));
-        }
         #[cfg(target_os = "linux")]
         if self.root && !self.config.notification && !self.config.floating {
             crate::platform::linux::gamescope::fit_control_center(&window);
@@ -493,7 +519,8 @@ impl Runner {
             next_tray_attempt,
             exiting: false,
             // 重建出来的窗口总是要显示的。
-            show_after_present: restore.is_some() || self.config.viewport.visible.unwrap_or(true),
+            show_after_present: !cfg!(target_os = "macos")
+                && (restore.is_some() || self.config.viewport.visible.unwrap_or(true)),
             focus_after_present: self.config.viewport.active.unwrap_or(true),
             window_move: Default::default(),
             window_resize: Default::default(),
@@ -608,7 +635,11 @@ impl DesktopWindow {
                     None,
                 );
             });
-            if self.notification.is_none() && !self.floating && self.window.fullscreen().is_none() {
+            if self.notification.is_none()
+                && !self.floating
+                && self.window.fullscreen().is_none()
+                && !cfg!(target_os = "macos")
+            {
                 super::chrome::title_bar_panel_alert(
                     ui,
                     "desktop-window-chrome",
