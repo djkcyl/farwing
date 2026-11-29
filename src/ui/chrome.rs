@@ -7,8 +7,11 @@ use winit::window::{ResizeDirection, Window};
 #[cfg(windows)]
 #[path = "chrome_native_windows.rs"]
 mod native;
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[path = "chrome_native_linux.rs"]
+mod native;
+#[cfg(target_os = "macos")]
+#[path = "chrome_native_macos.rs"]
 mod native;
 
 pub(crate) use native::{

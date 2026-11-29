@@ -256,6 +256,11 @@ cpal = { version = "0.18.2", features = ["pulseaudio"] }
 # backend yet.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+# Display geometry (CG* queries) for the viewer's negotiation baseline.
+core-graphics = "0.23"
+# Hiding the system menu bar while a playback window is fullscreen.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSMenu"] }
 egui-wgpu = { version = "0.36.1", default-features = false }
 wgpu = { version = "30.0", default-features = false, features = ["metal", "wgsl"] }
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }

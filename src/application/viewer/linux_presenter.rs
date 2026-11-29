@@ -3426,6 +3426,13 @@ impl Player {
                 true
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // macOS 在真实滚动结束后补发一串衰减的惯性事件,远端表现为
+                // 松手后画面继续飘。惯性期的 LineDelta 是小数(真实滚轮刻度
+                // 恒为整数),按此丢弃;触控板的精确滚动不受影响。
+                #[cfg(target_os = "macos")]
+                if let MouseScrollDelta::LineDelta(_, y) = delta && y.fract() != 0.0 {
+                    return false;
+                }
                 self.pointer_in_video = self.pointer_on_video(context);
                 if dragging
                     || self.local_input_blocked
@@ -3445,10 +3452,12 @@ impl Player {
                         }
                     }
                     MouseScrollDelta::PixelDelta(position) => {
+                        // 像素增量按窗口实际缩放折算,别假设 2x
+                        let scale = self.scale;
                         if position.x.abs() > position.y.abs() {
-                            (true, position.x as f32 * 2.0)
+                            (true, position.x as f32 * scale)
                         } else {
-                            (false, position.y as f32 * 2.0)
+                            (false, position.y as f32 * scale)
                         }
                     }
                 };
