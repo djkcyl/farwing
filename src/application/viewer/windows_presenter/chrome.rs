@@ -33,6 +33,60 @@ pub(in crate::application::viewer) struct PlayerTitleBar<'a> {
     pub(in crate::application::viewer) move_state: Option<&'a mut WindowMoveState>,
 }
 
+pub(super) fn draw_connection_tabs(ui: &mut egui::Ui, connections: &ConnectionTabs) {
+    egui::ScrollArea::horizontal()
+        .id_salt("connection-tabs")
+        .auto_shrink([false, false])
+        .max_width(ui.available_width())
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                for tab in connections.snapshot() {
+                    let selected = connections.active_key().as_deref() == Some(tab.key.as_str());
+                    let pending = matches!(tab.state, ConnectionTabState::Connecting { .. });
+                    let label = match &tab.state {
+                        ConnectionTabState::Connecting { .. } => format!("{} · …", tab.alias),
+                        ConnectionTabState::Ready => tab.alias.clone(),
+                        ConnectionTabState::Failed { .. } => format!("{} · !", tab.alias),
+                    };
+                    let (response, close_clicked) = ui
+                        .push_id(("connection-tab", tab.key.as_str()), |ui| {
+                            crate::ui::controls::screen_tab(
+                                ui, &label, selected, pending, false, true,
+                            )
+                        })
+                        .inner;
+                    if close_clicked {
+                        connections.request_close(tab.key.clone());
+                    } else if response.clicked() {
+                        tracing::info!(
+                            key = %tab.key,
+                            alias = %tab.alias,
+                            pending,
+                            selected,
+                            "viewer device tab clicked"
+                        );
+                        if let Some(error) = connections.failure_detail(&tab.key) {
+                            crate::ui::controls::notice(
+                                ui.ctx(),
+                                format!("viewer-connection-tab-error-{}", tab.key),
+                                &format!("{} 连接失败", tab.alias),
+                                crate::ui::controls::DialogIcon::Error,
+                                error,
+                            );
+                        } else {
+                            connections.request_select(tab.key.clone());
+                        }
+                    }
+                    response.on_hover_text(match &tab.state {
+                        ConnectionTabState::Connecting { detail } => detail.as_str(),
+                        ConnectionTabState::Ready => "切换到此设备会话",
+                        ConnectionTabState::Failed { detail } => detail.as_str(),
+                    });
+                }
+            });
+        });
+}
+
 pub(in crate::application::viewer) fn player_title_bar(
     ui: &mut egui::Ui,
     mut bar: PlayerTitleBar<'_>,
@@ -180,58 +234,7 @@ pub(in crate::application::viewer) fn player_title_bar(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         tabs_ui.set_clip_rect(connection_tabs_rect);
-        egui::ScrollArea::horizontal()
-            .id_salt("connection-tabs")
-            .auto_shrink([false, false])
-            .max_width(connection_tabs_rect.width())
-            .show(&mut tabs_ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    for tab in bar.connections.snapshot() {
-                        let selected =
-                            bar.connections.active_key().as_deref() == Some(tab.key.as_str());
-                        let pending = matches!(tab.state, ConnectionTabState::Connecting { .. });
-                        let label = match &tab.state {
-                            ConnectionTabState::Connecting { .. } => format!("{} · …", tab.alias),
-                            ConnectionTabState::Ready => tab.alias.clone(),
-                            ConnectionTabState::Failed { .. } => format!("{} · !", tab.alias),
-                        };
-                        let (response, close_clicked) = ui
-                            .push_id(("connection-tab", tab.key.as_str()), |ui| {
-                                crate::ui::controls::screen_tab(
-                                    ui, &label, selected, pending, false, true,
-                                )
-                            })
-                            .inner;
-                        if close_clicked {
-                            bar.connections.request_close(tab.key.clone());
-                        } else if response.clicked() {
-                            tracing::info!(
-                                key = %tab.key,
-                                alias = %tab.alias,
-                                pending,
-                                selected,
-                                "viewer device tab clicked"
-                            );
-                            if let Some(error) = bar.connections.failure_detail(&tab.key) {
-                                crate::ui::controls::notice(
-                                    ui.ctx(),
-                                    format!("viewer-connection-tab-error-{}", tab.key),
-                                    &format!("{} 连接失败", tab.alias),
-                                    crate::ui::controls::DialogIcon::Error,
-                                    error,
-                                );
-                            } else {
-                                bar.connections.request_select(tab.key.clone());
-                            }
-                        }
-                        response.on_hover_text(match &tab.state {
-                            ConnectionTabState::Connecting { detail } => detail.as_str(),
-                            ConnectionTabState::Ready => "切换到此设备会话",
-                            ConnectionTabState::Failed { detail } => detail.as_str(),
-                        });
-                    }
-                });
-            });
+        draw_connection_tabs(&mut tabs_ui, bar.connections);
     }
     if !bar.screens.tabs.is_empty() {
         let mut tabs = ui.new_child(

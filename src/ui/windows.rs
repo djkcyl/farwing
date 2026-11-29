@@ -675,11 +675,9 @@ impl ApplicationHandler<Event> for Windows {
                     return;
                 }
                 let mode = config.window_mode;
-                if let Some(existing) = self
-                    .viewers
-                    .values_mut()
-                    .find(|viewer| !viewer.runner.closed() && mode.can_share_with(viewer.mode))
-                {
+                if let Some(existing) = self.viewers.values_mut().find(|viewer| {
+                    viewer.runner.accepts_shared_connection() && mode.can_share_with(viewer.mode)
+                }) {
                     match existing.runner.attach_connection(config, done) {
                         Ok(()) => existing.runner.focus(),
                         Err(error) => tracing::warn!(%error, "could not attach viewer tab"),
@@ -698,7 +696,11 @@ impl ApplicationHandler<Event> for Windows {
                     done: None,
                 };
                 viewer.runner.resumed(event_loop);
-                self.viewers.insert(key, viewer);
+                // A connection can leave a shared workspace for an audio window.
+                // The old workspace still owns other connections, even when this
+                // was the key with which that workspace originally opened.
+                self.viewers
+                    .insert(format!("{key}:{}", uuid::Uuid::new_v4()), viewer);
             }
         }
         self.retire(event_loop);

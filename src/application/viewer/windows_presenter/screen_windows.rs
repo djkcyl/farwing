@@ -333,6 +333,7 @@ impl ScreenWindows {
         let active_screen = session.screen_id();
         let session = Arc::new(session);
         factory.register(Arc::clone(&session));
+        factory.set_visible(Vec::new());
         let catalog = factory.screens();
         let sessions = HashMap::from([(session.track_index, session)]);
         Ok(StoredConnectionScreens {
@@ -642,7 +643,7 @@ impl ScreenWindows {
                     slot.selected = None;
                     slot.pending.take();
                     if let Some(app) = slot.app.as_mut() {
-                        app.mouse.release(&slot.window);
+                        app.wait_for_connection(&slot.window);
                     }
                     slot.window
                         .set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias));
@@ -1262,8 +1263,14 @@ impl ScreenWindows {
                 return false;
             }
             self.sync_bars();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_refresh));
-            return true;
+            let now = Instant::now();
+            if now >= self.next_refresh {
+                self.next_refresh = now + Duration::from_millis(250);
+                for slot in self.windows.values() {
+                    slot.window.request_redraw();
+                }
+            }
+            return self.wait_for_events(event_loop);
         }
         let ids: Vec<_> = self.windows.keys().copied().collect();
         for id in &ids {
@@ -1376,20 +1383,11 @@ impl ScreenWindows {
             }
         }
         self.sync_bars();
-        let mut wake = self.next_refresh;
         for slot in self.windows.values_mut() {
             if !slot.window.has_focus()
                 && let Some(app) = slot.app.as_mut()
             {
                 app.refresh_mouse(&slot.window, event_loop);
-            }
-            if let Some(at) = slot.repaint {
-                if at <= now {
-                    slot.window.request_redraw();
-                    slot.repaint = None;
-                } else {
-                    wake = wake.min(at);
-                }
             }
         }
         // Retire old owners first; only the foreground window installs input
@@ -1399,6 +1397,22 @@ impl ScreenWindows {
                 && let Some(app) = slot.app.as_mut()
             {
                 app.refresh_mouse(&slot.window, event_loop);
+            }
+        }
+        self.wait_for_events(event_loop)
+    }
+
+    fn wait_for_events(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let now = Instant::now();
+        let mut wake = self.next_refresh;
+        for slot in self.windows.values_mut() {
+            if let Some(at) = slot.repaint {
+                if at <= now {
+                    slot.window.request_redraw();
+                    slot.repaint = None;
+                } else {
+                    wake = wake.min(at);
+                }
             }
         }
         if self.windows.is_empty() {

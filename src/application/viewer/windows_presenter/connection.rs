@@ -120,6 +120,7 @@ struct ViewerConnectionInput {
 }
 
 pub(crate) struct ConnectingWindowsRunner {
+    audio_only: bool,
     audio_restore_geometry: Option<(
         winit::dpi::PhysicalSize<u32>,
         bool,
@@ -134,7 +135,6 @@ pub(crate) struct ConnectingWindowsRunner {
     pub(in crate::application::viewer) connection_tabs:
         crate::application::viewer::connection_tabs::ConnectionTabs,
     connections: HashMap<String, ViewerConnectionInput>,
-    closed_connections: Vec<String>,
     pub(in crate::application::viewer) window: Option<Window>,
     pub(in crate::application::viewer) connecting: Option<WindowsConnectionApp>,
     pub(in crate::application::viewer) playing: Option<ThreadedWindowsApp>,
@@ -420,6 +420,7 @@ impl ConnectingWindowsRunner {
             },
         );
         Self {
+            audio_only: false,
             audio_restore_geometry: None,
             attributes: WindowAttributes::default()
                 .with_drag_and_drop(false)
@@ -433,7 +434,6 @@ impl ConnectingWindowsRunner {
             connection_key: primary_key,
             connection_tabs: tabs,
             connections,
-            closed_connections: Vec::new(),
             window: None,
             connecting: None,
             playing: None,
@@ -457,6 +457,9 @@ impl ConnectingWindowsRunner {
     }
     pub(crate) fn closed(&self) -> bool {
         self.close_requested
+    }
+    pub(crate) fn accepts_shared_connection(&self) -> bool {
+        !self.close_requested && !self.audio_only
     }
     pub(crate) fn contains_connection(&self, key: &str) -> bool {
         self.connections.contains_key(key)
@@ -528,7 +531,6 @@ impl ConnectingWindowsRunner {
     fn complete_connection(&mut self, key: &str, result: Result<()>) {
         if let Some(mut input) = self.connections.remove(key) {
             input.cancel.cancel();
-            self.closed_connections.push(key.to_owned());
             if let Some(done) = input.done.take() {
                 let _ = done.send(result);
             }
@@ -570,7 +572,13 @@ impl ConnectingWindowsRunner {
                     continue;
                 }
                 while let Ok(event) = input.session.try_recv() {
+                    let reconnect = matches!(event, ViewerWindowEvent::Reconnect { .. });
                     queued.push((key.clone(), event));
+                    // A reconnect may transfer this receiver to another HWND.
+                    // Leave later events with that connection's new UI owner.
+                    if reconnect {
+                        break;
+                    }
                 }
                 while let Some(progress) = input
                     .progress
@@ -620,7 +628,7 @@ impl ConnectingWindowsRunner {
                     if (key != self.connection_key && self.connections.len() > 1)
                         || self.screens.is_some()
                     {
-                        let error = anyhow!("仅音频模式暂不支持在共享观看窗口中显示");
+                        let error = anyhow!("音频窗口交接未完成");
                         self.connection_tabs.set_failed(&key, format!("{error:#}"));
                         if let Some(screens) = self.screens.as_mut()
                             && screens.remove_connection(&key)
@@ -630,6 +638,7 @@ impl ConnectingWindowsRunner {
                         self.complete_connection(&key, Err(error));
                         continue;
                     }
+                    self.audio_only = true;
                     let window = self.window.as_ref().context("音频窗口已关闭")?;
                     self.connection_tabs.set_alias(&key, self.alias.clone());
                     self.connection_tabs.select(&key);
@@ -645,6 +654,7 @@ impl ConnectingWindowsRunner {
                     window.request_redraw();
                 }
                 ViewerWindowEvent::Playing(session) => {
+                    self.audio_only = false;
                     let alias = self
                         .connections
                         .get(&key)
@@ -663,10 +673,46 @@ impl ConnectingWindowsRunner {
                 }
                 ViewerWindowEvent::Reconnect {
                     alias,
+                    audio_only,
                     window,
                     progress,
                     display,
                 } => {
+                    if audio_only && self.connections.len() > 1 {
+                        // Keep the existing connection owner and completion channel;
+                        // only move its UI out of the shared video workspace.
+                        let mut input = self.connections.remove(&key).context("音频连接已关闭")?;
+                        let done = input.done.take().context("共享窗口缺少连接所有者")?;
+                        if let Some(screens) = self.screens.as_mut() {
+                            self.close_requested |= screens.remove_connection(&key);
+                        } else {
+                            self.connection_tabs.remove(&key);
+                        }
+                        let cancel = input.cancel.clone();
+                        let result = crate::ui::window_manager::send(
+                            crate::ui::window_manager::Request::Viewer {
+                                key: key.clone(),
+                                config: ConnectingWindowsRunConfig {
+                                    connection_key: key,
+                                    connection_tabs: Default::default(),
+                                    window_mode:
+                                        crate::application::viewer::ViewerWindowMode::Separate,
+                                    cancel: input.cancel,
+                                    alias,
+                                    progress,
+                                    session: input.session,
+                                    display_sender: display,
+                                },
+                                done,
+                            },
+                        );
+                        if let Err(error) = result {
+                            cancel.cancel();
+                            tracing::warn!(%error, "open separate audio window failed");
+                        }
+                        continue;
+                    }
+                    self.audio_only = audio_only;
                     if window.is_some_and(|window| {
                         self.screens
                             .as_ref()

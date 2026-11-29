@@ -155,6 +155,7 @@ pub(crate) enum ViewerWindowEvent {
     Playing(Box<NativeViewerSession>),
     Reconnect {
         alias: String,
+        audio_only: bool,
         window: Option<winit::window::WindowId>,
         progress: std_mpsc::Receiver<ConnectionProgress>,
         display: oneshot::Sender<ViewerDisplayHandle>,

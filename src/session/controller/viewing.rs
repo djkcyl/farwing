@@ -35,10 +35,14 @@ pub(super) async fn run_viewer_window(
     let background = hosted.as_ref().and_then(|h| h.background.clone());
     let takeover = hosted.as_mut().and_then(|h| h.takeover.take());
     let window_key = hosted.as_ref().map(|h| h.key.clone());
-    let window_mode = hosted.as_ref().map_or(
-        crate::application::viewer::ViewerWindowMode::Separate,
-        |h| h.window_mode,
-    );
+    let window_mode = if options.audio_only {
+        crate::application::viewer::ViewerWindowMode::Separate
+    } else {
+        hosted.as_ref().map_or(
+            crate::application::viewer::ViewerWindowMode::Separate,
+            |h| h.window_mode,
+        )
+    };
     let (progress_sender, progress_receiver) = std::sync::mpsc::channel();
     let (viewer_sender, viewer_receiver) = std::sync::mpsc::channel();
     let reporter: ConnectionProgressReporter = Arc::new(move |progress| {
@@ -339,7 +343,7 @@ pub(super) async fn run_viewer_connection_owner(
                         *reporter = Arc::new(move |progress| { let _ = progress_tx.send(progress); });
                         reporter(ConnectionProgress::working(1, if wanted { "切换为仅音频" } else { "恢复画面" }, "正在切换媒体模式"));
                         viewer_sender.send(ViewerWindowEvent::Reconnect {
-                            alias:resolved.summary.alias.clone(), window:None, progress:progress_rx, display:display_tx,
+                            alias:resolved.summary.alias.clone(), audio_only: wanted, window:None, progress:progress_rx, display:display_tx,
                         }).map_err(|_| anyhow!("媒体窗口已关闭"))?;
                         let mode_display = cancellable(cancel, async { display_rx.await.context("媒体窗口未完成切换") }).await?;
                         close = None;
@@ -397,6 +401,7 @@ pub(super) async fn run_viewer_connection_owner(
                         let replacement = async {
                             viewer_sender.send(ViewerWindowEvent::Reconnect {
                                 alias: next.summary.alias.clone(), window: Some(request.window),
+                                audio_only: next.profile.audio_only,
                                 progress: progress_rx, display: display_tx,
                             }).map_err(|_| anyhow!("player window closed during device switch"))?;
                             display_rx.await.context("player did not acknowledge device switch")
@@ -452,7 +457,7 @@ pub(super) async fn run_viewer_connection_owner(
                     *reporter = Arc::new(move |progress| { let _ = progress_tx.send(progress); });
                     reporter(ConnectionProgress::working(4, "重建观看会话", format!("{error:#}；正在重新加入房间（{retries}/5）")));
                     if let Some(background)=resolved.background.clone(){reporter(ConnectionProgress::background(background));}
-                    viewer_sender.send(ViewerWindowEvent::Reconnect { alias: resolved.summary.alias.clone(), window: None, progress: progress_rx, display: display_tx })
+                    viewer_sender.send(ViewerWindowEvent::Reconnect { alias: resolved.summary.alias.clone(), audio_only: resolved.profile.audio_only, window: None, progress: progress_rx, display: display_tx })
                         .map_err(|_| anyhow!("player window closed during reconnect"))?;
                     display = cancellable(cancel, async { display_rx.await.context("player did not acknowledge room replacement") }).await?;
                 }
@@ -496,6 +501,7 @@ async fn update_reconnect_display(
     sender
         .send(ViewerWindowEvent::Reconnect {
             alias: resolved.summary.alias.clone(),
+            audio_only: resolved.profile.audio_only,
             window: None,
             progress: progress_rx,
             display: display_tx,

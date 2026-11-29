@@ -70,6 +70,7 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
     pub(in crate::application::viewer) intercept_shortcuts: bool,
     pub(in crate::application::viewer) startup_backdrop: Option<ConnectionProgressApp>,
     pub(in crate::application::viewer) connection_tabs: ConnectionTabs,
+    waiting_connection: bool,
     pub(in crate::application::viewer) last_window_size: PhysicalSize<u32>,
     pub(in crate::application::viewer) pending_aspect_size: Option<PhysicalSize<u32>>,
     pub(in crate::application::viewer) last_aspect_video_size: Option<(u32, u32)>,
@@ -88,6 +89,20 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
 }
 
 impl ThreadedWindowsApp {
+    pub(super) fn wait_for_connection(&mut self, window: &Window) {
+        self.annotation.finish();
+        self.drag.take();
+        self.mouse.release(window);
+        self.renderer.plugins.disarm();
+        self.renderer.stop();
+        self.performance.pause_presentation();
+        self.startup_backdrop = None;
+        self.waiting_connection = true;
+        self.stream_control_ui = StreamControlUi::default();
+        self.plugin_menu_open = false;
+        self.modifiers = winit::keyboard::ModifiersState::empty();
+    }
+
     pub(in crate::application::viewer) fn replace_session(
         &mut self,
         window: &Window,
@@ -128,6 +143,7 @@ impl ThreadedWindowsApp {
         self.fatal_error = Arc::clone(&session.fatal_error);
         self.bound_screen = session.screen_binding();
         self._session = session;
+        self.waiting_connection = false;
         self.last_aspect_video_size = None;
         Ok(())
     }
@@ -189,6 +205,7 @@ impl ThreadedWindowsApp {
             intercept_shortcuts: preferences.intercept_shortcuts,
             startup_backdrop: Some(connecting.progress),
             connection_tabs,
+            waiting_connection: false,
             last_window_size: window.inner_size(),
             pending_aspect_size: None,
             last_aspect_video_size: None,
@@ -210,6 +227,20 @@ impl ThreadedWindowsApp {
         event: &WindowEvent,
         event_loop: &ActiveEventLoop,
     ) -> Result<()> {
+        if self.waiting_connection {
+            let response = self.egui_winit.on_window_event(window, event);
+            if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+                window.request_redraw();
+            }
+            match event {
+                WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => {
+                    self.ui_presenter.resize(*size)?
+                }
+                WindowEvent::RedrawRequested => self.draw_ui(window)?,
+                _ => {}
+            }
+            return Ok(());
+        }
         if let WindowEvent::ModifiersChanged(modifiers) = event {
             self.modifiers = modifiers.state();
         }
@@ -346,6 +377,10 @@ impl ThreadedWindowsApp {
     }
 
     pub(super) fn refresh_mouse(&mut self, window: &Window, event_loop: &ActiveEventLoop) {
+        if self.waiting_connection {
+            self.mouse.release(window);
+            return;
+        }
         self.sync_device_view_preferences(window);
         let display_aspect = self
             .stream_control
@@ -495,6 +530,35 @@ impl ThreadedWindowsApp {
         let plugin_video_size = self.current_presentation_size();
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
+            if self.waiting_connection {
+                resize = borderless_resize(ui, window, None);
+                title_bar_panel(ui, "waiting-connection-chrome", crate::ui::chrome::title_bar_height(), |ui| {
+                    chrome_action.close |= crate::ui::chrome::window_title_bar(ui, window, "设备连接", None, true);
+                });
+                title_bar_panel(ui, "waiting-connection-tabs", crate::ui::chrome::title_bar_height(), |ui| {
+                    super::chrome::draw_connection_tabs(ui, &self.connection_tabs);
+                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(crate::ui::theme::BG).inner_margin(24))
+                    .show(ui, |ui| {
+                        if let Some(tab) = self.connection_tabs.snapshot().into_iter().find(|tab| self.connection_tabs.active_key().as_deref() == Some(tab.key.as_str())) {
+                            let failed = matches!(tab.state, crate::application::viewer::connection_tabs::ConnectionTabState::Failed { .. });
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(48.0);
+                                crate::ui::controls::connection_indicator(ui, failed, false);
+                                ui.heading(&tab.alias);
+                                ui.add_space(12.0);
+                                ui.label(match &tab.state {
+                                    crate::application::viewer::connection_tabs::ConnectionTabState::Connecting { detail }
+                                    | crate::application::viewer::connection_tabs::ConnectionTabState::Failed { detail } => detail.as_str(),
+                                    crate::application::viewer::connection_tabs::ConnectionTabState::Ready => "正在准备画面",
+                                });
+                            });
+                        }
+                    });
+                crate::ui::controls::show_notices(&ctx);
+                return;
+            }
             if fullscreen {
                 chrome_action = self.fullscreen_chrome.show(
                     &ctx,
@@ -676,9 +740,11 @@ impl ThreadedWindowsApp {
         self.egui_winit
             .handle_platform_output(window, platform_output);
         let layout_elapsed = started.elapsed();
-        let presented = self
-            .ui_presenter
-            .render(&self.egui_context, renderer_output, true)?;
+        let presented = self.ui_presenter.render(
+            &self.egui_context,
+            renderer_output,
+            !self.waiting_connection,
+        )?;
         if let Some(audit) = UiTimingAudit::active(&mut self.timing_audit, started) {
             audit.record(
                 started,
@@ -691,7 +757,9 @@ impl ThreadedWindowsApp {
         if let Some(size) = self.window_resize.requested_render_size.take() {
             self.resize_targets(window, size)?;
         }
-        let current_video_size = self.current_presentation_size();
+        let current_video_size = self
+            .current_presentation_size()
+            .filter(|_| !self.waiting_connection);
         if current_video_size.is_some() && current_video_size != self.last_aspect_video_size {
             self.fit_window_to_current_aspect(window);
         }
@@ -744,7 +812,9 @@ impl ThreadedWindowsApp {
         if let Some(direction) = resize {
             let _ = window.drag_resize_window(direction);
         }
-        if let Some(error) = mutex_lock(&self.fatal_error).clone() {
+        if !self.waiting_connection
+            && let Some(error) = mutex_lock(&self.fatal_error).clone()
+        {
             bail!(error);
         }
         Ok(())
