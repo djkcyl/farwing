@@ -21,8 +21,20 @@ pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
     // kiosk 式全屏:窗口直接铺满 screen.frame()(含刘海条,Space 全屏只会给
     // visibleFrame,黑条根本不在窗口里),标题栏由 winit 藏掉,无 Space 动画。
     use winit::platform::macos::WindowExtMacOS as _;
-    window.set_simple_fullscreen(fullscreen.is_some());
+    let applied = window.set_simple_fullscreen(fullscreen.is_some());
+    // shortcut: 定位 kiosk 生效细节,确认后移除
+    tracing::debug!(applied, native = ?window.fullscreen(), "set_simple_fullscreen");
     let _ = fullscreen;
+    // simple_fullscreen 自己设置 presentation 选项(Hide*,见 winit 的
+    // 实现);重复覆盖反而会用非法组合把它改坏。只有它没接手时才兜底。
+    if !applied {
+        WANT_HIDDEN.store(fullscreen.is_some(), Ordering::Relaxed);
+        if fullscreen.is_none() {
+            apply_options(objc2_app_kit::NSApplicationPresentationOptions::empty());
+        } else {
+            start_retry_timer();
+        }
+    }
     // AppKit 只许在真正进入全屏 Space 之后设置 FullScreen|HideMenuBar,
     // 转场动画中设置会抛 NSException 直接 abort。置位意图,由主 RunLoop 的
     // 重试定时器在 Space 就绪后应用;退出全屏立即清空(清空总是合法)。

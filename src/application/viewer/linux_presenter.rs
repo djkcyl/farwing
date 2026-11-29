@@ -414,10 +414,22 @@ impl ConnectingWindowsRunner {
     ) -> Self {
         let (requests, request_rx) = std_mpsc::channel();
         Self {
-            attributes: WindowAttributes::default()
-                // macOS 的 CAMetalLayer 不给不可见窗口发 drawable，等首帧再显示会死锁，
-// 见 ui/windows.rs 的控制中心窗口。
-.with_visible(!cfg!(target_os = "macos"))
+            // macOS:CAMetalLayer 不给不可见窗口发 drawable(见 ui/windows.rs);
+            // borderless_game 让 kiosk 全屏用 Hide* 硬压菜单栏/Dock,而非
+            // AutoHide*(贴边仍会浮出)。
+            attributes: {
+                #[cfg(target_os = "macos")]
+                use winit::platform::macos::WindowAttributesExtMacOS as _;
+                let attributes = WindowAttributes::default().with_visible(!cfg!(target_os = "macos"));
+                #[cfg(target_os = "macos")]
+                {
+                    attributes.with_borderless_game(true)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    attributes
+                }
+            }
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
                 .with_window_icon(Some(crate::ui::branding::window_icon()))
                 .with_decorations(cfg!(target_os = "macos"))
@@ -877,6 +889,8 @@ impl ConnectingWindowsRunner {
             .find(|screen| screen.id == screen_id)
             .map_or_else(String::new, |screen| screen.label(&catalog));
 
+        #[cfg(target_os = "macos")]
+        use winit::platform::macos::WindowAttributesExtMacOS as _;
         let attributes = WindowAttributes::default()
             .with_visible(!cfg!(target_os = "macos"))
             .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias))
