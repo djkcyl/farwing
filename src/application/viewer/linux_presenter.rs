@@ -2657,8 +2657,15 @@ impl Player {
         row.spacing_mut().item_spacing.x = 4.0;
 
         // 全屏放在最右：没有键盘（触屏、游戏模式）也能进出全屏。Windows 同位置。
+        // macOS 的原生绿钮（最大化）就是全屏，进入不再单独给按钮；退出按钮
+        // 保留——全屏里菜单栏被藏掉，工具栏是唯一的退出通道。
         let fullscreen = window.fullscreen().is_some();
-        if caption_button(
+        #[cfg(target_os = "macos")]
+        let render_fullscreen_button = fullscreen;
+        #[cfg(not(target_os = "macos"))]
+        let render_fullscreen_button = true;
+        if render_fullscreen_button
+            && caption_button(
             &mut row,
             if fullscreen {
                 ViewerCaptionIcon::ExitFullscreen

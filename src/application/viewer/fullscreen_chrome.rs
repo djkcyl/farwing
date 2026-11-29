@@ -286,17 +286,33 @@ impl FullscreenChrome {
         // when switching between the narrow handle and the full toolbar.
         let response = egui::Area::new(egui::Id::new(("viewer-fullscreen-toolbar", self.expanded)))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(
-                ctx.content_rect().center().x - surface_width / 2.0,
-                ctx.content_rect().top(),
-            ))
+            .fixed_pos({
+                #[cfg(target_os = "macos")]
+                {
+                    // 钉进刘海条:y=0 起、整体高约 32pt;居中会被刘海物理
+                    // 挡住,靠右摆(退出全屏等按钮也符合右上习惯)。
+                    let right = ctx.content_rect().right();
+                    egui::pos2(right - surface_width - 8.0, ctx.content_rect().top())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    egui::pos2(
+                        ctx.content_rect().center().x - surface_width / 2.0,
+                        ctx.content_rect().top(),
+                    )
+                }
+            })
             .movable(false)
             .show(ctx, |ui| {
                 if self.expanded {
+                    #[cfg(target_os = "macos")]
+                    let (fill, margin) = (egui::Color32::from_rgba_unmultiplied(theme::BG.r(), theme::BG.g(), theme::BG.b(), 217), egui::Margin::symmetric(8, 2));
+                    #[cfg(not(target_os = "macos"))]
+                    let (fill, margin) = (theme::BG, egui::Margin::symmetric(8, 4));
                     egui::Frame::popup(ui.style())
-                        .fill(theme::BG)
+                        .fill(fill)
                         .corner_radius(theme::PANEL_RADIUS)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .inner_margin(margin)
                         .show(ui, |ui| {
                             ui.set_width(width - 16.0);
                             if let Some(caption) = caption.take() {
