@@ -68,7 +68,6 @@ impl DataChannels {
             .find(|channel| channel.label() == label::SESSION)
             .expect("the Farwing data-channel set always includes the session channel")
             .clone();
-        #[cfg(windows)]
         {
             let bulk_channel = local_channels
                 .iter()
@@ -76,6 +75,8 @@ impl DataChannels {
                 .expect("the Farwing data-channel set always includes the bulk channel")
                 .clone();
             let clipboard = clipboard_of(&stream_control);
+            #[cfg(target_os = "linux")]
+            workers.spawn(clipboard.clone().run_desktop());
             let clipboard_channel = text_channel.clone();
             workers.spawn(async move {
                 clipboard.run_sender(clipboard_channel, bulk_channel).await;
@@ -256,7 +257,6 @@ async fn route_message(
                     .await
                     .map(|_| ())
                     .map_err(|error| ("file transfer", error)),
-                #[cfg(windows)]
                 Some(kind::CLIPBOARD) => receive_clipboard(stream_control, data),
                 #[cfg(windows)]
                 Some(kind::DRAG) => match channel {
@@ -283,7 +283,6 @@ async fn route_message(
             .receive_datagram(data)
             .map(drop)
             .map_err(|error| ("port mapping", error)),
-        #[cfg(windows)]
         Some(FrameType::Clipboard) => receive_clipboard(stream_control, data),
         Some(
             FrameType::Hello
@@ -314,12 +313,14 @@ async fn route_message(
 
 /// The clipboard exchange of this connection: the viewer's, or the one
 /// `dev clipboard` installed.
-#[cfg(windows)]
 fn clipboard_of(stream_control: &StreamControlHandle) -> crate::features::clipboard::Clipboard {
-    crate::features::clipboard::dev_exchange().unwrap_or_else(|| stream_control.clipboard().clone())
+    #[cfg(windows)]
+    if let Some(clipboard) = crate::features::clipboard::dev_exchange() {
+        return clipboard;
+    }
+    stream_control.clipboard().clone()
 }
 
-#[cfg(windows)]
 fn receive_clipboard(
     stream_control: &StreamControlHandle,
     data: &Bytes,

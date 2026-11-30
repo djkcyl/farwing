@@ -260,7 +260,6 @@ pub struct StreamControlHandle {
     audio_mode: tokio::sync::watch::Sender<bool>,
     audio_quality: Arc<Mutex<audio_quality::State>>,
     microphone: crate::media::microphone::Microphone,
-    #[cfg(windows)]
     clipboard: crate::features::clipboard::Clipboard,
     #[cfg(windows)]
     drag_drop: crate::features::drag_drop::controller::Controller,
@@ -514,7 +513,6 @@ impl StreamControlHandle {
                 audio_mode: tokio::sync::watch::channel(profile.audio_only).0,
                 audio_quality: Arc::new(Mutex::new(audio_quality::State::new(profile.audio_only))),
                 microphone: crate::media::microphone::Microphone::new(),
-                #[cfg(windows)]
                 clipboard: crate::features::clipboard::Clipboard::new(),
                 #[cfg(windows)]
                 drag_drop: Default::default(),
@@ -549,7 +547,6 @@ impl StreamControlHandle {
         lock(&self.shared).grants.clone()
     }
 
-    #[cfg(windows)]
     pub(crate) fn clipboard(&self) -> &crate::features::clipboard::Clipboard {
         &self.clipboard
     }

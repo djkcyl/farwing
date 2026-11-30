@@ -41,7 +41,6 @@ impl StreamControlHandle {
                 && !state.annotation.enabled
                 && !state.annotation.toggling();
             self.microphone.disconnect();
-            #[cfg(windows)]
             self.clipboard.suspend();
             state.peer = Default::default();
             state.grants = None;
@@ -128,10 +127,11 @@ impl StreamControlHandle {
         if !enabled {
             state.restore_input_pending = false;
             self.disable_microphone_locked(&mut state);
-            #[cfg(windows)]
             self.clipboard.suspend();
         }
         if enabled {
+            #[cfg(target_os = "linux")]
+            self.refresh_mouse_policy(&mut state);
             self.sync_stream_locked(&mut state);
         }
     }
@@ -179,6 +179,8 @@ impl StreamControlHandle {
                     self.turn_lost_locked(&mut state);
                 }
                 self.apply_playout_locked(&state);
+                #[cfg(target_os = "linux")]
+                self.refresh_mouse_policy(&mut state);
                 return Ok(());
             }
             Some(FrameType::Session) => {}
