@@ -179,6 +179,8 @@ impl StreamControlHandle {
             self.endpoints.clipboard.suspend();
         }
         if enabled {
+            #[cfg(target_os = "linux")]
+            self.refresh_mouse_policy(&mut state);
             self.sync_stream_locked(&mut state);
         }
     }
@@ -221,6 +223,8 @@ impl StreamControlHandle {
                     self.turn_lost_locked(&mut state);
                 }
                 self.apply_playout_locked(&state);
+                #[cfg(target_os = "linux")]
+                self.refresh_mouse_policy(&mut state);
                 return Ok(());
             }
             Some(FrameType::Session) => {}

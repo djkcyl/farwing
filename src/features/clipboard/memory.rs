@@ -6,11 +6,12 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Store {
     local: Mutex<Option<Local>>,
-    remote: Mutex<Option<(u32, Vec<Format>)>>,
+    remote: Mutex<Option<(u64, u32, Vec<Format>)>>,
     offered: Condvar,
 }
 
 struct Local {
+    epoch: u64,
     offer: u32,
     formats: Vec<Format>,
     contents: Vec<(Format, Vec<u8>)>,
@@ -29,9 +30,17 @@ pub(crate) fn file_formats() -> Vec<Format> {
 }
 
 impl Store {
-    pub(super) fn remote_offer(&self, offer: u32, formats: Vec<Format>) {
-        *lock(&self.remote) = Some((offer, formats));
+    pub(super) fn remote_offer(&self, epoch: u64, offer: u32, formats: Vec<Format>) {
+        *lock(&self.remote) = Some((epoch, offer, formats));
         self.offered.notify_all();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn latest_offer(&self, epoch: u64) -> Option<(u32, Vec<Format>)> {
+        lock(&self.remote)
+            .as_ref()
+            .filter(|(generation, _, _)| *generation == epoch)
+            .map(|(_, offer, formats)| (*offer, formats.clone()))
     }
 }
 
@@ -39,7 +48,8 @@ impl Store {
 pub(super) fn serve(inner: &Arc<Inner>, store: &Store, epoch: u64, id: u32, body: Body) {
     use farwing_protocol::peer::error_code;
     let local = lock(&store.local);
-    let current = |offer: u32| local.as_ref().filter(|local| local.offer == offer);
+    let local = local.as_ref().filter(|local| local.epoch == epoch);
+    let current = |offer: u32| local.filter(|local| local.offer == offer);
     let result = match body {
         Body::Fetch(fetch) => match (current(fetch.offer), fetch.format) {
             (Some(local), Some(format)) => match local
@@ -76,8 +86,8 @@ pub(super) fn serve(inner: &Arc<Inner>, store: &Store, epoch: u64, id: u32, body
             epoch,
             id,
             Body::Offer(wire::Offer {
-                offer: local.as_ref().map_or(0, |local| local.offer),
-                formats: local.as_ref().map(|local| local.formats.clone()).unwrap_or_default(),
+                offer: local.map_or(0, |local| local.offer),
+                formats: local.map(|local| local.formats.clone()).unwrap_or_default(),
             }),
         ),
         _ => Err(anyhow!("{}", t().features.clipboard_invalid_request)),
@@ -89,9 +99,10 @@ pub(super) fn serve(inner: &Arc<Inner>, store: &Store, epoch: u64, id: u32, body
 }
 
 impl Clipboard {
-    fn store(&self) -> Result<&Arc<Store>> {
+    pub(super) fn store(&self) -> Result<&Arc<Store>> {
         match &self.0.backend {
             Backend::Memory(store) => Ok(store),
+            #[cfg(windows)]
             Backend::Native => bail!("不是内存剪贴板"),
         }
     }
@@ -102,14 +113,24 @@ impl Clipboard {
         contents: Vec<(Format, Vec<u8>)>,
         files: Vec<(FileItem, Vec<u8>)>,
     ) -> Result<u32> {
+        self.memory_offer_at(self.epoch(), contents, files)
+    }
+
+    pub(super) fn memory_offer_at(
+        &self,
+        epoch: u64,
+        contents: Vec<(Format, Vec<u8>)>,
+        files: Vec<(FileItem, Vec<u8>)>,
+    ) -> Result<u32> {
         let store = self.store()?;
         let mut formats: Vec<Format> = contents.iter().map(|(f, _)| f.clone()).collect();
         if !files.is_empty() {
             formats.extend(file_formats());
         }
         let mut local = lock(&store.local);
-        let offer = self.0.offer(self.epoch(), formats.clone())?;
+        let offer = self.0.offer(epoch, formats.clone())?;
         *local = Some(Local {
+            epoch,
             offer,
             formats,
             contents,
@@ -127,8 +148,8 @@ impl Clipboard {
         let deadline = std::time::Instant::now() + timeout;
         let mut remote = lock(&store.remote);
         loop {
-            if let Some((offer, formats)) = remote.as_ref()
-                && *offer != after
+            if let Some((epoch, offer, formats)) = remote.as_ref()
+                && *epoch == self.epoch() && *offer != after
             {
                 return Ok((*offer, formats.clone()));
             }
@@ -174,16 +195,18 @@ mod tests {
     use super::*;
     use sha2::Digest;
 
+    fn pair(kind: i32) -> (tokio::runtime::Runtime, Clipboard, Clipboard) {
+        connected(Clipboard::memory(kind), Clipboard::memory(kind))
+    }
+
     /// Two exchanges wired back to back: every frame one sends is received
     /// by the other, as the session and bulk channels would deliver it.
-    fn pair(kind: i32) -> (tokio::runtime::Runtime, Clipboard, Clipboard) {
+    fn connected(a: Clipboard, b: Clipboard) -> (tokio::runtime::Runtime, Clipboard, Clipboard) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        let a = Clipboard::memory(kind);
-        let b = Clipboard::memory(kind);
         for (from, to) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
             let _guard = runtime.enter();
             runtime.spawn(from.sender(move |_, frame| {
@@ -196,6 +219,49 @@ mod tests {
             }));
         }
         (runtime, a, b)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "writes to the system clipboard; run only in an isolated desktop"]
+    fn desktop_text_sync_is_bidirectional() {
+        let (runtime, viewer, peer) = connected(Clipboard::new(), Clipboard::memory(transfer::kind::CLIPBOARD));
+        let mut desktop = arboard::Clipboard::new().unwrap();
+        desktop.set_text("pre-existing").unwrap();
+        viewer.policy(true, true, false);
+        runtime.spawn(viewer.clone().run_desktop());
+        let format = Format { id: 13, name: String::new() };
+        peer.memory_offer(vec![(format.clone(), b"x\0\0\0".to_vec())], Vec::new()).unwrap();
+        assert!(peer.memory_wait_offer(0, Duration::from_millis(800)).is_err());
+        assert_eq!(desktop.get_text().unwrap(), "pre-existing");
+
+        viewer.set_enabled(true).unwrap();
+        assert!(peer.memory_wait_offer(0, Duration::from_millis(800)).is_err());
+
+        desktop.set_text("Linux 🧪\n新").unwrap();
+        let (local_offer, formats) = peer.memory_wait_offer(0, Duration::from_secs(5)).unwrap();
+        assert_eq!(formats, [format.clone()]);
+        let data = peer.memory_fetch(local_offer, &format).unwrap();
+        assert_eq!(data, b"L\0i\0n\0u\0x\0 \0>\xd8\xea\xdd\r\0\n\0\xb0\x65\0\0");
+
+        // Windows line endings and text large enough for the bulk channel.
+        let windows = "远端 🧪\r\n".repeat(5000);
+        let data: Vec<_> = windows.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        assert!(data.len() > wire::INLINE);
+        peer.memory_offer(vec![(format.clone(), data)], Vec::new()).unwrap();
+        let expected = "远端 🧪\n".repeat(5000);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while desktop.get_text().unwrap() != expected {
+            assert!(std::time::Instant::now() < deadline, "remote text was not applied");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(peer.memory_wait_offer(local_offer, Duration::from_millis(800)).is_err());
+
+        viewer.policy(false, false, false);
+        desktop.set_text("local after revocation").unwrap();
+        peer.memory_offer(vec![(format, b"n\0e\0w\0\0\0".to_vec())], Vec::new()).unwrap();
+        assert!(peer.memory_wait_offer(local_offer, Duration::from_millis(800)).is_err());
+        assert_eq!(desktop.get_text().unwrap(), "local after revocation");
     }
 
     fn blob(len: usize, seed: u8) -> Vec<u8> {

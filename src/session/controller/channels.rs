@@ -344,12 +344,14 @@ async fn route_message(
 
 /// The clipboard exchange of this connection: the viewer's, or the one
 /// `dev clipboard` installed.
-#[cfg(windows)]
 fn clipboard_of(stream_control: &StreamControlHandle) -> crate::features::clipboard::Clipboard {
-    crate::features::clipboard::dev_exchange().unwrap_or_else(|| stream_control.clipboard().clone())
+    #[cfg(windows)]
+    if let Some(clipboard) = crate::features::clipboard::dev_exchange() {
+        return clipboard;
+    }
+    stream_control.clipboard().clone()
 }
 
-#[cfg(windows)]
 fn receive_clipboard(
     stream_control: &StreamControlHandle,
     data: &Bytes,

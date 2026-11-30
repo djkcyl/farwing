@@ -1,13 +1,13 @@
-//! Device-scoped clipboard exchange (CLIPBOARD v2, `docs/protocol/v2-design.md`
-//! §8.2) with a process-wide Windows/OLE adapter.
-//!
-//! Contents are rendered on demand: an `Offer` lists formats, and the peer
-//! fetches a format or reads files only when a local application pastes.
-//! Contents above [`wire::INLINE`] stream as `TRANSFER` chunks on the bulk
-//! channel, paced by the requester's `FLOW` credits (§8).
+//! Device-scoped CLIPBOARD v2 exchange. Session messages carry offers and
+//! requests; data above [`wire::INLINE`] uses the credit-paced bulk channel.
+#[cfg(windows)]
 mod formats;
+#[cfg(target_os = "linux")]
+mod linux;
 pub(crate) mod memory;
+#[cfg(windows)]
 mod native;
+#[cfg(windows)]
 pub(crate) mod system;
 pub(crate) use farwing_client_core::features::clipboard::{MAX_FILES, wire};
 use farwing_client_core::features::clipboard::exchange::{
@@ -18,22 +18,26 @@ use crate::i18n::t;
 use crate::transport::transfer::{self, Chunk, Credit, Flow};
 use anyhow::{Result, anyhow, bail, ensure};
 use bytes::Bytes;
+#[cfg(windows)]
 pub(crate) use native::{FileOffer, FileSummary};
 use prost::Message;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
+#[cfg(windows)]
+use std::sync::{Weak, atomic::AtomicI32};
 use tokio::sync::{Notify, mpsc};
 use wire::{Body, FileItem, Format, Received};
 
 /// Chunks a sender emits before it looks at its queue again, so requests
 /// and responses are not stuck behind a long stream.
 const BURST: usize = 16;
+#[cfg(windows)]
 pub(crate) fn shutdown() {
     native::shutdown();
 }
@@ -87,6 +91,7 @@ pub(crate) struct Snapshot {
     pub error: Option<String>,
 }
 enum Backend {
+    #[cfg(windows)]
     Native,
     Memory(Arc<memory::Store>),
 }
@@ -123,6 +128,7 @@ struct Inner {
     pending: Mutex<HashMap<u32, Pending>>,
     reassembly: Mutex<peer::Reassembly>,
     error: Mutex<Option<String>>,
+    #[cfg(windows)]
     file_offers: Option<mpsc::Sender<FileOffer>>,
 }
 static SEND_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -181,12 +187,23 @@ struct Pending {
 }
 
 impl Clipboard {
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Self {
+        Self::create(
+            None,
+            transfer::kind::CLIPBOARD,
+            Backend::Memory(Arc::new(memory::Store::default())),
+        )
+    }
+    #[cfg(windows)]
     pub fn new() -> Self {
         Self::guarded(None)
     }
+    #[cfg(windows)]
     pub(crate) fn guarded(permitted: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> Self {
         Self::create(permitted, None, transfer::kind::CLIPBOARD, Backend::Native)
     }
+    #[cfg(windows)]
     /// File-only OLE exchange of a native drag (§8.3) with its own lifetime
     /// and wire owner. Never reads or writes the system clipboard and never
     /// observes ordinary copy events. Its data streams are `TRANSFER{kind: DRAG}`.
@@ -209,6 +226,7 @@ impl Clipboard {
     pub(crate) fn memory(kind: i32) -> Self {
         let clipboard = Self::create(
             None,
+            #[cfg(windows)]
             None,
             kind,
             Backend::Memory(Arc::new(memory::Store::default())),
@@ -227,6 +245,7 @@ impl Clipboard {
     }
     fn create(
         permitted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        #[cfg(windows)]
         file_offers: Option<mpsc::Sender<FileOffer>>,
         kind: i32,
         backend: Backend,
@@ -256,9 +275,11 @@ impl Clipboard {
             pending: Mutex::new(HashMap::new()),
             reassembly: Mutex::new(peer::Reassembly::new(wire::MAX_MESSAGE)),
             error: Mutex::new(None),
+            #[cfg(windows)]
             file_offers,
         }))
     }
+    #[cfg(windows)]
     pub(crate) async fn publish_files(
         &self,
         paths: Vec<std::path::PathBuf>,
@@ -349,6 +370,7 @@ impl Clipboard {
         if inner.active.swap(true, Ordering::AcqRel) {
             return;
         }
+        #[cfg(windows)]
         if matches!(inner.backend, Backend::Native) {
             let started = native::start()
                 .and_then(|_| native::post(native::Command::Activate(Arc::downgrade(inner))));
@@ -380,6 +402,7 @@ impl Clipboard {
             self.0.cancel_pending();
             lock(&self.0.credit).clear();
             lock(&self.0.reassembly).clear();
+            #[cfg(windows)]
             if matches!(self.0.backend, Backend::Native) {
                 let _ = native::post(native::Command::Remove(self.0.id));
             }
@@ -757,6 +780,7 @@ impl Inner {
                     return Ok(());
                 }
                 match &self.backend {
+                    #[cfg(windows)]
                     Backend::Native => native::post(native::Command::Request(
                         Arc::downgrade(self),
                         epoch,
@@ -876,6 +900,7 @@ impl Inner {
                 tracing::warn!(id, "remote clipboard request stalled; giving up");
                 return Err(give_up(t().features.clipboard_remote_timeout));
             }
+            #[cfg(windows)]
             if matches!(self.backend, Backend::Native) {
                 native::pump();
             }
@@ -952,18 +977,19 @@ impl Inner {
         epoch: u64,
         offer: u32,
         formats: Vec<Format>,
-        pulled: bool,
+        _pulled: bool,
     ) -> Result<()> {
         match &self.backend {
+            #[cfg(windows)]
             Backend::Native => native::post(native::Command::Offer(
                 Arc::downgrade(self),
                 epoch,
                 offer,
                 formats,
-                pulled,
+                _pulled,
             )),
             Backend::Memory(store) => {
-                store.remote_offer(offer, formats);
+                store.remote_offer(epoch, offer, formats);
                 Ok(())
             }
         }
@@ -979,6 +1005,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
         self.cancel_pending();
+        #[cfg(windows)]
         if matches!(self.backend, Backend::Native) {
             let _ = native::post(native::Command::Remove(self.id));
         }
