@@ -2711,14 +2711,20 @@ impl Player {
         bar: egui::Rect,
         window: &Arc<Window>,
     ) {
+        // 刘海条 32pt:36pt 的标题行高放不下,按钮会被挤出来、竖向还会
+        // 溢出滚动条。压到 28pt 并收紧行距。
+        let height = 28.0;
         let rect = egui::Rect::from_min_max(
             bar.min,
-            egui::pos2(
-                bar.right(),
-                bar.top() + crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT,
+            egui::pos2(bar.right(), bar.top() + height),
+        );
+        let mut strip = ui.new_child(
+            egui::UiBuilder::new().max_rect(rect).layout(
+                egui::Layout::right_to_left(egui::Align::Center),
             ),
         );
-        self.caption_buttons(ui, rect, bar, window, false);
+        strip.set_clip_rect(rect);
+        self.caption_buttons(&mut strip, rect, bar, window, false);
     }
 
     fn caption_buttons(
@@ -2930,7 +2936,8 @@ impl Player {
         window: &Arc<Window>,
     ) {
         let bar = ui.available_rect_before_wrap();
-        let height = crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT;
+        // 刘海条 32pt,行高 28 与右区一致。
+        let height = 28.0;
         let mut row = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_size(
@@ -3066,6 +3073,9 @@ impl Player {
         tabs.set_clip_rect(tabs_rect);
         egui::ScrollArea::horizontal()
             .id_salt("player-screen-tabs")
+            // 刘海条里的左区高度只有 28pt 左右,容纳不下 8pt 的滚动条,画出来
+            // 就是那条多余的横条;滚动能力靠滚轮保留。
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
             .scroll_source(
                 egui::scroll_area::ScrollSource::SCROLL_BAR
