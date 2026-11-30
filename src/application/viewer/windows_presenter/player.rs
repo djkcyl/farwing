@@ -312,7 +312,9 @@ impl ThreadedWindowsApp {
             }
             _ => {}
         }
-        self.refresh_mouse(window, event_loop);
+        let local_motion = matches!(event, WindowEvent::CursorMoved { .. })
+            && !crate::platform::windows::input::system::own_message();
+        self.refresh_mouse_after_event(window, event_loop, local_motion);
         if let WindowEvent::MouseWheel { delta, .. } = event {
             self.mouse.wheel(*delta);
         }
@@ -380,6 +382,15 @@ impl ThreadedWindowsApp {
     }
 
     pub(super) fn refresh_mouse(&mut self, window: &Window, event_loop: &ActiveEventLoop) {
+        self.refresh_mouse_after_event(window, event_loop, false);
+    }
+
+    fn refresh_mouse_after_event(
+        &mut self,
+        window: &Window,
+        event_loop: &ActiveEventLoop,
+        local_motion: bool,
+    ) {
         if self.waiting_connection {
             self.mouse.release(window);
             return;
@@ -425,10 +436,9 @@ impl ThreadedWindowsApp {
         // The visible transition owns the obscured desktop, like a local menu.
         // Release held input while it is shown; the title bar remains interactive.
         let display_transition = self.stream_control.annotation_snapshot().enabled
-            || self.fullscreen_chrome.owns_pointer(
-                &self.egui_context,
-                self.stream_control.mouse().relative_mode(),
-            )
+            || self
+                .fullscreen_chrome
+                .owns_pointer(&self.egui_context, self.mouse.grabbed())
             || self
                 .stream_control
                 .remote_upgrade()
@@ -503,6 +513,7 @@ impl ThreadedWindowsApp {
                 || self.plugin_menu_open
                 || self.screen_tabs.is_pending()
                 || display_transition,
+            local_motion,
             event_loop,
         );
     }
@@ -576,6 +587,7 @@ impl ThreadedWindowsApp {
                         plugin_menu_open: &mut self.plugin_menu_open,
                         move_state: None,
                     },
+                    self.mouse.grabbed(),
                 );
             } else {
                 resize =

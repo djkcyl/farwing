@@ -40,11 +40,11 @@ impl FullscreenChrome {
         }
     }
 
-    pub(super) fn owns_pointer(&self, ctx: &egui::Context, relative: bool) -> bool {
+    pub(super) fn owns_pointer(&self, ctx: &egui::Context, mouse_grabbed: bool) -> bool {
         // Game input keeps its locked cursor. The existing release-control
         // shortcut makes this UI reachable without changing fullscreen state.
         self.active
-            && !relative
+            && !mouse_grabbed
             && self.rect.is_some_and(|rect| {
                 ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)))
             })
@@ -54,10 +54,10 @@ impl FullscreenChrome {
         &mut self,
         ctx: &egui::Context,
         bar: PlayerTitleBar<'_>,
+        mouse_grabbed: bool,
     ) -> PlayerChromeAction {
         let now = Instant::now();
-        let relative = bar.stream_control.mouse().relative_mode();
-        let hovering = self.owns_pointer(ctx, relative);
+        let hovering = self.owns_pointer(ctx, mouse_grabbed);
         let menu_open = bar.stream_control_ui.open || *bar.plugin_menu_open || ctx.any_popup_open();
         let busy = menu_open || bar.screens.is_pending() || ctx.input(|i| i.pointer.any_down());
         if hovering || busy {
@@ -103,7 +103,7 @@ impl FullscreenChrome {
                     // explicitly narrow top-edge activation strip.
                     let inside =
                         ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| hit_rect.contains(p)));
-                    if !relative && inside && (expand.hovered() || expand.clicked()) {
+                    if !mouse_grabbed && inside && (expand.hovered() || expand.clicked()) {
                         self.expanded = true;
                         self.last_used = Some(now);
                         ctx.request_repaint();
