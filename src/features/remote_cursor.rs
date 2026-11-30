@@ -84,7 +84,9 @@ impl RemoteCursorState {
             y = shape.coordinate_y_scale,
             "remote cursor state"
         );
-        let hidden = shape.cursor_type == -1;
+        // A hidden report without a display also represents a visible pointer
+        // on another (not streamed) monitor. It cannot imply game-mouse mode.
+        let hidden = shape.cursor_type == -1 && shape.screen_id >= 0;
         let parsed = parse_shape(shape);
         match parsed {
             Ok(cursor) => self.publish(cursor, hidden),
@@ -217,4 +219,26 @@ pub(crate) fn encode_shape(
         state: Some(SystemState::Cursor(shape)),
     }
     .encode_to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RemoteCursorState, encode_shape};
+
+    #[test]
+    fn cursor_on_unstreamed_display_does_not_request_relative_input() {
+        let cursor = RemoteCursorState::default();
+        cursor.receive(&encode_shape(None, -1, [0.0, 0.0])).unwrap();
+        assert!(!cursor.hidden());
+        assert!(cursor.snapshot().is_none());
+    }
+
+    #[test]
+    fn true_hidden_cursor_can_still_enable_smart_game_mouse() {
+        let cursor = RemoteCursorState::default();
+        cursor.receive(&encode_shape(None, 0, [0.0, 0.0])).unwrap();
+        assert!(cursor.hidden());
+        cursor.receive(&encode_shape(None, -1, [0.0, 0.0])).unwrap();
+        assert!(!cursor.hidden());
+    }
 }
