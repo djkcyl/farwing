@@ -109,7 +109,6 @@ impl StreamControlHandle {
                     &format!("{error:#}"),
                 ));
         }
-        }
         self.refresh_mouse_policy(&mut state);
         // Loading is not a user edit and must not overwrite the saved record.
     }
@@ -136,7 +135,6 @@ impl StreamControlHandle {
         self.endpoints.clipboard.set_enabled(enabled)?;
         let mut state = lock(&self.shared);
         self.clipboard.set_enabled(enabled)?;
-        #[cfg(windows)]
         if state.device_preferences.clipboard_sync != enabled {
             state.device_preferences.clipboard_sync = enabled;
             self.publish_device_preferences(&mut state);
