@@ -254,7 +254,7 @@ pub(crate) fn controller_features() -> BTreeMap<String, u32> {
         feature::CURSOR_PARTICIPANTS,
     ]);
     #[cfg(target_os = "linux")]
-    let mut features = set(&[feature::CLIPBOARD]);
+    let mut features = set(&[feature::CLIPBOARD, feature::CLIPBOARD_FILES]);
     if !RECOVERY_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
         features.insert(feature::VIDEO_RECOVERY.to_owned(), 1);
     }

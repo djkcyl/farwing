@@ -95,6 +95,7 @@ pub fn run() -> Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     drop(entered);
+    crate::features::clipboard::shutdown();
     runtime.block_on(crate::session::controller::shutdown_all());
     Ok(())
 }

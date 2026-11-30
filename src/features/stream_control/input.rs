@@ -250,21 +250,24 @@ impl StreamControlHandle {
         #[cfg(target_os = "linux")]
         let clipboard_ready = clipboard_ready
             && state.grants.as_ref().is_some_and(|grants| {
-                [farwing_protocol::caps::CLIPBOARD, farwing_protocol::caps::CONTROL]
-                    .iter()
-                    .all(|cap| grants.iter().any(|grant| grant == cap))
+                grants.iter().any(|cap| cap == farwing_protocol::caps::CLIPBOARD)
             });
         let clipboard_auto = clipboard_ready
             && state.control_channel_open
             && state.mouse_transport_connected
             && mode != MouseMode::View;
         #[cfg(target_os = "linux")]
-        let clipboard_auto = clipboard_auto && !self.participants.shared_view();
-        #[cfg(windows)]
+        let clipboard_auto = clipboard_auto
+            && state.grants.as_ref().is_some_and(|grants| {
+                grants.iter().any(|cap| cap == farwing_protocol::caps::CONTROL)
+            })
+            && (!self.participants.others_present() || self.participants.holds_control());
         let clipboard_files = state.peer.has(crate::protocol::peer::feature::CLIPBOARD_FILES)
             && state.clipboard_files_allowed;
         #[cfg(target_os = "linux")]
-        let clipboard_files = false;
+        let clipboard_files = clipboard_files && state.grants.as_ref().is_some_and(|grants| {
+            grants.iter().any(|cap| cap == farwing_protocol::caps::FILES)
+        });
         self.clipboard.policy(clipboard_ready, clipboard_auto, clipboard_files);
         #[cfg(windows)]
         self.drag_drop.enable(

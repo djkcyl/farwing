@@ -232,7 +232,6 @@ impl StreamControlHandle {
                     tracks = forward.tracks.len(), "host forwarding instruction");
                 self.forward.send_replace(Some(forward));
             }
-            #[cfg(windows)]
             SessionBody::ClipboardFiles(permission) => {
                 state.clipboard_files_allowed = permission.enabled;
             }
@@ -428,5 +427,61 @@ mod tests {
             panic!("the Linux viewer did not observe the host update");
         };
         assert_eq!(upgrade.started_at(), Some(started));
+    }
+
+    #[test]
+    fn clipboard_pull_is_independent_of_the_control_turn() {
+        use crate::features::remote_input::MouseMode;
+        use crate::features::stream_control::wire::{self, Display, Displays, SessionBody};
+        use crate::protocol::{participants as members, peer};
+        use farwing_protocol::caps::{CLIPBOARD, CONTROL};
+
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (handle, _outgoing, _echo) =
+            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+        let receive = |frame: Vec<u8>| handle.handle_protocol_message(&frame).unwrap();
+        handle.set_data_channel_open(peer::channel::CONTROL, true);
+        handle.set_data_channel_open(peer::channel::SESSION, true);
+        handle.set_mouse_transport_ready(true);
+        handle.mouse().set_host_input_allowed(true);
+        receive(peer::hello_response(peer::Role::Controller, 1));
+        receive(wire::push(SessionBody::Displays(Displays {
+            revision: 1,
+            active: 1,
+            displays: vec![Display { id: 1, width: 1920, height: 1080, primary: true, ..Default::default() }],
+        })));
+        handle.set_clipboard_enabled(true).unwrap();
+        assert!(!handle.clipboard().snapshot().active);
+
+        receive(host_event::encode_permissions(vec![CLIPBOARD.into()]));
+        assert!(handle.clipboard().snapshot().active);
+        assert!(!handle.clipboard().snapshot().auto);
+
+        receive(host_event::encode_permissions(vec![CLIPBOARD.into(), CONTROL.into()]));
+        handle.set_mouse_mode(MouseMode::Local).unwrap();
+        assert!(handle.clipboard().snapshot().auto);
+
+        let mut participants = members::Participants {
+            participants: vec![
+                members::Participant { id: 1, you: true, control: true, ..Default::default() },
+                members::Participant { id: 2, listening: true, ..Default::default() },
+            ],
+            controlling: 0,
+        };
+        receive(members::encode_participants(&participants));
+        assert!(handle.clipboard().snapshot().active);
+        assert!(!handle.clipboard().snapshot().auto);
+        participants.controlling = 1;
+        receive(members::encode_participants(&participants));
+        assert!(handle.clipboard().snapshot().auto);
+        participants.controlling = 0;
+        receive(members::encode_participants(&participants));
+        assert!(handle.clipboard().snapshot().active);
+        assert!(!handle.clipboard().snapshot().auto);
+
+        receive(host_event::encode_permissions(vec![CONTROL.into()]));
+        assert!(!handle.clipboard().snapshot().active);
     }
 }

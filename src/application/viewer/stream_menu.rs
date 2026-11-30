@@ -78,7 +78,6 @@ pub(super) struct StreamControlUi {
     pub(super) local_error: Option<String>,
     format_confirm: Option<(i32, StreamControlSettings)>,
     remote_notice_shown: Option<u64>,
-    #[cfg(windows)]
     /// A running "Get remote clipboard": the number of formats or the error.
     clipboard_pull: Option<std::sync::Arc<std::sync::Mutex<Option<Result<usize, String>>>>>,
 }
@@ -1265,7 +1264,6 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                 {
                                     let clipboard = handle.clipboard();
                                     let clip = clipboard.snapshot();
-                                    #[cfg(windows)]
                                     let clipboard_granted = granted(handle, farwing_protocol::caps::CLIPBOARD);
                                     // Sync writes the host clipboard: it also needs control.
                                     let sync_lacking = lacking(
@@ -1287,7 +1285,6 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                             state.local_error = Some(error.to_string());
                                         }
                                     }
-                                    #[cfg(windows)]
                                     if enabled {
                                         let files_granted = granted(handle, farwing_protocol::caps::FILES);
                                         let mut files = clip.files && files_granted;
@@ -1307,7 +1304,6 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                         crate::ui::controls::progress_notice(ui.ctx(),"clipboard-wait",t().viewer.clipboard_sync,(!clip.active && snapshot.mouse_mode != MouseMode::View).then_some(t().viewer.clipboard_waiting));
                                         crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clipboard_sync_failed, crate::ui::controls::DialogIcon::Error, clip.error.as_deref());
                                     }
-                                    #[cfg(windows)]
                                     {
                                         // Also available in view mode, without automatic sync.
                                         let pulling = state.clipboard_pull.is_some();

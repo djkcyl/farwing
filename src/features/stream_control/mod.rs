@@ -315,7 +315,6 @@ impl ScreenBaseline {
 }
 
 struct StreamControlState {
-    #[cfg(windows)]
     clipboard_files_allowed: bool,
     #[cfg(windows)]
     remote_upgrade: Option<crate::features::remote_upgrade::RemoteUpgrade>,
@@ -428,7 +427,6 @@ impl StreamControlHandle {
         let mouse = crate::features::remote_input::RemoteInput::default();
         let cursor = crate::features::remote_cursor::RemoteCursorState::default();
         let state = StreamControlState {
-            #[cfg(windows)]
             clipboard_files_allowed: true,
             #[cfg(windows)]
             remote_upgrade: None,
