@@ -1274,10 +1274,9 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                     );
                                     let mut enabled = clip.enabled && sync_lacking.is_none();
                                     let sync = ui
-                                        .add_enabled_ui(
-                                            sync_lacking.is_none() && (cfg!(windows) || clip.active),
-                                            |ui| switch_row(ui, t().viewer.clipboard_sync, &mut enabled),
-                                        )
+                                        .add_enabled_ui(sync_lacking.is_none(), |ui| {
+                                            switch_row(ui, t().viewer.clipboard_sync, &mut enabled)
+                                        })
                                         .inner;
                                     let sync = match sync_lacking {
                                         None => sync,
@@ -1303,9 +1302,9 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                         if copy.changed() {
                                             handle.set_clipboard_files(files);
                                         }
-                                        crate::ui::controls::progress_notice(ui.ctx(),"clipboard-wait",t().viewer.clipboard_sync,(!clip.active && snapshot.mouse_mode != MouseMode::View).then_some(t().viewer.clipboard_waiting));
                                     }
                                     if enabled {
+                                        crate::ui::controls::progress_notice(ui.ctx(),"clipboard-wait",t().viewer.clipboard_sync,(!clip.active && snapshot.mouse_mode != MouseMode::View).then_some(t().viewer.clipboard_waiting));
                                         crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clipboard_sync_failed, crate::ui::controls::DialogIcon::Error, clip.error.as_deref());
                                     }
                                     #[cfg(windows)]
