@@ -105,6 +105,10 @@ and source-level provenance notices in its directory. Project adaptations
 to protocol behavior, lifecycle, and presentation do not remove original
 license obligations.
 
+vendor/egui-winit/ retains egui-winit 0.36.1 (MIT OR Apache-2.0) and its
+original licenses. Farwing adds region-based clipboard shortcut passthrough.
+Source: https://github.com/emilk/egui/tree/4c1f2fae95475a40e524884ebb298bcb1714b08e/crates/egui-winit
+
 The package licenses of egui and image are MIT OR Apache-2.0; winit is
 Apache-2.0. The object crate (0.37.3, Apache-2.0 OR MIT) is used to read
 embedded plugin descriptors from native library files without executing them.

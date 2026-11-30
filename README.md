@@ -81,7 +81,9 @@ cargo build --locked --release --bin Farwing
 
 命令行用 `./target/release/Farwing --help` 查看。`server probe <地址>` 查看服务器证书，`server set <地址> --pin <指纹>` 保存自签服务器，`login --username <用户名>` 登录，`devices` 列出设备，`connect --device-id <设备ID>` 打开观看窗口。
 
-Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。x86-64 提供 H.264 / AV1 的 8-bit 4:2:0 或 4:4:4 软件解码，最高协商到 1080p。Linux 被控、硬解、HDR、系统剪贴板和远程文件传输待移植。
+Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。x86-64 提供 H.264 / AV1 的 8-bit 4:2:0 或 4:4:4 软件解码，最高协商到 1080p。Linux 被控、硬解、HDR、跨机剪贴板同步和远程文件传输待移植。
+
+开启键鼠控制后，将鼠标放在远端画面内，`Ctrl+C`、`Ctrl+X` 和 `Ctrl+V` 使用远端设备的剪贴板。本地输入框仍使用 Linux 剪贴板。
 
 服务端是独立的 Cargo 工作区，构建方法见 [server/README.md](server/README.md)。
 
