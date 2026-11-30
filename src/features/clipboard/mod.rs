@@ -41,6 +41,10 @@ const BURST: usize = 16;
 pub(crate) fn shutdown() {
     native::shutdown();
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn shutdown() {
+    linux::shutdown();
+}
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -93,6 +97,8 @@ pub(crate) struct Snapshot {
 enum Backend {
     #[cfg(windows)]
     Native,
+    #[cfg(target_os = "linux")]
+    Desktop(Arc<linux::Store>),
     Memory(Arc<memory::Store>),
 }
 struct Inner {
@@ -192,7 +198,7 @@ impl Clipboard {
         Self::create(
             None,
             transfer::kind::CLIPBOARD,
-            Backend::Memory(Arc::new(memory::Store::default())),
+            Backend::Desktop(Arc::new(linux::Store::default())),
         )
     }
     #[cfg(windows)]
@@ -370,6 +376,10 @@ impl Clipboard {
         if inner.active.swap(true, Ordering::AcqRel) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Backend::Desktop(store) = &inner.backend {
+            store.wake();
+        }
         #[cfg(windows)]
         if matches!(inner.backend, Backend::Native) {
             let started = native::start()
@@ -402,6 +412,10 @@ impl Clipboard {
             self.0.cancel_pending();
             lock(&self.0.credit).clear();
             lock(&self.0.reassembly).clear();
+            #[cfg(target_os = "linux")]
+            if let Backend::Desktop(store) = &self.0.backend {
+                store.reset();
+            }
             #[cfg(windows)]
             if matches!(self.0.backend, Backend::Native) {
                 let _ = native::post(native::Command::Remove(self.0.id));
@@ -787,6 +801,8 @@ impl Inner {
                         id,
                         body,
                     ))?,
+                    #[cfg(target_os = "linux")]
+                    Backend::Desktop(store) => store.serve(self.clone(), epoch, id, body),
                     Backend::Memory(store) => memory::serve(self, store, epoch, id, body),
                 }
             }
@@ -988,6 +1004,8 @@ impl Inner {
                 formats,
                 _pulled,
             )),
+            #[cfg(target_os = "linux")]
+            Backend::Desktop(store) => store.offer(self, epoch, offer, formats, _pulled),
             Backend::Memory(store) => {
                 store.remote_offer(epoch, offer, formats);
                 Ok(())

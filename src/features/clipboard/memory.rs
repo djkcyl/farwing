@@ -34,14 +34,6 @@ impl Store {
         *lock(&self.remote) = Some((epoch, offer, formats));
         self.offered.notify_all();
     }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn latest_offer(&self, epoch: u64) -> Option<(u32, Vec<Format>)> {
-        lock(&self.remote)
-            .as_ref()
-            .filter(|(generation, _, _)| *generation == epoch)
-            .map(|(_, offer, formats)| (*offer, formats.clone()))
-    }
 }
 
 /// Serve a request from the local in-memory contents.
@@ -102,6 +94,8 @@ impl Clipboard {
     pub(super) fn store(&self) -> Result<&Arc<Store>> {
         match &self.0.backend {
             Backend::Memory(store) => Ok(store),
+            #[cfg(target_os = "linux")]
+            Backend::Desktop(_) => bail!("不是内存剪贴板"),
             #[cfg(windows)]
             Backend::Native => bail!("不是内存剪贴板"),
         }
@@ -213,7 +207,8 @@ mod tests {
                 let to = to.clone();
                 async move {
                     assert!(frame.len() <= 64 * 1024, "frame of {} bytes", frame.len());
-                    assert!(to.receive(&frame)?, "frame not claimed");
+                    let claimed = to.receive(&frame)?;
+                    assert!(claimed || peer::is_type(&frame, &[FrameType::Flow]), "frame not claimed");
                     Ok(())
                 }
             }));
@@ -224,8 +219,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "writes to the system clipboard; run only in an isolated desktop"]
-    fn desktop_text_sync_is_bidirectional() {
+    fn desktop_clipboard_sync_and_manual_pull() {
+        use arboard::SetExtLinux as _;
+        use image::ImageEncoder as _;
         let (runtime, viewer, peer) = connected(Clipboard::new(), Clipboard::memory(transfer::kind::CLIPBOARD));
+        peer.host_role();
         let mut desktop = arboard::Clipboard::new().unwrap();
         desktop.set_text("pre-existing").unwrap();
         viewer.policy(true, true, false);
@@ -234,6 +232,8 @@ mod tests {
         peer.memory_offer(vec![(format.clone(), b"x\0\0\0".to_vec())], Vec::new()).unwrap();
         assert!(peer.memory_wait_offer(0, Duration::from_millis(800)).is_err());
         assert_eq!(desktop.get_text().unwrap(), "pre-existing");
+        assert_eq!(viewer.pull().unwrap(), 1);
+        assert_eq!(desktop.get_text().unwrap(), "x");
 
         viewer.set_enabled(true).unwrap();
         assert!(peer.memory_wait_offer(0, Duration::from_millis(800)).is_err());
@@ -244,24 +244,95 @@ mod tests {
         let data = peer.memory_fetch(local_offer, &format).unwrap();
         assert_eq!(data, b"L\0i\0n\0u\0x\0 \0>\xd8\xea\xdd\r\0\n\0\xb0\x65\0\0");
 
+        desktop.set_text("Linux 🧪\n新").unwrap();
+        let (repeated, _) = peer.memory_wait_offer(local_offer, Duration::from_secs(5)).unwrap();
+        assert_eq!(peer.memory_fetch(repeated, &format).unwrap(), data);
+
+        desktop.set_html("<b>中文</b>", Some("中文")).unwrap();
+        let (rich, formats) = peer.memory_wait_offer(repeated, Duration::from_secs(5)).unwrap();
+        let html = formats.iter().find(|f| f.name == "HTML Format").unwrap();
+        assert!(peer.memory_fetch(rich, html).unwrap().windows("<b>中文</b>".len())
+            .any(|window| window == "<b>中文</b>".as_bytes()));
+        assert!(formats.contains(&format));
+
+        desktop.set().exclude_from_history().text("sensitive clipboard marker").unwrap();
+        assert!(peer.memory_wait_offer(rich, Duration::from_millis(800)).is_err());
+        assert!(peer.memory_fetch(rich, &format).is_err());
+
+        desktop.clear().unwrap();
+        let (cleared, formats) = peer.memory_wait_offer(rich, Duration::from_secs(5)).unwrap();
+        assert!(formats.is_empty());
+
         // Windows line endings and text large enough for the bulk channel.
-        let windows = "远端 🧪\r\n".repeat(5000);
+        let windows = "远端 🧪\r\n".repeat(110_000);
         let data: Vec<_> = windows.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
         assert!(data.len() > wire::INLINE);
-        peer.memory_offer(vec![(format.clone(), data)], Vec::new()).unwrap();
-        let expected = "远端 🧪\n".repeat(5000);
+        let fixture = [7, 129, 244, 143];
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&fixture, 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+        peer.memory_offer(vec![(format.clone(), data), (Format { id: 0, name: "PNG".into() }, png)], Vec::new()).unwrap();
+        let expected = "远端 🧪\n".repeat(110_000);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while desktop.get_text().unwrap() != expected {
-            assert!(std::time::Instant::now() < deadline, "remote text was not applied");
+        while !desktop.get_text().is_ok_and(|text| text == expected) {
+            assert!(std::time::Instant::now() < deadline, "remote text was not applied: {:?}", viewer.snapshot().error);
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(peer.memory_wait_offer(local_offer, Duration::from_millis(800)).is_err());
+        let image = desktop.get_image().unwrap();
+        assert_eq!((image.width, image.height, image.bytes.as_ref()), (1, 1, fixture.as_slice()));
+        assert!(peer.memory_wait_offer(cleared, Duration::from_millis(800)).is_err());
 
         viewer.policy(false, false, false);
         desktop.set_text("local after revocation").unwrap();
         peer.memory_offer(vec![(format, b"n\0e\0w\0\0\0".to_vec())], Vec::new()).unwrap();
-        assert!(peer.memory_wait_offer(local_offer, Duration::from_millis(800)).is_err());
+        assert!(peer.memory_wait_offer(cleared, Duration::from_millis(800)).is_err());
         assert_eq!(desktop.get_text().unwrap(), "local after revocation");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated desktop and usable FUSE"]
+    fn desktop_file_clipboard_reads_remote_paths_on_demand() {
+        let (runtime, viewer, peer) = connected(
+            Clipboard::new(),
+            Clipboard::memory(transfer::kind::CLIPBOARD),
+        );
+        peer.host_role();
+        viewer.policy(true, false, true);
+        runtime.spawn(viewer.clone().run_desktop());
+        let mut desktop = arboard::Clipboard::new().unwrap();
+        let contents = blob(FILE_BLOCK + 31, 41);
+        peer.memory_offer(
+            Vec::new(),
+            vec![
+                (FileItem { path: "fixture".into(), attributes: 0x10, ..Default::default() }, Vec::new()),
+                (FileItem { path: "fixture\\empty".into(), attributes: 0x10, ..Default::default() }, Vec::new()),
+                (FileItem { path: "fixture\\data.bin".into(), size: contents.len() as u64, ..Default::default() }, contents.clone()),
+                (FileItem { path: "fixture\\unread.bin".into(), size: 1, ..Default::default() }, vec![42]),
+            ],
+        ).unwrap();
+        viewer.pull().unwrap();
+        let paths = desktop.get().file_list().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(std::fs::metadata(paths[0].join("empty")).unwrap_or_else(|error| panic!("read {paths:?}: {error}")).is_dir());
+        assert_eq!(std::fs::read(paths[0].join("data.bin")).unwrap(), contents);
+        peer.suspend();
+        assert!(std::fs::read(paths[0].join("unread.bin")).is_err());
+        super::super::shutdown();
+
+        peer.policy(true, true, true);
+        viewer.policy(true, true, true);
+        viewer.set_enabled(true).unwrap();
+        assert!(peer.memory_wait_offer(0, Duration::from_millis(350)).is_err());
+        let source = std::env::temp_dir().join(format!("farwing-source-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&source, b"Linux native clipboard file").unwrap();
+        desktop.set().file_list(&[&source]).unwrap();
+        let (offer, formats) = peer.memory_wait_offer(0, Duration::from_secs(5)).unwrap();
+        assert_eq!(formats, file_formats());
+        assert_eq!(peer.memory_list(offer).unwrap()[0].path, source.file_name().unwrap().to_str().unwrap());
+        let bytes = peer.memory_read(offer, 0, b"Linux native clipboard file".len() as u64).unwrap();
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(bytes, b"Linux native clipboard file");
     }
 
     fn blob(len: usize, seed: u8) -> Vec<u8> {

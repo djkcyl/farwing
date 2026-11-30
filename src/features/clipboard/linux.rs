@@ -1,173 +1,432 @@
-//! Linux desktop text exchange using the shared clipboard protocol.
+//! Native Linux clipboard selection ↔ Farwing clipboard v2.
 use super::*;
-use arboard::SetExtLinux as _;
-
-// One active connection drives the local clipboard. Keep the X11 selection
-// owner alive even after a viewer disconnects.
-static DESKTOP: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
-static OWNER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-const UNICODE_TEXT: Format = Format {
-    id: 13,
-    name: String::new(),
+use std::{
+    path::PathBuf,
+    sync::{LazyLock, atomic::AtomicUsize},
 };
+use tokio::sync::watch;
+
+#[path = "linux_files.rs"]
+mod files;
+#[path = "linux_formats.rs"]
+mod formats;
+#[path = "linux_mount.rs"]
+mod mount;
+#[path = "linux_wayland.rs"]
+mod wayland;
+#[path = "linux_x11.rs"]
+mod x11;
+
+const REMOTE_MIME: &str = "application/x-farwing-clipboard";
+const SECRET_MIME: &str = "x-kde-passwordManagerHint";
+const URI_LIST: &str = "text/uri-list";
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
+const KDE_FILES: &str = "application/x-kde4-urilist";
+
+/// Only active automatic sessions read application data. The watcher still
+/// observes ownership changes while a manual fetch is being installed.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+struct WatchCopies;
+impl WatchCopies {
+    fn start() -> Self {
+        ACTIVE.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for WatchCopies {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn wants(mime: &str) -> bool {
+    ACTIVE.load(Ordering::Acquire) != 0
+        && (matches!(mime, URI_LIST | GNOME_FILES | KDE_FILES)
+            || !formats::outgoing(mime).is_empty())
+}
+
+enum DesktopChange {
+    Starting,
+    Local(Vec<(String, Vec<u8>)>),
+    Suppressed,
+    Unavailable(String),
+}
+
+struct Desktop {
+    selection: watch::Receiver<Arc<DesktopChange>>,
+    wayland: bool,
+}
+
+static DESKTOP: LazyLock<Desktop> = LazyLock::new(|| {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    let (changes, selection) = watch::channel(Arc::new(DesktopChange::Starting));
+    std::thread::spawn(move || {
+        let result = if wayland {
+            wayland::watch(changes.clone())
+        } else {
+            x11::watch(changes.clone())
+        };
+        if let Err(error) = result {
+            changes.send_replace(Arc::new(DesktopChange::Unavailable(error.to_string())));
+        }
+    });
+    Desktop { selection, wayland }
+});
+
+static PUBLICATION: Mutex<Option<mount::MountedFiles>> = Mutex::new(None);
+
+pub(super) fn shutdown() {
+    drop(lock(&PUBLICATION).take());
+}
+
+#[derive(Default)]
+pub(super) struct Store {
+    local: Mutex<Option<Arc<Local>>>,
+    remote: Mutex<Option<Remote>>,
+    next_remote: AtomicU64,
+    wake: Notify,
+}
+
+struct Local {
+    number: u32,
+    desktop: Arc<DesktopChange>,
+    formats: Vec<(Format, usize)>,
+    paths: Option<Vec<PathBuf>>,
+    files: Mutex<Option<Arc<files::LocalFiles>>>,
+}
+
+struct Remote {
+    epoch: u64,
+    number: u32,
+    generation: u64,
+    formats: Vec<Format>,
+    desktop: Arc<DesktopChange>,
+}
 
 impl Clipboard {
     pub(crate) async fn run_desktop(self) {
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut active = None;
-        let mut owner = None;
+        let Backend::Desktop(store) = &self.0.backend else {
+            return;
+        };
+        let mut watch = None;
         loop {
-            interval.tick().await;
             let epoch = self.epoch();
             if !self.0.valid(epoch) || !self.0.auto.load(Ordering::Acquire) {
-                active = None;
-                owner = None;
+                watch = None;
+                store.wake.notified().await;
                 continue;
             }
-            if owner.is_none() {
-                let Ok(lock) = OWNER.try_lock() else {
-                    continue;
-                };
-                owner = Some(lock);
+            let (watched_epoch, _active, changes) = watch.get_or_insert_with(|| {
+                let mut changes = DESKTOP.selection.clone();
+                changes.mark_unchanged();
+                (epoch, WatchCopies::start(), changes)
+            });
+            if *watched_epoch != epoch {
+                *watched_epoch = epoch;
+                changes.mark_unchanged();
             }
-            let mut sync = active
-                .take()
-                .filter(|s: &Sync| s.epoch == epoch)
-                .unwrap_or(Sync {
-                    epoch,
-                    local: None,
-                    remote: None,
-                });
-            let clipboard = self.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let result = sync.tick(&clipboard);
-                (sync, result)
-            })
-            .await;
-            let Ok((sync, result)) = result else {
-                break;
-            };
-            if self.0.valid(epoch) {
-                *lock(&self.0.error) = result.err().map(|error| error.to_string());
+            let received = lock(&store.remote).take();
+            if let Some(remote) = received {
+                let inner = self.0.clone();
+                let store = store.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || store.install(&inner, remote)).await;
+                if let Ok(Err(error)) = result
+                    && self.0.valid(epoch)
+                {
+                    self.0.fail(error.to_string());
+                }
+                continue;
             }
-            active = Some(sync);
+            if let DesktopChange::Unavailable(error) = changes.borrow().as_ref() {
+                self.0.fail(error.clone());
+            }
+            tokio::select! {
+                _ = store.wake.notified() => {},
+                changed = changes.changed() => {
+                    if changed.is_err() { break; }
+                    let selection = changes.borrow_and_update().clone();
+                    if let Err(error) = store.publish(&self.0, epoch, selection) {
+                        self.0.fail(error.to_string());
+                    }
+                }
+            }
         }
     }
 }
 
-struct Sync {
-    epoch: u64,
-    /// `None` before the first read; `Some(None)` when there is no text.
-    local: Option<Option<String>>,
-    remote: Option<u32>,
-}
+impl Store {
+    pub(super) fn wake(&self) {
+        self.wake.notify_one();
+    }
 
-impl Sync {
-    fn tick(&mut self, clipboard: &Clipboard) -> Result<()> {
-        let inner = &clipboard.0;
-        if !inner.valid(self.epoch) {
+    pub(super) fn reset(&self) {
+        *lock(&self.local) = None;
+        *lock(&self.remote) = None;
+        self.wake();
+    }
+
+    fn publish(&self, inner: &Inner, epoch: u64, desktop: Arc<DesktopChange>) -> Result<()> {
+        let mut local = lock(&self.local);
+        if !inner.valid(epoch) || !inner.auto.load(Ordering::Acquire) {
             return Ok(());
         }
-        let store = clipboard.store()?;
-        let mut desktop = lock(&DESKTOP);
-        let desktop = match desktop.as_mut() {
-            Some(desktop) => desktop,
-            None => desktop.insert(arboard::Clipboard::new()?),
+        *local = None;
+        let formats = match desktop.as_ref() {
+            DesktopChange::Local(formats) => formats,
+            DesktopChange::Unavailable(error) => bail!("{error}"),
+            DesktopChange::Starting | DesktopChange::Suppressed => return Ok(()),
         };
-        let local = system_text(desktop)?;
-        let offered = store.latest_offer(self.epoch);
-        if self
-            .local
-            .as_ref()
-            .is_some_and(|previous| *previous != local)
-        {
-            if let Some(text) = &local {
-                clipboard.memory_offer_at(
-                    self.epoch,
-                    vec![(UNICODE_TEXT, encode_text(text)?)],
-                    Vec::new(),
-                )?;
+        let file_selection = [URI_LIST, GNOME_FILES, KDE_FILES]
+            .iter()
+            .find_map(|kind| formats.iter().find(|(mime, _)| mime == kind));
+        let mut advertised = Vec::<(Format, usize)>::new();
+        let paths = if let Some((mime, data)) = file_selection {
+            if !inner.file_allowed() {
+                return Ok(());
             }
-            self.local = Some(local);
-            self.remote = offered.map(|(id, _)| id);
-            return Ok(());
-        }
-        if self.local.is_none() {
-            self.local = Some(local.clone());
-        }
-        let Some((offer, formats)) = offered.filter(|(id, _)| Some(*id) != self.remote) else {
-            return Ok(());
-        };
-        self.remote = Some(offer);
-        let text = if formats.contains(&UNICODE_TEXT) {
-            Some(decode_text(&inner.data(
-                self.epoch,
-                offer,
-                &UNICODE_TEXT,
-            )?)?)
-        } else if formats.is_empty() {
-            None
+            let paths = files::file_paths(mime, data)?;
+            if paths.is_empty() {
+                return Ok(());
+            }
+            Some(paths)
         } else {
-            // A non-text offer leaves the Linux clipboard unchanged.
-            return Ok(());
-        };
-        // A slow Fetch must not overwrite a newer remote offer or a local copy
-        // made while the response was in flight.
-        if !inner.valid(self.epoch)
-            || store
-                .latest_offer(self.epoch)
-                .is_none_or(|(id, _)| id != offer)
-            || system_text(desktop)? != local
-        {
-            return Ok(());
-        }
-        if text != local {
-            if let Some(text) = &text {
-                desktop.set().exclude_from_history().text(text.clone())?;
-            } else {
-                desktop.clear()?;
+            for (index, (mime, _)) in formats.iter().enumerate() {
+                for &(id, name) in formats::outgoing(mime) {
+                    let format = Format {
+                        id,
+                        name: name.into(),
+                    };
+                    if !advertised.iter().any(|(seen, _)| *seen == format) {
+                        advertised.push((format, index));
+                    }
+                }
             }
+            if advertised.is_empty() && !formats.is_empty() {
+                return Ok(());
+            }
+            None
+        };
+        let mut wire_formats: Vec<_> = advertised
+            .iter()
+            .map(|(format, _)| format.clone())
+            .collect();
+        if paths.is_some() {
+            wire_formats.extend(memory::file_formats());
         }
-        // Read-back after this write is not a new local copy.
-        self.local = Some(text);
+        let number = inner.offer(epoch, wire_formats)?;
+        *local = Some(Arc::new(Local {
+            number,
+            desktop,
+            formats: advertised,
+            paths,
+            files: Mutex::new(None),
+        }));
+        *lock(&inner.error) = None;
         Ok(())
     }
-}
 
-fn system_text(desktop: &mut arboard::Clipboard) -> Result<Option<String>> {
-    match desktop.get_text() {
-        Ok(text) => Ok(Some(text)),
-        Err(arboard::Error::ContentNotAvailable) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn encode_text(text: &str) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    for (i, ch) in text.char_indices() {
-        if ch == '\n' && (i == 0 || text.as_bytes()[i - 1] != b'\r') {
-            bytes.extend_from_slice(&u16::from(b'\r').to_le_bytes());
+    pub(super) fn offer(
+        &self,
+        inner: &Arc<Inner>,
+        epoch: u64,
+        number: u32,
+        formats: Vec<Format>,
+        pulled: bool,
+    ) -> Result<()> {
+        let desktop = &*DESKTOP;
+        let remote = Remote {
+            epoch,
+            number,
+            formats,
+            generation: self
+                .next_remote
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1),
+            desktop: desktop.selection.borrow().clone(),
+        };
+        if pulled {
+            ensure!(
+                self.install(inner, remote)?,
+                "{}",
+                t().features.clipboard_cancelled
+            );
+        } else {
+            *lock(&self.remote) = Some(remote);
+            self.wake();
         }
-        for unit in ch.encode_utf16(&mut [0; 2]) {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        ensure!(
-            bytes.len() < MAX_DATA,
-            "{}",
-            t().features.clipboard_send_over_budget
-        );
+        Ok(())
     }
-    bytes.extend_from_slice(&[0, 0]);
-    Ok(bytes)
-}
 
-fn decode_text(bytes: &[u8]) -> Result<String> {
-    let units: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .take_while(|unit| *unit != 0)
-        .collect();
-    Ok(String::from_utf16(&units)?.replace("\r\n", "\n"))
+    fn install(&self, inner: &Arc<Inner>, remote: Remote) -> Result<bool> {
+        let desktop = &*DESKTOP;
+        let current = || {
+            inner.valid(remote.epoch)
+                && self.next_remote.load(Ordering::Acquire) == remote.generation
+                && {
+                    let active = desktop.selection.borrow();
+                    // The first event reports pre-existing state, not a new copy.
+                    matches!(remote.desktop.as_ref(), DesktopChange::Starting)
+                        || Arc::ptr_eq(&remote.desktop, &active)
+                }
+        };
+        if !current() {
+            return Ok(false);
+        }
+        if let DesktopChange::Unavailable(error) = desktop.selection.borrow().as_ref() {
+            bail!("{error}");
+        }
+        let mut contents = Vec::new();
+        let mut mounted_files = None;
+        if inner.file_allowed()
+            && remote
+                .formats
+                .iter()
+                .any(|format| format.name == "FileGroupDescriptorW")
+        {
+            let root = crate::storage::path("clipboard-files")?;
+            std::fs::create_dir_all(&root)?;
+            let items = inner.descriptors(remote.epoch, remote.number)?;
+            let connection = Arc::downgrade(inner);
+            let release = connection.clone();
+            let epoch = remote.epoch;
+            let offer = remote.number;
+            let mounted = mount::MountedFiles::mount(
+                items,
+                move |index, offset, length| {
+                    let connection = connection
+                        .upgrade()
+                        .filter(|i| i.valid(epoch))
+                        .ok_or_else(|| anyhow!("{}", t().features.clipboard_cancelled))?;
+                    connection.read_file(epoch, offer, index, offset, length)
+                },
+                move || {
+                    if let Some(connection) = release.upgrade() {
+                        connection.release(offer);
+                    }
+                },
+                &root,
+            )?;
+            // Linux clipboard readers such as arboard split these URI lists
+            // on LF and treat a CR in the path as part of the filename.
+            let uris = String::from_utf8(files::uri_list(mounted.paths())?)?.replace("\r\n", "\n");
+            mounted_files = Some(mounted);
+            let gnome = uris.trim_end_matches('\n');
+            contents.push((GNOME_FILES.into(), format!("copy\n{gnome}").into_bytes()));
+            contents.push((URI_LIST.into(), uris.into_bytes()));
+        } else {
+            let mut formats = remote.formats.iter().collect::<Vec<_>>();
+            // Prefer the registered PNG with alpha preserved; otherwise use
+            // the best bitmap representation supplied by the Windows source.
+            formats.sort_by_key(|f| match (f.name.as_str(), f.id) {
+                (name, _) if name.eq_ignore_ascii_case("PNG") => 0,
+                ("", 17) => 1,
+                ("", 8) => 2,
+                _ => 3,
+            });
+            let mut size = 0usize;
+            for format in formats {
+                let Some(mime) = formats::incoming(format) else {
+                    continue;
+                };
+                if contents.iter().any(|(name, _)| name == mime) {
+                    continue;
+                }
+                if !current() {
+                    return Ok(false);
+                }
+                let data = inner.data(remote.epoch, remote.number, format)?;
+                let bytes = formats::decode(format, &data)?;
+                size += bytes.len();
+                ensure!(
+                    size <= MAX_DATA,
+                    "{}",
+                    t().features.clipboard_send_over_budget
+                );
+                contents.push((mime.to_owned(), bytes));
+            }
+        }
+        if contents.is_empty() && !remote.formats.is_empty() {
+            return Ok(false);
+        }
+        let mut publication = lock(&PUBLICATION);
+        if !current() {
+            return Ok(false);
+        }
+        contents.push((REMOTE_MIME.into(), Vec::new()));
+        if desktop.wayland {
+            wayland::publish(contents)?;
+        } else {
+            x11::publish(contents)?;
+        }
+        *publication = mounted_files;
+        *lock(&inner.error) = None;
+        Ok(true)
+    }
+
+    pub(super) fn serve(&self, inner: Arc<Inner>, epoch: u64, id: u32, body: Body) {
+        let local = lock(&self.local).clone();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let request = match &body {
+                    Body::Fetch(fetch) => fetch.offer,
+                    Body::ListFiles(list) => list.offer,
+                    Body::ReadFile(read) => read.offer,
+                    _ => bail!("{}", t().features.clipboard_invalid_request),
+                };
+                let local = local
+                    .filter(|local| {
+                        local.number == request
+                            && inner.valid(epoch)
+                            && inner.auto.load(Ordering::Acquire)
+                            && Arc::ptr_eq(&local.desktop, &DESKTOP.selection.borrow())
+                    })
+                    .ok_or_else(|| anyhow!("{}", t().features.clipboard_offer_expired))?;
+                match body {
+                    Body::Fetch(fetch) => {
+                        let (format, index) = local
+                            .formats
+                            .iter()
+                            .find(|(format, _)| Some(format) == fetch.format.as_ref())
+                            .ok_or_else(|| {
+                                anyhow!("{}", t().features.clipboard_format_not_offered)
+                            })?;
+                        let DesktopChange::Local(formats) = local.desktop.as_ref() else {
+                            unreachable!()
+                        };
+                        let (mime, data) = &formats[*index];
+                        let bytes = formats::encode(mime, format, data)?;
+                        inner.respond_data(epoch, id, fetch.stream, bytes)
+                    }
+                    Body::ListFiles(_) => {
+                        let paths = local.paths.as_ref().ok_or_else(|| {
+                            anyhow!("{}", t().features.clipboard_file_offer_expired)
+                        })?;
+                        let mut files = lock(&local.files);
+                        if files.is_none() {
+                            *files = Some(Arc::new(files::LocalFiles::prepare(paths.clone())?));
+                        }
+                        let items = files.as_ref().unwrap().items();
+                        inner.respond(epoch, id, Body::Files(wire::Files { items }))
+                    }
+                    Body::ReadFile(read) => {
+                        let files = lock(&local.files).clone().ok_or_else(|| {
+                            anyhow!("{}", t().features.clipboard_file_offer_expired)
+                        })?;
+                        let data = files.read(read.index, read.offset, read.length as usize)?;
+                        inner.respond_data(epoch, id, read.stream, data)
+                    }
+                    _ => unreachable!(),
+                }
+            })();
+            if let Err(error) = result {
+                tracing::debug!(%error, "clipboard request refused");
+                inner.refuse(
+                    id,
+                    farwing_protocol::peer::error_code::NOT_FOUND,
+                    wire::reason::FILES_UNAVAILABLE,
+                );
+            }
+        });
+    }
 }
