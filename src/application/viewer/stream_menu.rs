@@ -1243,10 +1243,10 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                     state.local_error=handle.microphone().refresh_input_devices().err().map(|e|e.to_string());
                                 }
                                 microphone_status(ui, handle, &mic);
-                                #[cfg(windows)]
                                 {
                                     let clipboard = handle.clipboard();
                                     let clip = clipboard.snapshot();
+                                    #[cfg(windows)]
                                     let clipboard_granted = granted(handle, farwing_protocol::caps::CLIPBOARD);
                                     // Sync writes the host clipboard: it also needs control.
                                     let sync_lacking = lacking(
@@ -1255,7 +1255,10 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                     );
                                     let mut enabled = clip.enabled && sync_lacking.is_none();
                                     let sync = ui
-                                        .add_enabled_ui(sync_lacking.is_none(), |ui| switch_row(ui, t().viewer.clipboard_sync, &mut enabled))
+                                        .add_enabled_ui(
+                                            sync_lacking.is_none() && (cfg!(windows) || clip.active),
+                                            |ui| switch_row(ui, t().viewer.clipboard_sync, &mut enabled),
+                                        )
                                         .inner;
                                     let sync = match sync_lacking {
                                         None => sync,
@@ -1266,6 +1269,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                             state.local_error = Some(error.to_string());
                                         }
                                     }
+                                    #[cfg(windows)]
                                     if enabled {
                                         let files_granted = granted(handle, farwing_protocol::caps::FILES);
                                         let mut files = clip.files && files_granted;
@@ -1281,37 +1285,41 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                             handle.set_clipboard_files(files);
                                         }
                                         crate::ui::controls::progress_notice(ui.ctx(),"clipboard-wait",t().viewer.clipboard_sync,(!clip.active && snapshot.mouse_mode != MouseMode::View).then_some(t().viewer.clipboard_waiting));
+                                    }
+                                    if enabled {
                                         crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clipboard_sync_failed, crate::ui::controls::DialogIcon::Error, clip.error.as_deref());
                                     }
-                                    // Manual copy of the host clipboard: also for participants
-                                    // without automatic sync (view mode, not controlling).
-                                    let pulling = state.clipboard_pull.is_some();
-                                    let pull = menu_row(ui, t().viewer.pull_clipboard, if pulling { t().viewer.pulling } else { "" }, None, clipboard_granted && clip.active && !pulling, false);
-                                    let pull = if clipboard_granted {
-                                        pull
-                                    } else {
-                                        pull.on_disabled_hover_text(missing(farwing_protocol::caps::CLIPBOARD))
-                                    };
-                                    if pull.clicked() {
-                                        let result = std::sync::Arc::new(std::sync::Mutex::new(None));
-                                        state.clipboard_pull = Some(result.clone());
-                                        let clipboard = clipboard.clone();
-                                        let repaint = ctx.clone();
-                                        std::thread::spawn(move || {
-                                            let value = clipboard.pull().map_err(|e| e.to_string());
-                                            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
-                                            repaint.request_repaint();
-                                        });
-                                    }
-                                    let finished = state.clipboard_pull.as_ref().and_then(|r| r.lock().unwrap_or_else(|e| e.into_inner()).take());
-                                    if let Some(result) = finished {
-                                        state.clipboard_pull = None;
-                                        match result {
-                                            Ok(_) => crate::ui::controls::notice(ui.ctx(), "clipboard-pull", t().viewer.pull_clipboard, crate::ui::controls::DialogIcon::Ready, t().viewer.copied_to_local_clipboard),
-                                            Err(error) => crate::ui::controls::notice(ui.ctx(), "clipboard-pull", t().viewer.pull_clipboard, crate::ui::controls::DialogIcon::Error, error),
+                                    #[cfg(windows)]
+                                    {
+                                        // Also available in view mode, without automatic sync.
+                                        let pulling = state.clipboard_pull.is_some();
+                                        let pull = menu_row(ui, t().viewer.pull_clipboard, if pulling { t().viewer.pulling } else { "" }, None, clipboard_granted && clip.active && !pulling, false);
+                                        let pull = if clipboard_granted {
+                                            pull
+                                        } else {
+                                            pull.on_disabled_hover_text(missing(farwing_protocol::caps::CLIPBOARD))
+                                        };
+                                        if pull.clicked() {
+                                            let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+                                            state.clipboard_pull = Some(result.clone());
+                                            let clipboard = clipboard.clone();
+                                            let repaint = ctx.clone();
+                                            std::thread::spawn(move || {
+                                                let value = clipboard.pull().map_err(|e| e.to_string());
+                                                *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+                                                repaint.request_repaint();
+                                            });
                                         }
-                                    } else if pulling {
-                                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                                        let finished = state.clipboard_pull.as_ref().and_then(|r| r.lock().unwrap_or_else(|e| e.into_inner()).take());
+                                        if let Some(result) = finished {
+                                            state.clipboard_pull = None;
+                                            match result {
+                                                Ok(_) => crate::ui::controls::notice(ui.ctx(), "clipboard-pull", t().viewer.pull_clipboard, crate::ui::controls::DialogIcon::Ready, t().viewer.copied_to_local_clipboard),
+                                                Err(error) => crate::ui::controls::notice(ui.ctx(), "clipboard-pull", t().viewer.pull_clipboard, crate::ui::controls::DialogIcon::Error, error),
+                                            }
+                                        } else if pulling {
+                                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                                        }
                                     }
                                 }
                                 let can_send = snapshot.ready

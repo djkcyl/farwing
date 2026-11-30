@@ -166,6 +166,7 @@ windows = { version = "0.62.2", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
 eframe = { version = "0.36.1", default-features = false, features = ["glow", "wayland", "x11"] }
 egui-winit = { version = "0.36.1", default-features = false }
 libc = "0.2"

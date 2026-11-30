@@ -3,7 +3,6 @@
 pub(crate) mod chat;
 #[cfg(windows)]
 pub(crate) mod voice;
-#[cfg(windows)]
 pub(crate) mod clipboard;
 #[cfg(windows)]
 pub(crate) mod drag_drop;

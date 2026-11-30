@@ -892,7 +892,6 @@ impl NativePeer {
         #[cfg(windows)]
         self.data_channels.stream_control.file_transfer().close();
         self.data_channels.stream_control.diagnostics().close();
-        #[cfg(windows)]
         self.data_channels.stream_control.clipboard().suspend();
         self.data_channels.port_mapping.close();
         self.data_channels.stream_control.mouse().close().await;
@@ -906,7 +905,6 @@ impl Drop for NativePeer {
     fn drop(&mut self) {
         self.data_channels.stream_control.microphone().stop();
         self.data_channels.stream_control.diagnostics().close();
-        #[cfg(windows)]
         self.data_channels.stream_control.clipboard().suspend();
         self.data_channels.stream_control.mouse().set_ready(false);
         // Normal paths await close(). This also retires application tasks on

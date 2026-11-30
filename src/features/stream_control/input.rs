@@ -243,30 +243,37 @@ impl StreamControlHandle {
         if !state.viewing_enabled || self.microphone.needs_cleanup() {
             self.disable_microphone_locked(state);
         }
+        let clipboard_ready = state.viewing_enabled
+            && state.hello_answered
+            && state.text_channel_open
+            && state.peer.has(crate::protocol::peer::feature::CLIPBOARD);
+        #[cfg(target_os = "linux")]
+        let clipboard_ready = clipboard_ready
+            && state.grants.as_ref().is_some_and(|grants| {
+                [farwing_protocol::caps::CLIPBOARD, farwing_protocol::caps::CONTROL]
+                    .iter()
+                    .all(|cap| grants.iter().any(|grant| grant == cap))
+            });
+        let clipboard_auto = clipboard_ready
+            && state.control_channel_open
+            && state.mouse_transport_connected
+            && mode != MouseMode::View;
+        #[cfg(target_os = "linux")]
+        let clipboard_auto = clipboard_auto && !self.participants.shared_view();
         #[cfg(windows)]
-        {
-            // The exchange runs whenever the session is up; automatic sync needs control.
-            let clipboard_ready = state.viewing_enabled
+        let clipboard_files = state.peer.has(crate::protocol::peer::feature::CLIPBOARD_FILES)
+            && state.clipboard_files_allowed;
+        #[cfg(target_os = "linux")]
+        let clipboard_files = false;
+        self.clipboard.policy(clipboard_ready, clipboard_auto, clipboard_files);
+        #[cfg(windows)]
+        self.drag_drop.enable(
+            state.viewing_enabled
                 && state.hello_answered
                 && state.text_channel_open
-                && state.peer.has(crate::protocol::peer::feature::CLIPBOARD);
-            self.clipboard.policy(
-                clipboard_ready,
-                clipboard_ready
-                    && state.control_channel_open
-                    && state.mouse_transport_connected
-                    && mode != MouseMode::View,
-                state.peer.has(crate::protocol::peer::feature::CLIPBOARD_FILES)
-                    && state.clipboard_files_allowed,
-            );
-            self.drag_drop.enable(
-                state.viewing_enabled
-                    && state.hello_answered
-                    && state.text_channel_open
-                    && state.mouse_transport_connected
-                    && self.files.allowed(),
-            );
-        }
+                && state.mouse_transport_connected
+                && self.files.allowed(),
+        );
         if !state.viewing_enabled {
             return;
         }

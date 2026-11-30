@@ -134,10 +134,10 @@ impl StreamControlHandle {
         self.publish_device_preferences(&mut state);
         self.request_stream_locked(&mut state, None).map(drop)
     }
-    #[cfg(windows)]
     pub(crate) fn set_clipboard_enabled(&self, enabled: bool) -> Result<()> {
-        self.clipboard.set_enabled(enabled)?;
         let mut state = lock(&self.shared);
+        self.clipboard.set_enabled(enabled)?;
+        #[cfg(windows)]
         if state.device_preferences.clipboard_sync != enabled {
             state.device_preferences.clipboard_sync = enabled;
             self.publish_device_preferences(&mut state);
