@@ -404,6 +404,7 @@ struct Pane {
     menu: stream_menu::StreamControlUi,
     annotation: AnnotationUi,
     control: StreamControlHandle,
+    clipboard_shortcut_region: Arc<Mutex<Option<Rect>>>,
     annotating: bool,
     presence: participants::Presence,
     modifiers: [bool; 4],
@@ -429,6 +430,7 @@ impl Pane {
             error: None,
             closed: false,
             control: control.clone(),
+            clipboard_shortcut_region: egui_winit::clipboard_shortcut_passthrough(ctx, viewport),
             menu: Default::default(),
             annotation: AnnotationUi::new(control.clone(), owner),
             annotating: false,
@@ -753,10 +755,11 @@ impl Pane {
                         self.error = None;
                     }
                 }
+                let overlay = self.menu.open
+                    || stream_menu::topology_menu::owns_input(&ctx)
+                    || ctx.any_popup_open()
+                    || ctx.memory(|memory| memory.top_modal_layer().is_some());
                 if !camera {
-                    let overlay = self.menu.open
-                        || stream_menu::topology_menu::owns_input(&ctx)
-                        || ctx.any_popup_open();
                     self.annotation
                         .draw(ui, self.screen, rect, blocked || overlay, focused);
                     self.presence.share(
@@ -770,13 +773,13 @@ impl Pane {
                         participants::paint_pointers(&ctx, control, self.screen, rect);
                         participants::paint_turn_hint(&ctx, control, rect);
                     }
-                    self.input(
-                        ui,
-                        control,
-                        rect.filter(|_| !blocked && !overlay && !self.annotating),
-                        focused,
-                    );
                 }
+                self.input(
+                    ui,
+                    control,
+                    rect.filter(|_| !camera && !blocked && !overlay && !self.annotating),
+                    focused,
+                );
             });
         close
     }
@@ -790,9 +793,14 @@ impl Pane {
     ) {
         let mouse = control.mouse();
         let owner = self.owner();
-        let Some(rect) = rect.filter(|_| {
-            focused && mouse.mode() != MouseMode::View && !mouse.transport_recovering()
-        }) else {
+        let rect = rect.filter(|_| {
+            focused
+                && !ui.ctx().text_edit_focused()
+                && mouse.mode() != MouseMode::View
+                && !mouse.transport_recovering()
+        });
+        *mutex_lock(&self.clipboard_shortcut_region) = rect;
+        let Some(rect) = rect else {
             mouse.pause_owner(owner);
             self.modifiers = [false; 4];
             return;
@@ -824,19 +832,22 @@ impl Pane {
                 f64::from(p.y.clamp(0.0, 0.999_999)),
             );
         };
-        for (i, (held, next)) in self
-            .modifiers
-            .iter_mut()
-            .zip([mods.ctrl, mods.shift, mods.alt, mods.mac_cmd])
-            .enumerate()
-        {
-            if *held != next && (!next || in_picture) {
-                mouse.key(owner, 0x0007_00e0 + i as u32, next);
-                *held = next;
+        let mut sync_modifiers = |mods: egui::Modifiers| {
+            for (i, (held, next)) in self
+                .modifiers
+                .iter_mut()
+                .zip([mods.ctrl, mods.shift, mods.alt, mods.mac_cmd])
+                .enumerate()
+            {
+                if *held != next && (!next || in_picture) {
+                    mouse.key(owner, 0x0007_00e0 + i as u32, next);
+                    *held = next;
+                }
             }
-        }
+        };
         for event in events {
             match event {
+                Event::ModifiersChanged(modifiers) => sync_modifiers(modifiers),
                 Event::PointerMoved(pos) if rect.contains(pos) => move_to(pos),
                 Event::PointerButton {
                     pos,
@@ -862,9 +873,11 @@ impl Pane {
                 Event::Key {
                     physical_key: Some(key),
                     pressed,
+                    modifiers,
                     ..
                 } if !pressed || in_picture => {
                     if let Some(usage) = key_usage(key) {
+                        sync_modifiers(modifiers);
                         mouse.key(owner, usage, pressed);
                     }
                 }
@@ -883,6 +896,7 @@ impl Pane {
                 _ => {}
             }
         }
+        sync_modifiers(mods);
         mouse.heartbeat();
         if !neutral {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
