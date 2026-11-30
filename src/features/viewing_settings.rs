@@ -395,3 +395,48 @@ impl Drop for PreferenceWriter {
         self.stop.cancel();
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::diagnostics::performance::PerformanceMonitor;
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+
+    #[tokio::test]
+    async fn clipboard_sync_defaults_on_and_restores_the_device_choice() {
+        let path = Arc::new(std::env::temp_dir().join(format!(
+            "farwing-viewing-{}.json",
+            uuid::Uuid::new_v4().simple()
+        )));
+        let store = ViewingSettingsStore { path: path.clone() };
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let viewer = || StreamControlHandle::new(profile, PerformanceMonitor::new("")).0;
+
+        let first = viewer();
+        store.restore_device(&first).await;
+        assert!(first.clipboard().snapshot().enabled);
+        assert!(!first.clipboard().snapshot().auto);
+
+        let mut writer = store.clone().bind_local_preferences(first.clone());
+        first.set_clipboard_enabled(false).unwrap();
+        writer.finish().await;
+        drop(first);
+
+        let reconnected = viewer();
+        store.restore_device(&reconnected).await;
+        assert!(!reconnected.clipboard().snapshot().enabled);
+        let mut writer = store.clone().bind_local_preferences(reconnected.clone());
+        reconnected.set_clipboard_enabled(true).unwrap();
+        writer.finish().await;
+        drop(reconnected);
+
+        let restarted = viewer();
+        store.restore_device(&restarted).await;
+        let restored = restarted.clipboard().snapshot();
+        crate::storage::remove(&path).unwrap();
+        assert!(restored.enabled);
+        assert!(!restored.auto);
+    }
+}
