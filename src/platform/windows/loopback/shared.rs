@@ -5,12 +5,23 @@ use super::{Capture, Endpoint, Samples};
 use anyhow::Result;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+/// What a desktop sound capture leaves out of what it records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leave {
+    Nothing,
+    /// A process tree (the device center's, with its calls, §9.4).
+    Process(u32),
+    /// The call this device plays, taken out of the endpoint's recording
+    /// (where Windows cannot leave a process out, §9.3).
+    Calls,
+}
+
 struct Hub {
     endpoint: String,
-    /// The process tree left out (the device center's calls, §9.4).
-    excluded: Option<u32>,
+    leave: Leave,
     subscribers: Mutex<Vec<(u64, Samples)>>,
     capture: Mutex<Option<Source>>,
+    calls: Mutex<Option<crate::platform::windows::call_sound::Reader>>,
 }
 
 /// What a hub captures.
@@ -58,16 +69,15 @@ pub(crate) struct Subscription {
 }
 
 /// Receive `samples` from `endpoint`'s capture, opening it if this is the
-/// first subscriber (or the shared one failed); with `excluded`, what every
-/// process but that tree plays instead (process loopback, §9.4).
-pub(crate) fn subscribe(endpoint: &Endpoint, excluded: Option<u32>, samples: Samples) -> Result<Subscription> {
+/// first subscriber (or the shared one failed), without what `leave` names.
+pub(crate) fn subscribe(endpoint: &Endpoint, leave: Leave, samples: Samples) -> Result<Subscription> {
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut hubs = lock(&HUBS);
     hubs.retain(|hub| hub.strong_count() > 0);
     if let Some(hub) = hubs
         .iter()
         .filter_map(Weak::upgrade)
-        .find(|hub| hub.endpoint == endpoint.id && hub.excluded == excluded && hub.healthy())
+        .find(|hub| hub.endpoint == endpoint.id && hub.leave == leave && hub.healthy())
     {
         lock(&hub.subscribers).push((id, samples));
         tracing::debug!(subscribers = lock(&hub.subscribers).len(), "desktop audio capture shared");
@@ -75,30 +85,41 @@ pub(crate) fn subscribe(endpoint: &Endpoint, excluded: Option<u32>, samples: Sam
     }
     let hub = Arc::new(Hub {
         endpoint: endpoint.id.clone(),
-        excluded,
+        leave,
         subscribers: Mutex::new(vec![(id, samples)]),
         capture: Mutex::new(None),
+        calls: Mutex::new(
+            (leave == Leave::Calls).then(|| crate::platform::windows::call_sound::Reader::new(&endpoint.id)),
+        ),
     });
     let weak = Arc::downgrade(&hub);
-    let deliver: Samples = Arc::new(move |block, at| {
+    let deliver: Samples = Arc::new(move |mut block, at| {
         let Some(hub) = weak.upgrade() else {
             return;
         };
+        if let Some(calls) = lock(&hub.calls).as_mut() {
+            calls.cancel(&mut block, crate::platform::windows::call_sound::time_of(at));
+        }
         // Callbacks are cheap queue pushes; clone the list out of the lock.
         let subscribers: Vec<Samples> = lock(&hub.subscribers).iter().map(|(_, s)| s.clone()).collect();
         for subscriber in subscribers {
             subscriber(block, at);
         }
     });
-    let capture = match excluded {
-        Some(pid) => {
+    let capture = match leave {
+        Leave::Process(pid) => {
             use crate::platform::windows::process_loopback::{Capture as Processes, Target};
             tracing::info!(pid, "desktop audio leaves out the device center");
             Source::Processes(Processes::start(Target::AllBut(pid), move |block| {
                 deliver(*block, std::time::Instant::now())
             })?)
         }
-        None => Source::Endpoint(super::open(endpoint, deliver)?),
+        Leave::Nothing | Leave::Calls => {
+            if leave == Leave::Calls {
+                tracing::info!("desktop audio takes out this device's calls");
+            }
+            Source::Endpoint(super::open(endpoint, deliver)?)
+        }
     };
     *lock(&hub.capture) = Some(capture);
     hubs.push(Arc::downgrade(&hub));

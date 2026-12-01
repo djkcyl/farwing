@@ -1,10 +1,12 @@
 //! The microphone for voice (`docs/protocol/chat-design.md` §7.4).
 //!
-//! Windows' voice capture DSP takes the microphone and what the computer
-//! plays (its reference) and removes the echo, with its noise suppression
-//! and gain control; without echo cancellation, or when the DSP cannot run,
-//! the microphone comes as it is. The "AI" noise level runs RNNoise
-//! (nnnoiseless) on the result. Out come 10-ms mono blocks at 48 kHz.
+//! The microphone comes in at its own rate, goes to 48 kHz mono and
+//! through WebRTC's audio processing (sonora, its Rust port): a high-pass,
+//! the echo canceller (AEC3) with what the call's output device plays as
+//! the reference (its loopback, so other programs' sound there counts
+//! too), noise suppression and gain control. The "AI" noise level runs
+//! RNNoise (nnnoiseless) in place of WebRTC's noise suppression. Out come
+//! 10-ms mono blocks at 48 kHz.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -189,16 +191,11 @@ impl Capture {
             std::thread::Builder::new()
                 .name("voice-capture".into())
                 .spawn(move || {
-                    let mut out = Output::new(config.noise == Noise::Ai, blocks, peak);
+                    let mut out = Output::new(&config, blocks, peak);
                     let result = if let Some(hz) = config.tone {
                         tone(hz, &stop, &mut out)
-                    } else if config.echo || config.noise == Noise::Standard || config.gain {
-                        dsp::run(&config, &stop, &mut out).or_else(|e| {
-                            tracing::warn!(error = %format!("{e:#}"), "voice processing unavailable; the microphone as it is");
-                            plain(&config, &stop, &mut out)
-                        })
                     } else {
-                        plain(&config, &stop, &mut out)
+                        microphone(&config, &stop, &mut out)
                     };
                     if let Err(e) = result {
                         tracing::warn!(error = %format!("{e:#}"), "voice capture failed");
@@ -235,28 +232,70 @@ impl Drop for Capture {
 }
 
 /// Where captured samples go: resampled to 48 kHz, cut into blocks,
-/// denoised when asked.
+/// processed, denoised when asked.
 struct Output {
     resampler: Option<(u32, crate::media::audio::dsp::Resampler)>,
     pending: Vec<f32>,
+    processing: Option<sonora::AudioProcessing>,
     denoise: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     blocks: Arc<ArrayQueue<[f32; BLOCK]>>,
     peak: Arc<AtomicU32>,
     stereo_in: Vec<f32>,
     stereo_out: Vec<f32>,
+    /// A reference block split into channels, and where its copy goes.
+    render: [Vec<f32>; 2],
+    render_out: [Vec<f32>; 2],
 }
 
 impl Output {
-    fn new(denoise: bool, blocks: Arc<ArrayQueue<[f32; BLOCK]>>, peak: Arc<AtomicU32>) -> Self {
+    fn new(config: &CaptureConfig, blocks: Arc<ArrayQueue<[f32; BLOCK]>>, peak: Arc<AtomicU32>) -> Self {
+        use sonora::config::{
+            AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel,
+        };
+        let processing = config.tone.is_none().then(|| {
+            let settings = sonora::Config {
+                high_pass_filter: Some(HighPassFilter::default()),
+                echo_canceller: config.echo.then(EchoCanceller::default),
+                noise_suppression: (config.noise == Noise::Standard).then(|| NoiseSuppression {
+                    level: NoiseSuppressionLevel::High,
+                    ..Default::default()
+                }),
+                gain_controller2: config.gain.then(|| GainController2 {
+                    adaptive_digital: Some(AdaptiveDigital::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sonora::AudioProcessing::builder()
+                .config(settings)
+                .capture_config(sonora::StreamConfig::new(RATE, 1))
+                .render_config(sonora::StreamConfig::new(RATE, 2))
+                .build()
+        });
         Self {
             resampler: None,
             pending: Vec::with_capacity(BLOCK * 4),
-            denoise: denoise.then(nnnoiseless::DenoiseState::new),
+            processing,
+            denoise: (config.noise == Noise::Ai).then(nnnoiseless::DenoiseState::new),
             blocks,
             peak,
             stereo_in: Vec::new(),
             stereo_out: vec![0.0; 8192],
+            render: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
+            render_out: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
         }
+    }
+
+    /// 10 ms of what the call's output device plays (interleaved stereo,
+    /// 48 kHz): the echo canceller's reference.
+    fn render(&mut self, block: &[f32; BLOCK * 2]) {
+        let Some(processing) = self.processing.as_mut() else { return };
+        for (i, pair) in block.chunks_exact(2).enumerate() {
+            self.render[0][i] = pair[0];
+            self.render[1][i] = pair[1];
+        }
+        let [left, right] = &mut self.render_out;
+        let _ = processing.process_render_f32(&[&self.render[0], &self.render[1]], &mut [left, right]);
     }
 
     /// Mono samples at `rate`.
@@ -285,6 +324,12 @@ impl Output {
             let mut block = [0f32; BLOCK];
             block.copy_from_slice(&self.pending[..BLOCK]);
             self.pending.drain(..BLOCK);
+            if let Some(processing) = self.processing.as_mut() {
+                let mut processed = [0f32; BLOCK];
+                if processing.process_capture_f32(&[&block], &mut [&mut processed]).is_ok() {
+                    block = processed;
+                }
+            }
             if let Some(state) = self.denoise.as_mut() {
                 // RNNoise works on 16-bit sample values.
                 let input: Vec<f32> = block.iter().map(|s| s * 32768.0).collect();
@@ -324,8 +369,29 @@ fn tone(hz: f32, stop: &AtomicBool, out: &mut Output) -> Result<()> {
     Ok(())
 }
 
-/// The microphone without processing (cpal, shared mode).
-fn plain(config: &CaptureConfig, stop: &AtomicBool, out: &mut Output) -> Result<()> {
+/// What the call's output (`output`, or the default) plays: the echo
+/// canceller's reference, 10 ms at a time.
+type Reference = (crate::platform::windows::loopback::Subscription, Arc<ArrayQueue<[f32; BLOCK * 2]>>);
+
+fn reference(output: Option<&str>) -> Result<Reference> {
+    use crate::platform::windows::loopback::{Devices, Leave, subscribe};
+    let endpoint = Devices::new()?
+        .endpoint(output)?
+        .ok_or_else(|| anyhow!("{}", crate::i18n::t().features.audio_no_default_device))?;
+    let queue = Arc::new(ArrayQueue::new(50));
+    let sink = queue.clone();
+    let subscription = subscribe(
+        &endpoint,
+        Leave::Nothing,
+        Arc::new(move |block, _at| {
+            sink.force_push(block);
+        }),
+    )?;
+    Ok((subscription, queue))
+}
+
+/// The microphone (cpal, shared mode), processed.
+fn microphone(config: &CaptureConfig, stop: &AtomicBool, out: &mut Output) -> Result<()> {
     let host = cpal::default_host();
     let device = match &config.input {
         Some(id) => host
@@ -336,9 +402,9 @@ fn plain(config: &CaptureConfig, stop: &AtomicBool, out: &mut Output) -> Result<
     }
     .ok_or_else(|| anyhow!("{}", crate::i18n::t().voice.no_microphone))?;
     let supported = device.default_input_config().context("microphone format")?;
-    let config = supported.config();
-    let channels = config.channels as usize;
-    let rate = config.sample_rate;
+    let stream_config = supported.config();
+    let channels = stream_config.channels as usize;
+    let rate = stream_config.sample_rate;
     ensure!(channels > 0, "microphone without channels");
     let queue: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(64));
     let failed = Arc::new(AtomicBool::new(false));
@@ -352,7 +418,7 @@ fn plain(config: &CaptureConfig, stop: &AtomicBool, out: &mut Output) -> Result<
         macro_rules! build {
             ($t:ty) => {
                 device.build_input_stream(
-                    config.clone(),
+                    stream_config.clone(),
                     move |data: &[$t], _| {
                         let mono: Vec<f32> = data
                             .chunks_exact(channels)
@@ -376,209 +442,40 @@ fn plain(config: &CaptureConfig, stop: &AtomicBool, out: &mut Output) -> Result<
             other => return Err(anyhow!("microphone format {other}")),
         }?
     };
+    // Without its reference the echo canceller has nothing to work with;
+    // the rest of the processing goes on.
+    let reference = if config.echo {
+        match reference(config.output.as_deref()) {
+            Ok(reference) => Some(reference),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "no echo reference; echo cancellation off");
+                None
+            }
+        }
+    } else {
+        None
+    };
     stream.play()?;
-    tracing::info!(rate, channels, "voice microphone started (unprocessed)");
+    tracing::info!(
+        rate,
+        channels,
+        echo = reference.is_some(),
+        noise = ?config.noise,
+        gain = config.gain,
+        "voice microphone started"
+    );
     while !stop.load(Ordering::Acquire) {
         ensure!(!failed.load(Ordering::Acquire), "{}", crate::i18n::t().voice.microphone_lost);
+        // What played first, then what the microphone heard.
+        if let Some((_, blocks)) = &reference {
+            while let Some(block) = blocks.pop() {
+                out.render(&block);
+            }
+        }
         while let Some(samples) = queue.pop() {
             out.push(&samples, rate)?;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())
-}
-
-/// Windows' voice capture DSP in source mode: it opens the microphone and
-/// the output's loopback itself and gives processed audio.
-mod dsp {
-    use super::{CaptureConfig, Noise, Output};
-    use anyhow::{Context, Result, ensure};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-    use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender,
-        WAVEFORMATEX, WAVE_FORMAT_PCM,
-    };
-    use windows::Win32::Media::DxMediaObjects::{
-        DMO_MEDIA_TYPE, DMO_OUTPUT_DATA_BUFFER, IMediaBuffer, IMediaBuffer_Impl, IMediaObject, MoFreeMediaType,
-        MoInitMediaType,
-    };
-    use windows::Win32::Media::MediaFoundation::{
-        CWMAudioAEC, FORMAT_WaveFormatEx, MEDIASUBTYPE_PCM, MEDIATYPE_Audio, SINGLE_CHANNEL_AEC,
-        SINGLE_CHANNEL_NSAGC,
-    };
-    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
-    use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-    use windows::core::{GUID, Interface, implement};
-
-    /// The DSP's properties (wmcodecdsp.h).
-    const KEYS: GUID = GUID::from_u128(0x6f52c567_0360_4bd2_9617_ccbf1421c939);
-    const SYSTEM_MODE: u32 = 2;
-    const DMO_SOURCE_MODE: u32 = 3;
-    const DEVICE_INDEXES: u32 = 4;
-    const FEATURE_MODE: u32 = 5;
-    const FEATR_NS: u32 = 8;
-    const FEATR_AGC: u32 = 9;
-    const S_FALSE_INCOMPLETE: u32 = 0x0100_0000;
-
-    fn key(pid: u32) -> PROPERTYKEY {
-        PROPERTYKEY { fmtid: KEYS, pid }
-    }
-
-    #[implement(IMediaBuffer)]
-    struct Buffer {
-        data: std::cell::UnsafeCell<Vec<u8>>,
-        length: std::cell::Cell<u32>,
-    }
-
-    impl IMediaBuffer_Impl for Buffer_Impl {
-        fn SetLength(&self, length: u32) -> windows::core::Result<()> {
-            // SAFETY: only the DSP's thread (this one) touches the buffer.
-            let max = unsafe { (*self.data.get()).len() } as u32;
-            if length > max {
-                return Err(windows::Win32::Foundation::E_INVALIDARG.into());
-            }
-            self.length.set(length);
-            Ok(())
-        }
-        fn GetMaxLength(&self) -> windows::core::Result<u32> {
-            // SAFETY: as above.
-            Ok(unsafe { (*self.data.get()).len() } as u32)
-        }
-        fn GetBufferAndLength(&self, buffer: *mut *mut u8, length: *mut u32) -> windows::core::Result<()> {
-            // SAFETY: the pointers are the DSP's out parameters; the data
-            // lives as long as the buffer object.
-            unsafe {
-                if !buffer.is_null() {
-                    *buffer = (*self.data.get()).as_mut_ptr();
-                }
-                if !length.is_null() {
-                    *length = self.length.get();
-                }
-            }
-            Ok(())
-        }
-    }
-
-    /// The index of endpoint `id` among the active ones of `flow`; -1: default.
-    fn index(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, id: Option<&str>) -> Result<i32> {
-        let Some(id) = id else { return Ok(-1) };
-        // SAFETY: plain COM calls on interfaces we hold.
-        unsafe {
-            let all = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
-            for i in 0..all.GetCount()? {
-                let device = all.Item(i)?;
-                let name = device.GetId()?;
-                let text = name.to_string().unwrap_or_default();
-                windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const _));
-                if text == id {
-                    return Ok(i as i32);
-                }
-            }
-        }
-        Ok(-1)
-    }
-
-    pub(super) fn run(config: &CaptureConfig, stop: &AtomicBool, out: &mut Output) -> Result<()> {
-        // SAFETY: COM on this thread for the DSP's lifetime; every interface
-        // comes from the system and is released by its wrapper.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let result = (|| -> Result<()> {
-                let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let capture = index(&enumerator, eCapture, config.input.as_deref())?;
-                let render = index(&enumerator, eRender, config.output.as_deref())?;
-                let dmo: IMediaObject =
-                    CoCreateInstance(&CWMAudioAEC, None, CLSCTX_INPROC_SERVER).context("voice capture DSP")?;
-                let props: IPropertyStore = dmo.cast()?;
-                let mode = if config.echo { SINGLE_CHANNEL_AEC } else { SINGLE_CHANNEL_NSAGC };
-                props.SetValue(&key(SYSTEM_MODE), &PROPVARIANT::from(mode.0))?;
-                props.SetValue(&key(DMO_SOURCE_MODE), &PROPVARIANT::from(true))?;
-                // Low word: the microphone; high word: the output (the
-                // defaults unless one is chosen).
-                if capture >= 0 || render >= 0 {
-                    let capture = capture.max(0);
-                    let render = render.max(0);
-                    props.SetValue(&key(DEVICE_INDEXES), &PROPVARIANT::from((render << 16) | capture))?;
-                }
-                props.SetValue(&key(FEATURE_MODE), &PROPVARIANT::from(true))?;
-                props.SetValue(&key(FEATR_NS), &PROPVARIANT::from(i32::from(config.noise == Noise::Standard)))?;
-                props.SetValue(&key(FEATR_AGC), &PROPVARIANT::from(config.gain))?;
-                // 16-bit mono; the highest rate it takes.
-                let mut rate = 0;
-                for candidate in [22_050u32, 16_000] {
-                    let mut mt = DMO_MEDIA_TYPE::default();
-                    MoInitMediaType(&mut mt, std::mem::size_of::<WAVEFORMATEX>() as u32)?;
-                    mt.majortype = MEDIATYPE_Audio;
-                    mt.subtype = MEDIASUBTYPE_PCM;
-                    mt.lSampleSize = 0;
-                    mt.bFixedSizeSamples = true.into();
-                    mt.bTemporalCompression = false.into();
-                    mt.formattype = FORMAT_WaveFormatEx;
-                    let format = mt.pbFormat as *mut WAVEFORMATEX;
-                    *format = WAVEFORMATEX {
-                        wFormatTag: WAVE_FORMAT_PCM as u16,
-                        nChannels: 1,
-                        nSamplesPerSec: candidate,
-                        nAvgBytesPerSec: candidate * 2,
-                        nBlockAlign: 2,
-                        wBitsPerSample: 16,
-                        cbSize: 0,
-                    };
-                    let set = dmo.SetOutputType(0, Some(&mt), 0);
-                    MoFreeMediaType(&mut mt)?;
-                    if set.is_ok() {
-                        rate = candidate;
-                        break;
-                    }
-                }
-                ensure!(rate > 0, "the voice capture DSP took no output format");
-                dmo.AllocateStreamingResources()?;
-                tracing::info!(rate, echo = config.echo, noise = ?config.noise, "voice processing started");
-                let buffer: IMediaBuffer = Buffer {
-                    data: std::cell::UnsafeCell::new(vec![0u8; rate as usize * 2]),
-                    length: std::cell::Cell::new(0),
-                }
-                .into();
-                let mut samples = Vec::with_capacity(rate as usize / 10);
-                while !stop.load(Ordering::Acquire) {
-                    loop {
-                        buffer.SetLength(0)?;
-                        let mut data = [DMO_OUTPUT_DATA_BUFFER {
-                            pBuffer: std::mem::ManuallyDrop::new(Some(buffer.clone())),
-                            ..Default::default()
-                        }];
-                        let mut status = 0u32;
-                        let result = dmo.ProcessOutput(0, &mut data, &mut status);
-                        let incomplete = data[0].dwStatus & S_FALSE_INCOMPLETE != 0;
-                        std::mem::ManuallyDrop::drop(&mut data[0].pBuffer);
-                        result?;
-                        let mut ptr = std::ptr::null_mut();
-                        let mut len = 0u32;
-                        buffer.GetBufferAndLength(Some(&mut ptr), Some(&mut len))?;
-                        if len > 0 {
-                            let bytes = std::slice::from_raw_parts(ptr, len as usize);
-                            samples.clear();
-                            samples.extend(
-                                bytes
-                                    .chunks_exact(2)
-                                    .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0),
-                            );
-                            out.push(&samples, rate)?;
-                        }
-                        if !incomplete {
-                            break;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let _ = dmo.FreeStreamingResources();
-                Ok(())
-            })();
-            CoUninitialize();
-            result
-        }
-    }
 }

@@ -191,13 +191,16 @@ fn process_client(target: Target) -> Result<IAudioClient> {
     Ok(client)
 }
 
-/// The default output's loopback (everything it plays).
-fn endpoint_client() -> Result<IAudioClient> {
-    // SAFETY: plain COM calls.
+/// The default output's loopback (everything it plays), and its ID.
+fn endpoint_client() -> Result<(IAudioClient, String)> {
+    // SAFETY: plain COM calls; the ID string is freed after copying.
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        Ok(device.Activate::<IAudioClient>(CLSCTX_ALL, None)?)
+        let id = device.GetId()?;
+        let text = id.to_string().unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as *const _));
+        Ok((device.Activate::<IAudioClient>(CLSCTX_ALL, None)?, text))
     }
 }
 
@@ -207,7 +210,14 @@ fn run(
     stop: &AtomicBool,
     ready: &mpsc::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
-    let client = if supported() { process_client(target)? } else { endpoint_client()? };
+    // Where only the whole output can be recorded, the call this device
+    // plays is taken out of it (§9.3).
+    let (client, mut calls) = if supported() {
+        (process_client(target)?, None)
+    } else {
+        let (client, endpoint) = endpoint_client()?;
+        (client, Some(super::call_sound::Reader::new(&endpoint)))
+    };
     let format = WAVEFORMATEX {
         wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
         nChannels: 2,
@@ -237,10 +247,15 @@ fn run(
             client.Start()?;
             let _ = ready.send(Ok(()));
             let mut pending: Vec<f32> = Vec::with_capacity(BLOCK * 4);
+            // When the first pending frame was recorded (QPC, 100 ns).
+            let mut pending_time: Option<u64> = None;
             while !stop.load(Ordering::Acquire) {
                 // Process loopback signals only while something plays: the
                 // wait's 100 ms are silence.
                 if WaitForSingleObject(event, 100) != WAIT_OBJECT_0 {
+                    if pending.is_empty() {
+                        pending_time = Some(super::call_sound::now().saturating_sub(1_000_000));
+                    }
                     pending.extend(std::iter::repeat_n(0.0, BLOCK * 2 * 10));
                 } else {
                     loop {
@@ -249,8 +264,11 @@ fn run(
                             break;
                         }
                         let mut data = std::ptr::null_mut();
-                        let (mut frames, mut flags) = (0u32, 0u32);
-                        capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                        let (mut frames, mut flags, mut qpc) = (0u32, 0u32, 0u64);
+                        capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+                        if pending.is_empty() {
+                            pending_time = Some(if qpc > 0 { qpc } else { super::call_sound::now() });
+                        }
                         let count = frames as usize * 2;
                         if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                             pending.extend(std::iter::repeat_n(0.0, count));
@@ -264,6 +282,12 @@ fn run(
                     let mut block = [0f32; BLOCK * 2];
                     block.copy_from_slice(&pending[..BLOCK * 2]);
                     pending.drain(..BLOCK * 2);
+                    let time = pending_time.unwrap_or_else(super::call_sound::now);
+                    // 10 ms later for the next block.
+                    pending_time = Some(time + 100_000);
+                    if let Some(calls) = calls.as_mut() {
+                        calls.cancel(&mut block, time);
+                    }
                     samples(&block);
                 }
             }

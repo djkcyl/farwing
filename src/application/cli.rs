@@ -1547,6 +1547,170 @@ pub async fn dev_input(
     .await
 }
 
+/// `dev call-sound`: plays speech-like bursts as a call on an output device
+/// (and, at `other`, a second, high-pitched sound that is not the call;
+/// the output must then take 48 kHz float), records that
+/// device's loopback as it is and without the call, and prints per second
+/// how much of the call is left (dB, against the recording as it is).
+pub async fn dev_call_sound(device: &str, seconds: u64, other: f32) -> Result<()> {
+    use crate::media::audio::{AudioPlayback, encoder};
+    use crate::platform::windows::loopback::{Devices, Leave, subscribe};
+    use cpal::traits::{DeviceTrait, HostTrait};
+    use std::sync::{Arc, Mutex};
+    let host = cpal::default_host();
+    let output = host
+        .output_devices()?
+        .find(|d| d.description().is_ok_and(|n| n.name().contains(device)))
+        .with_context(|| format!("no output device named like {device}"))?;
+    let id = output.id()?;
+    let endpoint = Devices::new()?
+        .endpoint(Some(id.id()))?
+        .context("the output has no loopback endpoint")?;
+    // Speech-like bursts (low-passed noise) for the call; high-passed
+    // noise and a 7 kHz tone for the other sound, so the call's band (below
+    // 2 kHz, where it is measured) holds little of it.
+    let mut state: u64 = 7;
+    let mut low = 0.0f32;
+    let talk: Vec<f32> = (0..48_000 * seconds as usize)
+        .map(|i| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let white = (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+            low = 0.9 * low + 0.1 * white;
+            if (i / 24_000) % 3 != 2 { low * 1.5 } else { 0.0 }
+        })
+        .collect();
+    let mut seed: u32 = 12_345;
+    let mut history = [0f32; 4];
+    let music: Vec<f32> = (0..talk.len())
+        .map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let white = (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
+            // Four differences: steeply high-passed.
+            let high = (white - 4.0 * history[0] + 6.0 * history[1] - 4.0 * history[2] + history[3]) / 16.0;
+            history = [white, history[0], history[1], history[2]];
+            other * (high + 0.5 * (i as f32 * std::f32::consts::TAU * 7_000.0 / 48_000.0).sin())
+        })
+        .collect();
+    // The other sound plays as it is (no codec, no jitter buffer), so its
+    // share of the measured band stays what it was before the call.
+    let background = |pcm: Vec<f32>| -> Result<cpal::Stream> {
+        use cpal::traits::StreamTrait;
+        let config = output.default_output_config()?;
+        let channels = usize::from(config.channels());
+        anyhow::ensure!(config.sample_format() == cpal::SampleFormat::F32, "the output is not float");
+        anyhow::ensure!(config.sample_rate() == 48_000, "the output is not at 48 kHz");
+        let mut at = 0usize;
+        let stream = output.build_output_stream(
+            config.config(),
+            move |data: &mut [f32], _| {
+                for frame in data.chunks_mut(channels) {
+                    let v = pcm.get(at).copied().unwrap_or(0.0);
+                    at += 1;
+                    frame.fill(v);
+                }
+            },
+            |_| {},
+            None,
+        )?;
+        stream.play()?;
+        Ok(stream)
+    };
+    let play = |pcm: Vec<f32>| -> Result<(AudioPlayback, tokio::task::JoinHandle<()>)> {
+        let playback = AudioPlayback::new();
+        playback.publish_call_sound();
+        playback.set_output_device(Some(id.clone()));
+        let voice = playback.add_voice()?;
+        let mut opus = encoder::create_encoder(encoder::Config {
+            stereo: false,
+            fec: false,
+            dtx: false,
+            cbr: false,
+            bitrate: 96_000,
+            bitrate_limit: 96_000,
+            packet_ms: 20,
+            max_playback_rate: 48_000,
+        })
+        .map_err(|e| anyhow::anyhow!("opus: {e:?}"))?;
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+            let mut out = [0u8; 1500];
+            for (n, frame) in pcm.chunks_exact(960).enumerate() {
+                tick.tick().await;
+                if let Ok(length) = opus.encode_float_to_slice(frame, &mut out) {
+                    voice.receive(bytes::Bytes::copy_from_slice(&out[..length]), (n * 960) as u32, n as u16);
+                }
+            }
+            voice.end();
+        });
+        Ok((playback, task))
+    };
+    // Per second: energy as recorded, and without the call.
+    let energy = Arc::new(Mutex::new((vec![0f64; seconds as usize + 2], vec![0f64; seconds as usize + 2])));
+    let start = std::time::Instant::now();
+    let tap = |which: usize| -> crate::platform::windows::loopback::Samples {
+        let energy = energy.clone();
+        // Six one-pole low-passes at 1.5 kHz on the left channel.
+        let poles = Mutex::new([0f32; 6]);
+        let a = (-std::f32::consts::TAU * 1_500.0 / 48_000.0).exp();
+        Arc::new(move |block: [f32; 960], at: std::time::Instant| {
+            let second = at.saturating_duration_since(start).as_secs() as usize;
+            let mut sum = 0f64;
+            let mut p = poles.lock().unwrap_or_else(|p| p.into_inner());
+            for pair in block.chunks_exact(2) {
+                let mut v = pair[0];
+                for pole in p.iter_mut() {
+                    *pole = a * *pole + (1.0 - a) * v;
+                    v = *pole;
+                }
+                sum += f64::from(v) * f64::from(v);
+            }
+            let mut e = energy.lock().unwrap_or_else(|p| p.into_inner());
+            let slot = if which == 0 { &mut e.0 } else { &mut e.1 };
+            if let Some(v) = slot.get_mut(second) {
+                *v += sum;
+            }
+        })
+    };
+    let raw = subscribe(&endpoint, Leave::Nothing, tap(0))?;
+    let clean = subscribe(&endpoint, Leave::Calls, tap(1))?;
+    // The other sound alone first, for its own level in the call's band.
+    let quiet = if other > 0.0 { seconds / 3 } else { 0 };
+    let background = if other > 0.0 { Some(background(music)?) } else { None };
+    tokio::time::sleep(std::time::Duration::from_secs(quiet)).await;
+    let (call, call_task) = play(talk[..talk.len() - 48_000 * quiet as usize].to_vec())?;
+    let _ = call_task.await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop((raw, clean));
+    call.close().await;
+    drop(background);
+    let (raw, clean) = energy.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    // What the other sound leaves in the band, measured before the call.
+    let floor = if quiet > 1 {
+        clean[1..quiet as usize].iter().sum::<f64>() / (quiet - 1) as f64
+    } else {
+        0.0
+    };
+    let left: Vec<String> = raw
+        .iter()
+        .zip(&clean)
+        .take(seconds as usize)
+        .skip(quiet as usize)
+        .map(|(r, c)| format!("{:.1}", 10.0 * ((c - floor).max(1e-12) / (r - floor).max(1e-12)).log10()))
+        .collect();
+    let call_db = 10.0 * (raw[quiet as usize + 2] / floor.max(1e-12)).log10();
+    println!(
+        "{}",
+        serde_json::json!({
+            "device": output.description()?.name(),
+            "call_over_other_db": (quiet > 0).then_some(format!("{call_db:.1}")),
+            "left_db_per_second": left,
+        })
+    );
+    Ok(())
+}
+
 /// `dev voice`: joins a voice channel or call without a window, sends a
 /// test tone, and prints what each sender's track brought.
 pub async fn dev_voice(

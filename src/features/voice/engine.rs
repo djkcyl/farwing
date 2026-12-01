@@ -102,6 +102,7 @@ pub(crate) struct Engine(Arc<Inner>);
 impl Engine {
     pub(crate) fn start(settings: VoiceSettings, runtime: &tokio::runtime::Handle) -> Self {
         let playback = AudioPlayback::new();
+        playback.publish_call_sound();
         let inner = Arc::new(Inner {
             settings: Mutex::new(settings.clone()),
             capture: Mutex::new(None),

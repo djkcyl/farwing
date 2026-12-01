@@ -310,22 +310,27 @@ impl Audio {
     pub fn transmitter(&self) -> &Transmitter {
         &self.0.transmitter
     }
-    /// The process tree the desktop's sound leaves out: the device center
-    /// (its calls, §9.4), when the owner asks, the capture follows the
-    /// default output and this Windows captures per process.
-    fn excluded(&self, follows_default: bool) -> Option<u32> {
-        if !follows_default
-            || !self.0.lease.exclude_calls()
-            || !crate::platform::windows::process_loopback::supported()
-        {
-            return None;
+    /// What the desktop's sound leaves out when the owner asks for no
+    /// calls (§9.4): the device center's process tree where Windows
+    /// captures per process and the capture follows the default output;
+    /// otherwise the call sound the device center reports playing (§9.3).
+    fn leave(&self, follows_default: bool) -> crate::platform::windows::loopback::Leave {
+        use crate::platform::windows::{loopback::Leave, process_loopback};
+        if !self.0.lease.exclude_calls() {
+            return Leave::Nothing;
         }
-        crate::platform::windows::process_loopback::control_center()
+        if follows_default
+            && process_loopback::supported()
+            && let Some(pid) = process_loopback::control_center()
+        {
+            return Leave::Process(pid);
+        }
+        Leave::Calls
     }
     fn open(
         &self,
         endpoint: &crate::platform::windows::loopback::Endpoint,
-        excluded: Option<u32>,
+        leave: crate::platform::windows::loopback::Leave,
         generation: u64,
         origin: Instant,
     ) -> anyhow::Result<crate::platform::windows::loopback::Subscription> {
@@ -335,7 +340,7 @@ impl Audio {
         // One capture per endpoint serves every participant.
         let capture = crate::platform::windows::loopback::subscribe(
             endpoint,
-            excluded,
+            leave,
             Arc::new(move |samples, at| {
                 if !source.current(generation) {
                     return;
@@ -377,8 +382,8 @@ impl Audio {
         let mut choice = self.0.lease.audio_device_changes();
         let mut selected_device = choice.borrow_and_update().clone();
         let mut stream: Option<Capture> = None;
-        // The process tree the open stream leaves out.
-        let mut excluded: Option<u32> = None;
+        // What the open stream leaves out.
+        let mut leave = crate::platform::windows::loopback::Leave::Nothing;
         let mut devices: Option<Devices> = None;
         let mut endpoint: Option<Endpoint> = None;
         let mut generation = self.0.generation.load(Ordering::Acquire);
@@ -452,7 +457,7 @@ impl Audio {
                         next_device_check = now + Duration::from_secs(2);
                         // The device center started or quit, or the owner
                         // changed the setting: open again.
-                        if stream.is_some() && self.excluded(selected_device.is_none()) != excluded {
+                        if stream.is_some() && self.leave(selected_device.is_none()) != leave {
                             self.invalidate();
                             stream = None;
                             started = None;
@@ -463,8 +468,8 @@ impl Audio {
                 }
                 if stream.is_none() && retry.ready(now) {
                     if let Some(endpoint) = &endpoint {
-                        excluded = self.excluded(selected_device.is_none());
-                        let capture = self.open(endpoint, excluded, generation, origin)?;
+                        leave = self.leave(selected_device.is_none());
+                        let capture = self.open(endpoint, leave, generation, origin)?;
                         if !self.current(generation) {
                             return Ok(());
                         }

@@ -28,6 +28,7 @@ pub(crate) mod nvenc;
 pub(crate) mod participant_overlay;
 pub(crate) mod preprocess;
 pub(crate) mod process_loopback;
+pub(crate) mod call_sound;
 pub(crate) mod qsv;
 pub(crate) mod qsv_allocator;
 mod software_encoder;

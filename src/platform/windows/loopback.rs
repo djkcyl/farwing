@@ -21,7 +21,7 @@ mod devices;
 mod shared;
 mod stream;
 pub(crate) use devices::{Devices, Endpoint};
-pub(crate) use shared::{Subscription, subscribe};
+pub(crate) use shared::{Leave, Subscription, subscribe};
 pub(crate) use stream::{Capture, open};
 struct Apartment(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Apartment {

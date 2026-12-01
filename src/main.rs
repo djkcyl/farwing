@@ -405,6 +405,17 @@ enum DevAction {
         #[arg(long)]
         watch: bool,
     },
+    /// 在一个输出设备上把类似说话的声音当作通话播放，同时录这个设备的回环两次（原样与去掉通话），逐秒输出剩下的通话声（dB）
+    CallSound {
+        /// 输出设备名称里的一段
+        #[arg(long)]
+        device: String,
+        #[arg(long, default_value_t = 15)]
+        seconds: u64,
+        /// 同时在这个设备上播放的其他声音的音量（0–1）
+        #[arg(long, default_value_t = 0.0)]
+        other: f32,
+    },
     /// 无窗口解码被控主屏，可注入丢包与延迟，输出恢复时长等 JSON 指标
     Video {
         #[arg(long)]
@@ -902,6 +913,9 @@ fn main() -> Result<()> {
                 } => runtime.block_on(farwing::application::cli::dev_voice(
                     channel, call, answer, seconds, tone, camera, screen, share_audio, watch,
                 )),
+                DevAction::CallSound { device, seconds, other } => {
+                    runtime.block_on(farwing::application::cli::dev_call_sound(&device, seconds, other))
+                }
                 DevAction::Video {
                     device_id,
                     seconds,
