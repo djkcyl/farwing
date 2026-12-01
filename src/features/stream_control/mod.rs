@@ -263,7 +263,6 @@ pub struct StreamControlHandle {
     clipboard: crate::features::clipboard::Clipboard,
     #[cfg(windows)]
     drag_drop: crate::features::drag_drop::controller::Controller,
-    #[cfg(windows)]
     files: Arc<crate::features::file_transfer::Transport>,
     diagnostics: crate::diagnostics::remote::Controller,
     mouse: crate::features::remote_input::RemoteInput,
@@ -514,7 +513,6 @@ impl StreamControlHandle {
                 clipboard: crate::features::clipboard::Clipboard::new(),
                 #[cfg(windows)]
                 drag_drop: Default::default(),
-                #[cfg(windows)]
                 files: Arc::new(crate::features::file_transfer::Transport::default()),
                 diagnostics: Default::default(),
                 mouse,
@@ -620,7 +618,6 @@ impl StreamControlHandle {
         &self.drag_drop
     }
 
-    #[cfg(windows)]
     pub(crate) fn file_transfer(&self) -> &Arc<crate::features::file_transfer::Transport> {
         &self.files
     }

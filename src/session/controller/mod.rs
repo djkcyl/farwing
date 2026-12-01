@@ -54,6 +54,7 @@ pub(crate) use record::{VisitRecord, new_visit};
 mod shared;
 #[cfg(target_os = "linux")]
 pub(crate) async fn shutdown_all() {
+    crate::features::file_transfer::service::shutdown_all().await;
     crate::features::port_mapping::service::shutdown_all().await;
     crate::diagnostics::remote::service::shutdown_all().await;
     shared::shutdown_all().await;

@@ -889,7 +889,6 @@ impl NativePeer {
 
     pub async fn close(&self) -> Result<()> {
         self.data_channels.stream_control.microphone().close().await;
-        #[cfg(windows)]
         self.data_channels.stream_control.file_transfer().close();
         self.data_channels.stream_control.diagnostics().close();
         self.data_channels.stream_control.clipboard().suspend();

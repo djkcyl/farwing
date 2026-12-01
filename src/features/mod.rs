@@ -6,7 +6,6 @@ pub(crate) mod voice;
 pub(crate) mod clipboard;
 #[cfg(windows)]
 pub(crate) mod drag_drop;
-#[cfg(windows)]
 pub(crate) mod file_transfer;
 #[cfg(windows)]
 pub(crate) mod host;

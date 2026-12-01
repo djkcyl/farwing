@@ -4,9 +4,7 @@ use super::settings::{apply_stream_state, refresh_active_screen};
 use super::wire::{SessionBody, encode_pb_echo_response};
 use super::{HelloStatus, StreamControlHandle, lock, negotiated};
 use crate::i18n::t;
-use crate::protocol::peer::{self, FrameType};
-#[cfg(windows)]
-use crate::protocol::peer::feature;
+use crate::protocol::peer::{self, FrameType, feature};
 use crate::media::VideoCodec;
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
@@ -315,7 +313,6 @@ impl StreamControlHandle {
     fn handle_permissions(&self, body: &[u8]) -> Result<()> {
         let grants = crate::protocol::host_event::decode_permissions(body)?;
         tracing::info!(?grants, "session capabilities received");
-        #[cfg(windows)]
         self.files
             .permit(grants.iter().any(|cap| cap == farwing_protocol::caps::FILES));
         let mut state = lock(&self.shared);
@@ -351,7 +348,6 @@ impl StreamControlHandle {
         };
         let hello = &received.hello;
         let features = received.features();
-        #[cfg(windows)]
         self.files.capabilities(features.has(feature::FILES));
         let mut state = lock(&self.shared);
         state.peer = features;

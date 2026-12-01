@@ -1,6 +1,7 @@
 //! File management and transfer, FILE v2 (`docs/protocol/v2-design.md` §8.1):
 //! typed requests on the session channel, file data as `TRANSFER`/`FLOW` on
 //! the bulk channel.
+#[cfg(windows)]
 pub(crate) mod host;
 pub(crate) mod model;
 mod storage;
