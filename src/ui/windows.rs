@@ -200,7 +200,7 @@ impl Runner {
             .and_then(|monitor| monitor.refresh_rate_millihertz())
             .filter(|rate| *rate != 0)
             .unwrap_or(60_000);
-        let tray = if uses_tray {
+        let tray = if uses_tray && self.config.tray_on_start {
             Some(super::tray::Tray::new()?)
         } else {
             None
@@ -628,6 +628,17 @@ impl ApplicationHandler<Event> for Windows {
             }
             Event::Request(Request::ShowMain) => {
                 if let Some(state) = &mut self.main.state {
+                    // The service may have started the user backend without a
+                    // tray. An explicit open restores the normal GUI lifecycle.
+                    if state.tray.is_none() && state.app.0.uses_tray() {
+                        match super::tray::Tray::new() {
+                            Ok(tray) => {
+                                sync_tray(Some(&tray), state.app.0.controlled());
+                                state.tray = Some(tray);
+                            }
+                            Err(error) => tracing::warn!(%error, "could not create tray icon"),
+                        }
+                    }
                     state.window.set_visible(true);
                     state.window.set_minimized(false);
                     state.window.focus_window();

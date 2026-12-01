@@ -33,6 +33,7 @@ pub mod instance;
 pub(crate) mod maintenance;
 mod phone;
 mod power;
+mod tray_startup;
 mod updates;
 mod view;
 
@@ -84,8 +85,19 @@ pub fn run(options: GuiOptions) -> Result<()> {
         .resolve(local_display)
         .context("invalid initial GUI media options")?;
 
+    let background = options.background && options.link.is_none();
+    let tray_on_start = tray_startup::show_on_launch(background, || {
+        use crate::platform::windows::host_service::startup::{self, State};
+        match startup::state() {
+            Ok(state) => state == State::Enabled,
+            Err(error) => {
+                tracing::warn!(%error, "login startup state unreadable; deferring tray");
+                false
+            }
+        }
+    });
     let viewport = egui::ViewportBuilder::default()
-        .with_visible(!options.background)
+        .with_visible(!background)
         .with_title(format!("{} · 控制中心", crate::APP_NAME))
         .with_icon(crate::ui::branding::icon(false))
         .with_inner_size([1180.0, 760.0])
@@ -95,6 +107,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
             viewport,
             centered: true,
             notification: false,
+            tray_on_start,
         },
         Box::new(move |ctx, graphics| {
             configure_visuals(ctx);

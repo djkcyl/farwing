@@ -545,6 +545,7 @@ impl Center {
                             .with_visible(true),
                         centered: false,
                         notification: true,
+                        tray_on_start: false,
                     },
                     factory: Box::new(move |ctx, _| {
                         theme::configure(ctx);

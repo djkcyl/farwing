@@ -254,6 +254,8 @@ impl Agent {
             format!(" --pipe \"{pipe}\"")
         };
         let mut command: Vec<u16> = if role == "user-background" {
+            // The GUI owns the tray preference in the logged-in user's HKCU.
+            // The backend must run even when automatic tray creation is off.
             format!("\"{exe}\" gui --background")
         } else {
             format!(
