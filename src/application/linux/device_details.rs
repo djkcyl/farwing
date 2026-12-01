@@ -27,6 +27,7 @@ impl DeviceCenter {
         let text = t();
         let mut connect = None;
         let mut dialog = None;
+        let mut open_files = false;
         let mut open_ports = false;
         controls::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -89,6 +90,22 @@ impl DeviceCenter {
                         camera_only: true,
                         ..self.media
                     }));
+                }
+                if !current
+                    && device.platform.is_desktop()
+                    && device.policy.files
+                    && granted(caps::FILES)
+                    && client
+                        .feature_catalog()
+                        .policy_for(device)
+                        .supports(crate::account::feature_ability::Feature::Files)
+                {
+                    open_files = ui
+                        .add_enabled(
+                            !self.busy && online,
+                            controls::secondary(text.center.file_transfer),
+                        )
+                        .clicked();
                 }
                 if !current
                     && device.platform.is_desktop()
@@ -200,6 +217,26 @@ impl DeviceCenter {
                 .is_ok()
         {
             self.remote_diagnostics(ui, client, device);
+        }
+        if open_files {
+            if let Some(window) = self.center.files.get(&device.device_id) {
+                window.focus(ui.ctx());
+            } else {
+                let result = {
+                    let _enter = self.runtime.enter();
+                    crate::features::file_transfer::ui::Window::open(
+                        client.clone(),
+                        device.clone(),
+                        self.media,
+                    )
+                };
+                match result {
+                    Ok(window) => {
+                        self.center.files.insert(device.device_id.clone(), window);
+                    }
+                    Err(error) => self.show_error(error),
+                }
+            }
         }
         if open_ports {
             if let Some(window) = self.center.ports.get_mut(&device.device_id) {

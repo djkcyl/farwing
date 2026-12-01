@@ -69,6 +69,7 @@ pub(super) struct State {
     account: Option<(Me, Vec<AuthSession>)>,
     dialog: Option<Dialog>,
     message: Option<String>,
+    files: std::collections::BTreeMap<String, crate::features::file_transfer::ui::Window>,
     ports: std::collections::BTreeMap<String, crate::features::port_mapping::ui::PortWindow>,
     notice_checked: Option<std::time::Instant>,
     unread: u32,
@@ -267,6 +268,7 @@ impl DeviceCenter {
     }
 
     pub(super) fn show_center_tools(&mut self, ctx: &egui::Context) {
+        self.center.files.retain(|_, window| window.show(ctx));
         self.center.ports.retain(|_, window| window.show(ctx));
     }
 
