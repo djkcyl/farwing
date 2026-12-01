@@ -115,6 +115,7 @@
 | 4.7 | 本机·打断 | 添加 / 删除虚拟屏，进入 / 退出超级屏 | 成功；退出后 H 的显示布局恢复 |  |  |
 | 4.8 | 本机 | 断开后重连同一设备 | 起步码率接近上次（H 日志 `host start bitrate from the previous session`），画质很快稳定 | ✅ | 第一次观看 15 s 后重连，被控日志 host start bitrate from the previous session bps≈38.3 Mbps，起步即到上次的码率 |
 | 4.9 | 双机（可选） | 用解码能力较弱的主控（如只有核显的旧笔记本）观看高分辨率 144 fps | H 日志每 10 s 有 `controller receive statistics`；主控解码跟不上时出现 `controller decoder frame-rate cap changed`，帧率被压到主控能解码的水平，画面不再积压；换回高性能主控后上限取消 |  |  |
+| 4.10 | 双机 | H 为 Radeon RX 7000 或 780M：选 AV1、1080p，原生观看；再用 Chrome 网页端观看；再在语音频道里共享整屏 | 都能出画面；原生画面底边没有多出的条，指针落点准确；网页端观看时 H 换用别的编码器（日志 `AV1 padding a viewer cannot crop; trying another encoder`），画面同样完整 |  |  |
 
 ## 5. 弱网策略与观影模式（需要可控的弱网）
 
