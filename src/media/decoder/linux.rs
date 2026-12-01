@@ -15,7 +15,9 @@ use crate::media::video_format::{VideoFormatSignature, parse_stream_format};
 use crate::media::{CodecPreference, ConnectionMediaProfile, VideoCodec};
 use crate::transport::rtc::EncodedVideoFrame;
 
-/// Owning software-codec output. The visible picture starts in the upper
+mod vaapi;
+
+/// Owned decoder output in system memory. The visible picture starts in the upper
 /// left, but AV1 can have larger storage strides and an aligned height.
 #[derive(Debug)]
 pub(crate) struct CpuVideoFrame {
@@ -127,21 +129,40 @@ impl CpuVideoFrame {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DecoderCandidate {
+    Vaapi,
     Software,
 }
 
 impl DecoderCandidate {
     pub(crate) fn preferred(codec: VideoCodec, preference: DecoderPreference) -> Vec<Self> {
-        if supports_software_format(codec, 1, 8) && preference.mode.software() {
-            vec![Self::Software]
-        } else {
-            Vec::new()
+        let mut choices = Vec::new();
+        if preference.mode.hardware() && codec == VideoCodec::H264 && vaapi::max_size().is_some() {
+            choices.push(Self::Vaapi);
         }
+        if preference.mode.software() && supports_software_format(codec, 1, 8) {
+            choices.push(Self::Software);
+        }
+        choices
     }
 
     pub(crate) fn supports_format(self, codec: VideoCodec, format: VideoFormatSignature) -> bool {
         format.bit_depth_luma == format.bit_depth_chroma
-            && supports_software_format(codec, format.chroma_format_idc, format.bit_depth_luma)
+            && match self {
+                Self::Vaapi => {
+                    codec == VideoCodec::H264
+                        && format.chroma_format_idc == 1
+                        && format.bit_depth_luma == 8
+                        && vaapi::max_size().is_some_and(|maximum| {
+                            crate::media::geometry::fits_within(
+                                (format.coded_width, format.coded_height),
+                                maximum,
+                            )
+                        })
+                }
+                Self::Software => {
+                    supports_software_format(codec, format.chroma_format_idc, format.bit_depth_luma)
+                }
+            }
     }
 }
 
@@ -177,8 +198,16 @@ pub(crate) fn codec_preferences() -> impl Iterator<Item = CodecPreference> {
         })
 }
 
+enum Backend {
+    Vaapi {
+        session: Box<vaapi::Session>,
+        notification: DecoderNotification,
+    },
+    Software(Decoder),
+}
+
 pub(crate) struct NativeVideoDecoder {
-    decoder: Decoder,
+    backend: Backend,
 }
 
 impl NativeVideoDecoder {
@@ -190,11 +219,25 @@ impl NativeVideoDecoder {
         preference: DecoderPreference,
         extra_data: Bytes,
     ) -> Result<Self> {
-        let candidate = DecoderCandidate::preferred(codec, preference)
+        let mut choices = DecoderCandidate::preferred(codec, preference)
             .into_iter()
-            .next()
-            .ok_or(DecodeError::NoBackend)?;
-        Self::open_candidate(candidate, codec, width, height, frame_rate, extra_data)
+            .peekable();
+        while let Some(candidate) = choices.next() {
+            match Self::open_candidate(
+                candidate,
+                codec,
+                width,
+                height,
+                frame_rate,
+                extra_data.clone(),
+            ) {
+                Err(error) if choices.peek().is_some() => {
+                    tracing::warn!(?candidate, %error, "decoder candidate rejected current configuration");
+                }
+                result => return result,
+            }
+        }
+        Err(DecodeError::NoBackend.into())
     }
 
     pub(crate) fn open_candidate(
@@ -210,37 +253,64 @@ impl NativeVideoDecoder {
             DecodeError::InvalidInput
         );
         ensure!(
-            supports_software_format(codec, 1, 8)
-                && parse_stream_format(codec, &extra_data)
-                    .is_none_or(|format| candidate.supports_format(codec, format)),
+            parse_stream_format(codec, &extra_data)
+                .is_none_or(|format| candidate.supports_format(codec, format)),
             DecodeError::Unsupported
         );
-        let decoder = Decoder::new(codec, &extra_data).map_err(software_error)?;
-        Ok(Self { decoder })
+        let backend = match candidate {
+            DecoderCandidate::Vaapi => {
+                ensure!(codec == VideoCodec::H264, DecodeError::Unsupported);
+                Backend::Vaapi {
+                    session: Box::new(vaapi::Session::open(width, height, extra_data)?),
+                    notification: DecoderNotification::default(),
+                }
+            }
+            DecoderCandidate::Software => {
+                ensure!(supports_software_format(codec, 1, 8), DecodeError::Unsupported);
+                Backend::Software(Decoder::new(codec, &extra_data).map_err(software_error)?)
+            }
+        };
+        Ok(Self { backend })
     }
 
     pub(crate) const fn candidate(&self) -> DecoderCandidate {
-        DecoderCandidate::Software
+        match self.backend {
+            Backend::Vaapi { .. } => DecoderCandidate::Vaapi,
+            Backend::Software(_) => DecoderCandidate::Software,
+        }
     }
 
     pub(crate) fn label(&self) -> &str {
-        crate::i18n::t().session.decoder_software
+        match self.candidate() {
+            DecoderCandidate::Vaapi => crate::i18n::t().session.decoder_vaapi,
+            DecoderCandidate::Software => crate::i18n::t().session.decoder_software,
+        }
     }
 
     pub(crate) const fn is_software(&self) -> bool {
-        true
+        matches!(self.backend, Backend::Software(_))
     }
 
     pub(crate) fn set_notification(&mut self, notification: DecoderNotification) {
-        self.decoder
-            .set_cancellation(notification.shared_cancellation());
+        match &mut self.backend {
+            Backend::Vaapi { notification: current, .. } => *current = notification,
+            Backend::Software(decoder) => {
+                decoder.set_cancellation(notification.shared_cancellation())
+            }
+        }
     }
 
     pub(crate) fn reset_for_keyframe(&mut self) -> Result<()> {
-        self.decoder
-            .reset()
-            .map_err(software_error)
-            .context("reset software decoder for keyframe cutover")
+        match &mut self.backend {
+            Backend::Vaapi { session, .. } => {
+                session.reset();
+                Ok(())
+            }
+            Backend::Software(decoder) => decoder
+                .reset()
+                .map_err(software_error)
+                .context("reset software decoder for keyframe cutover"),
+        }
     }
 
     pub(crate) fn push(&mut self, frame: EncodedVideoFrame, decode_token: i64) -> DecodedBatch {
@@ -249,13 +319,39 @@ impl NativeVideoDecoder {
 
     fn push_packet(&mut self, data: &[u8], decode_token: i64) -> DecodedBatch {
         let mut batch = DecodedBatch::default();
-        match self
-            .decoder
-            .push(data, decode_token)
-            .map_err(software_error)
-        {
-            // Submission is synchronous and low-delay: no picture for this
-            // token (e.g. an AV1 sequence header alone) will appear in poll.
+        let frames = match &mut self.backend {
+            Backend::Vaapi {
+                session,
+                notification,
+            } => {
+                match session.decode(data, notification.cancellation()) {
+                    Ok(Some(frame)) => batch.frames.push(DecodedFrame {
+                        pts: decode_token,
+                        width: frame.width,
+                        height: frame.height,
+                        ready_at: Instant::now(),
+                        surface: CpuVideoFrame {
+                            width: frame.width,
+                            height: frame.height,
+                            coded_width: frame.width,
+                            coded_height: frame.height,
+                            pixels: CpuPixels::Nv12(frame.data.into()),
+                        },
+                    }),
+                    Ok(None) => batch.output_issues.push(DecoderOutputIssue::Dropped(decode_token)),
+                    Err(error) => {
+                        batch.input_error = Some(
+                            anyhow::Error::new(error)
+                                .context("submit encoded video frame to VA-API"),
+                        );
+                    }
+                }
+                return batch;
+            }
+            Backend::Software(decoder) => decoder.push(data, decode_token).map_err(software_error),
+        };
+        match frames {
+            // Both backends finish synchronous submissions before returning.
             Ok(frames) if frames.is_empty() => {
                 batch
                     .output_issues
@@ -299,7 +395,7 @@ impl NativeVideoDecoder {
         batch
     }
 
-    /// The software core returns output synchronously with submission.
+    /// Both backends return output synchronously with submission.
     pub(crate) fn poll(&mut self) -> DecodedBatch {
         DecodedBatch::default()
     }
@@ -316,13 +412,27 @@ fn software_error(error: Error) -> DecodeError {
 }
 
 pub(crate) fn prepare_native_decoder_support(_mode: ProcessingMode, _delay: Duration) {
-    // No device probing is needed for the built-in software decoder.
+    // VA-API discovers render nodes on first use.
 }
 
 pub(crate) fn detect_native_decoder_support(
     profile: ConnectionMediaProfile,
 ) -> Result<Vec<session::Decoder>> {
     let mut capabilities = Vec::new();
+    if profile.decoder.mode.hardware()
+        && profile.codec.accepts(VideoCodec::H264)
+        && let Some((width, height)) = vaapi::max_size()
+    {
+        capabilities.push(session::Decoder {
+            codec: session::Codec::H264,
+            chroma444: false,
+            bit10: false,
+            width,
+            height,
+            hardware: true,
+            av1_visible_size: false,
+        });
+    }
     if profile.decoder.mode.software() {
         for (codec, wire) in SOFTWARE_CODECS {
             if !profile.codec.accepts(codec) {
@@ -388,6 +498,10 @@ mod tests {
     fn software_h264_offer_matches_cropped_nv12_and_vuya_output() {
         let options = ConnectionMediaOptions {
             codec: CodecPreference::H264,
+            decoder: DecoderPreference {
+                mode: ProcessingMode::Software,
+                gpu: None,
+            },
             ..ConnectionMediaOptions::default()
         };
         let profile = options.resolve(LocalDisplayInfo::FALLBACK).unwrap();
@@ -411,6 +525,7 @@ mod tests {
         );
         assert!(
             detect_native_decoder_support(ConnectionMediaProfile {
+                codec: CodecPreference::Av1,
                 decoder: DecoderPreference {
                     mode: ProcessingMode::Hardware,
                     ..profile.decoder
@@ -450,14 +565,23 @@ mod tests {
         let au = include_bytes!("fixtures/matrix/h264_444_1280x720.annexb");
         let format = parse_stream_format(VideoCodec::H264, au).unwrap();
         assert_eq!(format.chroma_format_idc, 3);
-        assert!(
-            decoder
-                .candidate()
-                .supports_format(VideoCodec::H264, format)
-        );
-        let mut decoder =
-            NativeVideoDecoder::open(VideoCodec::H264, 1280, 720, 60, profile.decoder, Bytes::new())
-                .unwrap();
+        let mut parameters = Vec::new();
+        for unit in crate::media::video_format::annex_b_units(au) {
+            if matches!(unit[0] & 31, 7 | 8) {
+                parameters.extend_from_slice(&[0, 0, 0, 1]);
+                parameters.extend_from_slice(unit);
+            }
+        }
+        let mut decoder = NativeVideoDecoder::open(
+            VideoCodec::H264,
+            1280,
+            720,
+            60,
+            DecoderPreference::default(),
+            parameters.into(),
+        )
+        .unwrap();
+        assert!(decoder.is_software());
         let frame = take_picture(decoder.push_packet(au, 0x4000_0000_0002), 0x4000_0000_0002);
         assert_eq!(frame.surface.size(), (1280, 720));
         let CpuPixels::Vuya(data) = &frame.surface.pixels else {
@@ -645,6 +769,13 @@ mod tests {
 
     #[test]
     fn resize_and_reset_wait_for_a_keyframe_without_reusing_tokens() {
+        check_h264_resize_and_reset(DecoderPreference {
+            mode: ProcessingMode::Software,
+            gpu: None,
+        });
+    }
+
+    fn check_h264_resize_and_reset(preference: DecoderPreference) {
         const SMALL: &[u8] = include_bytes!("fixtures/h264.annexb");
         const LARGE: &[u8] = include_bytes!("fixtures/h264_resize.annexb");
         // Annex-B SPS/PPS seed each decoder. The first picture uses only the
@@ -657,7 +788,6 @@ mod tests {
         let small_format = parse_stream_format(VideoCodec::H264, &small_parameters);
         let large_format = parse_stream_format(VideoCodec::H264, &large_parameters);
         let codec = VideoCodec::H264;
-        let preference = DecoderPreference::default();
         let decoder =
             NativeVideoDecoder::open(codec, 256, 256, 60, preference, small_parameters.clone())
                 .unwrap();
@@ -681,6 +811,7 @@ mod tests {
         let resized = take_picture(decoder.push_packet(large, 0x1_0000_000b), 0x1_0000_000b);
         assert_eq!(resized.surface.size(), (640, 360));
         assert_eq!(first.surface.size(), (256, 256));
+        take_picture(decoder.push_packet(large_delta, 0x1_0000_000c), 0x1_0000_000c);
 
         decoder.reset_for_keyframe().unwrap();
         let missing_idr = decoder.push_packet(large_delta, 0x2_0000_000b);
@@ -704,7 +835,7 @@ mod tests {
     #[test]
     fn unsupported_codec_switch_fails_without_a_fallback_candidate() {
         let codec = VideoCodec::H264;
-        let preference = DecoderPreference::default();
+        let preference = DecoderPreference { mode: ProcessingMode::Software, gpu: None };
         let decoder =
             NativeVideoDecoder::open(codec, 256, 256, 60, preference, Bytes::new()).unwrap();
         let mut pool = DecoderPool::new(decoder, codec, 256, 256, 60, preference, Bytes::new());
@@ -726,5 +857,87 @@ mod tests {
         assert!(recovered.replaced);
         assert_eq!(recovered.result, None);
         assert!(pool.decoder().is_some());
+    }
+
+    #[test]
+    #[ignore = "requires a DRM render node with H.264 VA-API decoding"]
+    fn vaapi_h264_caps_and_cropped_output() {
+        let options = ConnectionMediaOptions {
+            codec: CodecPreference::H264,
+            decoder: DecoderPreference {
+                mode: ProcessingMode::Hardware,
+                gpu: None,
+            },
+            ..ConnectionMediaOptions::default()
+        };
+        let profile = options.resolve(LocalDisplayInfo::FALLBACK).unwrap();
+        let caps = detect_native_decoder_support(profile).unwrap();
+        assert!(matches!(
+            caps.as_slice(),
+            [session::Decoder {
+                codec: session::Codec::H264,
+                hardware: true,
+                chroma444: false,
+                bit10: false,
+                width: 1920..,
+                height: 1088..,
+                ..
+            }]
+        ));
+        let cap = &caps[0];
+        eprintln!("VA-API H.264 offer: {}×{}", cap.width, cap.height);
+
+        for (width, height, au) in [
+            (
+                1920,
+                1080,
+                include_bytes!("fixtures/matrix/h264_1920x1080.annexb").as_slice(),
+            ),
+            (
+                3840,
+                2160,
+                include_bytes!("fixtures/matrix/h264_3840x2160.annexb").as_slice(),
+            ),
+        ] {
+            if width > cap.width || height > cap.height {
+                continue;
+            }
+            let mut decoder = NativeVideoDecoder::open(
+                VideoCodec::H264,
+                width,
+                height,
+                60,
+                options.decoder,
+                Bytes::new(),
+            )
+            .unwrap();
+            assert!(!decoder.is_software());
+            let frame = take_picture(decoder.push_packet(au, 0x1_0000_0001), 0x1_0000_0001);
+            assert_eq!(frame.surface.size(), (width, height));
+            let CpuPixels::Nv12(data) = &frame.surface.pixels else {
+                panic!("VA-API H.264 output must be NV12");
+            };
+            let (y, uv) = frame.surface.nv12_planes(data);
+            let (w, h) = (width as usize, height as usize);
+            assert_eq!(
+                [y[0], y[(h / 2 - 1) * w + w / 2 - 1], y[y.len() - 1]],
+                [64, 192, 64]
+            );
+            assert_eq!(uv.len(), w * h / 2);
+            assert!(uv.chunks_exact(2).all(|pair| pair == [96, 160]));
+        }
+
+        let portrait = NativeVideoDecoder::open(
+            VideoCodec::H264,
+            1080,
+            1920,
+            60,
+            options.decoder,
+            Bytes::new(),
+        )
+        .unwrap();
+        assert_eq!(portrait.candidate(), DecoderCandidate::Vaapi);
+
+        check_h264_resize_and_reset(options.decoder);
     }
 }
