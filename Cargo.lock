@@ -1752,6 +1752,7 @@ dependencies = [
  "farwing-amf-sys",
  "farwing-bootstrap",
  "farwing-codec",
+ "farwing-libva-sys",
  "farwing-nvenc-sys",
  "farwing-plugin-api",
  "farwing-protocol",
@@ -1874,6 +1875,13 @@ dependencies = [
 [[package]]
 name = "farwing-h265-syntax"
 version = "0.1.0"
+
+[[package]]
+name = "farwing-libva-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
 
 [[package]]
 name = "farwing-nvenc-sys"

@@ -170,6 +170,7 @@ windows = { version = "0.62.2", default-features = false, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.36.1", default-features = false, features = ["glow", "wayland", "x11"] }
 egui-winit = { version = "0.36.1", default-features = false }
+farwing-libva-sys = { path = "vendor/libva-sys" }
 fuser = { version = "0.15.1", default-features = false, features = ["abi-7-31"] }
 libc = "0.2"
 wl-clipboard-rs = "0.9.4"

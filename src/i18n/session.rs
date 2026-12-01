@@ -514,6 +514,7 @@ pub(crate) struct Session {
     /// Status
     pub software_slot_failed: fn(&str) -> String,
     pub decoder_software: &'static str,
+    pub decoder_vaapi: &'static str,
     /// Adapter name
     pub decoder_hardware: fn(&str) -> String,
     pub decoder_note_recovered: &'static str,
@@ -1132,6 +1133,7 @@ pub(crate) const ZH_CN: Session = Session {
     software_slot_create_failed: "无法创建软件解码窗口限制",
     software_slot_failed: |status| format!("获取软件解码窗口名额失败：{status}"),
     decoder_software: "Farwing 软件解码",
+    decoder_vaapi: "VA-API 硬件解码",
     decoder_hardware: |adapter| format!("{adapter} · DXVA11 硬件解码"),
     decoder_note_recovered: "原候选不可用，已回退",
     decoder_note_missing_gpu: "首选显卡不可用，已自动选择",
@@ -1758,6 +1760,7 @@ pub(crate) const EN: Session = Session {
     software_slot_create_failed: "Couldn't create the software decoding window limit",
     software_slot_failed: |status| format!("Couldn't get a software decoding slot: {status}"),
     decoder_software: "Farwing software decoding",
+    decoder_vaapi: "VA-API hardware decoding",
     decoder_hardware: |adapter| format!("{adapter} · DXVA11 hardware decoding"),
     decoder_note_recovered: "Previous choice unavailable; fell back",
     decoder_note_missing_gpu: "Preferred GPU unavailable; chosen automatically",

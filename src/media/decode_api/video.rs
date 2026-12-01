@@ -57,7 +57,6 @@ impl DecoderNotification {
         self.cancelled.clone()
     }
 
-    #[cfg(windows)]
     pub(crate) fn cancellation(&self) -> &std::sync::atomic::AtomicBool {
         &self.cancelled
     }
