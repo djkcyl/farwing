@@ -267,13 +267,7 @@ impl FullscreenChrome {
             let screen = ctx.input(|i| i.viewport_rect());
             // shortcut: 定位诊断,截图对照后移除
             tracing::debug!(?screen, content = ?ctx.content_rect(), "strip anchor rect");
-            let fill = egui::Color32::from_rgba_unmultiplied(
-                theme::BG.r(),
-                theme::BG.g(),
-                theme::BG.b(),
-                217,
-            );
-            let margin = egui::Margin::symmetric(8, 2);
+            let padding = egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 2));
             let mut action = R::default();
             let left_width = (screen.width() / 2.0 - 24.0).clamp(160.0, 520.0);
             let left = egui::Area::new(egui::Id::new("viewer-fullscreen-left"))
@@ -281,14 +275,10 @@ impl FullscreenChrome {
                 .fixed_pos(egui::pos2(screen.left() + 8.0, screen.top()))
                 .movable(false)
                 .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style())
-                        .fill(fill)
-                        .corner_radius(theme::PANEL_RADIUS)
-                        .inner_margin(margin)
-                        .show(ui, |ui| {
-                            ui.set_max_width(left_width);
-                            action = caption(ui, true);
-                        });
+                    padding.show(ui, |ui| {
+                        ui.set_max_width(left_width);
+                        action = caption(ui, true);
+                    });
                 });
             let right_width = 440.0;
             let right = egui::Area::new(egui::Id::new("viewer-fullscreen-toolbar"))
@@ -296,14 +286,10 @@ impl FullscreenChrome {
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 0.0))
                 .movable(false)
                 .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style())
-                        .fill(fill)
-                        .corner_radius(theme::PANEL_RADIUS)
-                        .inner_margin(margin)
-                        .show(ui, |ui| {
-                            ui.set_width(right_width - 16.0);
-                            action = caption(ui, false);
-                        });
+                    padding.show(ui, |ui| {
+                        ui.set_width(right_width - 16.0);
+                        action = caption(ui, false);
+                    });
                 });
             self.rect = Some(left.response.rect.union(right.response.rect));
             return action;
