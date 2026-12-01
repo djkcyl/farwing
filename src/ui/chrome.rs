@@ -29,6 +29,9 @@ pub(crate) fn is_fullscreen(window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::WindowExtMacOS as _;
+        // The green button's native fullscreen is rerouted to kiosk here;
+        // kiosk is the fullscreen that owns the notch strip.
+        native::adopt_native_fullscreen(window);
         window.fullscreen().is_some() || window.simple_fullscreen()
     }
     #[cfg(not(target_os = "macos"))]

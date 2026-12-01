@@ -12,6 +12,7 @@ pub(crate) use foreign::{
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use core_foundation::base::TCFType as _;
 use core_foundation::runloop::{CFRunLoopTimer, kCFRunLoopCommonModes};
@@ -51,6 +52,61 @@ pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
 
 static WANT_HIDDEN: AtomicBool = AtomicBool::new(false);
 static RETRY_TIMER: Mutex<usize> = Mutex::new(0);
+
+/// Windows whose green-button (native Space) fullscreen is being rerouted into
+/// the kiosk fullscreen. `set_simple_fullscreen` is a no-op while the native
+/// fullscreen is active (winit refuses), so the Space exit is issued first and
+/// the kiosk is entered only once `Window::fullscreen()` reports the exit done.
+static ADOPTING: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<winit::window::WindowId, Instant>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+/// Exiting a fullscreen Space can take ~1s; past this the exit is re-issued.
+const SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The green traffic-light button enters the native Space fullscreen, whose
+/// window does not own the notch strip. Reroute it into the kiosk fullscreen
+/// the app's own fullscreen button uses. Called every frame from
+/// `chrome::is_fullscreen` on the main thread.
+pub(crate) fn adopt_native_fullscreen(window: &Window) {
+    use winit::platform::macos::WindowExtMacOS as _;
+    let id = window.id();
+    if window.simple_fullscreen() {
+        ADOPTING.lock().unwrap().remove(&id);
+        return;
+    }
+    let native = window.fullscreen().is_some();
+    let action = {
+        let mut adopting = ADOPTING.lock().unwrap();
+        match adopting.get_mut(&id) {
+            None => {
+                if !native {
+                    None
+                } else {
+                    adopting.insert(id, Instant::now());
+                    Some(false)
+                }
+            }
+            Some(since) => {
+                if Instant::now().duration_since(*since) > SWITCH_TIMEOUT {
+                    *since = Instant::now();
+                    Some(false)
+                } else if native {
+                    None // still riding the Space-exit animation
+                } else {
+                    adopting.remove(&id);
+                    Some(true)
+                }
+            }
+        }
+    };
+    match action {
+        // Issue (or re-issue) the Space exit; the next frames complete it.
+        Some(false) => set_fullscreen(window, None),
+        // The exit landed: take the screen as kiosk, notch strip included.
+        Some(true) => set_fullscreen(window, Some(Fullscreen::Borderless(None))),
+        None => {}
+    }
+}
 
 extern "C" fn retry_callout(timer: core_foundation_sys::runloop::CFRunLoopTimerRef, _info: *mut c_void) {
     if !WANT_HIDDEN.load(Ordering::Relaxed) {
