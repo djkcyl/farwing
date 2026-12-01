@@ -526,7 +526,7 @@ impl ThreadedWindowsApp {
                 let pending = self.screen_tabs.is_pending();
                 chrome_action =
                     self.fullscreen_chrome
-                        .show(&ctx, relative, menu_open, pending, |ui| {
+                        .show(&ctx, relative, menu_open, pending, |ui, _left| {
                             player_title_bar(
                                 ui,
                                 PlayerTitleBar {
