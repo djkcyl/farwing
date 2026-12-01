@@ -179,7 +179,24 @@ impl State {
             screens = capture::screens()?;
         }
         if !options.force_virtual && self.preferences.super_enabled {
-            return self.enter_super(virtual_size.0, virtual_size.1, 0, true, lease);
+            // 自动重建只是恢复上次的偏好，不是主控这次的明确要求。多虚拟驱动
+            // 并存的环境里热插拔可能超时（「虚拟显示器创建后未出现」），为它把
+            // 整次连接挡死会让这台机器再也连不上；学 default_virtual 的降级，
+            // 记警告、退回物理屏。主控仍可会话内重新手动进超级屏。
+            match self.enter_super(virtual_size.0, virtual_size.1, 0, true, lease) {
+                Ok(screen) => return Ok(screen),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "按保存的偏好重建超级屏失败，改用物理显示器"
+                    );
+                    screens = capture::screens()?;
+                    if screens.is_empty() && !has_display {
+                        automatic = self.ensure_fallback_screen(virtual_size.0, virtual_size.1)?;
+                        screens = capture::screens()?;
+                    }
+                }
+            }
         }
         if options.force_virtual || self.preferences.default_virtual {
             // 「只用虚拟屏启动」在 Linux 上还没做：它要的是本机屏幕不再显示操作内容，
