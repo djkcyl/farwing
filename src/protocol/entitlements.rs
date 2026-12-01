@@ -119,6 +119,27 @@ impl Schedule {
         Ok(Self { features: result })
     }
 
+    /// P2P-selected connections carry no server relay cost, so the controller
+    /// substitutes this table: every feature absent → `allows` is true, and
+    /// screen_quality null quality is the "unlimited" wire form (limit 4).
+    pub fn builtin_unrestricted() -> Self {
+        Self {
+            features: [(
+                "screen_quality",
+                Feature {
+                    periods: vec![Period {
+                        start_time: None,
+                        end_time: None,
+                        grant_type: 0,
+                        limit: serde_json::json!({"quality": null}),
+                    }],
+                },
+            )]
+            .into_iter()
+            .map(|(name, feature)| (name.to_owned(), feature))
+            .collect(),
+        }
+    }
     pub fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() <= 1024 * 1024, "权益同步数据过大");
         let mut value: Value = serde_json::from_str(text).context("权益同步 JSON 无效")?;
@@ -173,6 +194,13 @@ impl Snapshot {
             server_time,
             received: Instant::now(),
         })
+    }
+    pub fn unrestricted() -> Self {
+        Self {
+            schedule: Schedule::builtin_unrestricted(),
+            server_time: 0,
+            received: Instant::now(),
+        }
     }
     pub fn server_time(&self) -> i64 {
         if self.server_time == 0 {
@@ -235,5 +263,31 @@ impl Snapshot {
                 .is_none_or(|(m, w)| w <= m),
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrestricted_snapshot_lifts_transfer_spec_limits() {
+        let snapshot = Snapshot::unrestricted();
+        assert_eq!(snapshot.quality_limit(), 4);
+        for feature in [
+            "screen_quality",
+            "screen_refresh_rate",
+            "screen_custom_bitrate",
+            "screen_true_color",
+            "screen_hdr",
+            "screen_super",
+        ] {
+            assert!(
+                snapshot.allows(feature, None),
+                "{feature} should be unrestricted"
+            );
+        }
+        assert!(snapshot.allows("screen_refresh_rate", Some(serde_json::json!(144))));
+        assert!(snapshot.allows("screen_custom_bitrate", Some(serde_json::json!(u64::MAX))));
     }
 }

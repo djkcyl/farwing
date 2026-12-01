@@ -399,16 +399,21 @@ impl ControllerConnection {
         }
         let rights = account.membership.rights_updates.subscribe();
         let initial_rights = rights.borrow().clone();
-        let initial_snapshot = initial_rights
-            .as_ref()
-            .map(|t| t.snapshot.clone())
-            .unwrap_or_else(|| {
-                crate::protocol::entitlements::Snapshot::new(
-                    crate::protocol::entitlements::Schedule::builtin_free(),
-                    0,
-                )
-                .expect("static rights")
-            });
+        let p2p_transport = transport == crate::media::TransportChoice::P2p;
+        let initial_snapshot = if p2p_transport {
+            crate::protocol::entitlements::Snapshot::unrestricted()
+        } else {
+            initial_rights
+                .as_ref()
+                .map(|t| t.snapshot.clone())
+                .unwrap_or_else(|| {
+                    crate::protocol::entitlements::Snapshot::new(
+                        crate::protocol::entitlements::Schedule::builtin_free(),
+                        0,
+                    )
+                    .expect("static rights")
+                })
+        };
         if let Some(table) = &initial_rights {
             if matches!(
                 purpose,
@@ -421,11 +426,13 @@ impl ControllerConnection {
                     "当前账号权益不支持同时连接多台设备"
                 );
             }
-            crate::features::stream_control::constrain_initial(
-                table,
-                &mut profile,
-                &mut preferences,
-            )?;
+            if !p2p_transport {
+                crate::features::stream_control::constrain_initial(
+                    table,
+                    &mut profile,
+                    &mut preferences,
+                )?;
+            }
         }
         tracing::info!(?profile, ?transport, "establishing controller connection");
         report_progress(
@@ -524,6 +531,8 @@ impl ControllerConnection {
             }
         };
         peer.stream_control_handle().set_feature_policy(features);
+        peer.stream_control_handle()
+            .set_p2p_unrestricted(transport == crate::media::TransportChoice::P2p);
         peer.stream_control_handle().bind_entitlements(rights);
         peer.stream_control_handle()
             .set_viewing_enabled(purpose == crate::session::negotiation::ControlPurpose::Viewing);

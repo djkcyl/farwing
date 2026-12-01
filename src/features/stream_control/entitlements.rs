@@ -9,6 +9,11 @@ impl StreamControlHandle {
         self.network.bind_entitlements(updates.clone());
         lock(&self.shared).entitlements = Some(updates);
     }
+    /// P2P-selected transport carries no relay cost, so transfer-spec
+    /// entitlements (quality/fps/bitrate/color) are not enforced.
+    pub(crate) fn set_p2p_unrestricted(&self, enabled: bool) {
+        lock(&self.shared).p2p_unrestricted = enabled;
+    }
     pub(crate) fn require_entitlement(&self, feature: &str, label: &str) -> Result<()> {
         require(&lock(&self.shared), feature, None, label)
     }
@@ -19,10 +24,10 @@ impl StreamControlHandle {
         };
         let mut connection = self.entitlement_connection.subscribe();
         'updates: loop {
-            let ready = {
+            let (ready, p2p_unrestricted) = {
                 let state = lock(&self.shared);
                 connection.borrow_and_update();
-                state.pb_connected && state.text_channel_open
+                (state.pb_connected && state.text_channel_open, state.p2p_unrestricted)
             };
             if !ready {
                 tokio::select! {
@@ -33,11 +38,15 @@ impl StreamControlHandle {
             }
             let table = updates.borrow_and_update().clone();
             {
-                let snapshot = match &table {
-                    Some(table) => table.snapshot.clone(),
-                    None => {
-                        Snapshot::new(crate::protocol::entitlements::Schedule::builtin_free(), 0)
-                            .expect("static rights")
+                let snapshot = if p2p_unrestricted {
+                    Snapshot::unrestricted()
+                } else {
+                    match &table {
+                        Some(table) => table.snapshot.clone(),
+                        None => {
+                            Snapshot::new(crate::protocol::entitlements::Schedule::builtin_free(), 0)
+                                .expect("static rights")
+                        }
                     }
                 };
                 for attempt in 0..4 {
@@ -144,12 +153,24 @@ impl StreamControlHandle {
     }
 }
 
+pub(super) const P2P_EXEMPT_FEATURES: [&str; 6] = [
+    "screen_quality",
+    "screen_refresh_rate",
+    "screen_custom_bitrate",
+    "screen_true_color",
+    "screen_hdr",
+    "screen_super",
+];
+
 pub(super) fn require(
     state: &StreamControlState,
     feature: &str,
     value: Option<serde_json::Value>,
     label: &str,
 ) -> Result<()> {
+    if state.p2p_unrestricted && P2P_EXEMPT_FEATURES.contains(&feature) {
+        return Ok(());
+    }
     if let Some(table) = state
         .entitlements
         .as_ref()
@@ -206,6 +227,9 @@ pub(super) fn settings(state: &StreamControlState, next: StreamControlSettings) 
 }
 
 pub(super) fn can_save_auto_quality(state: &StreamControlState) -> bool {
+    if state.p2p_unrestricted {
+        return true;
+    }
     if state.entitlement_preferences.is_some() {
         return false;
     }

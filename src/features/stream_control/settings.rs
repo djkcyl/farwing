@@ -30,7 +30,9 @@ impl StreamControlHandle {
             .custom_bitrate_limit
             .unwrap_or(MAX_CUSTOM_BITRATE_MBPS);
         let mut effective = Some(preferences);
-        if let Some(table) = state.entitlements.as_ref().and_then(|r| r.borrow().clone()) {
+        if !state.p2p_unrestricted
+            && let Some(table) = state.entitlements.as_ref().and_then(|r| r.borrow().clone())
+        {
             let mut profile = crate::media::ConnectionMediaOptions {
                 frame_rate: preferences.settings.frame_rate,
                 ..Default::default()

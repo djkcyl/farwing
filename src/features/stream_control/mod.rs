@@ -427,6 +427,8 @@ struct PendingCapturePreferences {
 struct StreamControlState {
     entitlements:
         Option<tokio::sync::watch::Receiver<Option<Arc<crate::account::api::Entitlements>>>>,
+    /// P2P-selected transport: transfer-spec entitlements are not enforced.
+    p2p_unrestricted: bool,
     entitlement_sync: Option<(i64, tokio::sync::oneshot::Sender<i32>)>,
     peer_clipboard: i32,
     clipboard_files_allowed: bool,
@@ -590,6 +592,7 @@ impl StreamControlHandle {
             initial_capture_sync_sent: false,
             viewing_enabled: true,
             entitlements: None,
+            p2p_unrestricted: false,
             entitlement_sync: None,
             next_sequence: 1,
             pending_sequences: VecDeque::new(),
