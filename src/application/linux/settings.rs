@@ -2,7 +2,8 @@ use super::DeviceCenter;
 use crate::account::server::ServerConfig;
 use crate::features::stream_control::StreamQuality;
 use crate::i18n::{Choice, Language, t};
-use crate::media::{FrameRateChoice, LocalDisplayInfo, TransportChoice, preferences};
+use crate::media::selection::ProcessingMode;
+use crate::media::{FrameRateChoice, LocalDisplayInfo, TransportChoice, VideoCodec, preferences};
 use crate::transport::nat::settings as network;
 use crate::ui::{branding, controls, log_settings, theme};
 use egui::{Align, Layout, RichText, Sense, vec2};
@@ -204,13 +205,27 @@ impl DeviceCenter {
             egui::ComboBox::from_id_salt("codec")
                 .selected_text(next.codec.label())
                 .show_ui(ui, |ui| {
-                    for codec in crate::media::decoder::codec_preferences() {
+                    for codec in crate::media::decoder::codec_preferences().filter(|codec| {
+                        next.decoder.mode.software()
+                            || codec
+                                .preferred()
+                                .is_none_or(|c| c == farwing_protocol::session::Codec::H264)
+                    }) {
                         ui.selectable_value(&mut next.codec, codec, codec.label());
                     }
                 });
             ui.end_row();
             ui.label(text.settings.decoding_mode);
-            ui.label(text.settings.software_decoding_only);
+            egui::ComboBox::from_id_salt("decoder-mode")
+                .selected_text(next.decoder.mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in ProcessingMode::ALL {
+                        let compatible = mode.software() || next.codec.accepts(VideoCodec::H264);
+                        ui.add_enabled_ui(compatible, |ui| {
+                            ui.selectable_value(&mut next.decoder.mode, mode, mode.label());
+                        });
+                    }
+                });
             ui.end_row();
             ui.label(text.settings.route);
             egui::ComboBox::from_id_salt("route")
