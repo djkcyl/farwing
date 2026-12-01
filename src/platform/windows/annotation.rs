@@ -1,4 +1,9 @@
 //! Click-through layered desktop surfaces. All handles belong to the drawing thread.
+//!
+//! Each screen keeps what is settled (every stroke but the one being drawn,
+//! and the board) in its own buffer; the window shows that plus the stroke
+//! being drawn, which is drawn again whole but only inside its bounds, so a
+//! point costs that stroke, not the whole drawing.
 use crate::{media::capture::Screen, protocol::annotation::Stroke};
 use anyhow::{Result, ensure};
 use std::{collections::BTreeMap, ptr::null_mut};
@@ -146,6 +151,7 @@ impl Overlay {
         strokes: &BTreeMap<(i32, u32), std::sync::Arc<Stroke>>,
         boards: &BTreeMap<i32, u32>,
         dirty: &std::collections::BTreeSet<i32>,
+        appended: &std::collections::BTreeSet<(i32, u32)>,
         selected: Option<i32>,
     ) -> Result<()> {
         // Display notifications are independent of the media inventory timer.
@@ -180,18 +186,26 @@ impl Overlay {
             {
                 continue;
             }
-            if self.layers.contains_key(&screen.id) && !dirty.contains(&screen.id) && !refresh {
-                continue;
-            }
-            if !self.layers.contains_key(&screen.id) {
-                self.layers.insert(screen.id, Layer::new(screen)?);
-            }
-            self.layers.get_mut(&screen.id).unwrap().draw(
-                boards.get(&screen.id).copied(),
+            let on_screen = || {
                 strokes
                     .range((screen.id, 0)..=(screen.id, u32::MAX))
-                    .map(|(_, s)| s.as_ref()),
-            )?;
+                    .map(|(_, s)| s.as_ref())
+            };
+            let board = boards.get(&screen.id).copied();
+            let fresh = !self.layers.contains_key(&screen.id);
+            if fresh {
+                self.layers.insert(screen.id, Layer::new(screen)?);
+            }
+            let layer = self.layers.get_mut(&screen.id).unwrap();
+            if fresh || dirty.contains(&screen.id) || refresh {
+                layer.draw(board, on_screen())?;
+                continue;
+            }
+            for key in appended.range((screen.id, 0)..=(screen.id, u32::MAX)) {
+                if let Some(stroke) = strokes.get(key) {
+                    layer.extend(board, stroke, on_screen)?;
+                }
+            }
         }
         Result::Ok(())
     }
@@ -226,8 +240,17 @@ struct Layer {
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
+    /// What the window shows.
+    pixels: *mut u32,
     image: *mut GpBitmap,
     graphics: *mut GpGraphics,
+    /// The settled strokes and the board.
+    settled: Vec<u32>,
+    settled_image: *mut GpBitmap,
+    settled_graphics: *mut GpGraphics,
+    /// The strokes in `settled`, and the one drawn over it with its bounds.
+    baked: std::collections::BTreeSet<u32>,
+    live: Option<(u32, RECT)>,
     screen: Screen,
     brand: Option<brand::Brand>,
 }
@@ -270,8 +293,14 @@ impl Layer {
             dc: HDC::default(),
             bitmap: HBITMAP::default(),
             old: HGDIOBJ::default(),
+            pixels: null_mut(),
             image: null_mut(),
             graphics: null_mut(),
+            settled: vec![0; screen.width as usize * screen.height as usize],
+            settled_image: null_mut(),
+            settled_graphics: null_mut(),
+            baked: std::collections::BTreeSet::new(),
+            live: None,
             screen: screen.clone(),
             brand: None,
         };
@@ -312,6 +341,7 @@ impl Layer {
             layer.bitmap =
                 CreateDIBSection(Some(layer.dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
             ensure!(!pixels.is_null(), "创建批注像素失败");
+            layer.pixels = pixels.cast();
             layer.old = SelectObject(layer.dc, layer.bitmap.into());
             ensure!(
                 !layer.old.0.is_null() && layer.old.0 as isize != -1,
@@ -329,12 +359,23 @@ impl Layer {
                 layer.image.cast(),
                 &mut layer.graphics,
             ))?;
-            check(GdipSetSmoothingMode(layer.graphics, SmoothingModeAntiAlias))?;
-            check(GdipSetPixelOffsetMode(layer.graphics, PixelOffsetModeHalf))?;
-            check(GdipSetCompositingQuality(
-                layer.graphics,
-                CompositingQualityHighQuality,
+            check(GdipCreateBitmapFromScan0(
+                screen.width as i32,
+                screen.height as i32,
+                screen.width as i32 * 4,
+                0x000e200b,
+                Some(layer.settled.as_mut_ptr().cast()),
+                &mut layer.settled_image,
             ))?;
+            check(GdipGetImageGraphicsContext(
+                layer.settled_image.cast(),
+                &mut layer.settled_graphics,
+            ))?;
+            for graphics in [layer.graphics, layer.settled_graphics] {
+                check(GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias))?;
+                check(GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf))?;
+                check(GdipSetCompositingQuality(graphics, CompositingQualityHighQuality))?;
+            }
         }
         Result::Ok(layer)
     }
@@ -345,65 +386,190 @@ impl Layer {
         self.brand
             .as_ref()
             .unwrap()
-            .draw(self.graphics, color, self.screen.width)
+            .draw(self.settled_graphics, color, self.screen.width)
     }
+    /// Everything again: the board and every stroke settle; the window
+    /// shows them.
     fn draw<'a>(
         &mut self,
         board: Option<u32>,
         strokes: impl Iterator<Item = &'a Stroke>,
     ) -> Result<()> {
+        self.settle(board, strokes, None)?;
+        self.live = None;
+        self.copy(self.whole(), false);
+        self.present(None)?;
+        self.raise()
+    }
+
+    /// Draws the board and `strokes` (but `except`) into the settled buffer.
+    fn settle<'a>(
+        &mut self,
+        board: Option<u32>,
+        strokes: impl Iterator<Item = &'a Stroke>,
+        except: Option<u32>,
+    ) -> Result<()> {
+        let g = self.settled_graphics;
         unsafe {
-            check(GdipSetCompositingMode(
-                self.graphics,
-                CompositingModeSourceCopy,
-            ))?;
-            check(GdipGraphicsClear(self.graphics, board.unwrap_or(0)))?;
-            check(GdipSetCompositingMode(
-                self.graphics,
-                CompositingModeSourceOver,
-            ))?;
-            let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
-            if board.is_some() {
-                self.draw_brand(board.unwrap(), scale)?;
-            }
-            for stroke in strokes {
-                draw_stroke(
-                    self.graphics,
-                    stroke,
-                    self.screen.width as f32,
-                    self.screen.height as f32,
-                    scale,
-                )?;
-            }
-            check(GdipFlush(self.graphics, FlushIntentionSync))?;
-            let destination = POINT {
-                x: self.screen.left,
-                y: self.screen.top,
-            };
-            let size = SIZE {
-                cx: self.screen.width as i32,
-                cy: self.screen.height as i32,
-            };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&destination),
-                Some(&size),
-                Some(self.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )?;
-            self.raise()?;
+            check(GdipSetCompositingMode(g, CompositingModeSourceCopy))?;
+            check(GdipGraphicsClear(g, board.unwrap_or(0)))?;
+            check(GdipSetCompositingMode(g, CompositingModeSourceOver))?;
         }
+        let scale = self.scale();
+        if let Some(color) = board {
+            self.draw_brand(color, scale)?;
+        }
+        self.baked.clear();
+        for stroke in strokes.filter(|s| Some(s.id) != except) {
+            draw_stroke(g, stroke, self.screen.width as f32, self.screen.height as f32, scale)?;
+            self.baked.insert(stroke.id);
+        }
+        unsafe { check(GdipFlush(g, FlushIntentionSync)) }
+    }
+
+    /// `stroke` grew: the stroke drawn before it settles, and it is drawn
+    /// again over the settled buffer inside its bounds.
+    fn extend<'a, I: Iterator<Item = &'a Stroke>>(
+        &mut self,
+        board: Option<u32>,
+        stroke: &Stroke,
+        all: impl Fn() -> I,
+    ) -> Result<()> {
+        let mut bounds = self.bounds(stroke);
+        match self.live {
+            Some((id, drawn)) if id == stroke.id => bounds = union(bounds, drawn),
+            Some((id, drawn)) => {
+                // The window holds it exactly as drawn.
+                self.copy(drawn, true);
+                self.baked.insert(id);
+                self.live = None;
+            }
+            None => {}
+        }
+        if self.baked.contains(&stroke.id) {
+            // A stroke that settled grows again: settle the rest without it.
+            self.settle(board, all(), Some(stroke.id))?;
+            self.copy(self.whole(), false);
+            bounds = self.whole();
+        }
+        self.copy(bounds, false);
+        let scale = self.scale();
+        unsafe {
+            check(GdipSetClipRectI(
+                self.graphics,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                CombineModeReplace,
+            ))?;
+            let drawn = draw_stroke(self.graphics, stroke, self.screen.width as f32, self.screen.height as f32, scale);
+            check(GdipResetClip(self.graphics))?;
+            drawn?;
+            check(GdipFlush(self.graphics, FlushIntentionSync))?;
+        }
+        self.live = Some((stroke.id, bounds));
+        self.present(Some(bounds))
+    }
+
+    fn scale(&self) -> f32 {
+        unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0
+    }
+
+    fn whole(&self) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: self.screen.width as i32,
+            bottom: self.screen.height as i32,
+        }
+    }
+
+    /// Where `stroke` can paint, clipped to the screen.
+    fn bounds(&self, stroke: &Stroke) -> RECT {
+        let (w, h) = (self.screen.width as f32, self.screen.height as f32);
+        let margin = (stroke.width * self.scale()).max(1.0) / 2.0 + 3.0;
+        let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in &stroke.points {
+            left = left.min(p.x * w);
+            right = right.max(p.x * w);
+            top = top.min(p.y * h);
+            bottom = bottom.max(p.y * h);
+        }
+        if stroke.points.is_empty() {
+            return RECT::default();
+        }
+        let whole = self.whole();
+        RECT {
+            left: ((left - margin).floor() as i32).clamp(0, whole.right),
+            top: ((top - margin).floor() as i32).clamp(0, whole.bottom),
+            right: ((right + margin).ceil() as i32).clamp(0, whole.right),
+            bottom: ((bottom + margin).ceil() as i32).clamp(0, whole.bottom),
+        }
+    }
+
+    /// Copies `area` from the settled buffer to the window's (or back).
+    fn copy(&mut self, area: RECT, to_settled: bool) {
+        let width = self.screen.width as usize;
+        let (left, right) = (area.left.max(0) as usize, area.right.max(0) as usize);
+        if right <= left {
+            return;
+        }
+        let len = self.settled.len();
+        // SAFETY: the DIB section holds width x height 32-bit pixels and
+        // lives as long as the layer; the two buffers do not overlap.
+        let shown = unsafe { std::slice::from_raw_parts_mut(self.pixels, len) };
+        for y in area.top.max(0) as usize..area.bottom.max(0) as usize {
+            let row = y * width;
+            if to_settled {
+                self.settled[row + left..row + right].copy_from_slice(&shown[row + left..row + right]);
+            } else {
+                shown[row + left..row + right].copy_from_slice(&self.settled[row + left..row + right]);
+            }
+        }
+    }
+
+    /// Shows the window's buffer; only `dirty` changed when given.
+    fn present(&self, dirty: Option<RECT>) -> Result<()> {
+        let destination = POINT {
+            x: self.screen.left,
+            y: self.screen.top,
+        };
+        let size = SIZE {
+            cx: self.screen.width as i32,
+            cy: self.screen.height as i32,
+        };
+        let source = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let dirty = dirty.filter(|r| r.right > r.left && r.bottom > r.top);
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: &destination,
+            psize: &size,
+            hdcSrc: self.dc,
+            pptSrc: &source,
+            crKey: COLORREF(0),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: dirty.as_ref().map_or(std::ptr::null(), |r| r as *const RECT),
+        };
+        unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info).ok()? };
         Result::Ok(())
+    }
+}
+
+fn union(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
     }
 }
 
@@ -472,6 +638,12 @@ fn live_screens(screens: &[Screen]) -> Result<Vec<Screen>> {
 impl Drop for Layer {
     fn drop(&mut self) {
         unsafe {
+            if !self.settled_graphics.is_null() {
+                GdipDeleteGraphics(self.settled_graphics);
+            }
+            if !self.settled_image.is_null() {
+                GdipDisposeImage(self.settled_image.cast());
+            }
             if !self.graphics.is_null() {
                 GdipDeleteGraphics(self.graphics);
             }
@@ -590,4 +762,75 @@ fn draw_stroke(
         }
     }
     Result::Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::annotation::Point;
+
+    /// A zigzag scribble, `n` points, the `index`-th across the screen.
+    fn scribble(index: u32, n: usize) -> Stroke {
+        let row = (index % 30) as f32 / 30.0;
+        let column = (index / 30) as f32 / 10.0;
+        Stroke {
+            id: index + 1,
+            screen: 1,
+            points: (0..n)
+                .map(|i| Point {
+                    x: column + i as f32 / n as f32 * 0.09,
+                    y: row + if i % 2 == 0 { 0.0 } else { 0.03 },
+                })
+                .collect(),
+            width: 4.0,
+            color: 0xc0ff_2020,
+        }
+    }
+
+    /// Off the desktop, so nothing shows: a drawing of 300 strokes grows
+    /// ten points at a time; a point should cost the stroke, not the scene.
+    #[test]
+    fn a_growing_drawing_costs_its_stroke() {
+        let _overlay = Overlay::new().unwrap();
+        let screen = Screen {
+            id: 1,
+            device_name: String::new(),
+            display_name: String::new(),
+            width: 2560,
+            height: 1440,
+            left: -40_000,
+            top: -40_000,
+            primary: false,
+            fps: 60,
+            dpi_scale: None,
+            hdr: false,
+            adapter: 0,
+            render_adapter: None,
+            identity: None,
+        };
+        let mut layer = Layer::new(&screen).unwrap();
+        layer.draw(None, std::iter::empty()).unwrap();
+        let mut done: Vec<Stroke> = Vec::new();
+        let mut per_batch = Vec::new();
+        for index in 0..300 {
+            let full = scribble(index, 120);
+            let started = std::time::Instant::now();
+            for end in (10..=full.points.len()).step_by(10) {
+                let mut growing = full.clone();
+                growing.points.truncate(end);
+                let all = done.clone();
+                layer.extend(None, &growing, || all.iter()).unwrap();
+            }
+            per_batch.push(started.elapsed().as_secs_f64() * 1000.0 / 12.0);
+            done.push(full);
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let (first, last) = (mean(&per_batch[..20]), mean(&per_batch[280..]));
+        // The whole scene, as before: the cost of one update then.
+        let started = std::time::Instant::now();
+        layer.draw(None, done.iter()).unwrap();
+        let full = started.elapsed().as_secs_f64() * 1000.0;
+        println!("per update: first strokes {first:.2} ms, last strokes {last:.2} ms; whole scene {full:.1} ms");
+        assert!(last < first * 3.0 + 1.0, "{last:.2} ms against {first:.2} ms");
+    }
 }

@@ -11,45 +11,49 @@ pub(super) struct Backend {
     local: Option<Local>,
 }
 impl Backend {
-    /// Apply `op` (or only keep the overlay current) and show the result.
+    /// Apply `ops` (none: only keep the overlay current) and show the
+    /// result once; one outcome per op. Only a run of `Draw`s comes more
+    /// than one at a time.
     pub fn exchange(
         &mut self,
         context: Context,
-        op: Option<&Op>,
+        ops: &[&Op],
         cancel: &CancellationToken,
-    ) -> Result<Outcome> {
+    ) -> Result<Vec<Outcome>> {
+        let all = |outcome: Outcome| vec![outcome; ops.len().max(1)];
         if !context.allowed || cancel.is_cancelled() {
             self.local = None;
-            return Ok(Err(Refusal::NotAllowed));
+            return Ok(all(Err(Refusal::NotAllowed)));
         }
+        let op = ops.first().copied();
         // The installed resident already owns this interactive session. Drawing
         // here retains its UIAccess token without elevating the user backend
         // that performs file and clipboard work. Never draw in Session 0.
         let session = process::session(std::process::id())?;
         if session == 0 || session != process::active_session() {
             self.local = None;
-            return Ok(Err(Refusal::SignedOut));
+            return Ok(all(Err(Refusal::SignedOut)));
         }
         let opening = matches!(op, Some(Op::Show(true)));
         let closing = matches!(op, Some(Op::Show(false)));
         if self.local.is_none() && !opening {
-            return Ok(if closing || op.is_none() {
+            return Ok(all(if closing || op.is_none() {
                 Ok(())
             } else {
                 Err(Refusal::Off)
-            });
+            }));
         }
         if self.local.is_none() {
             if !process::logged_on(session) {
-                return Ok(Err(Refusal::SignedOut));
+                return Ok(all(Err(Refusal::SignedOut)));
             }
             self.local = Some(Local::new()?);
         }
-        let outcome = self.local.as_mut().unwrap().exchange(context, op)?;
+        let outcomes = self.local.as_mut().unwrap().exchange(context, ops)?;
         if closing {
             self.local = None;
         }
-        Ok(outcome)
+        Ok(outcomes)
     }
 }
 
@@ -72,13 +76,13 @@ impl Local {
             desktop: None,
         })
     }
-    fn exchange(&mut self, context: Context, op: Option<&Op>) -> Result<Outcome> {
+    fn exchange(&mut self, context: Context, ops: &[&Op]) -> Result<Vec<Outcome>> {
         self.overlay.pump();
         self.model.reconcile(&self.context, &context);
         self.context = context;
         let desktop = match self
             .desktop
-            .filter(|(at, _)| op.is_none() && at.elapsed() < Duration::from_millis(50))
+            .filter(|(at, _)| ops.is_empty() && at.elapsed() < Duration::from_millis(50))
         {
             Some((_, desktop)) => desktop,
             None => {
@@ -96,7 +100,11 @@ impl Local {
         if !self.context.allowed {
             self.model.clear();
         }
-        let outcome = op.map_or(Ok(()), |op| self.model.apply(&self.context, op, desktop));
+        let outcomes: Vec<Outcome> = if ops.is_empty() {
+            vec![Ok(())]
+        } else {
+            ops.iter().map(|op| self.model.apply(&self.context, op, desktop)).collect()
+        };
         let visible = self.model.enabled && self.context.allowed && desktop.is_ok();
         if !visible {
             self.overlay.hide();
@@ -114,15 +122,17 @@ impl Local {
                 &self.model.strokes,
                 &self.model.boards,
                 &self.model.dirty,
+                &self.model.appended,
                 Model::screen(&self.context, None),
             )?;
             self.model.dirty.clear();
+            self.model.appended.clear();
         }
         if visible {
             self.overlay.maintain_visibility()?;
         }
         self.shown = visible;
         self.revision = self.model.revision;
-        Ok(outcome)
+        Ok(outcomes)
     }
 }

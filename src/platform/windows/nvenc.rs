@@ -166,6 +166,10 @@ pub(crate) struct Encoder {
 /// Two long-term references, P frames from one reference
 /// (`docs/protocol/rfi-ltr-brief.md` §6.7); `enabled = false` restores the
 /// single-reference stream.
+/// Pixels a second up to which AV1 runs the quarter-resolution first pass
+/// (1440p144 and 4K60 fit).
+const TWO_PASS_PIXEL_RATE: u64 = 600_000_000;
+
 fn set_ltr(config: &mut nv::NV_ENC_CONFIG, codec: Codec, enabled: bool) {
     let (frames, references, l0) = if enabled {
         (2, 3, nv::NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_1)
@@ -466,6 +470,14 @@ impl Encoder {
             set_rate(&mut config, format.codec, rate, fps, (width, height));
             if format.codec == Codec::Av1 {
                 config.profileGUID = nv::NV_ENC_AV1_PROFILE_MAIN_GUID;
+                // Screen content: spatial AQ moves bits from text edges to
+                // flat areas, and a quarter-resolution first pass spends the
+                // frame's bits where they count (+1.3 ms a 4K frame, so only
+                // up to about 4K60). Text came out 4-6 dB sharper (PSNR-Y).
+                config.rcParams.set_enableAQ(0);
+                if u64::from(width) * u64::from(height) * u64::from(fps) <= TWO_PASS_PIXEL_RATE {
+                    config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+                }
                 let av1 = &mut config.encodeCodecConfig.av1Config;
                 av1.idrPeriod = u32::MAX;
                 av1.maxNumRefFramesInDPB = 1;
@@ -546,6 +558,13 @@ impl Encoder {
             init.tuningInfo = tuning;
             init.encodeConfig = &mut encoder.config;
             let mut status = f.nvEncInitializeEncoder.unwrap()(encoder.session, &mut init);
+            if status != nv::NVENCSTATUS::NV_ENC_SUCCESS
+                && encoder.config.rcParams.multiPass != nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED
+            {
+                tracing::warn!(?status, "NVENC rejected the two-pass mode; encoding in one pass");
+                encoder.config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+                status = f.nvEncInitializeEncoder.unwrap()(encoder.session, &mut init);
+            }
             if status != nv::NVENCSTATUS::NV_ENC_SUCCESS && ltr {
                 tracing::warn!(?status, "NVENC rejected long-term references; encoding without");
                 set_ltr(&mut encoder.config, format.codec, false);

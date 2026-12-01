@@ -7,14 +7,17 @@ use std::sync::Arc;
 pub(crate) const MAX_POINTS: usize = 1_048_576;
 pub(crate) const MAX_STROKES: usize = 1024;
 /// Most strokes one `Restore` puts.
-const MAX_RESTORE: usize = 512;
+const MAX_RESTORE: usize = MAX_STROKES;
 
 #[derive(Clone, Default)]
 pub(crate) struct Model {
     pub enabled: bool,
     pub strokes: BTreeMap<(i32, u32), Arc<Stroke>>,
     pub revision: u64,
+    /// Screens to draw again whole.
     pub dirty: BTreeSet<i32>,
+    /// Strokes that only grew since the last drawing.
+    pub appended: BTreeSet<(i32, u32)>,
     pub boards: BTreeMap<i32, u32>,
 }
 
@@ -123,7 +126,7 @@ impl Model {
                 entry.width = stroke.width;
                 entry.color = stroke.color;
                 entry.points.extend_from_slice(&stroke.points);
-                self.dirty.insert(screen);
+                self.appended.insert(key);
             }
             Op::Put(stroke) => self.put(context, stroke)?,
             Op::Restore(restore) => {

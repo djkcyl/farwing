@@ -80,12 +80,30 @@ impl Receiver {
             let _activity = activity;
             let mut backend = agent::Backend::default();
             let mut generation = 0;
+            // Requests that came while a run of `Draw`s was taken.
+            let mut waiting: std::collections::VecDeque<Work> = std::collections::VecDeque::new();
             while !cancel.is_cancelled() {
-                let work = match incoming.recv_timeout(Duration::from_millis(50)) {
-                    Ok(work) => Some(work),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                let first = match waiting.pop_front() {
+                    Some(work) => Some(work),
+                    None => match incoming.recv_timeout(Duration::from_millis(50)) {
+                        Ok(work) => Some(work),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
                 };
+                // Points that queued up while drawing are drawn together:
+                // one drawing for the run, however long the scene.
+                let mut batch: Vec<Work> = first.into_iter().collect();
+                if batch.first().is_some_and(|w| matches!(w.op, Op::Draw(_))) {
+                    while let Some(next) = waiting.pop_front().or_else(|| incoming.try_recv().ok()) {
+                        if matches!(next.op, Op::Draw(_)) && batch.len() < 256 {
+                            batch.push(next);
+                        } else {
+                            waiting.push_front(next);
+                            break;
+                        }
+                    }
+                }
                 let mut context = context();
                 let current = {
                     let b = super::lock(&state);
@@ -96,34 +114,44 @@ impl Receiver {
                     backend = agent::Backend::default();
                     generation = current;
                 }
-                let refused = work.as_ref().and_then(|w| {
-                    if !context.allowed {
-                        Some(Refusal::NotAllowed)
-                    } else if w.generation != current {
-                        Some(Refusal::Off)
-                    } else if w.reply.is_closed() || w.submitted.elapsed() >= Duration::from_secs(2) {
-                        Some(Refusal::Failed)
-                    } else {
-                        None
-                    }
-                });
-                let op = work.as_ref().filter(|_| refused.is_none()).map(|w| &w.op);
-                let outcome = match backend.exchange(context, op, &cancel) {
-                    Ok(outcome) => outcome,
+                let refused: Vec<Option<Refusal>> = batch
+                    .iter()
+                    .map(|w| {
+                        if !context.allowed {
+                            Some(Refusal::NotAllowed)
+                        } else if w.generation != current {
+                            Some(Refusal::Off)
+                        } else if w.reply.is_closed() || w.submitted.elapsed() >= Duration::from_secs(2) {
+                            Some(Refusal::Failed)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let ops: Vec<&Op> = batch
+                    .iter()
+                    .zip(&refused)
+                    .filter(|(_, refused)| refused.is_none())
+                    .map(|(w, _)| &w.op)
+                    .collect();
+                let mut outcomes = match backend.exchange(context, &ops, &cancel) {
+                    Ok(outcomes) => outcomes.into_iter(),
                     Err(error) => {
                         tracing::warn!(%error, "host annotation renderer failed; overlay cleared");
                         backend = agent::Backend::default();
-                        Err(Refusal::Failed)
+                        vec![Err(Refusal::Failed); ops.len()].into_iter()
                     }
                 };
-                if let Some(work) = work {
-                    let stale =
-                        work.generation != super::lock(&state).generation || cancel.is_cancelled();
-                    let _ = work.reply.send(match refused {
+                let stale = |work: &Work| work.generation != super::lock(&state).generation || cancel.is_cancelled();
+                for (work, refused) in batch.into_iter().zip(refused) {
+                    let reply = match refused {
                         Some(refusal) => Err(refusal),
-                        None if stale => Err(Refusal::Off),
-                        None => outcome,
-                    });
+                        None => {
+                            let outcome = outcomes.next().unwrap_or(Err(Refusal::Failed));
+                            if stale(&work) { Err(Refusal::Off) } else { outcome }
+                        }
+                    };
+                    let _ = work.reply.send(reply);
                 }
             }
             // Session-owned native windows die before this worker completes.

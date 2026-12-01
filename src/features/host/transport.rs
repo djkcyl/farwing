@@ -190,6 +190,9 @@ struct Shared {
     /// A NACKed media packet was not retransmitted (too old, rate limit or
     /// budget): the receiver will not repair it.
     repair_refused: std::sync::atomic::AtomicBool,
+    /// Repairs refused since the last report: no longer kept, over the
+    /// retransmission rate, over the protection budget.
+    refusals: [AtomicU64; 3],
     /// The viewer decides decodability from the Dependency Descriptor: a
     /// refused repair is answered with an empty RTX packet for that sequence
     /// number, so libwebrtc stops waiting for it (its H.264/H.265 frame
@@ -330,6 +333,7 @@ impl Transport {
             probe_after: Mutex::new(None),
             budget: Mutex::new(Budget::default()),
             repair_refused: std::sync::atomic::AtomicBool::new(false),
+            refusals: Default::default(),
             generic_dependencies: std::sync::atomic::AtomicBool::new(false),
             fec: Mutex::new(None),
             fec_blocks: Mutex::new(VecDeque::new()),
@@ -644,6 +648,7 @@ impl Transport {
                                 ((totals[i] - previous[i]) as f64 * 8.0 / span).round() as u64
                             })
                         });
+                    let refused = stream.0.refusals.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
                     tracing::info!(
                         stream = stream.0.index,
                         allocation_bps = allocation,
@@ -652,6 +657,9 @@ impl Transport {
                         media_wire_bps = rates.map(|r| r[0]),
                         rtx_wire_bps = rates.map(|r| r[1]),
                         fec_wire_bps = rates.map(|r| r[2]),
+                        refused_gone = refused[0],
+                        refused_rate = refused[1],
+                        refused_budget = refused[2],
                         "host measured media egress"
                     );
                 }
@@ -1492,6 +1500,7 @@ impl Transport {
             };
             let Some(stored) = history.packets.get_mut(&seq) else {
                 self.refuse_repair();
+                self.0.refusals[0].fetch_add(1, Ordering::Relaxed);
                 break 'decide None;
             };
             let rtt = self.0.rtt_us.load(Ordering::Relaxed);
@@ -1524,10 +1533,12 @@ impl Transport {
                 && (*window_bytes + bytes) as u64 > self.0.repair_rate.load(Ordering::Acquire) / 8
             {
                 self.refuse_repair();
+                self.0.refusals[1].fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             let Some(reservation) = lock(&self.0.budget).reserve_rtx(bytes, stored.repairs) else {
                 self.refuse_repair();
+                self.0.refusals[2].fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
             let serial = stored.serial;

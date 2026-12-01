@@ -11,7 +11,7 @@ mod transport;
 use transport::InFlight;
 
 const MAX_POINTS: usize = 32_768;
-const MAX_STROKES: usize = 256;
+const MAX_STROKES: usize = 1024;
 const MAX_PENDING: usize = 512;
 const MAX_HISTORY: usize = 32;
 const BOARD_SLOT_IDS: u32 = 128;
@@ -73,6 +73,8 @@ struct Drawing {
     stroke: Stroke,
     sent: usize,
     finished: bool,
+    /// The most points this stroke may reach (what the others leave).
+    room: usize,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrawingKind {
@@ -452,15 +454,13 @@ impl StreamControlHandle {
             bail!("{}", t().features.annotation_invalid_parameters);
         }
         let a = &mut s.annotation;
-        if a.strokes.len() + a.finishing.len() >= MAX_STROKES
-            || a.strokes
-                .iter()
-                .chain(a.finishing.iter())
-                .map(|s| s.points.len())
-                .sum::<usize>()
-                + points.len()
-                > MAX_POINTS
-        {
+        let stored = a
+            .strokes
+            .iter()
+            .chain(a.finishing.iter())
+            .map(|s| s.points.len())
+            .sum::<usize>();
+        if a.strokes.len() + a.finishing.len() >= MAX_STROKES || stored + points.len() > MAX_POINTS {
             bail!("{}", t().features.annotation_limit_reached);
         }
         let id = a.next_id;
@@ -478,6 +478,7 @@ impl StreamControlHandle {
             },
             sent: 0,
             finished: false,
+            room: MAX_POINTS - stored,
         });
         if live {
             let drawing = a.drawing.take().unwrap();
@@ -584,16 +585,9 @@ impl StreamControlHandle {
             return;
         }
         let mut s = lock(&self.shared);
-        let stored = s
-            .annotation
-            .strokes
-            .iter()
-            .chain(s.annotation.finishing.iter())
-            .map(|s| s.points.len())
-            .sum::<usize>();
         if let Some(d) = &mut s.annotation.drawing {
             if d.owner == owner && !d.finished && d.stroke.points.last() != Some(&point) {
-                if d.stroke.points.len() + stored < MAX_POINTS {
+                if d.stroke.points.len() < d.room {
                     d.stroke.points.push(point);
                 } else {
                     d.finished = true;

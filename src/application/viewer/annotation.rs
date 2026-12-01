@@ -15,7 +15,13 @@ struct Gesture {
     end: Pos2,
     button: egui::PointerButton,
     raw_end: Pos2,
+    /// The last pen point sent: moves shorter than [`PEN_STEP`] from it
+    /// are not sent (a fast mouse reports hundreds a second).
+    sent: Pos2,
 }
+
+/// The shortest pen move sent (points).
+const PEN_STEP: f32 = 2.0;
 pub(super) struct AnnotationUi {
     control: StreamControlHandle,
     owner: u64,
@@ -443,6 +449,7 @@ impl AnnotationUi {
                         end: pos,
                         raw_end: pos,
                         button,
+                        sent: pos,
                     });
                     if tool == Tool::Eraser {
                         self.erase(screen, rect, pos);
@@ -452,7 +459,8 @@ impl AnnotationUi {
                     if let Some(g) = &mut self.gesture {
                         g.raw_end = pos;
                         g.end = constrain(g, pos, ctx.input(|i| i.modifiers.shift));
-                        if g.tool == Tool::Pen {
+                        if g.tool == Tool::Pen && g.end.distance(g.sent) >= PEN_STEP {
+                            g.sent = g.end;
                             self.control
                                 .annotation_append(self.owner, normalize(rect, g.end));
                         }

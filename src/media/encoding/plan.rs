@@ -60,14 +60,18 @@ pub(crate) fn plan(rate: Rate, codec: Codec, fps: u32, size: (u32, u32), backend
 }
 
 /// The selected ceiling and frame rate stay stable through congestion and
-/// idle input: one policy for every tier, custom rate and bit depth. Keep
-/// the measured conservative floor at <= 0.1 bits/pixel/frame, then release
-/// it smoothly by 0.2 so a generous budget can still improve precision.
-/// This limits refinement, never forces frames to spend the bandwidth.
+/// idle input: one policy for every tier, custom rate and bit depth. Keep a
+/// floor at <= 0.14 bits/pixel/frame, then release it smoothly by 0.2 so a
+/// generous budget can still improve precision. This limits refinement,
+/// never forces frames to spend the bandwidth. The floor is 24: at 40, text
+/// on a scrolling page at 1080p60 / 8 Mbps came out 3.5 dB below H.265
+/// using under half its bits; at 24 (with AQ off and the quarter-resolution
+/// pass) it is 5.5 dB above H.265 on 80% of its bits; with no floor NVENC
+/// fills the budget (5 Mbps there).
 fn av1_minimum_qp(bitrate: u32, size: (u32, u32), fps: u32) -> u32 {
     let pixels_per_second = f64::from(size.0.max(1)) * f64::from(size.1.max(1)) * f64::from(fps.max(1));
     let density = f64::from(bitrate) / pixels_per_second;
-    ((0.2 - density) * 400.0).round().clamp(0.0, 40.0) as u32
+    ((0.2 - density) * 400.0).round().clamp(0.0, 24.0) as u32
 }
 
 #[cfg(test)]
