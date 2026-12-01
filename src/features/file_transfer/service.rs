@@ -211,7 +211,21 @@ async fn connect(
         "{}", t().features.transfer_device_not_available
     );
     let policy = client.feature_catalog().policy_for(d);
-    ControllerConnection::connect_files(client, d, policy, options, stop).await
+    let connection = ControllerConnection::connect_files(client, d, policy, options, stop).await?;
+    let ready = tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(anyhow::anyhow!("{}", t().features.transfer_cancelled)),
+        result = connection.wait_port_mapping_ready() => result,
+    };
+    if let Err(error) = ready {
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    if !connection.stream_control_handle().file_transfer().supported() {
+        let _ = connection.close().await;
+        anyhow::bail!("{}", t().features.transfer_host_unsupported);
+    }
+    Ok(connection)
 }
 async fn run(
     client: Arc<AuthenticatedClient>,
@@ -242,6 +256,10 @@ async fn run(
     let mut end: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut running = HashMap::<String, (CancellationToken, tokio::task::JoinHandle<()>)>::new();
     let mut connecting = false;
+    let mut attempt: Option<(
+        CancellationToken,
+        tokio::task::JoinHandle<Result<ControllerConnection>>,
+    )> = None;
     let mut had_window = false;
     let mut tick = tokio::time::interval(Duration::from_millis(150));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -269,37 +287,17 @@ async fn run(
         {
             connecting = false;
         }
-        if connecting && !stop.is_cancelled() {
-            {
-                let mut s = lock(&state);
-                s.connecting = true;
-                s.error = None;
-            }
-            let attempt_stop = stop.child_token();
-            let attempt_future = async {
-                let c = connect(&client, &device, options, &attempt_stop).await?;
-                let ready = tokio::select! {biased;_=attempt_stop.cancelled()=>Err(anyhow::anyhow!("{}", t().features.transfer_cancelled)),v=c.wait_port_mapping_ready()=>v};
-                if let Err(e) = ready {
-                    let _ = c.close().await;
-                    return Err(e);
+        if !visible && let Some((cancel, _)) = &attempt {
+            cancel.cancel();
+        }
+        if attempt.as_ref().is_some_and(|(_, job)| job.is_finished()) {
+            let (cancel, job) = attempt.take().unwrap();
+            let result = job.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let cancelled = cancel.is_cancelled();
+            match result {
+                Ok(connection) if cancelled => {
+                    let _ = connection.close().await;
                 }
-                if !c.stream_control_handle().file_transfer().supported() {
-                    let _ = c.close().await;
-                    anyhow::bail!("{}", t().features.transfer_host_unsupported);
-                }
-                Ok(c)
-            };
-            tokio::pin!(attempt_future);
-            let attempt = loop {
-                tokio::select! {
-                    result=&mut attempt_future=>break result,
-                    changed=windows.changed()=>{
-                        if changed.is_err() || *windows.borrow() == 0 {attempt_stop.cancel();}
-                    }
-                }
-            };
-            let cancelled = attempt_stop.is_cancelled();
-            match attempt {
                 Ok(c) => {
                     let w = c.stream_control_handle().file_transfer().clone();
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -317,7 +315,20 @@ async fn run(
                 Err(_) => {}
             }
             lock(&state).connecting = false;
-            connecting = cancelled && *windows.borrow() > 0 && !stop.is_cancelled();
+            connecting |= cancelled && visible && !stop.is_cancelled();
+        }
+        if connecting && attempt.is_none() && !stop.is_cancelled() {
+            connecting = false;
+            let mut s = lock(&state);
+            s.connecting = true;
+            s.error = None;
+            let (client, device) = (client.clone(), device.clone());
+            let cancel = stop.child_token();
+            let token = cancel.clone();
+            attempt = Some((
+                cancel,
+                tokio::spawn(async move { connect(&client, &device, options, &token).await }),
+            ));
         }
         if wire.as_ref().is_some_and(|w| !w.allowed()) {
             for (c, _) in running.values() {
@@ -413,7 +424,9 @@ async fn run(
         let queued = lock(&repo.records)
             .iter()
             .any(|r| r.state == TaskState::Queued);
-        if !attached && running.is_empty() && !queued && queries.is_empty() && commands.is_empty() {
+        if !attached && running.is_empty() && !queued && queries.is_empty()
+            && commands.is_empty() && attempt.is_none()
+        {
             // Release only the file-transfer connection lease; viewing and port
             // forwarding keep their own leases on the shared device session.
             if let Some(tx) = end.take() {
@@ -428,7 +441,7 @@ async fn run(
             s.connecting = false;
         }
         let ticking =
-            attached || wire.is_some() || !running.is_empty() || !queries.is_empty() || connecting;
+            attached || wire.is_some() || !running.is_empty() || !queries.is_empty() || attempt.is_some();
         let command = tokio::select! {
             biased;
             _=stop.cancelled()=>continue,
@@ -497,7 +510,7 @@ async fn run(
                         .retain(|key, _| records.iter().any(|r| r.key == *key));
                 }
                 Command::Connect => {
-                    if wire.is_none() {
+                    if wire.is_none() && attempt.is_none() {
                         connecting = true;
                     }
                 }
@@ -620,7 +633,16 @@ async fn run(
                         let cleanup: Result<()> = async {
                             if r.direction == Direction::Download {
                                 if let Some(root) = &r.local_root {
+                                    #[cfg(windows)]
                                     storage::cleanup(root, &r.key, &r.partial)?;
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        if let Some(root) = storage::linux::resume_target(
+                                            std::path::Path::new(&r.destination), root,
+                                        )? {
+                                            storage::cleanup(&root, &r.key, &r.partial)?;
+                                        }
+                                    }
                                 }
                             } else if r.started {
                                 let w = wire.as_ref().context(t().features.transfer_device_not_connected)?;
@@ -675,6 +697,12 @@ async fn run(
             repo.report(format!("{e:#}"));
         }
     }
+    if let Some((cancel, job)) = attempt {
+        cancel.cancel();
+        if let Ok(Ok(connection)) = job.await {
+            let _ = connection.close().await;
+        }
+    }
     remote_query.cancel();
     local_query.cancel();
     if let Err(error) = pause_queued(&repo) {
@@ -717,11 +745,11 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
         Command::Delete(r, p, d) => (r, p, String::new(), if d { 3 } else { 2 }),
         _ => unreachable!(),
     };
-    if kind < 2 {
+    if kind < 2 && (remote || cfg!(windows)) {
         let n = storage::safe_relative(&name)?;
         ensure!(n.components().count() == 1, "{}", t().features.transfer_name_has_path);
     }
-    if kind != 0 {
+    if kind != 0 && (remote || cfg!(windows)) {
         ensure!(
             !path.trim_end_matches(['\\', '/']).is_empty()
                 && path.trim_end_matches(['\\', '/']) != ":"
@@ -737,7 +765,10 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
             _ => tasks::remove(wire, path, kind == 3, stop).await,
         };
     }
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let result = tokio::task::spawn_blocking(move || storage::linux::manage(&path, &name, kind, &stop)).await?;
+    #[cfg(windows)]
+    let result = tokio::task::spawn_blocking(move || -> Result<()> {
         let p = PathBuf::from(path);
         let parent = storage::canonical_dir(if kind == 0 {
             &p
@@ -770,5 +801,6 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
         }
         Ok(())
     })
-    .await?
+    .await?;
+    result
 }

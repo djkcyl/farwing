@@ -113,7 +113,6 @@ impl DataChannels {
                 let mapping = Arc::clone(&port_mapping);
                 workers.spawn(async move { mapping.bind(&channel).await });
             }
-            #[cfg(windows)]
             stream_control.file_transfer().bind(channel);
             #[cfg(windows)]
             stream_control.drag_drop().bind(channel);
@@ -218,9 +217,9 @@ impl DataChannels {
         let closed_channel = channel.downgrade();
         let close_mapping = Arc::clone(&port_mapping);
         channel.on_close(Box::new(move || {
-            #[cfg(windows)]
             if matches!(label.as_str(), label::SESSION | label::BULK) {
                 close_stream_control.file_transfer().close();
+                #[cfg(windows)]
                 if let Some(channel) = closed_channel.upgrade() {
                     close_stream_control.drag_drop().close(&channel);
                 }
@@ -668,5 +667,70 @@ mod tests {
         assert!(mapping.contains(transfer.id));
         channels.workers.close().await;
         core.close().await
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::features::file_transfer::{Inbound, wire};
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use crate::protocol::host_event;
+    use crate::transport::transfer::{Chunk, kind};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn linux_routes_file_frames_and_stops_the_stream_on_revocation() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (control, _outgoing, _echo) =
+            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+        let mapping = Arc::new(crate::features::port_mapping::Transport::default());
+        use farwing_protocol::caps::{FILES, VIEW};
+        control
+            .handle_protocol_message(&peer::hello_response(peer::Role::Controller, 1))
+            .unwrap();
+        control
+            .handle_protocol_message(&host_event::encode_permissions(vec![VIEW.into(), FILES.into()]))
+            .unwrap();
+        let mut transfer = control
+            .file_transfer()
+            .register(CancellationToken::new())
+            .unwrap();
+
+        let done = wire::ItemDone::new(transfer.id, 2, wire::code::OK);
+        route_message(
+            label::SESSION,
+            &wire::item_done(done.clone()).into(),
+            &control,
+            &mapping,
+            None,
+        )
+        .await;
+        assert!(matches!(transfer.inbound.try_recv().unwrap(), Inbound::ItemDone(value) if value == done));
+
+        let chunk = Chunk {
+            stream: transfer.id,
+            kind: kind::FILE,
+            offset: 0,
+            data: Bytes::from_static(b"file"),
+            last: true,
+            entry: 2,
+        };
+        route_message(
+            label::BULK,
+            &wire::chunk(&chunk).into(),
+            &control,
+            &mapping,
+            None,
+        )
+        .await;
+        assert!(matches!(transfer.inbound.try_recv().unwrap(), Inbound::Chunk(value) if value == chunk));
+
+        control
+            .handle_protocol_message(&host_event::encode_permissions(vec![VIEW.into()]))
+            .unwrap();
+        assert!(transfer.stopped());
     }
 }
