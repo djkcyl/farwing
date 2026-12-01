@@ -123,7 +123,7 @@ fn collect() -> Result<LocalSnapshot> {
             .context("解析 PNG 失败")?
             .to_rgba8();
         return Ok(LocalSnapshot {
-            image: Some(super::native::rgba_to_dib(
+            image: Some(super::formats::rgba_to_dib(
                 image.width(),
                 image.height(),
                 &image,

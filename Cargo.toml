@@ -263,7 +263,7 @@ core-foundation = "0.9"
 core-foundation-sys = "0.8"
 # Hiding the system menu bar while a playback window is fullscreen.
 objc2 = { version = "0.6", features = ["exception"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSMenu"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSMenu", "NSPasteboard"] }
 egui-wgpu = { version = "0.36.1", default-features = false }
 wgpu = { version = "30.0", default-features = false, features = ["metal", "wgsl"] }
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }

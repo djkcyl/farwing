@@ -1,5 +1,9 @@
 use super::*;
+use anyhow::Context as _;
 use std::io::Cursor;
+
+/// Anything larger is a transfer, not a clipboard paste.
+const MAX_CLIP: usize = 32 * 1024 * 1024;
 #[cfg(windows)]
 use windows::{
     Win32::System::DataExchange::{GetClipboardFormatNameW, RegisterClipboardFormatW},
@@ -427,6 +431,89 @@ fn dib_to_bmp(d: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(&((14 + offset) as u32).to_le_bytes());
     out.extend_from_slice(d);
     Ok(out)
+}
+
+/// A packed device-independent bitmap, as CF_DIB carries it.
+pub(super) fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    ensure!(dib.len() >= 40, "位图数据过短");
+    let header = u32::from_le_bytes(dib[0..4].try_into()?) as usize;
+    ensure!(
+        (40..=124).contains(&header) && dib.len() > header,
+        "不支持的位图头"
+    );
+    let width = i32::from_le_bytes(dib[4..8].try_into()?);
+    let height = i32::from_le_bytes(dib[8..12].try_into()?);
+    let depth = u16::from_le_bytes(dib[14..16].try_into()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into()?);
+    ensure!(depth == 32 || depth == 24, "仅支持 24/32 位位图");
+    // BI_RGB and BI_BITFIELDS with the usual masks share this pixel layout.
+    ensure!(compression == 0 || compression == 3, "不支持压缩位图");
+    let bottom_up = height > 0;
+    let width = u32::try_from(width.abs()).context("位图宽度无效")?;
+    let height = u32::try_from(height.abs()).context("位图高度无效")?;
+    ensure!(
+        width > 0 && height > 0 && width <= 32768 && height <= 32768,
+        "位图尺寸无效"
+    );
+    let bytes = usize::from(depth / 8);
+    let stride = ((width as usize * bytes) + 3) & !3;
+    let masks = if compression == 3 { 12 } else { 0 };
+    let start = header + masks;
+    ensure!(
+        dib.len() >= start + stride * height as usize,
+        "位图数据不完整"
+    );
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    for row in 0..height as usize {
+        let source = if bottom_up {
+            height as usize - 1 - row
+        } else {
+            row
+        };
+        let line = &dib[start + source * stride..][..stride];
+        for column in 0..width as usize {
+            let pixel = &line[column * bytes..][..bytes];
+            let target = (row * width as usize + column) * 4;
+            rgba[target] = pixel[2];
+            rgba[target + 1] = pixel[1];
+            rgba[target + 2] = pixel[0];
+            rgba[target + 3] = if bytes == 4 { pixel[3] } else { 255 };
+        }
+    }
+    // A 32-bit DIB with an all-zero alpha channel is opaque in practice.
+    if bytes == 4 && rgba.iter().skip(3).step_by(4).all(|alpha| *alpha == 0) {
+        for alpha in rgba.iter_mut().skip(3).step_by(4) {
+            *alpha = 255;
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+pub(super) fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    ensure!(width > 0 && height > 0, "图片尺寸无效");
+    let pixels = width as usize * height as usize;
+    ensure!(rgba.len() >= pixels * 4, "图片数据不完整");
+    ensure!(pixels * 4 <= MAX_CLIP, "图片过大");
+    let mut dib = Vec::with_capacity(40 + pixels * 4);
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(width as i32).to_le_bytes());
+    // Positive height keeps the bottom-up order Windows applications expect.
+    dib.extend_from_slice(&(height as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&((pixels * 4) as u32).to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    for row in (0..height as usize).rev() {
+        for column in 0..width as usize {
+            let pixel = &rgba[(row * width as usize + column) * 4..][..4];
+            dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    Ok(dib)
 }
 
 #[cfg(test)]
