@@ -1483,6 +1483,24 @@ impl State {
         ensure!(lease.requested(), "显示操作已取消");
         self.intend_layout(&desired)?;
         desired.apply()?;
+        // Windows activates a freshly attached output asynchronously; until
+        // that lands, set_dpi/set_resolution bail with 「目标显示器未启用」.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            ensure!(lease.requested(), "显示操作已取消");
+            if Topology::query(true)?
+                .metadata()?
+                .iter()
+                .any(|t| t.identity == target.identity)
+            {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "虚拟显示器创建后未启用"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
         if spec.dpi > 0 {
             self.intend_dpi(&target.identity, spec.dpi)?;
             target.set_dpi(spec.dpi, || lease.requested())?;
