@@ -96,6 +96,9 @@ struct Shared {
     /// The call output: what it plays goes to this device's loopback
     /// captures to take out (`chat-design.md` §9.3).
     call: AtomicBool,
+    /// The volume mixer muted this process's sound on the output: the
+    /// published call is silent then, as the loopback is.
+    session_muted: AtomicBool,
 }
 
 /// Cinema-mode playout buffers. Video waits this long after its expected
@@ -214,6 +217,7 @@ impl AudioPlayback {
                 cinema: AtomicBool::new(false),
                 added_voices: Mutex::default(),
                 call: AtomicBool::new(false),
+                session_muted: AtomicBool::new(false),
             }),
             worker: Mutex::new(None),
         }))
@@ -743,7 +747,7 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 if let Some(writer) = renderer.published {
                     let time = info.timestamp().callback.duration_since(cpal::StreamInstant::ZERO);
                     writer.anchor((time.as_nanos() / 100) as u64, renderer.unconsumed());
-                    renderer.gain = gain;
+                    renderer.gain = if shared.session_muted.load(Ordering::Relaxed) { 0.0 } else { gain };
                 }
                 let mut peaks = [0.0_f32; 2];
                 let mut input_peaks = [0.0_f32; 2];
@@ -822,14 +826,58 @@ fn open_output(
     }
 }
 
+/// This process's default audio session on output `id` (the one its streams
+/// join): named for the volume mixer, and its volume control.
+fn mixer_session(id: &str) -> Option<windows::Win32::Media::Audio::ISimpleAudioVolume> {
+    use windows::Win32::Media::Audio::{IAudioSessionManager, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::core::HSTRING;
+    // SAFETY: plain COM calls on interfaces this function holds.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDevice(&HSTRING::from(id)).ok()?;
+        let manager: IAudioSessionManager = device.Activate(CLSCTX_ALL, None).ok()?;
+        if let Ok(control) = manager.GetAudioSessionControl(None, 0) {
+            let _ = control.SetDisplayName(&HSTRING::from(crate::product::PRODUCT_NAME), std::ptr::null());
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = control.SetIconPath(&HSTRING::from(format!("{},0", exe.display())), std::ptr::null());
+            }
+        }
+        manager.GetSimpleAudioVolume(None, 0).ok()
+    }
+}
+
+/// Sets this process's mixer volume and mute on output `id` (`dev call-sound`).
+pub(crate) fn set_mixer(id: &str, volume: f32, mute: bool) {
+    // SAFETY: COM for the calling thread.
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    if let Some(session) = mixer_session(id) {
+        // SAFETY: plain calls on the session's volume control.
+        unsafe {
+            let _ = session.SetMasterVolume(volume, std::ptr::null());
+            let _ = session.SetMute(mute, std::ptr::null());
+        }
+    }
+}
+
 fn output_worker(shared: Arc<Shared>) {
     // CPAL's WASAPI default-device monitor delivers StreamInvalidated /
     // DeviceNotAvailable to the error callback. Wake this owner immediately;
     // the periodic check is only a fallback while no stream can report events.
     let _ = shared.output_thread.set(std::thread::current());
+    // SAFETY: COM for this thread (the session's volume below).
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
     let host = cpal::default_host();
     let failed = Arc::new(AtomicBool::new(false));
     let mut stream = None;
+    // This process's session on the open output, as the volume mixer sets
+    // it, and the slider last seen.
+    let mut session: Option<windows::Win32::Media::Audio::ISimpleAudioVolume> = None;
+    let mut slider: Option<f32> = None;
     let mut current_id = None;
     let mut current_selection = None;
     let mut current_generation = 0;
@@ -938,6 +986,10 @@ fn output_worker(shared: Arc<Shared>) {
                         // limit is local to device reselection.
                         failures = 0;
                         stream = Some(output);
+                        session = device
+                            .as_ref()
+                            .and_then(|d| d.id().ok())
+                            .and_then(|id| mixer_session(id.id()));
                         let name = device
                             .as_ref()
                             .and_then(|device| device.description().ok())
@@ -954,7 +1006,33 @@ fn output_worker(shared: Arc<Shared>) {
             }
             next_check = Instant::now() + Duration::from_secs(1);
         }
-        std::thread::park_timeout(Duration::from_millis(100));
+        if stream.is_none() {
+            session = None;
+            slider = None;
+        }
+        if let Some(volume) = &session {
+            // SAFETY: plain queries of the session's volume.
+            let (muted, level) = unsafe {
+                (volume.GetMute().is_ok_and(|m| m.as_bool()), volume.GetMasterVolume().ok())
+            };
+            shared.session_muted.store(muted, Ordering::Relaxed);
+            // The slider's curve is the mixer's own: a move is told, and
+            // the loopback's canceller learns the new gain.
+            if level.is_some() && slider.is_some_and(|s| level.is_some_and(|l| (l - s).abs() > 0.001)) {
+                if shared.call.load(Ordering::Relaxed)
+                    && let Some(writer) = crate::platform::windows::call_sound::writer()
+                {
+                    writer.mixer_moved();
+                }
+            }
+            slider = level.or(slider);
+        } else {
+            shared.session_muted.store(false, Ordering::Relaxed);
+        }
+        // A call follows the mixer closely (a mute within 20 ms): its sound
+        // is taken out of the loopback by what was played.
+        let wait = if shared.call.load(Ordering::Relaxed) { 20 } else { 100 };
+        std::thread::park_timeout(Duration::from_millis(wait));
     }
     drop(stream);
     shared.clear_levels();

@@ -1680,7 +1680,23 @@ pub async fn dev_call_sound(device: &str, seconds: u64, other: f32) -> Result<()
     let background = if other > 0.0 { Some(background(music)?) } else { None };
     tokio::time::sleep(std::time::Duration::from_secs(quiet)).await;
     let (call, call_task) = play(talk[..talk.len() - 48_000 * quiet as usize].to_vec())?;
+    // Halfway through the call the volume mixer turns this program down to
+    // 40 %, a quarter later mutes it: the reference has to follow.
+    let mixer_id = id.id().to_owned();
+    let call_seconds = seconds - quiet;
+    let mixer = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(call_seconds / 2)).await;
+        let id = mixer_id.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::media::audio::set_mixer(&id, 0.4, false)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(call_seconds / 4)).await;
+        let _ = tokio::task::spawn_blocking(move || crate::media::audio::set_mixer(&mixer_id, 0.4, true)).await;
+    });
     let _ = call_task.await;
+    mixer.abort();
+    {
+        let id = id.id().to_owned();
+        let _ = tokio::task::spawn_blocking(move || crate::media::audio::set_mixer(&id, 1.0, false)).await;
+    }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     drop((raw, clean));
     call.close().await;
@@ -1706,6 +1722,7 @@ pub async fn dev_call_sound(device: &str, seconds: u64, other: f32) -> Result<()
             "device": output.description()?.name(),
             "call_over_other_db": (quiet > 0).then_some(format!("{call_db:.1}")),
             "left_db_per_second": left,
+            "recorded_db_per_second": raw.iter().take(seconds as usize).map(|r| format!("{:.0}", 10.0 * r.max(1e-12).log10())).collect::<Vec<_>>(),
         })
     );
     Ok(())

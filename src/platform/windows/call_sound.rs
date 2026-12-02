@@ -17,7 +17,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::PCWSTR;
 
-const MAGIC: u32 = 0x4657_4353;
+const MAGIC: u32 = 0x4657_4354;
 /// Frames the ring holds (2 s at 48 kHz).
 const CAPACITY: u64 = 96_000;
 /// How long a block waits for its reference to be written.
@@ -42,6 +42,8 @@ struct Header {
     /// 100 ns).
     anchor_frame: AtomicU64,
     anchor_time: AtomicU64,
+    /// Moves of the volume mixer's slider for this program.
+    mixer: AtomicU64,
 }
 
 const SIZE: usize = size_of::<Header>() + CAPACITY as usize * 2 * size_of::<f32>();
@@ -196,6 +198,12 @@ impl Writer {
         header.endpoint.store(endpoint_key(endpoint), Ordering::Release);
     }
 
+    /// The volume mixer's slider for this program moved: the gain to the
+    /// loopback changed.
+    pub(crate) fn mixer_moved(&self) {
+        self.0.header().mixer.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// The output stream closed.
     pub(crate) fn end(&self) {
         self.0.header().endpoint.store(0, Ordering::Release);
@@ -245,6 +253,10 @@ pub(crate) struct Reader {
     /// range since the last report.
     drift: Option<i64>,
     drift_range: (i64, i64),
+    /// The loopback's energy before and after, while a call plays.
+    energy: (f64, f64),
+    /// The mixer moves seen.
+    mixer: u64,
 }
 
 impl Reader {
@@ -262,6 +274,8 @@ impl Reader {
             stalled: None,
             drift: None,
             drift_range: (i64::MAX, i64::MIN),
+            energy: (0.0, 0.0),
+            mixer: 0,
         }
     }
 
@@ -282,19 +296,56 @@ impl Reader {
     }
 
     /// Takes the call out of `block`, whose first frame the loopback
-    /// recorded at `time` (QPC, 100 ns).
+    /// recorded at `time` (QPC, 100 ns). Every block goes through the
+    /// canceller, call or not: a call's tail still comes out after it ends.
     pub(crate) fn cancel(&mut self, block: &mut [f32; FRAMES * 2], time: u64) {
+        let playing = self.take_reference(time);
+        if !playing {
+            self.reference.fill(0.0);
+        }
+        let before: f32 = block.iter().map(|v| v * v).sum();
+        self.canceller.process(block, &self.reference);
+        if playing {
+            self.energy.0 += f64::from(before);
+            self.energy.1 += f64::from(block.iter().map(|v| v * v).sum::<f32>());
+        }
+        if self.reported.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+            self.reported = Some(Instant::now());
+            let (delay, explained) = self.canceller.state();
+            if self.energy.0 > 0.0 {
+                tracing::info!(
+                    ?delay,
+                    explained,
+                    kept_db = (10.0 * (self.energy.1 / self.energy.0).log10()) as f32,
+                    drift = ?self.drift_range,
+                    "call sound taken out of the loopback"
+                );
+            }
+            self.energy = (0.0, 0.0);
+            self.drift_range = (i64::MAX, i64::MIN);
+        }
+    }
+
+    /// The call's 10 ms that play when the loopback recorded at `time`,
+    /// into `self.reference`; `false` while no call plays on this endpoint.
+    fn take_reference(&mut self, time: u64) -> bool {
         if self.mapping.is_none() && self.tried.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
             self.tried = Some(Instant::now());
             self.mapping = Mapping::open();
         }
-        let Some(mapping) = &self.mapping else { return };
+        let Some(mapping) = &self.mapping else { return false };
         let header = mapping.header();
         let samples = mapping.samples();
         let endpoint = header.endpoint.load(Ordering::Acquire);
         let generation = header.generation.load(Ordering::Acquire);
         let anchor = Self::anchor(header);
         let written = header.written.load(Ordering::Acquire);
+        let mixer = header.mixer.load(Ordering::Acquire);
+        if mixer != self.mixer {
+            self.mixer = mixer;
+            tracing::debug!("volume mixer moved; learning the call's gain again");
+            self.canceller.relearn();
+        }
         // A closed output still has its last written frames to play.
         let closing = endpoint == 0
             && self
@@ -305,7 +356,7 @@ impl Reader {
             if self.position.take().is_some() {
                 self.canceller.reset();
             }
-            return;
+            return false;
         }
         if generation != self.generation {
             self.generation = generation;
@@ -313,13 +364,13 @@ impl Reader {
                 self.canceller.reset();
             }
         }
-        let Some((frame, at)) = anchor else { return };
+        let Some((frame, at)) = anchor else { return false };
         // The frame being written when the loopback recorded this block:
         // what the loopback holds is the device's buffer (10–20 ms) older,
         // so the call comes back a little after its reference.
         let elapsed = i128::from(time) - i128::from(at);
         let target = i128::from(frame) + elapsed * 48_000 / 10_000_000;
-        let Ok(target) = u64::try_from(target) else { return };
+        let Ok(target) = u64::try_from(target) else { return false };
         match self.position {
             Some(position) if position.abs_diff(target) <= SLACK => {}
             Some(_) => {
@@ -358,13 +409,7 @@ impl Reader {
         } else {
             self.reference.fill(0.0);
         }
-        self.canceller.process(block, &self.reference);
         self.position = Some(position + FRAMES as u64);
-        if self.reported.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
-            self.reported = Some(Instant::now());
-            let (delay, explained) = self.canceller.state();
-            tracing::debug!(?delay, explained, drift = ?self.drift_range, "call sound in the loopback");
-            self.drift_range = (i64::MAX, i64::MIN);
-        }
+        true
     }
 }

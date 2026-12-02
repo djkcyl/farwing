@@ -35,6 +35,10 @@ const SLOW_MEMORY: f32 = 4.0;
 const FAST_MEMORY: f32 = 0.25;
 /// A reference quieter than this (mean square) is silence: nothing to learn.
 const SILENT: f32 = 1e-7;
+/// A filter is used once it explains this share of the input: a fit to
+/// chance explains about TAPS over the samples remembered (0.1 %), and the
+/// call may be a small part of a loud desktop.
+const APPLY: f32 = 0.003;
 /// History kept per channel: the longest delay, the filter, a segment.
 const HISTORY: usize = 16_384 + 2 * SEGMENT;
 
@@ -174,6 +178,13 @@ impl Canceller {
         *self = Self::new();
     }
 
+    /// The gain changed (the volume mixer): the filters start again, the
+    /// delay and the history stay.
+    pub(crate) fn relearn(&mut self) {
+        self.channels = [Channel::new(), Channel::new()];
+        self.learned = 0;
+    }
+
     /// The delay found (samples), and how much of the input the filters
     /// explain (0–1).
     pub(crate) fn state(&self) -> (Option<usize>, f32) {
@@ -239,14 +250,14 @@ impl Canceller {
                 let d = near[i * 2 + ch];
                 slow_left += (d - slow) * (d - slow);
                 fast_left += (d - fast) * (d - fast);
-                out[i] = if channel.slow.explained > 0.01 { d - slow } else { d };
+                out[i] = if channel.slow.explained > APPLY { d - slow } else { d };
             }
             if active {
                 for (fit, left) in [(&mut channel.slow, slow_left), (&mut channel.fast, fast_left)] {
                     let left = left / FRAMES as f32;
                     fit.residual = if fit.residual == f32::MAX { left } else { 0.9 * fit.residual + 0.1 * left };
                 }
-                if channel.fast.residual < 0.3 * channel.slow.residual && channel.fast.explained > 0.01 {
+                if channel.fast.residual < 0.3 * channel.slow.residual && channel.fast.explained > APPLY {
                     tracing::debug!(
                         slow = channel.slow.residual,
                         fast = channel.fast.residual,
