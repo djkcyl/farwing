@@ -6,9 +6,7 @@ use super::{
     recovery, recovery_backoff, report_progress, viewing,
 };
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo};
-#[cfg(windows)]
-use crate::media::detect_local_display;
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, local_display_or_default};
 use crate::transport::direct::{self, Target, client::Auth};
 use anyhow::{Context as _, Result};
 use farwing_client_core::session::controller::progress::{ConnectionProgress, RetryNow};
@@ -250,7 +248,7 @@ pub(crate) async fn connect_headless(
     cancel: &CancellationToken,
 ) -> Result<(ControllerConnection, DirectHello)> {
     let local = direct::local_device()?;
-    let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
+    let display = local_display_or_default();
     let profile = options.resolve(display)?;
     connect_once(
         request,
@@ -282,7 +280,7 @@ pub(crate) async fn connect_viewer(
 ) -> Result<(ControllerConnection, String)> {
     report_progress(reporter, 1, t().session.progress_preparing_direct, "");
     let local = direct::local_device()?;
-    let profile = options.resolve(LocalDisplayInfo::FALLBACK)?;
+    let profile = options.resolve(local_display_or_default())?;
     let started_at = chrono::Utc::now().timestamp();
     let (connection, host, relation) = connect_once(
         request,

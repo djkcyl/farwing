@@ -10,7 +10,7 @@ pub(crate) use windows::input::keyboard;
 #[cfg(windows)]
 pub(crate) use windows::device_profile;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::device_profile;
+pub(crate) use linux::{device_profile, display};
 
 #[cfg(windows)]
 pub(crate) mod windows;

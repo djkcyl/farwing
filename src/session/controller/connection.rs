@@ -358,10 +358,7 @@ pub(super) async fn resolve_connection_with_client(
         .lock_owned()
         .await;
 
-    let display = crate::media::detect_local_display().unwrap_or_else(|error| {
-        tracing::warn!(error = %format!("{error:#}"), "local display not detected; using 1080p60");
-        LocalDisplayInfo::FALLBACK
-    });
+    let display = local_display_or_default();
     let profile = options.resolve(display)?;
     report_progress(
         reporter,

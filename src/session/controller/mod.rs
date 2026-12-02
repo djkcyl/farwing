@@ -4,9 +4,9 @@ use crate::account::power::{PowerAction, PowerReceipt};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, VideoCodec};
-#[cfg(windows)]
-use crate::media::detect_local_display;
+use crate::media::{
+    ConnectionMediaOptions, ConnectionMediaProfile, VideoCodec, local_display_or_default,
+};
 use crate::transport::rtc::{
     ForwardedTrack, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
     VideoFrameSink,

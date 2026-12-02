@@ -1794,6 +1794,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "wayland-client",
  "webp",
  "webrtc",
  "windows",
