@@ -675,9 +675,16 @@ async fn apply_setting(
                         conversion = true;
                     }
                     Err(error) => {
+                        let error_message = format!("{error:#}");
+                        tracing::warn!(
+                            width = size.0,
+                            height = size.1,
+                            error = %error_message,
+                            "跟随本地切换超级屏失败"
+                        );
                         return Ok(vec![PbError {
                             error_code: -5,
-                            error_message: format!("{error:#}"),
+                            error_message,
                             error_detail: serde_json::json!({"error_code":501}).to_string(),
                         }]);
                     }

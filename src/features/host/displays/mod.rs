@@ -1424,14 +1424,14 @@ impl State {
             spec.height,
             spec.hz,
         )?;
-        // Monitor arrival and activation are separate from the IOCTL result.
+        // 驱动返回后，目标还需要出现在 Windows 拓扑里。
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let target = loop {
             ensure!(lease.requested(), "显示操作已取消");
-            let targets = Topology::query(false)?.targets()?;
+            let targets = Topology::query(false)?.metadata()?;
             if let Some(target) = targets
                 .into_iter()
-                .find(|t| t.adapter == output.adapter && t.target == output.target)
+                .find(|t| t.adapter == output.adapter && t.target == output.target && t.available)
             {
                 break target;
             }
@@ -1482,29 +1482,10 @@ impl State {
         });
         ensure!(lease.requested(), "显示操作已取消");
         self.intend_layout(&desired)?;
-        desired.apply()?;
-        // Windows activates a freshly attached output asynchronously; until
-        // that lands, set_dpi/set_resolution bail with 「目标显示器未启用」.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            ensure!(lease.requested(), "显示操作已取消");
-            if Topology::query(true)?
-                .metadata()?
-                .iter()
-                .any(|t| t.identity == target.identity)
-            {
-                break;
-            }
-            ensure!(
-                std::time::Instant::now() < deadline,
-                "虚拟显示器创建后未启用"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        if spec.dpi > 0 {
-            self.intend_dpi(&target.identity, spec.dpi)?;
-            target.set_dpi(spec.dpi, || lease.requested())?;
-        }
+        ensure!(
+            !desired.apply()?.contains(&target.identity),
+            "扩展布局未纳入新虚拟显示器"
+        );
         if super_screen {
             let mut only = desired.targets.last().cloned().context("缺少超级屏布局")?;
             only.left = 0;
@@ -1514,10 +1495,52 @@ impl State {
                 targets: vec![only],
             };
             self.intend_layout(&layout)?;
-            layout.apply()?;
+            ensure!(
+                layout.apply().context("提交仅超级屏布局失败")?.is_empty(),
+                "仅超级屏布局未纳入新虚拟显示器"
+            );
         }
+        // 到达可能已经耗去数秒；最终布局和采集枚举共用原有的激活等待预算。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut screen = loop {
+            ensure!(lease.requested(), "显示操作已取消");
+            let observed = (|| -> Result<_> {
+                let topology = Topology::query(true).context("虚拟显示器最终布局未就绪")?;
+                // 无身份的活动路径也不能留在仅超级屏布局里。
+                #[cfg(windows)]
+                ensure!(
+                    !super_screen || topology.paths.len() == 1,
+                    "超级屏最终布局未就绪：活动输出不是一个"
+                );
+                let targets = topology.metadata().context("虚拟显示器最终布局未就绪")?;
+                ensure!(
+                    targets.iter().any(|t| {
+                        t.active
+                            && t.available
+                            && t.adapter == output.adapter
+                            && t.target == output.target
+                            && t.identity == target.identity
+                    }),
+                    "虚拟显示器最终布局未就绪"
+                );
+                find_screen(&target.identity).context("虚拟显示器未被采集枚举")
+            })();
+            match observed {
+                Ok(screen) => break screen,
+                Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        };
+        if spec.dpi > 0 {
+            ensure!(lease.requested(), "显示操作已取消");
+            self.intend_dpi(&target.identity, spec.dpi)?;
+            target.set_dpi(spec.dpi, || lease.requested())?;
+        }
+        ensure!(lease.requested(), "显示操作已取消");
         self.applied()?;
-        let mut screen = find_screen(&target.identity)?;
+        if spec.dpi > 0 {
+            screen = find_screen(&target.identity)?;
+        }
         screen.id = display::source_id(&format!("openuuyc-virtual/{}", spec.guid))?;
         screen.render_adapter = self.render_adapter;
         if spec.kind == 1 {
