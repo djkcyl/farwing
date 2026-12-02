@@ -22,6 +22,8 @@ pub(crate) use native::{
 // area's top; X11 and Wayland window managers do that on their own.
 #[cfg(windows)]
 pub(crate) use native::constrain_drag_position;
+#[cfg(target_os = "macos")]
+pub(crate) use native::configure_green_button;
 
 /// 平台一致的全屏判定:macOS 走 simple_fullscreen(kiosk),winit 的
 /// `Window::fullscreen()` 不反映它。
@@ -29,9 +31,6 @@ pub(crate) fn is_fullscreen(window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::WindowExtMacOS as _;
-        // The green button's native fullscreen is rerouted to kiosk here;
-        // kiosk is the fullscreen that owns the notch strip.
-        native::adopt_native_fullscreen(window);
         window.fullscreen().is_some() || window.simple_fullscreen()
     }
     #[cfg(not(target_os = "macos"))]

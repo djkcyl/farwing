@@ -27,6 +27,8 @@ use crate::ui::chrome::{
     resize_regions, set_fullscreen, title_bar_height, title_bar_panel,
     update_nonmodal_window_resize, window_title_bar,
 };
+#[cfg(target_os = "macos")]
+use crate::ui::chrome::configure_green_button;
 use crate::ui::controls::{ViewerCaptionIcon, viewer_caption_button_sized};
 use crate::ui::gfx::{UiPresenter, UiTimingAudit, split_output};
 use crate::ui::window_manager::{Event as UiEvent, Repaint as UiRepaintEvent};
@@ -424,22 +426,8 @@ impl ConnectingWindowsRunner {
     ) -> Self {
         let (requests, request_rx) = std_mpsc::channel();
         Self {
-            // macOS:CAMetalLayer 不给不可见窗口发 drawable(见 ui/windows.rs);
-            // borderless_game 让 kiosk 全屏用 Hide* 硬压菜单栏/Dock,而非
-            // AutoHide*(贴边仍会浮出)。
-            attributes: {
-                #[cfg(target_os = "macos")]
-                use winit::platform::macos::WindowAttributesExtMacOS as _;
-                let attributes = WindowAttributes::default().with_visible(!cfg!(target_os = "macos"));
-                #[cfg(target_os = "macos")]
-                {
-                    attributes.with_borderless_game(true)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    attributes
-                }
-            }
+            attributes: WindowAttributes::default()
+                .with_visible(!cfg!(target_os = "macos"))
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
                 .with_window_icon(Some(crate::ui::branding::window_icon()))
                 .with_decorations(cfg!(target_os = "macos"))
@@ -578,6 +566,12 @@ impl ConnectingWindowsRunner {
         );
         let graphics = crate::ui::gfx::create_device(event_loop, window)?;
         let presenter = UiPresenter::new(window.clone(), &graphics)?;
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowExtMacOS as _;
+            window.set_borderless_game(true);
+            configure_green_button(window, None);
+        }
         Ok((
             Shell {
                 context,
@@ -617,6 +611,8 @@ impl ConnectingWindowsRunner {
                         )
                     });
                     configure_audio_window(&window, false);
+                    #[cfg(target_os = "macos")]
+                    configure_green_button(&window, None);
                     window.set_visible(true);
                     self.audio = Some(audio);
                     window.request_redraw();
@@ -668,6 +664,8 @@ impl ConnectingWindowsRunner {
                         },
                     ) {
                         Ok(player) => {
+                            #[cfg(target_os = "macos")]
+                            configure_green_button(&window, Some(toggle_fullscreen));
                             window.set_visible(true);
                             self.stage = Stage::Playing(Box::new(player));
                         }
@@ -688,11 +686,15 @@ impl ConnectingWindowsRunner {
                     self.alias = alias.clone();
                     self.generation += 1;
                     self.audio = None;
-                    if let Some(window) = &self.window
-                        && !window.is_resizable()
-                    {
-                        restore_video_window_constraints(window);
-                        let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                    if let Some(window) = &self.window {
+                        #[cfg(target_os = "macos")]
+                        set_fullscreen(window, None);
+                        if !window.is_resizable() {
+                            restore_video_window_constraints(window);
+                            let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                        }
+                        #[cfg(target_os = "macos")]
+                        configure_green_button(window, None);
                     }
                     let _ = display.send(ViewerDisplayHandle::default());
                     if let Some(shell) = self.shell.as_mut() {
@@ -784,6 +786,8 @@ impl ConnectingWindowsRunner {
         }
         // 旧主窗口离场。Player 的唤醒只撤销自己那份登记。
         if let Some(old) = self.window.take() {
+            #[cfg(target_os = "macos")]
+            set_fullscreen(&old, None);
             old.set_visible(false);
         }
         let old_stage = std::mem::replace(&mut self.stage, Stage::Playing(player));
@@ -808,6 +812,8 @@ impl ConnectingWindowsRunner {
         }
         let mut slot = self.detached.remove(index);
         slot.close = true;
+        #[cfg(target_os = "macos")]
+        set_fullscreen(&slot.window, None);
         slot.window.set_visible(false);
         slot.pending = None;
         if let DetachedStage::Playing(player) = &slot.stage {
@@ -899,8 +905,6 @@ impl ConnectingWindowsRunner {
             .find(|screen| screen.id == screen_id)
             .map_or_else(String::new, |screen| screen.label(&catalog));
 
-        #[cfg(target_os = "macos")]
-        use winit::platform::macos::WindowAttributesExtMacOS as _;
         let attributes = WindowAttributes::default()
             .with_visible(!cfg!(target_os = "macos"))
             .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias))
@@ -1042,6 +1046,8 @@ impl ConnectingWindowsRunner {
                         },
                     ) {
                         Ok(player) => {
+                            #[cfg(target_os = "macos")]
+                            configure_green_button(&slot.window, Some(toggle_fullscreen));
                             slot.tabs.clone_from(&player.tabs);
                             slot.stage = DetachedStage::Playing(Box::new(player));
                             slot.next_repaint = Some(Instant::now());
@@ -1622,6 +1628,10 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.close_detached_all();
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.window {
+            set_fullscreen(window, None);
+        }
         self.stage = Stage::Finished;
         self.shell = None;
         self.window = None;
