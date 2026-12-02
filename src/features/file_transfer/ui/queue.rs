@@ -187,7 +187,8 @@ pub(super) fn show(
                         egui::Stroke::new(1., theme::LINE),
                     );
                     let source = r.source.as_str();
-                    let is_separator = |c| c == '/' || (c == '\\' && !source.starts_with('/'));
+                    let posix = cfg!(target_os = "linux") && source.starts_with('/');
+                    let is_separator = |c| c == '/' || (c == '\\' && !posix);
                     let name = source
                         .trim_end_matches(is_separator)
                         .rsplit(is_separator)

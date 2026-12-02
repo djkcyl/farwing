@@ -57,6 +57,7 @@ pub fn pixels_per_point(egui_ctx: &egui::Context, window: &Window) -> f32 {
     egui_zoom_factor * native_pixels_per_point
 }
 
+#[cfg(target_os = "linux")]
 /// Registers a region where clipboard shortcuts stay as ordinary key events.
 /// Outside it, or once the returned handle is dropped, they stay local.
 pub fn clipboard_shortcut_passthrough(
@@ -73,6 +74,7 @@ pub fn clipboard_shortcut_passthrough(
     region
 }
 
+#[cfg(target_os = "linux")]
 fn clipboard_shortcut_region_id(viewport: ViewportId) -> egui::Id {
     egui::Id::new(("egui-winit-clipboard-shortcut-passthrough", viewport))
 }
@@ -1037,7 +1039,8 @@ impl State {
         // are mapped to the physical keys that normally contain C, X, V, etc.
         // See also: https://github.com/emilk/egui/issues/3653
         if let Some(active_key) = logical_key.or(physical_key) {
-            if pressed
+            #[cfg(target_os = "linux")]
+            let clipboard_pressed = pressed
                 && !(self.egui_input.focused
                     && self.pointer_pos_in_points.is_some_and(|pos| {
                         self.egui_ctx
@@ -1052,8 +1055,10 @@ impl State {
                                     region.is_some_and(|region| region.contains(pos))
                                 })
                             })
-                    }))
-            {
+                    }));
+            #[cfg(not(target_os = "linux"))]
+            let clipboard_pressed = pressed;
+            if clipboard_pressed {
                 if is_cut_command(self.modifiers, active_key) {
                     self.egui_input.events.push(egui::Event::Cut);
                     return;

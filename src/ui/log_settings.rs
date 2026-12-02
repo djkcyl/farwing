@@ -23,7 +23,13 @@ impl LogSettings {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        self.show_with_header(ui, |_| {});
+    }
+
+    /// Draw diagnostics before the settings controls when logging is ready.
+    pub(crate) fn show_with_header(&mut self, ui: &mut egui::Ui, header: impl FnOnce(&mut egui::Ui)) {
         let text = &t().settings;
         let Some(snapshot) = logging::snapshot() else {
             ui.label(text.logging_not_ready);
@@ -34,8 +40,12 @@ impl LogSettings {
             self.draft = Some(snapshot.settings.clone());
             self.baseline = Some(snapshot.settings.clone());
         }
+        header(ui);
         ui.horizontal(|ui| {
-            if ui.add(controls::primary(t().common.save)).clicked() {
+            let save = controls::primary(t().common.save);
+            #[cfg(windows)]
+            let save = save.min_size(vec2(84.0, controls::HEIGHT));
+            if ui.add(save).clicked() {
                 match logging::apply(self.draft.as_ref().unwrap().clone()) {
                     Ok(()) => {
                         let saved = logging::snapshot().unwrap().settings;
@@ -74,13 +84,17 @@ impl LogSettings {
         ui.separator();
         controls::page_scroll("log-settings-scroll").show(ui, |ui| {
             let draft = self.draft.as_mut().unwrap();
-            ui.horizontal_wrapped(|ui| {
+            let defaults = |ui: &mut egui::Ui| {
                 ui.label(text.client_default);
                 level_picker(ui, "application-level", &mut draft.application);
                 ui.add_space(12.0);
                 ui.label(text.third_party_default);
                 level_picker(ui, "dependency-level", &mut draft.dependencies);
-            });
+            };
+            #[cfg(windows)]
+            ui.horizontal(defaults);
+            #[cfg(target_os = "linux")]
+            ui.horizontal_wrapped(defaults);
             ui.add_space(12.0);
             ui.add(controls::singleline(&mut self.search, controls::HEIGHT)
                 .hint_text(text.search_modules).desired_width(ui.available_width()));
