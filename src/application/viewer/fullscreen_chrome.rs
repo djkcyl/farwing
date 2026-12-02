@@ -35,6 +35,11 @@ impl FullscreenChrome {
         self.sync_mode(active, ball_enabled);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn uses_ball(&self) -> bool {
+        self.ball_enabled
+    }
+
     fn sync_mode(&mut self, active: bool, ball_enabled: bool) {
         if self.active == active && self.ball_enabled == ball_enabled {
             return;
@@ -267,7 +272,7 @@ impl FullscreenChrome {
             let screen = ctx.input(|i| i.viewport_rect());
             // shortcut: 定位诊断,截图对照后移除
             tracing::debug!(?screen, content = ?ctx.content_rect(), "strip anchor rect");
-            let padding = egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 2));
+            let padding = egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 1));
             let mut action = R::default();
             let left_width = (screen.width() / 2.0 - 24.0).clamp(160.0, 520.0);
             let left = egui::Area::new(egui::Id::new("viewer-fullscreen-left"))
@@ -276,7 +281,8 @@ impl FullscreenChrome {
                 .movable(false)
                 .show(ctx, |ui| {
                     padding.show(ui, |ui| {
-                        ui.set_max_width(left_width);
+                        ui.set_width(left_width);
+                        ui.set_height(theme::SCREEN_TAB_HEIGHT);
                         action = caption(ui, true);
                     });
                 });
@@ -288,6 +294,7 @@ impl FullscreenChrome {
                 .show(ctx, |ui| {
                     padding.show(ui, |ui| {
                         ui.set_width(right_width - 16.0);
+                        ui.set_height(theme::SCREEN_TAB_HEIGHT);
                         action = caption(ui, false);
                     });
                 });

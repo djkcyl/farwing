@@ -27,7 +27,7 @@ use crate::ui::chrome::{
     resize_regions, set_fullscreen, title_bar_height, title_bar_panel,
     update_nonmodal_window_resize, window_title_bar,
 };
-use crate::ui::controls::{ViewerCaptionIcon, viewer_caption_button as caption_button};
+use crate::ui::controls::{ViewerCaptionIcon, viewer_caption_button_sized};
 use crate::ui::gfx::{UiPresenter, UiTimingAudit, split_output};
 use crate::ui::window_manager::{Event as UiEvent, Repaint as UiRepaintEvent};
 
@@ -243,6 +243,8 @@ fn draw_window_chrome(
     let pending = player.is_pending();
     // mac 全屏左右分区:左区贴左放设备别名与屏标签,右区贴右放控件按钮;
     // 其他平台还是居中一整条(标题栏 + 控件)。
+    #[cfg(target_os = "macos")]
+    let uses_ball = floating.uses_ball();
     floating.show(&ctx, relative, menu_open, pending, |ui, left| {
         #[cfg(target_os = "macos")]
         if left {
@@ -252,7 +254,15 @@ fn draw_window_chrome(
         #[cfg(target_os = "macos")]
         {
             let bar = ui.available_rect_before_wrap();
-            player.title_bar_controls_strip(ui, bar, window);
+            let mut rect = bar;
+            // 浮球展开栏沿用原裁切；只有刘海栏由父布局预留行高。
+            let button_height = if uses_ball {
+                rect.max.y = rect.top() + 28.0;
+                crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT
+            } else {
+                rect.height()
+            };
+            player.caption_buttons(ui, rect, bar, window, false, button_height);
             false
         }
         #[cfg(not(target_os = "macos"))]
@@ -2700,31 +2710,7 @@ impl Player {
                 bar.top() + crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT,
             ),
         );
-        self.caption_buttons(ui, rect, bar, window, true);
-    }
-
-    /// mac 全屏右区:整条宽度都给控件按钮;屏标签和别名在左区,不在这里画。
-    #[cfg(target_os = "macos")]
-    pub(super) fn title_bar_controls_strip(
-        &mut self,
-        ui: &mut egui::Ui,
-        bar: egui::Rect,
-        window: &Arc<Window>,
-    ) {
-        // 刘海条 32pt:36pt 的标题行高放不下,按钮会被挤出来、竖向还会
-        // 溢出滚动条。压到 28pt 并收紧行距。
-        let height = 28.0;
-        let rect = egui::Rect::from_min_max(
-            bar.min,
-            egui::pos2(bar.right(), bar.top() + height),
-        );
-        let mut strip = ui.new_child(
-            egui::UiBuilder::new().max_rect(rect).layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-            ),
-        );
-        strip.set_clip_rect(rect);
-        self.caption_buttons(&mut strip, rect, bar, window, false);
+        self.caption_buttons(ui, rect, bar, window, true, rect.height());
     }
 
     fn caption_buttons(
@@ -2734,7 +2720,11 @@ impl Player {
         bar: egui::Rect,
         window: &Arc<Window>,
         screens: bool,
+        button_height: f32,
     ) {
+        let caption_button = |ui: &mut egui::Ui, icon, selected, tooltip: &str| {
+            viewer_caption_button_sized(ui, icon, selected, tooltip, button_height)
+        };
         let mut row = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -2936,17 +2926,12 @@ impl Player {
         window: &Arc<Window>,
     ) {
         let bar = ui.available_rect_before_wrap();
-        // 刘海条 32pt,行高 28 与右区一致。
-        let height = 28.0;
         let mut row = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_size(
-                    bar.min,
-                    egui::vec2(ui.available_width(), height),
-                ))
+                .max_rect(bar)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        row.set_clip_rect(row.max_rect());
+        row.set_clip_rect(bar);
         let alias = title.trim_start_matches(crate::VIEWER_TITLE_PREFIX);
         match switcher {
             Some(switcher) => {
@@ -2966,7 +2951,7 @@ impl Player {
         }
         let free = egui::Rect::from_min_max(
             egui::pos2((row.min_rect().right() + 6.0).max(bar.min.x), bar.min.y),
-            egui::pos2(bar.right(), bar.min.y + height),
+            bar.max,
         );
         self.title_bar_screens(ui, free, bar, window);
     }

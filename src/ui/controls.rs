@@ -38,7 +38,8 @@ pub(crate) use performance::{
 };
 pub(crate) use updates::{update_actions, update_device_row, update_prepared_notice};
 pub(crate) use viewer_caption::{
-    ViewerCaptionIcon, viewer_caption_button, viewer_fullscreen_handle,
+    ViewerCaptionIcon, viewer_caption_button, viewer_caption_button_sized,
+    viewer_fullscreen_handle,
 };
 
 pub const HEIGHT: f32 = theme::CONTROL_HEIGHT;

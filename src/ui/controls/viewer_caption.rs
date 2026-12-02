@@ -52,16 +52,24 @@ pub(crate) fn viewer_caption_button(
     selected: bool,
     tooltip: &str,
 ) -> egui::Response {
+    viewer_caption_button_sized(ui, icon, selected, tooltip, theme::WINDOW_TITLE_CONTENT_HEIGHT)
+}
+
+/// `height` 是当前标题行的高度，避免按钮超出 macOS 刘海工具栏的内容区。
+pub(crate) fn viewer_caption_button_sized(
+    ui: &mut egui::Ui,
+    icon: ViewerCaptionIcon,
+    selected: bool,
+    tooltip: &str,
+    height: f32,
+) -> egui::Response {
     let size = if matches!(
         icon,
         ViewerCaptionIcon::Fullscreen | ViewerCaptionIcon::ExitFullscreen
     ) {
-        egui::vec2(
-            theme::VIEWER_FULLSCREEN_BUTTON_WIDTH,
-            theme::WINDOW_TITLE_CONTENT_HEIGHT,
-        )
+        egui::vec2(theme::VIEWER_FULLSCREEN_BUTTON_WIDTH, height)
     } else {
-        egui::Vec2::splat(theme::VIEWER_CAPTION_BUTTON)
+        egui::Vec2::splat(theme::VIEWER_CAPTION_BUTTON.min(height))
     };
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if !ui.is_enabled() {
