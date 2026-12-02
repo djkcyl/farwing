@@ -100,6 +100,7 @@ struct Shared {
     added_voices: Mutex<Vec<Arc<mix::Voice>>>,
     /// The call output: what it plays goes to this device's loopback
     /// captures to take out (`chat-design.md` §9.3).
+    #[cfg(windows)]
     call: AtomicBool,
     /// The volume mixer muted this process's sound on the output: the
     /// published call is silent then, as the loopback is.
@@ -222,6 +223,7 @@ impl AudioPlayback {
                 preference_updates: tokio::sync::watch::channel(None).0,
                 cinema: AtomicBool::new(false),
                 added_voices: Mutex::default(),
+                #[cfg(windows)]
                 call: AtomicBool::new(false),
                 session_muted: AtomicBool::new(false),
             }),
@@ -231,6 +233,7 @@ impl AudioPlayback {
 
     /// This output plays a call: its sound is published for this device's
     /// loopback captures to take out.
+    #[cfg(windows)]
     pub(crate) fn publish_call_sound(&self) {
         self.0.shared.call.store(true, Ordering::Release);
     }
@@ -633,7 +636,9 @@ impl Drop for Engine {
 struct Renderer {
     engine: Engine,
     /// Where the call's blocks go, with this callback's output gain.
+    #[cfg(windows)]
     published: Option<&'static crate::platform::windows::call_sound::Writer>,
+    #[cfg(windows)]
     gain: f32,
     resampler: Option<dsp::Resampler>,
     input: [f32; BLOCK * 2],
@@ -650,6 +655,7 @@ impl Renderer {
             "{}",
             (crate::i18n::t().session.audio_output_rate_unsupported)(rate)
         );
+        #[cfg(windows)]
         let published = if shared.call.load(Ordering::Acquire) {
             crate::platform::windows::call_sound::writer()
         } else {
@@ -657,7 +663,9 @@ impl Renderer {
         };
         Ok(Self {
             engine: Engine::new(shared)?,
+            #[cfg(windows)]
             published,
+            #[cfg(windows)]
             gain: 1.0,
             resampler: if rate == RATE {
                 None
@@ -677,6 +685,7 @@ impl Renderer {
             if self.input_offset == self.input.len() {
                 self.engine.block(&mut self.input)?;
                 self.input_offset = 0;
+                #[cfg(windows)]
                 if let Some(writer) = self.published {
                     writer.push(&self.input, self.gain);
                 }
@@ -703,17 +712,20 @@ impl Renderer {
     }
 
     /// 48 kHz frames produced but not yet handed to the device.
+    #[cfg(windows)]
     fn unconsumed(&self) -> u64 {
         ((self.input.len() - self.input_offset) / 2) as u64
     }
 }
 
-/// An open output stream; a call output's ends its published sound.
+/// Owns the output stream and ends Windows loopback publication on drop.
 struct Playing {
     _stream: cpal::Stream,
+    #[cfg(windows)]
     call: bool,
 }
 
+#[cfg(windows)]
 impl Drop for Playing {
     fn drop(&mut self) {
         if self.call
@@ -733,13 +745,14 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     let channels = config.channels as usize;
     ensure!(channels > 0, "{}", crate::i18n::t().session.audio_output_no_channels);
     let mut renderer = Renderer::new(Arc::clone(&shared), config.sample_rate)?;
+    #[cfg(windows)]
     let published = renderer.published;
     let errors = Arc::clone(&shared);
     let decode_failed = Arc::clone(&failed);
     let stream = device
         .build_output_stream(
             *config,
-            move |output: &mut [T], info: &cpal::OutputCallbackInfo| {
+            move |output: &mut [T], _info: &cpal::OutputCallbackInfo| {
                 shared.callbacks.fetch_add(1, Ordering::Relaxed);
                 let bits = shared.settings.load(Ordering::Relaxed);
                 let gain = if bits & 256 != 0
@@ -750,8 +763,9 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 } else {
                     (bits & 255) as f32 / 100.0
                 };
+                #[cfg(windows)]
                 if let Some(writer) = renderer.published {
-                    let time = info.timestamp().callback.duration_since(cpal::StreamInstant::ZERO);
+                    let time = _info.timestamp().callback.duration_since(cpal::StreamInstant::ZERO);
                     writer.anchor((time.as_nanos() / 100) as u64, renderer.unconsumed());
                     renderer.gain = if shared.session_muted.load(Ordering::Relaxed) { 0.0 } else { gain };
                 }
@@ -802,8 +816,10 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
         .context(crate::i18n::t().session.audio_output_open_failed)?;
     let playing = Playing {
         _stream: stream,
+        #[cfg(windows)]
         call: published.is_some(),
     };
+    #[cfg(windows)]
     if let Some(writer) = published {
         writer.begin(device.id().map(|id| id.id().to_owned()).unwrap_or_default().as_str());
     }
