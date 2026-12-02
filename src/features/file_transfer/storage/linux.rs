@@ -1,6 +1,6 @@
 //! Linux pathname operations. Remote names are walked relative to the open
 //! download directory; local names use POSIX rules, not FILE v2/Win32 rules.
-use super::{FileInfo, numbered_name, safe_relative, temp_name, wire::conflict, wire_modified_ns};
+use super::{FileInfo, numbered_names, safe_relative, temp_name, wire::conflict, wire_modified_ns};
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -348,7 +348,7 @@ pub(super) fn finalized(root: &Directory, relative: &Path, item: &FileInfo) -> R
     Ok(meta.is_file() && meta.len() == item.size && item.mtime_ns() / 100 * 100 == wire_modified_ns(&meta))
 }
 
-pub(super) fn resume_file(root: &Directory, relative: &Path, key: &str) -> Result<Option<(File, Directory)>> {
+pub(super) fn resume_file(root: &Directory, relative: &Path, key: &str) -> Result<Option<(Directory, File)>> {
     let Some(parent) = if_present(root.parent(relative, false))? else {
         return Ok(None);
     };
@@ -357,10 +357,10 @@ pub(super) fn resume_file(root: &Directory, relative: &Path, key: &str) -> Resul
         return Ok(None);
     };
     partial_metadata(&entry, t().features.transfer_resume_temp_replaced)?;
-    Ok(Some((reopen_file(&entry, false)?, parent)))
+    Ok(Some((parent, reopen_file(&entry, false)?)))
 }
 
-pub(super) fn open_partial(root: &Directory, relative: &Path, key: &str) -> Result<(File, Directory)> {
+pub(super) fn open_partial(root: &Directory, relative: &Path, key: &str) -> Result<(Directory, File)> {
     let parent = root.parent(relative, true)?;
     check_unprotected(&parent.path.join(leaf(relative)), false)?;
     let name = parent.partial_name(relative, key);
@@ -376,7 +376,7 @@ pub(super) fn open_partial(root: &Directory, relative: &Path, key: &str) -> Resu
         Err(e) => return Err(e),
     };
     partial_metadata(&file, t().features.transfer_resume_temp_replaced)?;
-    Ok((file, parent))
+    Ok((parent, file))
 }
 
 pub(super) fn make_directory_at(root: &Directory, relative: &Path) -> Result<()> {
@@ -421,8 +421,7 @@ pub(super) fn save_partial(
         parent.unlink(source, false)?;
         return Ok(None);
     }
-    for n in 1..10000 {
-        let name = numbered_name(relative, n)?;
+    for name in numbered_names(relative)? {
         match parent.rename(source, OsStr::new(&name), false) {
             Ok(()) => return Ok(Some(relative.with_file_name(name))),
             Err(e) if exists_error(&e) => {}

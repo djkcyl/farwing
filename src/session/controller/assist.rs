@@ -26,7 +26,7 @@ pub(super) async fn resolve(
     let profile = options.resolve(display)?;
     Ok(ResolvedConnection {
         client,
-        visit: uuid::Uuid::new_v4().simple().to_string(),
+        visit: super::record::new_visit(),
         target_device_id: String::new(),
         controller_device_id,
         profile,

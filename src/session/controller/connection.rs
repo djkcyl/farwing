@@ -128,7 +128,10 @@ impl ResolvedConnection {
         }
         tracing::info!("creating server session");
         report_progress(reporter, 3, t().session.progress_creating_session, "");
-        let (room, pake_key, expected_host) = if let Some(assist) = &mut self.assist {
+        let mut pake_key = None;
+        #[cfg(target_os = "linux")]
+        let mut expected_host = None;
+        let room = if let Some(assist) = &mut self.assist {
             let reply = assist
                 .join(
                     &*self.client,
@@ -139,12 +142,17 @@ impl ResolvedConnection {
                     &crate::transport::direct::client::ProfileHistory,
                 )
                 .await?;
+            pake_key = reply.pake_key;
             self.target_device_id = reply.host.device_id.clone();
             self.target_platform = reply.host.platform;
             if !reply.host.alias.is_empty() {
                 self.summary.alias = reply.host.alias.clone();
             }
-            (reply.ticket, reply.pake_key, Some((reply.host.device_id, reply.host.public_key)))
+            #[cfg(target_os = "linux")]
+            {
+                expected_host = Some((reply.host.device_id, reply.host.public_key));
+            }
+            reply.ticket
         } else {
             target::join(
                 &*self.client, &self.target_device_id, ControlPurpose::media(self.profile),
@@ -250,15 +258,20 @@ impl ResolvedConnection {
             t().session.error_local_identity_changed
         );
         let session_id = room.session_id.clone();
-        tracing::info!(profile = ?self.profile, transport = ?self.transport, via_presence = room.via_presence, "establishing controller connection");
-        report_progress(reporter, 4, t().session.progress_connecting_server, "");
-        let mut signal = ControllerConnection::open_signal(&room, &local, cancel).await?;
-        if let Some((device_id, public_key)) = expected_host {
-            signal.expect_host(&device_id, &public_key);
-        }
-        report_progress(reporter, 4, t().session.progress_server_connected, "");
-        let mut connection = ControllerConnection::establish_on(
-            signal,
+        #[cfg(windows)]
+        let (establish, entry) = (ControllerConnection::establish, room);
+        #[cfg(target_os = "linux")]
+        let (establish, entry) = {
+            tracing::info!(profile = ?self.profile, transport = ?self.transport, via_presence = room.via_presence, "establishing controller connection");
+            let mut signal = ControllerConnection::open_signal(room, &local, reporter, cancel).await?;
+            if let Some((device_id, public_key)) = expected_host {
+                signal.expect_host(&device_id, &public_key);
+            }
+            report_progress(reporter, 4, t().session.progress_server_connected, "");
+            (ControllerConnection::establish_on, signal)
+        };
+        let mut connection = establish(
+            entry,
             local,
             self.profile,
             self.client

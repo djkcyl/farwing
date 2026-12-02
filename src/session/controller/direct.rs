@@ -6,7 +6,11 @@ use super::{
     recovery, recovery_backoff, report_progress, viewing,
 };
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, local_display_or_default};
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile};
+#[cfg(windows)]
+use crate::media::{LocalDisplayInfo, detect_local_display};
+#[cfg(target_os = "linux")]
+use crate::media::local_display_or_default;
 use crate::transport::direct::{self, Target, client::Auth};
 use anyhow::{Context as _, Result};
 use farwing_client_core::session::controller::progress::{ConnectionProgress, RetryNow};
@@ -36,6 +40,7 @@ impl DirectRequest {
     /// trusted device).
     pub fn parse(address: &str, code: Option<String>, ask: bool) -> Result<Self> {
         let target = Target::parse(address)?;
+        #[cfg(target_os = "linux")]
         if let Some(code) = &code {
             crate::account::assist::validate_connect_code(code)?;
         }
@@ -248,7 +253,7 @@ pub(crate) async fn connect_headless(
     cancel: &CancellationToken,
 ) -> Result<(ControllerConnection, DirectHello)> {
     let local = direct::local_device()?;
-    let display = local_display_or_default();
+    let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
     let profile = options.resolve(display)?;
     connect_once(
         request,

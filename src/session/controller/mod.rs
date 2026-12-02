@@ -4,9 +4,11 @@ use crate::account::power::{PowerAction, PowerReceipt};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::{
-    ConnectionMediaOptions, ConnectionMediaProfile, VideoCodec, local_display_or_default,
-};
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, VideoCodec};
+#[cfg(windows)]
+use crate::media::{LocalDisplayInfo, detect_local_display};
+#[cfg(target_os = "linux")]
+use crate::media::local_display_or_default;
 use crate::transport::rtc::{
     ForwardedTrack, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
     VideoFrameSink,
@@ -523,16 +525,23 @@ impl ControllerConnection {
     }
 
     async fn open_signal(
-        room: &RealtimeTicket,
+        room: RealtimeTicket,
         local: &crate::transport::signal::identity::Local,
+        reporter: Option<&ConnectionProgressReporter>,
         cancel: &CancellationToken,
     ) -> Result<SignalSession> {
+        #[cfg(target_os = "linux")]
+        report_progress(reporter, 4, t().session.progress_connecting_server, "");
         if room.via_presence {
             let sid = room.session_id.as_deref().context(t().session.error_session_without_id)?;
+            #[cfg(windows)]
+            report_progress(reporter, 4, t().session.progress_connecting_server, "");
             SignalSession::carried(&local.identity.device_id, sid)
                 .context("signal over the presence connection")
         } else {
-            SignalSession::connect_cancellable(room.clone(), SignalRole::Controller, cancel)
+            #[cfg(windows)]
+            report_progress(reporter, 4, t().session.progress_connecting_server, "");
+            SignalSession::connect_cancellable(room, SignalRole::Controller, cancel)
                 .await.context("connect controller signaling")
         }
     }

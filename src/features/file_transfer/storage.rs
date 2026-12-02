@@ -435,7 +435,7 @@ pub(super) fn open(root: &ReceiveRoot, key: &str, partial: &PartialFile, offset:
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "{}", t().features.transfer_resume_task_invalid);
     ensure!(!partial.info.directory, "{}", t().features.transfer_directory_has_no_content);
     let target = safe_relative(&partial.target)?;
-    let (mut file, parent) = open_partial(root, &target, key)?;
+    let (parent, mut file) = open_partial(root, &target, key)?;
     let length = file.metadata()?.len();
     ensure!(
         offset <= length && offset <= partial.info.size,
@@ -454,7 +454,7 @@ pub(super) fn open(root: &ReceiveRoot, key: &str, partial: &PartialFile, offset:
 }
 
 #[cfg(windows)]
-fn open_partial(root: &Path, target: &Path, key: &str) -> Result<(File, ReceiveParent)> {
+fn open_partial(root: &Path, target: &Path, key: &str) -> Result<(ReceiveParent, File)> {
     let locks = parents(root, target, true)?;
     let file = OpenOptions::new()
         .read(true)
@@ -465,7 +465,7 @@ fn open_partial(root: &Path, target: &Path, key: &str) -> Result<(File, ReceiveP
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(temp_path(root, target, key))?;
     check_handle(&file, root)?;
-    Ok((file, locks))
+    Ok((locks, file))
 }
 /// Create the empty directory `item` under `root`.
 pub(super) fn make_directory(root: &ReceiveRoot, item: &FileInfo) -> Result<()> {
@@ -588,17 +588,16 @@ pub(super) async fn finish(
 #[cfg(windows)]
 fn save_partial(
     file: File,
-    root: PathBuf,
-    _locks: ReceiveParent,
-    relative: &Path,
+    root: &Path,
+    partial: &PartialFile,
     key: &str,
     policy: i32,
-    mtime_ns: u64,
 ) -> Result<Option<PathBuf>> {
-    seal(&file, mtime_ns)?;
+    seal(&file, partial.info.mtime_ns())?;
     drop(file);
-    let source = temp_path(&root, relative, key);
-    let mut target = relative.to_path_buf();
+    let relative = safe_relative(&partial.target)?;
+    let source = temp_path(root, &relative, key);
+    let mut target = relative.clone();
     let mut replace = false;
     if std::fs::symlink_metadata(root.join(&target)).is_ok() {
         ensure!(
@@ -611,7 +610,7 @@ fn save_partial(
                 std::fs::remove_file(&source)?;
                 return Ok(None);
             }
-            _ => target = unique_name(&root, relative)?,
+            _ => target = unique_name(root, &relative)?,
         }
     }
     use std::os::windows::ffi::OsStrExt;

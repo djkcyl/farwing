@@ -134,6 +134,7 @@ impl StreamControlHandle {
     pub(crate) fn set_clipboard_enabled(&self, enabled: bool) -> Result<()> {
         self.endpoints.clipboard.set_enabled(enabled)?;
         let mut state = lock(&self.shared);
+        #[cfg(target_os = "linux")]
         self.clipboard.set_enabled(enabled)?;
         if state.device_preferences.clipboard_sync != enabled {
             state.device_preferences.clipboard_sync = enabled;

@@ -25,10 +25,17 @@ struct State {
     progress: HashMap<Id, u64>,
 }
 fn state_id(ctx: &Context) -> Id {
-    Id::new(("operation-notices", ctx.viewport_id()))
+    notice_id(ctx, "operation-notices")
 }
 fn modal_id(ctx: &Context) -> Id {
-    Id::new(("operation-notice-modal", ctx.viewport_id()))
+    notice_id(ctx, "operation-notice-modal")
+}
+fn notice_id(ctx: &Context, name: &'static str) -> Id {
+    if cfg!(target_os = "linux") {
+        Id::new((name, ctx.viewport_id()))
+    } else {
+        Id::new(name)
+    }
 }
 
 /// Use for an explicit operation result; an identical result from a later user

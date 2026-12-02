@@ -9,6 +9,9 @@ struct Confirmation {
     action: Action,
     origin: i32,
     generation: u64,
+    #[cfg(windows)]
+    handle: StreamControlHandle,
+    #[cfg(target_os = "linux")]
     mouse: crate::features::remote_input::RemoteInput,
     target: RemoteScreen,
 }
@@ -50,6 +53,9 @@ pub(in crate::application::viewer) fn request(
                     action,
                     origin,
                     generation: handle.handshake_status().generation,
+                    #[cfg(windows)]
+                    handle: handle.clone(),
+                    #[cfg(target_os = "linux")]
                     mouse: handle.mouse().clone(),
                     target,
                 },
@@ -141,8 +147,12 @@ pub(super) fn show(
     let pending = ctx.data(|d| d.get_temp::<Confirmation>(id));
     let Some(pending) = pending else { return };
     let snapshot = handle.snapshot();
+    #[cfg(windows)]
+    let mouse = pending.handle.mouse();
+    #[cfg(target_os = "linux")]
+    let mouse = &pending.mouse;
     let valid = snapshot.ready
-        && pending.mouse.same_session(handle.mouse())
+        && mouse.same_session(handle.mouse())
         && pending.generation == handle.handshake_status().generation
         && snapshot.screens.iter().any(|s| {
             s.id == pending.target.id

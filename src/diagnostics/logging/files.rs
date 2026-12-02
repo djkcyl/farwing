@@ -17,7 +17,10 @@ pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
         return Ok((base.clone(), base.join("logs")));
     }
     {
-        let base = crate::product::local_data_dir()?;
+        let base = crate::product::local_data_dir();
+        #[cfg(windows)]
+        let base = base.context("LOCALAPPDATA must be an absolute directory");
+        let base = base?;
         Ok((base.clone(), base.join("logs")))
     }
 }

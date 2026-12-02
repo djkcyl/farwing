@@ -134,7 +134,7 @@ pub(crate) struct ChatUi {
     search_query: String,
     search_files: bool,
     search_scope: u8,
-    files: Option<(Id, file_picker::FilePicker)>,
+    files: Option<composer::AttachmentPicker>,
     settings: settings::SettingsUi,
     folded: HashSet<Id>,
     /// The ringing call whose dialog was answered here.
@@ -422,6 +422,9 @@ impl DeviceCenterApp {
             ui.centered_and_justified(|ui| ui.label(parts::muted(t().chat.connecting)));
             return;
         };
+        if ui.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
+            chat.activity();
+        }
         for error in chat.take_errors() {
             self.status = StatusMessage::warning(error);
         }
@@ -433,6 +436,7 @@ impl DeviceCenterApp {
 
 impl ChatUi {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, chat: &ChatService, devices: Option<&DeviceList>) -> Option<DeviceInfo> {
+        #[cfg(target_os = "linux")]
         if ui.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
             chat.activity();
         }
@@ -484,6 +488,9 @@ impl ChatUi {
             });
             return None;
         }
+        #[cfg(windows)]
+        let side_w = SIDE;
+        #[cfg(target_os = "linux")]
         let side_w = SIDE.min((full.width() - RAIL - 270.0).max(156.0));
         let rail = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + RAIL, full.bottom()));
         let side = egui::Rect::from_min_max(egui::pos2(rail.right(), full.top()), egui::pos2(rail.right() + side_w, full.bottom()));
@@ -496,7 +503,10 @@ impl ChatUi {
             0.0
         };
         let content = egui::Rect::from_min_max(egui::pos2(side.right(), full.top()), full.max);
-        // A narrow device center shows the auxiliary panel in place of the messages.
+        #[cfg(windows)]
+        let compact_panel = false;
+        // Linux shows the auxiliary panel in place of the messages at narrow widths.
+        #[cfg(target_os = "linux")]
         let compact_panel = right_w > 0.0 && content.width() - right_w < 290.0;
         let main = egui::Rect::from_min_max(content.min, egui::pos2(content.right() - right_w, content.bottom()));
         let right = if compact_panel { content } else { egui::Rect::from_min_max(egui::pos2(main.right(), full.top()), full.max) };
@@ -515,6 +525,7 @@ impl ChatUi {
             None
         } else {
             ui.scope_builder(egui::UiBuilder::new().max_rect(main).id_salt("chat-main"), |ui| {
+                #[cfg(target_os = "linux")]
                 ui.set_clip_rect(ui.clip_rect().intersect(main));
                 self.chat_main(ui, chat, &state, devices)
             }).inner
@@ -523,6 +534,7 @@ impl ChatUi {
             ui.painter().rect_filled(right, 0.0, SIDE_BG);
             ui.painter().vline(right.left(), right.y_range(), Stroke::new(1.0, LINE));
             ui.scope_builder(egui::UiBuilder::new().max_rect(right).id_salt("chat-right"), |ui| {
+                #[cfg(target_os = "linux")]
                 ui.set_clip_rect(ui.clip_rect().intersect(right));
                 match self.panel {
                     Some(Panel::Search) => panels::search(ui, chat, &state, self),
@@ -546,12 +558,18 @@ impl ChatUi {
         let dropped: Vec<std::path::PathBuf> = ui
             .ctx()
             .input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if !dropped.is_empty()
-            && let Some((channel, _, _)) = self.channel.and_then(|id| state.channel(id))
-            && channel.permissions & farwing_protocol::chat::perm::ATTACH != 0
-            && channel.permissions & farwing_protocol::chat::perm::SEND != 0
-        {
-            composer::attach_paths(chat, channel.id, dropped);
+        if !dropped.is_empty() {
+            let channel = self.channel;
+            #[cfg(target_os = "linux")]
+            let channel = channel.filter(|&id| {
+                use farwing_protocol::chat::perm;
+                state.channel(id).is_some_and(|(channel, _, _)| {
+                    channel.permissions & perm::ATTACH != 0 && channel.permissions & perm::SEND != 0
+                })
+            });
+            if let Some(channel) = channel {
+                composer::attach_paths(chat, channel, dropped);
+            }
         }
         if let Some((text, at)) = &self.toast {
             if at.elapsed() > std::time::Duration::from_millis(2500) {
@@ -587,6 +605,15 @@ impl ChatUi {
         if state.connection != Connection::Ready {
             let banner = egui::Rect::from_min_size(body.min, vec2(body.width(), 26.0));
             ui.painter().rect_filled(banner, 0.0, Color32::from_rgb(74, 58, 28));
+            #[cfg(windows)]
+            ui.painter().text(
+                banner.left_center() + vec2(16.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                if state.connection == Connection::Elsewhere { t().chat.elsewhere } else { t().chat.offline },
+                egui::FontId::proportional(12.5),
+                AMBER,
+            );
+            #[cfg(target_os = "linux")]
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(banner.shrink2(vec2(14.0, 0.0))).layout(egui::Layout::left_to_right(Align::Center)),
                 |ui| {
