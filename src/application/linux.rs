@@ -29,7 +29,7 @@ use crate::account::client::{AuthenticatedClient, NoSavedSession};
 use crate::account::login::{self as account_login, Credentials};
 use crate::account::server::ServerConfig;
 use crate::i18n::t;
-use crate::media::ConnectionMediaOptions;
+use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, local_display_or_default};
 use crate::session::controller::ControllerConnection;
 use crate::ui::{branding, fonts, theme};
 use anyhow::Result;
@@ -127,6 +127,7 @@ struct DeviceCenter {
     joins: joins::JoinUi,
     settings: settings::SettingsUi,
     media: ConnectionMediaOptions,
+    local_display: LocalDisplayInfo,
     updates: updates::UpdateCheck,
     busy: bool,
     error: Option<String>,
@@ -165,6 +166,7 @@ impl DeviceCenter {
             joins: joins::JoinUi::default(),
             settings,
             media,
+            local_display: local_display_or_default(),
             busy: false,
             error,
         };
