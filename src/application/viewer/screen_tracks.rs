@@ -10,7 +10,11 @@ pub(super) async fn start_capture(
     control: &StreamControlHandle,
     screen: &RemoteScreen,
 ) -> Result<()> {
-    if screen.display.is_camera() {
+    #[cfg(windows)]
+    let camera = crate::features::host::cameras::is_camera(screen.id);
+    #[cfg(target_os = "linux")]
+    let camera = screen.display.is_camera();
+    if camera {
         control.open_camera(screen.id).await
     } else {
         control.set_screen_capture(screen.id, true).await

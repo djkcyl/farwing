@@ -411,7 +411,11 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                 ui.horizontal(|ui| {
                     parts::avatar(ui, chat, &snap.me, 54.0, None);
                     ui.vertical(|ui| {
-                        if ui.button(c.change_avatar).clicked() && chat_ui.settings.avatar_pick.is_none() {
+                        #[cfg(windows)]
+                        let can_pick = chat_ui.files.is_none();
+                        #[cfg(target_os = "linux")]
+                        let can_pick = chat_ui.settings.avatar_pick.is_none();
+                        if ui.button(c.change_avatar).clicked() && can_pick {
                             chat_ui.settings.avatar_pick = Some(super::file_picker::FilePicker::open(c.change_avatar));
                         }
                         if !snap.me.avatar.is_empty() && ui.button(c.remove_avatar).clicked() {

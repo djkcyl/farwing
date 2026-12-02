@@ -7,7 +7,11 @@ use super::{RECOVERY_LIMIT, Recovery, cancellable, recovery, recovery_backoff, v
 #[cfg(windows)]
 use crate::application::viewer::{ConnectionProgress, ViewerDisplayHandle, ViewerWindowEvent};
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, local_display_or_default};
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile};
+#[cfg(windows)]
+use crate::media::{LocalDisplayInfo, detect_local_display};
+#[cfg(target_os = "linux")]
+use crate::media::local_display_or_default;
 use crate::transport::direct::{self, Target, client::Auth};
 #[cfg(windows)]
 use anyhow::Context as _;
@@ -38,6 +42,7 @@ impl DirectRequest {
     /// trusted device).
     pub fn parse(address: &str, code: Option<String>, ask: bool) -> Result<Self> {
         let target = Target::parse(address)?;
+        #[cfg(target_os = "linux")]
         if let Some(code) = &code {
             crate::account::assist::validate_connect_code(code)?;
         }
@@ -101,7 +106,7 @@ pub(super) async fn run_owner(
 ) -> Result<()> {
     report_progress(Some(reporter), 1, t().session.progress_preparing_direct, "");
     let local = direct::local_device()?;
-    let display_info = local_display_or_default();
+    let display_info = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
     let profile = options.resolve(display_info)?;
     let mut display = cancellable(cancel, async {
         display.await.context("player display was not created")
@@ -260,7 +265,7 @@ pub(crate) async fn connect_headless(
     cancel: &CancellationToken,
 ) -> Result<(ControllerConnection, DirectHello)> {
     let local = direct::local_device()?;
-    let display = local_display_or_default();
+    let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
     let profile = options.resolve(display)?;
     connect_once(
         request,

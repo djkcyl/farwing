@@ -461,7 +461,7 @@ pub(super) fn plan(
         if !item.directory {
             let target = safe_relative(&old.target)?;
             match resume_file(root, &target, key)? {
-                Some((mut file, _parent)) => {
+                Some((_parent, mut file)) => {
                     let offset = file.metadata()?.len();
                     if offset <= item.size {
                         return Ok(Holding {
@@ -509,7 +509,7 @@ pub(super) fn plan(
     })
 }
 #[cfg(windows)]
-fn resume_file(root: &Path, relative: &Path, key: &str) -> Result<Option<(File, ReceiveParent)>> {
+fn resume_file(root: &Path, relative: &Path, key: &str) -> Result<Option<(ReceiveParent, File)>> {
     let temp = temp_path(root, relative, key);
     match std::fs::symlink_metadata(&temp) {
         Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
@@ -520,7 +520,7 @@ fn resume_file(root: &Path, relative: &Path, key: &str) -> Result<Option<(File, 
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&temp)?;
             check_handle(&file, root)?;
-            Ok(Some((file, locks)))
+            Ok(Some((locks, file)))
         }
         Ok(_) => anyhow::bail!("{}", t().features.transfer_resume_temp_replaced),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -551,7 +551,7 @@ pub(super) fn open(root: &ReceiveRoot, key: &str, partial: &PartialFile, offset:
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "{}", t().features.transfer_resume_task_invalid);
     ensure!(!partial.info.directory, "{}", t().features.transfer_directory_has_no_content);
     let target = safe_relative(&partial.target)?;
-    let (mut file, parent) = open_partial(root, &target, key)?;
+    let (parent, mut file) = open_partial(root, &target, key)?;
     let length = file.metadata()?.len();
     ensure!(
         offset <= length && offset <= partial.info.size,
@@ -570,7 +570,7 @@ pub(super) fn open(root: &ReceiveRoot, key: &str, partial: &PartialFile, offset:
 }
 
 #[cfg(windows)]
-fn open_partial(root: &Path, target: &Path, key: &str) -> Result<(File, ReceiveParent)> {
+fn open_partial(root: &Path, target: &Path, key: &str) -> Result<(ReceiveParent, File)> {
     let locks = parents(root, target, true)?;
     let file = OpenOptions::new()
         .read(true)
@@ -581,7 +581,7 @@ fn open_partial(root: &Path, target: &Path, key: &str) -> Result<(File, ReceiveP
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(temp_path(root, target, key))?;
     check_handle(&file, root)?;
-    Ok((file, locks))
+    Ok((locks, file))
 }
 /// Create the empty directory `item` under `root`.
 pub(super) fn make_directory(root: &ReceiveRoot, item: &FileInfo) -> Result<()> {
@@ -640,25 +640,24 @@ fn seal(file: &File, mtime_ns: u64) -> Result<()> {
     unsafe { SetFileInformationByHandle(handle, FileBasicInfo, (&raw const update).cast(), size) }?;
     Ok(())
 }
-fn numbered_name(relative: &Path, n: usize) -> Result<String> {
+fn numbered_names(relative: &Path) -> Result<impl Iterator<Item = String> + '_> {
     let stem = relative
         .file_stem()
         .and_then(|s| s.to_str())
-        .context(t().features.transfer_file_name_invalid)?
-        .to_owned();
+        .context(t().features.transfer_file_name_invalid)?;
     let ext = relative
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| format!(".{s}"))
         .unwrap_or_default();
-    Ok(format!("{stem} ({n}){ext}"))
+    Ok((1..10000).map(move |n| format!("{stem} ({n}){ext}")))
 }
 
 #[cfg(windows)]
 fn unique_name(root: &Path, relative: &Path) -> Result<PathBuf> {
     let mut target = relative.to_path_buf();
-    for n in 1..10000 {
-        target.set_file_name(numbered_name(relative, n)?);
+    for name in numbered_names(relative)? {
+        target.set_file_name(name);
         if std::fs::symlink_metadata(root.join(&target)).is_err() {
             return Ok(target);
         }
@@ -689,9 +688,21 @@ pub(super) async fn finish(
     let root = root.to_owned();
     let key = key.to_owned();
     tokio::task::spawn_blocking(move || -> Result<PartialFile> {
-        let relative = safe_relative(&partial.target)?;
-        if let Some(target) = save_partial(file, root, parent, &relative, &key, policy, partial.info.mtime_ns())? {
-            partial.target = wire_path(&target)?;
+        #[cfg(windows)]
+        let _locks = parent;
+        #[cfg(windows)]
+        let saved = save_partial(file, &root, &partial, &key, policy)?;
+        #[cfg(target_os = "linux")]
+        let saved = {
+            let relative = safe_relative(&partial.target)?;
+            save_partial(file, root, parent, &relative, &key, policy, partial.info.mtime_ns())?
+        };
+        if let Some(target) = saved {
+            #[cfg(windows)]
+            let target = target.to_str().context(t().features.transfer_target_name_invalid)?.replace('\\', "/");
+            #[cfg(target_os = "linux")]
+            let target = wire_path(&target)?;
+            partial.target = target;
             partial.done = true;
         } else {
             partial.skipped = true;
@@ -704,17 +715,16 @@ pub(super) async fn finish(
 #[cfg(windows)]
 fn save_partial(
     file: File,
-    root: PathBuf,
-    _locks: ReceiveParent,
-    relative: &Path,
+    root: &Path,
+    partial: &PartialFile,
     key: &str,
     policy: i32,
-    mtime_ns: u64,
 ) -> Result<Option<PathBuf>> {
-    seal(&file, mtime_ns)?;
+    seal(&file, partial.info.mtime_ns())?;
     drop(file);
-    let source = temp_path(&root, relative, key);
-    let mut target = relative.to_path_buf();
+    let relative = safe_relative(&partial.target)?;
+    let source = temp_path(root, &relative, key);
+    let mut target = relative.clone();
     let mut replace = false;
     if std::fs::symlink_metadata(root.join(&target)).is_ok() {
         ensure!(
@@ -727,7 +737,7 @@ fn save_partial(
                 std::fs::remove_file(&source)?;
                 return Ok(None);
             }
-            _ => target = unique_name(&root, relative)?,
+            _ => target = unique_name(root, &relative)?,
         }
     }
     use std::os::windows::ffi::OsStrExt;

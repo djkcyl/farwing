@@ -255,6 +255,9 @@ impl DecoderPool {
             };
         }
         let failed_index = self.active;
+        #[cfg(windows)]
+        let failed = self.candidates[failed_index].kind;
+        #[cfg(target_os = "linux")]
         let Some(failed) = self.candidates.get(failed_index).map(|entry| entry.kind) else {
             return DecoderTransition {
                 replaced: false,

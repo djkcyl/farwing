@@ -103,10 +103,13 @@ fn connect_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::features::stream_control::{StreamControlPreferences, StreamQuality, default_settings};
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    #[cfg(target_os = "linux")]
     use farwing_protocol::session::Quality;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn new_connection_asks_for_profile_quality_or_the_saved_device_override() {
         let profile = ConnectionMediaOptions {

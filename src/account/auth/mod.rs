@@ -541,9 +541,12 @@ fn credential_store_lock_dir() -> Result<std::path::PathBuf> {
     if crate::platform::windows::host_service::vault::applies()? {
         return crate::platform::windows::host_service::vault::root();
     }
-    Ok(crate::product::local_data_dir()
-        .context("locate profile data for session-store coordination")?
-        .join("locks"))
+    let directory = crate::product::local_data_dir();
+    #[cfg(windows)]
+    let directory = directory.context("LOCALAPPDATA is required for session-store coordination");
+    #[cfg(target_os = "linux")]
+    let directory = directory.context("locate profile data for session-store coordination");
+    Ok(directory?.join("locks"))
 }
 
 fn credential_store_lock(filename: &str) -> Result<std::fs::File> {

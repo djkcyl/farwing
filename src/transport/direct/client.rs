@@ -303,8 +303,13 @@ async fn connect_inner(
         last_seen: 0,
     });
     tracing::info!(device = %host.device_id, relation = ?authorized.relation, grants = ?authorized.grants, "direct connection authorized");
-    let mut signal = SignalSession::direct(reader, writer, address.ip());
-    signal.expect_host(&host.device_id, &host.public_key);
+    let signal = SignalSession::direct(reader, writer, address.ip());
+    #[cfg(target_os = "linux")]
+    let signal = {
+        let mut signal = signal;
+        signal.expect_host(&host.device_id, &host.public_key);
+        signal
+    };
     Ok(Connected {
         signal,
         host,

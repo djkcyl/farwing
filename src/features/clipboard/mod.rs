@@ -850,9 +850,11 @@ impl Inner {
                     self.refuse(id, farwing_protocol::peer::error_code::BAD_REQUEST, wire::reason::INVALID_REQUEST);
                     return Ok(());
                 }
-                if (files && !self.file_allowed())
-                    || (self.kind == transfer::kind::DRAG && !files)
-                {
+                #[cfg(windows)]
+                let files_only = self.file_offers.is_some();
+                #[cfg(target_os = "linux")]
+                let files_only = self.kind == transfer::kind::DRAG;
+                if (files && !self.file_allowed()) || (files_only && !files) {
                     self.refuse(id, farwing_protocol::peer::error_code::FORBIDDEN, wire::reason::FILES_OFF);
                     return Ok(());
                 }

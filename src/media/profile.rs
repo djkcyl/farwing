@@ -207,6 +207,7 @@ pub struct ConnectionMediaOptions {
     pub codec: CodecPreference,
     pub decoder: super::selection::DecoderPreference,
     pub transport: TransportChoice,
+    #[cfg(target_os = "linux")]
     pub quality: crate::features::stream_control::StreamQuality,
     /// Colour of this controller's cursor for the other participants
     /// (0xRRGGBB); 0 lets the host pick by join order.
@@ -223,6 +224,7 @@ impl Default for ConnectionMediaOptions {
             codec: CodecPreference::Auto,
             decoder: Default::default(),
             transport: TransportChoice::Auto,
+            #[cfg(target_os = "linux")]
             quality: crate::features::stream_control::StreamQuality::Auto,
             pointer_color: 0,
         }
@@ -239,6 +241,7 @@ pub(crate) struct ConnectionMediaProfile {
     pub decoder_fps_cap: u32,
     pub codec: CodecPreference,
     pub decoder: super::selection::DecoderPreference,
+    #[cfg(target_os = "linux")]
     pub quality: crate::features::stream_control::StreamQuality,
 }
 
@@ -255,6 +258,7 @@ impl ConnectionMediaOptions {
             decoder_fps_cap: display.refresh_hz.max(stream_fps),
             codec: self.codec,
             decoder: self.decoder,
+            #[cfg(target_os = "linux")]
             quality: self.quality,
         })
     }

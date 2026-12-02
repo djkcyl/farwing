@@ -21,16 +21,9 @@ impl FilePicker {
     }
 
     /// None while open, Some(empty) when cancelled.
-    pub(super) fn poll(&mut self, ctx: &egui::Context) -> Option<Vec<PathBuf>> {
+    pub(super) fn poll(&mut self, _ctx: &egui::Context) -> Option<Vec<PathBuf>> {
         #[cfg(windows)]
-        return match self.receiver.try_recv() {
-            Ok(paths) => Some(paths),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Vec::new()),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                None
-            }
-        };
+        return self.receiver.try_recv().ok();
         #[cfg(target_os = "linux")]
         {
             use crate::i18n::{Language, language, t};
@@ -41,7 +34,7 @@ impl FilePicker {
                 Language::En => ("Enter or paste an absolute file path", "Choose an existing regular file."),
             };
             let mut picked = None;
-            let modal = egui::Modal::new(egui::Id::new(("chat-pick-file", self.title))).frame(dialog_frame()).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::new(("chat-pick-file", self.title))).frame(dialog_frame()).show(_ctx, |ui| {
                 ui.set_width(420.0);
                 if dialog_header(ui, self.title, DialogIcon::Files, true) {
                     picked = Some(Vec::new());

@@ -1,12 +1,18 @@
 use super::{
-    ConnectionProgressReporter, ConnectionSummary, ControllerConnection, cancellable,
+    ConnectionProgressReporter, ConnectionSummary, cancellable,
     connection::ResolvedConnection, report_progress,
 };
+#[cfg(target_os = "linux")]
+use super::ControllerConnection;
 use crate::account::api::{ApiFailure, AssistJoined, ErrorCode};
 use crate::account::assist::{AssistRequest, is_short_number};
 use crate::account::client::AuthenticatedClient;
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, local_display_or_default};
+use crate::media::ConnectionMediaOptions;
+#[cfg(windows)]
+use crate::media::{LocalDisplayInfo, detect_local_display};
+#[cfg(target_os = "linux")]
+use crate::media::local_display_or_default;
 use anyhow::{Context as _, Result, anyhow, bail};
 use farwing_protocol::crypto;
 use std::{sync::Arc, time::Duration};
@@ -39,6 +45,7 @@ impl AssistConnection {
             match cancellable(cancel, client.assist_refetch(&session_id)).await {
                 Ok(ticket) => {
                     let resumed = AssistJoined { ticket, ..previous.clone() };
+                    #[cfg(target_os = "linux")]
                     check_target(&self.request, &resumed, controller_id)?;
                     resumed
                 }
@@ -50,13 +57,43 @@ impl AssistConnection {
                     self.request
                         .expected_publisher_id
                         .get_or_insert_with(|| previous.host.device_id.clone());
-                    authorize(client, &self.request, controller_id, visit, reporter, cancel).await?
+                    authorize(
+                        client,
+                        &self.request,
+                        #[cfg(target_os = "linux")]
+                        controller_id,
+                        visit,
+                        reporter,
+                        cancel,
+                    )
+                    .await?
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            authorize(client, &self.request, controller_id, visit, reporter, cancel).await?
+            authorize(
+                client,
+                &self.request,
+                #[cfg(target_os = "linux")]
+                controller_id,
+                visit,
+                reporter,
+                cancel,
+            )
+            .await?
         };
+        #[cfg(windows)]
+        {
+            reply.validate(controller_id)?;
+            if self
+                .request
+                .expected_publisher_id
+                .as_ref()
+                .is_some_and(|id| id != &reply.host.device_id)
+            {
+                bail!("{}", t().session.error_entry_identity_changed);
+            }
+        }
         if reply.host.alias.trim().is_empty() {
             reply.host.alias = target_label(&self.request.target);
         }
@@ -72,7 +109,11 @@ impl AssistConnection {
 
     pub(super) async fn remember_success(&mut self, client: &AuthenticatedClient) -> Result<()> {
         // The code stays with the session: recovery may need to authorize again.
-        if client.is_guest() || self.remembered || !self.request.has_code() {
+        #[cfg(target_os = "linux")]
+        if client.is_guest() {
+            return Ok(());
+        }
+        if self.remembered || !self.request.has_code() {
             return Ok(());
         }
         let room = self.room.as_ref().context(t().session.error_no_connected_session)?;
@@ -88,6 +129,7 @@ impl AssistConnection {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_target(request: &AssistRequest, reply: &AssistJoined, controller_id: &str) -> Result<()> {
     reply.validate(controller_id)?;
     crate::transport::signal::identity::check_key(&reply.host.device_id, &reply.host.public_key)?;
@@ -137,10 +179,17 @@ pub(super) async fn resolve(
     }
     let controller_device_id = client.device_id();
     crate::account::api::validate_device_id(&controller_device_id)?;
-    let profile = options.resolve(local_display_or_default())?;
+    #[cfg(windows)]
+    let display = detect_local_display().unwrap_or_else(|error| {
+        tracing::warn!(%error, "local display not detected; using 1080p60");
+        LocalDisplayInfo::FALLBACK
+    });
+    #[cfg(target_os = "linux")]
+    let display = local_display_or_default();
+    let profile = options.resolve(display)?;
     Ok(ResolvedConnection {
         client,
-        visit: uuid::Uuid::new_v4().simple().to_string(),
+        visit: super::record::new_visit(),
         target_device_id: String::new(),
         controller_device_id,
         profile,
@@ -217,6 +266,7 @@ impl ControllerConnection {
 async fn authorize(
     client: &AuthenticatedClient,
     request: &AssistRequest,
+    #[cfg(target_os = "linux")]
     controller_id: &str,
     visit: &str,
     reporter: Option<&ConnectionProgressReporter>,
@@ -295,6 +345,9 @@ async fn authorize(
             .unwrap_or_default();
         let mut joined =
             cancellable(cancel, client.assist_accept(&pending.request_id, confirm, visit)).await?;
+        #[cfg(windows)]
+        crate::transport::signal::identity::check_key(&joined.host.device_id, &joined.host.public_key)?;
+        #[cfg(target_os = "linux")]
         check_target(request, &joined, controller_id)?;
         joined.pake_key = key;
         // Listed under "最近与收藏", and reached without a code next time

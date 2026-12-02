@@ -77,13 +77,18 @@ pub(super) struct StreamControlUi {
     display: display_menu::DisplayMenu,
     pub(super) local_error: Option<String>,
     format_confirm: Option<(i32, StreamControlSettings)>,
+    #[cfg(target_os = "linux")]
     remote_notice_shown: Option<u64>,
     /// A running "Get remote clipboard": the number of formats or the error.
     clipboard_pull: Option<std::sync::Arc<std::sync::Mutex<Option<Result<usize, String>>>>>,
 }
 
 fn viewport_key(viewport: egui::ViewportId, name: &'static str) -> egui::Id {
-    egui::Id::new((viewport, name))
+    if cfg!(target_os = "linux") {
+        egui::Id::new((viewport, name))
+    } else {
+        egui::Id::new(name)
+    }
 }
 
 pub(super) struct LocalViewSettings {
@@ -694,8 +699,22 @@ pub(super) fn show_stream_control_window(
     // refused control request). A refusal for lack of the grant offers to
     // ask the host's user for control in this connection.
     if let Some((number, notice, ask)) = &snapshot.remote_notice {
-        if state.remote_notice_shown != Some(*number) {
-            state.remote_notice_shown = Some(*number);
+        #[cfg(windows)]
+        let show = {
+            let shown = egui::Id::new("remote-session-notice-shown");
+            let show = ctx.data(|data| data.get_temp::<u64>(shown)) != Some(*number);
+            if show {
+                ctx.data_mut(|data| data.insert_temp(shown, *number));
+            }
+            show
+        };
+        #[cfg(target_os = "linux")]
+        let show = state.remote_notice_shown != Some(*number);
+        if show {
+            #[cfg(target_os = "linux")]
+            {
+                state.remote_notice_shown = Some(*number);
+            }
             if *ask {
                 crate::ui::controls::notice_with_action(
                     ctx,
@@ -723,6 +742,9 @@ pub(super) fn show_stream_control_window(
     }
     let multi_screen = snapshot.screens.len() > 1;
     // A camera tab's menu is its camera's; a screen's is the stream's.
+    #[cfg(windows)]
+    let camera = crate::features::host::cameras::is_camera(screen_id);
+    #[cfg(target_os = "linux")]
     let camera = snapshot
         .screens
         .iter()
@@ -1197,7 +1219,14 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                 }
                                 if menu_row(ui, t().viewer.audio_only_mode, "", None, true, false).clicked() {
                                     handle.request_audio_only(true);
-                                    close = true;
+                                    #[cfg(windows)]
+                                    {
+                                        state.open = false;
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        close = true;
+                                    }
                                 }
                                 section_separator(ui);
                                 let mut relay = snapshot.network.relay_enabled;

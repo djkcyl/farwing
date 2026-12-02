@@ -120,11 +120,12 @@ impl AuthenticatedClient {
         api.set_access_token(Some(session.token()))?;
         let ended = CancellationToken::new();
 
-        #[cfg(windows)]
-        let resident = crate::platform::windows::host_service::resident::is_owner();
-        #[cfg(target_os = "linux")]
-        let resident = false;
-        let restore_trigger = if owned_device.is_some() || resident {
+        let restore_trigger = if owned_device.is_some() || {
+            #[cfg(windows)]
+            { crate::platform::windows::host_service::resident::is_owner() }
+            #[cfg(target_os = "linux")]
+            { false }
+        } {
             RestoreTrigger::DeviceStartup
         } else {
             RestoreTrigger::ExplicitLogin

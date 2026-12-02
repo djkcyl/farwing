@@ -40,7 +40,9 @@ impl Store {
 pub(super) fn serve(inner: &Arc<Inner>, store: &Store, epoch: u64, id: u32, body: Body) {
     use farwing_protocol::peer::error_code;
     let local = lock(&store.local);
-    let local = local.as_ref().filter(|local| local.epoch == epoch);
+    let local = local
+        .as_ref()
+        .filter(|local| cfg!(windows) || local.epoch == epoch);
     let current = |offer: u32| local.filter(|local| local.offer == offer);
     let result = match body {
         Body::Fetch(fetch) => match (current(fetch.offer), fetch.format) {
@@ -143,7 +145,8 @@ impl Clipboard {
         let mut remote = lock(&store.remote);
         loop {
             if let Some((epoch, offer, formats)) = remote.as_ref()
-                && *epoch == self.epoch() && *offer != after
+                && (cfg!(windows) || *epoch == self.epoch())
+                && *offer != after
             {
                 return Ok((*offer, formats.clone()));
             }

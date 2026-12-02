@@ -260,16 +260,31 @@ pub(super) fn show(
     } else {
         t().features.transfer_local
     };
-    let side = ui.painter().layout_no_wrap(side.into(), font, theme::TEXT);
-    let title_width = side.size().x;
-    ui.painter().galley(
-        title.left_center() - vec2(0., side.size().y / 2.),
-        side,
-        theme::TEXT,
-    );
+    #[cfg(windows)]
+    let alias_offset = {
+        ui.painter().text(
+            title.left_center(),
+            egui::Align2::LEFT_CENTER,
+            side,
+            font,
+            theme::TEXT,
+        );
+        44.
+    };
+    #[cfg(target_os = "linux")]
+    let alias_offset = {
+        let side = ui.painter().layout_no_wrap(side.into(), font, theme::TEXT);
+        let width = side.size().x;
+        ui.painter().galley(
+            title.left_center() - vec2(0., side.size().y / 2.),
+            side,
+            theme::TEXT,
+        );
+        width + 8.
+    };
     files::text(
         ui,
-        Rect::from_min_max(title.min + vec2(title_width + 8., 0.), title.max),
+        Rect::from_min_max(title.min + vec2(alias_offset, 0.), title.max),
         if remote { alias } else { t().features.transfer_this_pc },
         theme::MUTED,
         false,
@@ -480,6 +495,9 @@ pub(super) fn show(
     } else {
         format!("{} →", t().features.transfer_upload)
     };
+    #[cfg(windows)]
+    let transfer_width = 78.;
+    #[cfg(target_os = "linux")]
     let transfer_width = ui
         .painter()
         .layout_no_wrap(
@@ -729,6 +747,7 @@ fn parent(path: &str) -> String {
     if path == ":/" || path == "/" {
         return ":/".into();
     }
+    #[cfg(target_os = "linux")]
     if path.starts_with('/') {
         let parent = path
             .trim_end_matches('/')
@@ -738,6 +757,7 @@ fn parent(path: &str) -> String {
     }
     let path = path.trim_end_matches(['\\', '/']);
     match path.rfind(['\\', '/']) {
+        Some(0) if path.starts_with('/') => "/".into(),
         Some(i) if i == 2 && path.as_bytes().get(1) == Some(&b':') => path[..=i].into(),
         Some(i) if i > 1 => path[..i].into(),
         _ => ":/".into(),
@@ -749,6 +769,7 @@ fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
     if path == ":/" {
         return result;
     }
+    #[cfg(target_os = "linux")]
     if path.starts_with('/') {
         let mut current = String::new();
         result.push(("/".into(), "/".into()));
@@ -762,9 +783,14 @@ fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
     let sep = if path.contains('\\') { '\\' } else { '/' };
     let mut current = if path.starts_with("\\\\") {
         "\\\\".to_string()
+    } else if path.starts_with('/') {
+        "/".to_string()
     } else {
         String::new()
     };
+    if path == "/" {
+        result.push(("/".into(), "/".into()));
+    }
     for segment in path.split(['\\', '/']).filter(|s| !s.is_empty()) {
         if !current.is_empty() && !current.ends_with(['\\', '/']) {
             current.push(sep);
@@ -800,7 +826,7 @@ fn display_name(e: &FileEntry) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

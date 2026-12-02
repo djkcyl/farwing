@@ -252,6 +252,7 @@ impl StreamControlHandle {
         state.topology.observe(&state.screens);
         state.display_changes.observe(&state.screens);
         super::settings::refresh_active_screen(state);
+        #[cfg(target_os = "linux")]
         self.protocol_changed.notify_waiters();
     }
 
@@ -419,6 +420,7 @@ mod tests {
         assert!(!info(DisplayKind::Fallback).shows(local));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pushed_display_list_wakes_playback() {
         use std::task::{Context, Poll, Waker};

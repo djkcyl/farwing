@@ -8,9 +8,11 @@ use crate::application::viewer::{
 use crate::connection_progress::ConnectionProgress;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::{
-    ConnectionMediaOptions, ConnectionMediaProfile, VideoCodec, local_display_or_default,
-};
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, VideoCodec};
+#[cfg(windows)]
+use crate::media::{LocalDisplayInfo, detect_local_display};
+#[cfg(target_os = "linux")]
+use crate::media::local_display_or_default;
 use crate::transport::rtc::{
     ForwardedTrack, IceServer, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
 };
@@ -331,6 +333,9 @@ impl ControllerConnection {
     ) -> Result<Self> {
         let key = shared::key(&client.device_id(), &device.device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
+        #[cfg(windows)]
+        let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
+        #[cfg(target_os = "linux")]
         let display = local_display_or_default();
         let mut profile = options.resolve(display)?;
         if let Ok(store) = client.viewing_settings_store(&device.device_id)
@@ -340,12 +345,16 @@ impl ControllerConnection {
             profile.decoder_fps_cap = display.refresh_hz.max(profile.stream_fps);
         }
         if let Some(session) = shared::get(&key) {
-            return Self::from_shared(session, profile, matches!(
+            #[cfg(windows)]
+            let viewing = false;
+            #[cfg(target_os = "linux")]
+            let viewing = matches!(
                 purpose,
                 crate::session::negotiation::ControlPurpose::Viewing
                     | crate::session::negotiation::ControlPurpose::Audio
                     | crate::session::negotiation::ControlPurpose::Camera
-            ));
+            );
+            return Self::from_shared(session, profile, viewing);
         }
         let room = cancellable(cancel, client.join_device(&device.device_id, purpose.wire(), ""))
             .await?;
@@ -543,8 +552,7 @@ impl ControllerConnection {
         purpose: crate::session::negotiation::ControlPurpose,
     ) -> Result<Self> {
         tracing::info!(?profile, ?transport, via_presence = room.via_presence, "establishing controller connection");
-        report_progress(reporter, 4, t().session.progress_connecting_server, "");
-        let signal = Self::open_signal(&room, &local, cancel).await?;
+        let signal = Self::open_signal(room, &local, reporter, cancel).await?;
         report_progress(reporter, 4, t().session.progress_server_connected, "");
         Self::establish_on(
             signal,
@@ -562,16 +570,23 @@ impl ControllerConnection {
     }
 
     async fn open_signal(
-        room: &RealtimeTicket,
+        room: RealtimeTicket,
         local: &crate::transport::signal::identity::Local,
+        reporter: Option<&ConnectionProgressReporter>,
         cancel: &CancellationToken,
     ) -> Result<SignalSession> {
+        #[cfg(target_os = "linux")]
+        report_progress(reporter, 4, t().session.progress_connecting_server, "");
         if room.via_presence {
             let sid = room.session_id.as_deref().context(t().session.error_session_without_id)?;
+            #[cfg(windows)]
+            report_progress(reporter, 4, t().session.progress_connecting_server, "");
             SignalSession::carried(&local.identity.device_id, sid)
                 .context("signal over the presence connection")
         } else {
-            SignalSession::connect_cancellable(room.clone(), SignalRole::Controller, cancel)
+            #[cfg(windows)]
+            report_progress(reporter, 4, t().session.progress_connecting_server, "");
+            SignalSession::connect_cancellable(room, SignalRole::Controller, cancel)
                 .await.context("connect controller signaling")
         }
     }

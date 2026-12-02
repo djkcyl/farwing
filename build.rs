@@ -13,10 +13,12 @@ fn main() {
         embed_resource::compile_for("assets/windows.rc", ["Farwing"], embed_resource::NONE)
             .manifest_required()
             .expect("compile Windows application icon");
-        bundle_drivers();
     }
     build_neteq(windows);
     build_fonts();
+    if windows {
+        bundle_drivers();
+    }
 }
 
 /// Signed driver packages are optional build inputs. Farwing does not ship

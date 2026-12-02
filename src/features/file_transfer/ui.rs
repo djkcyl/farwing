@@ -107,12 +107,18 @@ impl Window {
         let alias = device.alias.clone();
         let handle = super::service::start(Arc::clone(&client), device, options);
         let previous = handle.snapshot();
-        let local = if previous.local.path.is_empty() {
-            super::storage::default_local_directory()
-                .and_then(|p| p.into_os_string().into_string().ok())
-                .unwrap_or_else(|| ":/".into())
-        } else {
+        #[cfg(windows)]
+        let default_local = super::storage::default_local_directory()
+            .map(|p| p.to_string_lossy().into_owned());
+        let local = if !previous.local.path.is_empty() {
             previous.local.path.clone()
+        } else {
+            #[cfg(windows)]
+            let default_local = default_local.filter(|p| std::path::Path::new(p).is_dir());
+            #[cfg(target_os = "linux")]
+            let default_local = super::storage::default_local_directory()
+                .and_then(|p| p.into_os_string().into_string().ok());
+            default_local.unwrap_or_else(|| ":/".into())
         };
         let remote = if previous.remote.path.is_empty() {
             ":/".into()

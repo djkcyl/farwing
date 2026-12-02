@@ -191,11 +191,20 @@ impl ChatService {
     }
 
     pub(crate) fn take_errors(&self) -> Vec<String> {
-        let mut state = lock(&self.inner.state);
-        if state.errors.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut Arc::make_mut(&mut state).errors)
+        #[cfg(windows)]
+        {
+            let mut out = Vec::new();
+            update(&self.inner, |s| out = std::mem::take(&mut s.errors));
+            out
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = lock(&self.inner.state);
+            if state.errors.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut Arc::make_mut(&mut state).errors)
+            }
         }
     }
 

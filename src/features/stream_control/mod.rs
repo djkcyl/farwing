@@ -31,6 +31,9 @@ pub(crate) fn default_settings(profile: ConnectionMediaProfile) -> StreamControl
     StreamControlSettings {
         true_color: false,
         hdr: false,
+        #[cfg(windows)]
+        quality: StreamQuality::Auto,
+        #[cfg(target_os = "linux")]
         quality: profile.quality,
         frame_rate: frame_rate_choice(profile.stream_fps),
         custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,

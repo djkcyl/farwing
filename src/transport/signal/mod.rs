@@ -61,6 +61,7 @@ pub struct SignalSession {
     dialed: Option<std::net::IpAddr>,
     derived: std::collections::HashSet<(std::net::IpAddr, u16)>,
     /// A host already authenticated by the assist grant or direct TLS handshake.
+    #[cfg(target_os = "linux")]
     expected_host: Option<(String, String)>,
     /// Request IDs are unique on the socket: sessions carried by one
     /// presence connection each have their own prefix.
@@ -239,6 +240,7 @@ impl SignalSession {
             router: None,
             dialed: None,
             derived: Default::default(),
+            #[cfg(target_os = "linux")]
             expected_host: None,
             request_prefix: "c-".to_owned(),
             visit: String::new(),
@@ -250,6 +252,7 @@ impl SignalSession {
         visit.clone_into(&mut self.visit);
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn expect_host(&mut self, device_id: &str, public_key: &str) {
         self.expected_host = Some((device_id.to_owned(), public_key.to_owned()));
     }
@@ -440,6 +443,7 @@ impl SignalSession {
         );
         crate::account::api::validate_device_id(&started.host.device_id)
             .context("session.start ack did not identify the host")?;
+        #[cfg(target_os = "linux")]
         anyhow::ensure!(
             self.expected_host.as_ref().is_none_or(|(device_id, public_key)| {
                 device_id == &started.host.device_id && public_key == &started.host.public_key

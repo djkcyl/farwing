@@ -1,6 +1,7 @@
 //! The message box (`docs/protocol/chat-design.md` §4.1, §12.1): several
 //! lines and the input method, @ / : / # completion, emoji, files (picked,
 //! pasted, dropped), replying and editing, the length limit.
+use super::file_picker::FilePicker;
 use super::parts::{self, Glyph};
 use super::ChatUi;
 use crate::features::chat::state::ChatState;
@@ -17,6 +18,12 @@ pub(super) struct Suggest {
     start: usize,
     items: Vec<(String, String)>,
     at: usize,
+}
+
+pub(super) struct AttachmentPicker {
+    dialog: FilePicker,
+    #[cfg(target_os = "linux")]
+    channel: Id,
 }
 
 fn draft(chat_ui: &ChatUi, channel: Id) -> &str {
@@ -40,15 +47,22 @@ pub(super) fn height(ui: &egui::Ui, chat_ui: &ChatUi, chat: &ChatService, channe
 }
 
 pub(super) fn poll_files(ctx: &egui::Context, chat: &ChatService, chat_ui: &mut ChatUi) {
-    let Some((channel, picker)) = &mut chat_ui.files else { return };
-    if let Some(paths) = picker.poll(ctx) {
-        let channel = *channel;
+    let Some(picker) = &mut chat_ui.files else { return };
+    if let Some(paths) = picker.dialog.poll(ctx) {
+        // The native picker can return after the user has switched channels.
+        #[cfg(windows)]
+        let channel = chat_ui.channel;
+        #[cfg(target_os = "linux")]
+        let channel = Some(picker.channel);
         chat_ui.files = None;
-        attach_paths(chat, channel, paths);
+        if let Some(channel) = channel {
+            attach_paths(chat, channel, paths);
+        }
     }
 }
 
 pub(super) fn attach_paths(chat: &ChatService, channel: Id, paths: Vec<std::path::PathBuf>) {
+    #[cfg(target_os = "linux")]
     if paths.is_empty() {
         return;
     }
@@ -225,7 +239,11 @@ pub(super) fn composer(
                     && parts::glyph_button(ui, Glyph::Clip, c.attach, false).clicked()
                     && chat_ui.files.is_none()
                 {
-                    chat_ui.files = Some((channel.id, super::file_picker::FilePicker::open(c.attach)));
+                    chat_ui.files = Some(AttachmentPicker {
+                        dialog: FilePicker::open(c.attach),
+                        #[cfg(target_os = "linux")]
+                        channel: channel.id,
+                    });
                 }
                 let width = ui.available_width() - 36.0;
                 let hint = match dm {
