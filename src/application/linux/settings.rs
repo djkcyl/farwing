@@ -3,7 +3,7 @@ use crate::account::server::ServerConfig;
 use crate::features::stream_control::StreamQuality;
 use crate::i18n::{Choice, Language, t};
 use crate::media::selection::ProcessingMode;
-use crate::media::{FrameRateChoice, LocalDisplayInfo, TransportChoice, VideoCodec, preferences};
+use crate::media::{FrameRateChoice, TransportChoice, VideoCodec, preferences};
 use crate::transport::nat::settings as network;
 use crate::ui::{branding, controls, log_settings, theme};
 use egui::{Align, Layout, RichText, Sense, vec2};
@@ -181,7 +181,7 @@ impl DeviceCenter {
     fn controller_settings(&mut self, ui: &mut egui::Ui) {
         let text = t();
         let mut next = self.media;
-        let display = LocalDisplayInfo::FALLBACK;
+        let display = self.local_display;
         egui::Grid::new("linux-controller-preferences").num_columns(2).show(ui, |ui| {
             ui.label(text.viewer.quality_and_stream_settings);
             egui::ComboBox::from_id_salt("quality")

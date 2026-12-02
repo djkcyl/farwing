@@ -8,9 +8,9 @@ use crate::application::viewer::{
 use crate::connection_progress::ConnectionProgress;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, VideoCodec};
-#[cfg(windows)]
-use crate::media::detect_local_display;
+use crate::media::{
+    ConnectionMediaOptions, ConnectionMediaProfile, VideoCodec, local_display_or_default,
+};
 use crate::transport::rtc::{
     ForwardedTrack, IceServer, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
 };
@@ -331,10 +331,7 @@ impl ControllerConnection {
     ) -> Result<Self> {
         let key = shared::key(&client.device_id(), &device.device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
-        #[cfg(windows)]
-        let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
-        #[cfg(target_os = "linux")]
-        let display = LocalDisplayInfo::FALLBACK;
+        let display = local_display_or_default();
         let mut profile = options.resolve(display)?;
         if let Ok(store) = client.viewing_settings_store(&device.device_id)
             && let Ok(Some(settings)) = store.load().await

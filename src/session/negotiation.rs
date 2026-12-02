@@ -124,4 +124,20 @@ mod tests {
         let request = connect_options(&[], profile, Some(preferences));
         assert_eq!(request.stream.unwrap().quality, Quality::Ultra);
     }
+
+    #[test]
+    fn new_connection_sends_display_pixels_and_uses_the_detected_refresh_rate() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo {
+                width: 2240,
+                height: 1400,
+                refresh_hz: 120,
+            })
+            .unwrap();
+        let request = connect_options(&[], profile, None);
+
+        let display = request.display.unwrap();
+        assert_eq!((display.width, display.height), (2240, 1400));
+        assert_eq!(request.stream.unwrap().fps, 120);
+    }
 }

@@ -23,8 +23,14 @@ pub(crate) mod capture;
 #[cfg(windows)]
 pub(crate) mod encoding;
 pub(crate) mod geometry;
-#[cfg(windows)]
 pub use crate::platform::display::detect_local_display;
+
+pub(crate) fn local_display_or_default() -> LocalDisplayInfo {
+    detect_local_display().unwrap_or_else(|error| {
+        tracing::warn!(error = %format!("{error:#}"), "local display not detected; using 1080p60");
+        LocalDisplayInfo::FALLBACK
+    })
+}
 
 pub(crate) mod decode_api;
 

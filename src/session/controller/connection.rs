@@ -8,7 +8,7 @@ use crate::account::client::AuthenticatedClient;
 #[cfg(windows)]
 use crate::application::viewer::ConnectionProgress;
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo};
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, local_display_or_default};
 #[cfg(any(windows, test))]
 use anyhow::Context as _;
 use anyhow::{Result, bail};
@@ -468,10 +468,7 @@ pub(super) async fn resolve_connection_with_client(
         .lock_owned()
         .await;
 
-    let display = crate::media::detect_local_display().unwrap_or_else(|error| {
-        tracing::warn!(error = %format!("{error:#}"), "local display not detected; using 1080p60");
-        LocalDisplayInfo::FALLBACK
-    });
+    let display = local_display_or_default();
     let profile = options.resolve(display)?;
     report_progress(
         reporter,
@@ -578,7 +575,7 @@ impl ControllerConnection {
             crate::account::api::Purpose::Desktop
         };
         validate_viewable(&device, &device.alias, purpose.required_cap())?;
-        let profile = options.resolve(LocalDisplayInfo::FALLBACK)?;
+        let profile = options.resolve(local_display_or_default())?;
         let mut resolved = ResolvedConnection {
             client,
             visit: visit.to_owned(),

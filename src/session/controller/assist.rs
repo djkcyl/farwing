@@ -6,7 +6,7 @@ use crate::account::api::{ApiFailure, AssistJoined, ErrorCode};
 use crate::account::assist::{AssistRequest, is_short_number};
 use crate::account::client::AuthenticatedClient;
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+use crate::media::{ConnectionMediaOptions, local_display_or_default};
 use anyhow::{Context as _, Result, anyhow, bail};
 use farwing_protocol::crypto;
 use std::{sync::Arc, time::Duration};
@@ -137,14 +137,7 @@ pub(super) async fn resolve(
     }
     let controller_device_id = client.device_id();
     crate::account::api::validate_device_id(&controller_device_id)?;
-    #[cfg(windows)]
-    let display = crate::media::detect_local_display().unwrap_or_else(|error| {
-        tracing::warn!(%error, "local display not detected; using 1080p60");
-        LocalDisplayInfo::FALLBACK
-    });
-    #[cfg(target_os = "linux")]
-    let display = LocalDisplayInfo::FALLBACK;
-    let profile = options.resolve(display)?;
+    let profile = options.resolve(local_display_or_default())?;
     Ok(ResolvedConnection {
         client,
         visit: uuid::Uuid::new_v4().simple().to_string(),

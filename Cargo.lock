@@ -1802,6 +1802,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "wayland-client",
  "webp",
  "webrtc",
  "webrtc-srtp",
