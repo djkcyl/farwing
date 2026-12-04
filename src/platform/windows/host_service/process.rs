@@ -400,7 +400,7 @@ impl Agent {
                 tracing::warn!(%error, "host overlay UIAccess unavailable; fullscreen annotations may be occluded");
             }
         }
-        Self::start_role(session, "", "desktop-access")?.finish(Duration::from_secs(10))?;
+        Self::admit_host(session)?;
         let job = Handle(unsafe { CreateJobObjectW(None, None)? });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -507,6 +507,11 @@ impl Agent {
     pub fn alive(&self) -> bool {
         unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT }
     }
+    /// Opens `session` to the background host's SID again
+    /// (`desktop-access`): a logon there resets what it was given.
+    pub fn admit_host(session: u32) -> Result<()> {
+        Self::start_role(session, "", "desktop-access")?.finish(Duration::from_secs(10))
+    }
     /// Wait for a one-shot role to succeed.
     fn finish(self, timeout: Duration) -> Result<()> {
         let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
@@ -576,6 +581,30 @@ pub(crate) fn desktop_access(parent: u32) -> Result<()> {
     // access to the user's own objects.
     let directory = named_objects(session(std::process::id())?, READ_CONTROL_WRITE_DAC)?;
     grant(directory.0, windows::Win32::Security::Authorization::SE_KERNEL_OBJECT, &host, 0x0002_000F)
+}
+
+/// Whether `session`'s named-object directory still admits the background
+/// host's SID. A host started at the logon screen lost it when the user
+/// logged on: it could no longer create `Local\` objects (the display lock),
+/// and every connection failed with access denied until a restart.
+pub(crate) fn host_admitted(session: u32) -> Result<bool> {
+    use windows::Win32::Security::Authorization::*;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    let directory = named_objects(session, READ_CONTROL)?;
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        GetSecurityInfo(directory.0, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, None, None, None, None, Some(&mut descriptor)).ok()?;
+    }
+    let mut text = PWSTR::null();
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut text, None)
+    };
+    let sddl = converted.map(|()| unsafe { text.to_string() });
+    unsafe {
+        let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(text.0.cast())));
+        let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    Ok(sddl??.contains(&format!(";;;{})", super::vault::host_sid()?)))
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]

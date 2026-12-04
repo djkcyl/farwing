@@ -304,6 +304,10 @@ pub(crate) fn supervise(running: impl Fn() -> bool + Sync) -> Result<()> {
         });
         let mut child: Option<(u32, process::Agent, std::time::Instant)> = None;
         let mut next_start = std::time::Instant::now();
+        // A logon in the host's session takes back what `desktop-access`
+        // gave it (`process::host_admitted`): checked while it runs.
+        let mut next_admission = std::time::Instant::now();
+        let mut admission_error = String::new();
         // The background host runs as LocalService with the service's own
         // SID; SYSTEM only when an administrator asks for it or that fails
         // to start or keep running.
@@ -347,11 +351,36 @@ pub(crate) fn supervise(running: impl Fn() -> bool + Sync) -> Result<()> {
                             std::fs::write(&pid_file, agent.pid.to_string())?;
                             child_pid.store(agent.pid, Ordering::Release);
                             child = Some((session, agent, std::time::Instant::now()));
+                            next_admission = std::time::Instant::now() + Duration::from_secs(2);
                         }
                         Err(error) => {
                             tracing::warn!(error = %format!("{error:#}"), as_service, "unattended session could not start");
                             failed(&mut failures, &mut as_service);
                             next_start = std::time::Instant::now() + Duration::from_secs(3);
+                        }
+                    }
+                }
+                if as_service
+                    && let Some((id, ..)) = &child
+                    && std::time::Instant::now() >= next_admission
+                {
+                    let admitted = process::host_admitted(*id).and_then(|admitted| {
+                        if !admitted {
+                            process::Agent::admit_host(*id)?;
+                            tracing::info!(session = *id, "background host admitted to the session again after a logon");
+                        }
+                        Ok(())
+                    });
+                    next_admission = std::time::Instant::now() + Duration::from_secs(2);
+                    match admitted {
+                        Ok(()) => admission_error.clear(),
+                        Err(error) => {
+                            let error = format!("{error:#}");
+                            if error != admission_error {
+                                tracing::warn!(%error, "background host could not be admitted to the session");
+                                admission_error = error;
+                            }
+                            next_admission = std::time::Instant::now() + Duration::from_secs(30);
                         }
                     }
                 }

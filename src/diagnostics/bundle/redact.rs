@@ -109,6 +109,7 @@ impl Redactor {
                             | "status"
                             | "level"
                             | "reason"
+                            | "version"
                     );
                 if identity || opaque {
                     format!("{key}={}", self.alias("value", v))
@@ -118,9 +119,17 @@ impl Redactor {
             })
             .into_owned();
         for (kind, re) in &self.patterns {
+            let text = &s;
             s = re
-                .replace_all(&s, |c: &Captures<'_>| {
-                    if *kind == "ip" && c[0].parse::<std::net::IpAddr>().is_err() {
+                .replace_all(text, |c: &Captures<'_>| {
+                    let found = c.get(0).expect("whole match");
+                    // `farwing::application` holds `::a`, an address, but
+                    // an address never touches a word.
+                    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    let address = c[0].parse::<std::net::IpAddr>().is_ok()
+                        && !word(text[..found.start()].chars().next_back())
+                        && !word(text[found.end()..].chars().next());
+                    if *kind == "ip" && !address {
                         c[0].to_owned()
                     } else {
                         self.alias(kind, &c[0])
@@ -184,5 +193,20 @@ impl Redactor {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Redactor;
+
+    #[test]
+    fn module_paths_are_not_addresses() {
+        let redactor = Redactor::new(Vec::new()).unwrap();
+        let line = r#"session=1 pid=2 2026-12-04T10:17:10Z  WARN farwing::features::host::access::lease: failed version="0.1.0" peer=[fe80::1]:443 from 2001:db8::7 and ::1"#;
+        let out = redactor.line(line);
+        assert!(out.contains("farwing::features::host::access::lease:"), "{out}");
+        assert!(out.contains(r#"version="0.1.0""#), "{out}");
+        assert!(!out.contains("fe80::1") && !out.contains("2001:db8::7") && !out.contains(" ::1"), "{out}");
     }
 }

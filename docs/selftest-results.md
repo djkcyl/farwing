@@ -1613,6 +1613,16 @@ webrtc-rs 默认把每个收到的 UDP 包读进 1460 字节的缓冲区（`RECE
 
 10 分钟长跑中被控进程的私有内存稳定在约 470–480 MB，服务端约 60 MB（`mem-long.txt`），没有看出泄漏；更长时间的情况留给过夜测试。
 
+## 88. 开机后被控一直“拒绝访问”（诊断包，2026-12-04）
+
+诊断包来自 Radeon 780M（Windows 11 26200）的机器，状态“等待连接”，被控错误“无法建立被控连接：拒绝访问。 (0x80070005)”。
+
+- 日志：11-22、11-26、11-29、12-03 四次开机（都在 20:08 左右）后，每次连接都在收到请求后约 2 ms 失败（`initial display preparation rollback failed`，回滚也是拒绝访问），后台主机启动 1–2 秒后还有 `display maintenance deferred: 拒绝访问`，一直持续到下次重启；12-01 13:18 与 11-22 16:13 由更新或手动重启起来的后台主机正常连接。
+- 原因：三处失败都要先建会话内的显示锁 `Local\Farwing.DisplayMutation`。后台主机以 LocalService 加主机 SID 运行，服务在启动它之前让 `desktop-access` 给主机 SID 开放会话的命名对象目录 `\Sessions\N\BaseNamedObjects`。开机时后台主机在登录界面就启动了（服务日志：没有已登录用户），用户随后登录（20:08:41 前后，第一次失败也在这一刻），目录的访问列表被重置，主机 SID 的条目没了，之后就不能新建 `Local\` 对象。本机的后台主机在登录之后才启动，目录里主机 SID 的条目还在，与此一致；登录时的重置在本机没有复现（要注销或重启）。
+- 修复：后台主机以 LocalService 运行时，服务每 2 秒查一次该目录是否还有主机 SID，没有就重新运行 `desktop-access`（窗口站、桌面、命名对象目录一起），日志 `background host admitted to the session again after a logon`；失败时 30 秒后再试。本机读取目录访问列表的结果正确（`admitted=Ok(true)`）。
+- 诊断包脱敏：`farwing::application` 里的 `::a`、`nat::discovery` 里的 `::d` 被当成 IPv6 地址替换，模块名都看不出来；`version` 也被替换了。现在挨着字母数字的不算地址，`version` 原样保留（单元测试 `module_paths_are_not_addresses`）。
+- 留给清单：18.7。
+
 ## 87. 批注越画越卡、AV1 画质、静止画面卡顿的诊断（2026-12-01）
 
 起因（你的反馈）：批注越多越卡，约半屏时笔迹不跟手、有的画不上；AV1 画质还能更好；静止画面时偶尔卡顿。结果填在清单 4.11、5.6、8.22。
