@@ -417,7 +417,7 @@ impl Shared {
                     relation: authorized.relation,
                     grants: authorized.grants.clone(),
                     name: self.local.name.clone(),
-                    platform: farwing_protocol::Platform::Windows,
+                    platform: crate::platform::PLATFORM,
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 },
             ),
@@ -597,7 +597,7 @@ impl Shared {
                 DirectPaired {
                     grants: farwing_protocol::caps::all(),
                     name: self.local.name.clone(),
-                    platform: farwing_protocol::Platform::Windows,
+                    platform: crate::platform::PLATFORM,
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 },
             ),
