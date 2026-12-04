@@ -1,9 +1,9 @@
-# Farwing 0.1.0 部署与使用教程
+# Farwing 0.1.1 部署与使用教程
 
 Farwing 是自己部署服务器的远程桌面，由两部分组成：
 
 - **服务端** `farwing-server`：账号、设备与连接协调，网页端（管理与浏览器观看），内置中转（TURN），多人转发。一个程序，一个数据目录，所有设置在网页端完成。
-- **客户端** `Farwing-v0.1.0-windows-x86_64.exe`：Windows 10/11 x64，主控（连别人）与被控（被别人连）是同一个程序，免安装。
+- **客户端** `Farwing-v0.1.1-windows-x86_64.exe`：Windows 10/11 x64，主控（连别人）与被控（被别人连）是同一个程序，免安装。
 
 客户端与服务端必须来自同一个包，不与旧测试版互通。
 
@@ -17,11 +17,11 @@ Farwing 是自己部署服务器的远程桌面，由两部分组成：
 
 ## 二、安装服务端（Linux）
 
-把 `server/farwing-server-0.1.0-linux.tar.gz` 上传到服务器，登录服务器后：
+把 `server/farwing-server-0.1.1-linux.tar.gz` 上传到服务器，登录服务器后：
 
 ```sh
-tar xzf farwing-server-0.1.0-linux.tar.gz
-cd farwing-server-0.1.0-linux
+tar xzf farwing-server-0.1.1-linux.tar.gz
+cd farwing-server-0.1.1-linux
 sudo sh install.sh
 ```
 
@@ -148,7 +148,7 @@ sudo sh install.sh --port 8443
 
 ### 1. 登录
 
-1. 运行 `Farwing-v0.1.0-windows-x86_64.exe`。Windows 防火墙询问网络访问时选“允许”。
+1. 运行 `Farwing-v0.1.1-windows-x86_64.exe`。Windows 防火墙询问网络访问时选“允许”。
 2. “连接服务器”：服务器地址填 `你的域名`（用其他端口时 `你的域名:端口`），点“检查证书”。
    - 证书受系统信任（自动申请的证书）时直接进入下一步。
    - 自签名证书会显示指纹，与网页端的证书指纹核对一致后点“信任此证书并继续”。

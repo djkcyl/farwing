@@ -1,4 +1,4 @@
-# Farwing 0.1.0（{date}）
+# Farwing 0.1.1（{date}）
 
 自己部署服务器的远程桌面。客户端与服务端构建自 main 分支提交 `{commit}`，必须配套使用。
 
@@ -6,9 +6,9 @@
 | --- | --- |
 | `GUIDE.md` | 部署与使用教程（先看这个） |
 | `测试清单.md` | 完整测试清单：每项注明本机或双机，结果与备注填在表里 |
-| `client/Farwing-v0.1.0-windows-x86_64.exe` | Windows 客户端，主控与被控同一个程序，免安装 |
+| `client/Farwing-v0.1.1-windows-x86_64.exe` | Windows 客户端，主控与被控同一个程序，免安装 |
 | `client/收集日志.ps1` | 出问题时打包本机日志 |
-| `server/farwing-server-0.1.0-linux.tar.gz` | Linux 服务端（x86_64、aarch64）与一键安装脚本 |
+| `server/farwing-server-0.1.1-linux.tar.gz` | Linux 服务端（x86_64、aarch64）与一键安装脚本 |
 | `server/windows/farwing-server.exe` | Windows 服务端（测试或小规模使用） |
 | `docs/client-usage.md` | 客户端功能详解 |
 | `SHA256SUMS.txt` | 校验值 |
@@ -16,11 +16,11 @@
 ## 快速开始（Linux 服务器 + 域名）
 
 1. 域名的 A 记录指向服务器的公网 IPv4。
-2. 上传 `server/farwing-server-0.1.0-linux.tar.gz` 到服务器并安装，记下打印的初始化码：
+2. 上传 `server/farwing-server-0.1.1-linux.tar.gz` 到服务器并安装，记下打印的初始化码：
 
    ```sh
-   tar xzf farwing-server-0.1.0-linux.tar.gz
-   cd farwing-server-0.1.0-linux
+   tar xzf farwing-server-0.1.1-linux.tar.gz
+   cd farwing-server-0.1.1-linux
    sudo sh install.sh
    ```
 

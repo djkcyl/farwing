@@ -151,7 +151,7 @@ export interface Hello {
 export const PROTOCOL = 3;
 
 export function helloBody(): Uint8Array {
-  const w = new Writer().int(1, PROTOCOL).int(2, PROTOCOL).string(4, 'web-0.1.0');
+  const w = new Writer().int(1, PROTOCOL).int(2, PROTOCOL).string(4, 'web-0.1.1');
   for (const name of VIEWER_FEATURES) {
     w.message(5, new Writer().string(1, name).int(2, 1));
   }

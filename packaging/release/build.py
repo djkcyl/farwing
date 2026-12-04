@@ -3,12 +3,12 @@
     python packaging/release/build.py [--out DIR]
 
 Inputs (built beforehand, newer than the last source commit):
-  target/dist/Farwing-v0.1.0-windows-x86_64.exe          client (packaging)
+  target/dist/Farwing-v<version>-windows-x86_64.exe      client (packaging)
   server/target-sig/release/farwing-server.exe           Windows server
   server/target-linux/<arch>-unknown-linux-musl/release/farwing-server
                                                          Linux servers (cargo zigbuild)
 
-Output: temp/release/Farwing-0.1.0-<date>-<commit>.zip and, next to it, the Linux
+Output: temp/release/Farwing-<version>-<date>-<commit>.zip and, next to it, the Linux
 server archive it contains.
 """
 import argparse
@@ -21,7 +21,7 @@ import time
 import zipfile
 from pathlib import Path
 
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 root = Path(__file__).resolve().parents[2]
 here = root / 'packaging/release'
 
@@ -65,7 +65,7 @@ def main():
 
     client_src = ['src', 'crates', 'vendor', 'Cargo.lock', 'assets']
     server_src = ['server/src', 'server/web/src', 'crates', 'vendor', 'server/Cargo.lock']
-    client = built('target/dist/Farwing-v0.1.0-windows-x86_64.exe', client_src)
+    client = built(f'target/dist/Farwing-v{VERSION}-windows-x86_64.exe', client_src)
     windows = built('server/target-sig/release/farwing-server.exe', server_src)
     linux = {arch: built(f'server/target-linux/{arch}-unknown-linux-musl/release/farwing-server',
                          server_src)
@@ -95,7 +95,7 @@ def main():
     package = [
         ('README.md', text('README.md', commit=commit, date=date)),
         ('GUIDE.md', (here / 'GUIDE.md').read_bytes()),
-        ('client/Farwing-v0.1.0-windows-x86_64.exe', client),
+        (f'client/Farwing-v{VERSION}-windows-x86_64.exe', client),
         ('client/收集日志.ps1', (root / 'packaging/test-kit/收集日志.ps1').read_bytes()),
         (f'server/{folder}.tar.gz', archive),
         ('server/windows/farwing-server.exe', windows),

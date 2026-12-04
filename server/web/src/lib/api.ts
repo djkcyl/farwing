@@ -214,7 +214,7 @@ export async function registerDevice(): Promise<{ device_id: string; alias: stri
       name: browserName(),
       platform: 'web',
       os: navigator.platform || '',
-      version: '0.1.0',
+      version: '0.1.1',
       public_key: key.publicKey,
       timestamp,
       proof,
