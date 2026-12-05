@@ -78,12 +78,12 @@ pub(super) fn system_icon(p: &egui::Painter, rect: egui::Rect, platform: i32) {
                 );
             }
         }
-        3 => {
+        3 | 9 => {
             p.rect_filled(r, 5.0, Color32::from_rgb(226, 230, 244));
             p.text(
                 r.center(),
                 egui::Align2::CENTER_CENTER,
-                "iOS",
+                if platform == 9 { "鸿蒙" } else { "iOS" },
                 FontId::proportional(r.width() * 0.35),
                 BG,
             );

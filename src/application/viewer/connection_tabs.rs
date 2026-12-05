@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,17 +14,11 @@ impl ConnectionTabState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ConnectionSelection {
-    Ignore,
-    Defer,
-    Activate,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionTabCommand {
     Select(String),
     Close(String),
+    Detach(String, Option<winit::dpi::PhysicalPosition<i32>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +32,7 @@ pub(crate) struct ConnectionTab {
 struct ConnectionTabsState {
     tabs: Vec<ConnectionTab>,
     active: Option<String>,
-    command: Option<ConnectionTabCommand>,
+    commands: VecDeque<ConnectionTabCommand>,
 }
 
 /// Shared model for the device tabs rendered by the UI thread.
@@ -125,37 +120,9 @@ impl ConnectionTabs {
         true
     }
 
-    pub fn selection_action(&self, key: &str, stored_session: bool) -> ConnectionSelection {
-        let state = self.lock();
-        let Some(tab) = state.tabs.iter().find(|tab| tab.key == key) else {
-            return ConnectionSelection::Ignore;
-        };
-        if matches!(tab.state, ConnectionTabState::Failed { .. }) {
-            ConnectionSelection::Ignore
-        } else if stored_session {
-            ConnectionSelection::Activate
-        } else {
-            ConnectionSelection::Defer
-        }
-    }
-
-    pub fn failure_detail(&self, key: &str) -> Option<String> {
-        let state = self.lock();
-        let tab = state.tabs.iter().find(|tab| tab.key == key)?;
-        match &tab.state {
-            ConnectionTabState::Failed { detail } => Some(detail.clone()),
-            _ => None,
-        }
-    }
-
     pub fn select(&self, key: &str) -> bool {
         let mut state = self.lock();
-        if state
-            .tabs
-            .iter()
-            .find(|tab| tab.key == key)
-            .is_some_and(|tab| tab.state.ready())
-        {
+        if state.tabs.iter().find(|tab| tab.key == key).is_some() {
             state.active = Some(key.to_owned());
             true
         } else {
@@ -164,7 +131,9 @@ impl ConnectionTabs {
     }
 
     pub fn request_close(&self, key: impl Into<String>) {
-        self.lock().command = Some(ConnectionTabCommand::Close(key.into()));
+        self.lock()
+            .commands
+            .push_back(ConnectionTabCommand::Close(key.into()));
     }
 
     pub fn remove(&self, key: &str) -> Option<String> {
@@ -216,11 +185,30 @@ impl ConnectionTabs {
     }
 
     pub fn take_command(&self) -> Option<ConnectionTabCommand> {
-        self.lock().command.take()
+        self.lock().commands.pop_front()
     }
 
     pub fn request_select(&self, key: impl Into<String>) {
-        self.lock().command = Some(ConnectionTabCommand::Select(key.into()));
+        self.lock()
+            .commands
+            .push_back(ConnectionTabCommand::Select(key.into()));
+    }
+
+    pub fn request_detach(
+        &self,
+        key: impl Into<String>,
+        at: Option<winit::dpi::PhysicalPosition<i32>>,
+    ) {
+        self.lock()
+            .commands
+            .push_back(ConnectionTabCommand::Detach(key.into(), at));
+    }
+    pub fn insert(&self, tab: ConnectionTab) {
+        let mut state = self.lock();
+        if state.active.is_none() {
+            state.active = Some(tab.key.clone());
+        }
+        state.tabs.push(tab);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionTabsState> {

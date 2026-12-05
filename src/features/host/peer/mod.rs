@@ -447,6 +447,8 @@ impl Peer {
             audio_track_ms,
             "preparing host video tracks and screen inventory"
         );
+        let transfer_rates = crate::features::transfer_rate::Rates::default();
+        transfer_rates.snapshot(entitlements.clone());
         let screen_pool = screens::Screens::new(
             connection.clone(),
             handle.clone(),
@@ -459,6 +461,7 @@ impl Peer {
             displays,
             deferred,
             entitlements,
+            transfer_rates.clone(),
         )
         .await?;
         tracing::debug!(
@@ -564,7 +567,9 @@ impl Peer {
         );
         let state_annotation = annotation.clone();
         let state_ports = ports.clone();
+        let state_rates = transfer_rates.clone();
         connection.on_peer_connection_state_change(Box::new(move |state| {
+            state_rates.peer_state(state);
             tracing::info!(?state, "host peer connection state changed");
             state_transport.network(state == RTCPeerConnectionState::Connected);
             let was_ready =
@@ -607,10 +612,12 @@ impl Peer {
         }));
 
         let route_transport = transport.clone();
+        let route_rates = transfer_rates.clone();
         sender
             .transport()
             .ice_transport()
             .on_selected_candidate_pair_change(Box::new(move |pair| {
+                route_rates.selected_pair(&pair);
                 tracing::info!(local_type=?pair.local.typ, remote_type=?pair.remote.typ,
                     local_relay_protocol=%pair.local.relay_protocol,
                     remote_relay_protocol=%pair.remote.relay_protocol,
@@ -675,6 +682,7 @@ impl Peer {
             connected.clone(),
             cancel.clone(),
             clipboard_platform,
+            transfer_rates.clone(),
             input.receiver(),
             move || {
                 let viewing = clipboard_screens
@@ -697,6 +705,7 @@ impl Peer {
             cancel.clone(),
             handle.file_scope(),
             reports.sequence.clone(),
+            transfer_rates.clone(),
         ));
         let publisher = tokio::spawn(publish_state(
             screens.clone(),

@@ -27,14 +27,16 @@ pub(crate) enum Command {
 #[derive(Clone)]
 pub(crate) struct Handle {
     state: Arc<Mutex<Snapshot>>,
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::Sender<(u64, Command)>,
     enabled: tokio::sync::watch::Sender<bool>,
     stop: CancellationToken,
 }
 impl Handle {
     pub(crate) fn send(&self, command: Command) -> Result<()> {
+        let power = crate::platform::suspend::state();
+        ensure!(!power.suspended, "系统正在休眠，操作未发送");
         self.commands
-            .try_send(command)
+            .try_send((power.epoch, command))
             .context("请等待当前操作完成")
     }
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -162,6 +164,7 @@ async fn connect(
     stop: &CancellationToken,
     takeover: Option<crate::session::controller::takeover::Approval>,
 ) -> Result<ControllerConnection> {
+    let _power = crate::platform::suspend::Cancellation::new(stop)?;
     let list = tokio::select! {biased;_=stop.cancelled()=>anyhow::bail!("已取消连接"),result=client.list_devices()=>result?};
     let current = list
         .my_binded_devices
@@ -193,7 +196,7 @@ async fn run(
     client: Arc<AuthenticatedClient>,
     device: crate::account::api::DeviceInfo,
     network: crate::media::ConnectionMediaOptions,
-    mut commands: mpsc::Receiver<Command>,
+    mut commands: mpsc::Receiver<(u64, Command)>,
     mut enabled: tokio::sync::watch::Receiver<bool>,
     stop: CancellationToken,
     state: Arc<Mutex<Snapshot>>,
@@ -211,8 +214,20 @@ async fn run(
     let mut retry = false;
     let mut takeover = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut power = crate::platform::suspend::subscribe()?;
+    let mut power_state = crate::platform::suspend::state();
     loop {
-        if !active || stop.is_cancelled() {
+        let requested = *enabled.borrow_and_update();
+        if requested != active {
+            active = requested;
+            retry = active && connection.is_none();
+            if !active {
+                lock(&state).error = None;
+            }
+        }
+        let now = crate::platform::suspend::state();
+        let interrupted = now.epoch != power_state.epoch;
+        if !active || stop.is_cancelled() || now.suspended || interrupted {
             for r in running.values() {
                 r.stop.cancel();
             }
@@ -241,7 +256,14 @@ async fn run(
                 break;
             }
         }
-        if retry && active && pending.is_none() && connection.is_none() {
+        if active && !now.suspended && (interrupted || power_state.suspended) {
+            retry = true;
+        }
+        if now.suspended && active {
+            lock(&state).error = Some("系统休眠，转发已暂停；唤醒后恢复已启用规则".into());
+        }
+        power_state = now;
+        if retry && active && !now.suspended && pending.is_none() && connection.is_none() {
             retry = false;
             attempt = stop.child_token();
             let cancel = attempt.clone();
@@ -397,15 +419,17 @@ async fn run(
         tokio::select! {
             biased;
             _=stop.cancelled()=>{},
+            _=power.changed()=>{},
             changed=enabled.changed()=>{
                 if changed.is_err(){stop.cancel();continue;}
-                active=*enabled.borrow_and_update();
-                retry=active && connection.is_none();
-                if !active {lock(&state).error=None;}
             },
             _=tick.tick()=>{},
             command=commands.recv()=>{
-                let Some(command)=command else {stop.cancel();continue;};
+                let Some((epoch,command))=command else {stop.cancel();continue;};
+                if !crate::platform::suspend::valid(epoch) {
+                    lock(&state).error=Some("系统休眠前的操作已取消，请重新选择操作".into());
+                    continue;
+                }
                 if let Command::Takeover(id, approval) = command {
                     if active && *enabled.borrow() && pending.is_none() && connection.is_none() {
                         let mut snapshot = lock(&state);

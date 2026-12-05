@@ -154,19 +154,17 @@ pub(super) async fn run(params: GatherCandidatesInternalParams, session: Arc<All
                             initial = false;
                             let keys = current.iter().map(|i| i.network_key.clone()).collect::<HashSet<_>>();
                             let mut lost = HashSet::new();
-                            let mut lost_types = HashSet::new();
                             for sequence in session.sequences.lock().await.iter() {
                                 if !sequence.failed.load(Ordering::Acquire)
                                     && !keys.contains(&sequence.interface.network_key)
                                 {
                                     sequence.fail();
                                     lost.insert(sequence.interface.network_key.clone());
-                                    lost_types.insert(sequence.adapter_type.load(Ordering::Acquire));
                                 }
                             }
-                            // 93068 sends the UU adapter-type failure event
-                            // before retiring affected Ports (94C26).
-                            params.agent_internal.networks_failed(&lost_types, session.generation).await;
+                            // The failure belongs to this network, not every adapter
+                            // of the same type. Notify before retiring its Ports.
+                            params.agent_internal.networks_failed(&lost, session.generation).await;
                             params.agent_internal.prune_local_candidates_on_networks(&lost, session.generation).await;
                             schedule_networks(&params, &session, &current).await;
                         }

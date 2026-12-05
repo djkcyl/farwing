@@ -3,6 +3,8 @@
     "platform": 1,
     "abilitys": [
       { "feature": "user_entitlement_sync", "original_version": "4.47.0", "final_version": "" },
+      { "feature": "device_microphone", "original_version": "4.17.1", "final_version": "" },
+      { "feature": "annotation_v2", "original_version": "4.40.0", "final_version": "" },
       { "feature": "remote_clipboard_v5", "original_version": "4.20.0", "final_version": "" },
       { "feature": "port_mapping", "original_version": "4.21.0", "final_version": "" },
       {

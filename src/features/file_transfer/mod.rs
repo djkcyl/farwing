@@ -5,6 +5,7 @@ pub(crate) use contract::Payload;
 use contract::{Correlation, Owner};
 pub(crate) mod host;
 pub(crate) mod import;
+pub(crate) mod paths;
 mod storage;
 pub(crate) use storage::Store;
 pub(crate) mod service;
@@ -44,8 +45,9 @@ struct Route {
     fault: Arc<Mutex<Option<String>>>,
     stop: CancellationToken,
 }
-#[derive(Default)]
 pub(crate) struct Transport {
+    power_epoch: u64,
+    rate: Mutex<Option<Arc<crate::features::transfer_rate::Limiter>>>,
     text: Mutex<Weak<RTCDataChannel>>,
     file: Mutex<Weak<RTCDataChannel>>,
     routes: Mutex<HashMap<i32, Route>>,
@@ -55,6 +57,23 @@ pub(crate) struct Transport {
     permission: AtomicI32,
     changed: Notify,
     send_lock: tokio::sync::Mutex<()>,
+}
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            power_epoch: crate::platform::suspend::state().epoch,
+            rate: Default::default(),
+            text: Default::default(),
+            file: Default::default(),
+            routes: Default::default(),
+            budget: Default::default(),
+            capabilities: Default::default(),
+            serial: Default::default(),
+            permission: Default::default(),
+            changed: Default::default(),
+            send_lock: Default::default(),
+        }
+    }
 }
 pub(crate) struct RouteGuard {
     id: i32,
@@ -66,8 +85,12 @@ impl Drop for RouteGuard {
     }
 }
 impl Transport {
+    pub(crate) fn set_file_limiter(&self, rate: Arc<crate::features::transfer_rate::Limiter>) {
+        *lock(&self.rate) = Some(rate);
+    }
     pub(crate) fn allowed(&self) -> bool {
-        self.permission.load(Ordering::Acquire) != 1
+        crate::platform::suspend::valid(self.power_epoch)
+            && self.permission.load(Ordering::Acquire) != 1
     }
     pub(crate) fn metrics(&self, bytes: &[u8]) -> Result<()> {
         #[derive(prost::Message)]
@@ -108,7 +131,7 @@ impl Transport {
     }
     pub(crate) fn supported(&self) -> bool {
         let (a, b) = *lock(&self.capabilities);
-        a >= 2 && b >= 2
+        a >= 2 && b >= 2 && crate::platform::suspend::valid(self.power_epoch)
     }
     pub(crate) fn wake(&self) {
         self.changed.notify_waiters();
@@ -215,6 +238,19 @@ impl Transport {
         Ok(true)
     }
     pub(crate) async fn request(&self, id: i32, which: Req, file: bool) -> Result<()> {
+        if let Req::FileBlock(block) = &which {
+            let rate = lock(&self.rate).clone();
+            if let Some(rate) = rate {
+                rate.acquire(block.data.len(), || {
+                    self.allowed()
+                        && self.supported()
+                        && lock(&self.routes)
+                            .get(&id)
+                            .is_some_and(|r| !r.stop.is_cancelled())
+                })
+                .await?;
+            }
+        }
         self.send(contract::request(Correlation::new(id.into()), which), file)
             .await
     }

@@ -69,6 +69,8 @@ pub(crate) struct Snapshot {
     pub error: Option<String>,
 }
 struct Inner {
+    power_epoch: u64,
+    file_rate: Mutex<Option<Arc<crate::features::transfer_rate::Limiter>>>,
     id: u64,
     permitted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     enabled: AtomicBool,
@@ -173,6 +175,12 @@ pub(crate) fn carries_file_bytes(bytes: &[u8]) -> Result<bool> {
 }
 
 impl Clipboard {
+    pub(crate) fn set_file_limiter(&self, limiter: Arc<crate::features::transfer_rate::Limiter>) {
+        *lock(&self.0.file_rate) = Some(limiter);
+    }
+    pub(crate) fn file_limiter(&self) -> Option<Arc<crate::features::transfer_rate::Limiter>> {
+        lock(&self.0.file_rate).clone()
+    }
     pub(crate) fn host_role(&self) {
         self.0.host_role.store(true, Ordering::Release);
     }
@@ -214,6 +222,8 @@ impl Clipboard {
             incoming_drops: AtomicU32::new(0),
             drop_pointer: AtomicU32::new(0),
             host_role: AtomicBool::new(false),
+            power_epoch: crate::platform::suspend::state().epoch,
+            file_rate: Mutex::new(None),
         }))
     }
     pub(crate) async fn publish_files(
@@ -290,6 +300,11 @@ impl Clipboard {
     }
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {
         if enabled {
+            let power = crate::platform::suspend::Bound::new()?;
+            ensure!(
+                power.epoch() == self.0.power_epoch,
+                "系统休眠使原剪贴板会话失效"
+            );
             native::start()?;
         }
         self.0.enabled.store(enabled, Ordering::Release);
@@ -525,7 +540,8 @@ impl Inner {
         self.serial.fetch_add(1, Ordering::Relaxed) as i64
     }
     fn valid(&self, epoch: u64) -> bool {
-        self.active.load(Ordering::Acquire)
+        crate::platform::suspend::valid(self.power_epoch)
+            && self.active.load(Ordering::Acquire)
             && self.epoch.load(Ordering::Acquire) == epoch
             && self.permitted.as_ref().is_none_or(|p| p())
     }
@@ -672,9 +688,25 @@ impl Inner {
         offset: u64,
         length: usize,
         flags: u32,
+        permitted: impl Fn() -> bool,
     ) -> Result<Vec<u8>> {
         ensure!(self.file_allowed(), "文件剪贴板已关闭");
         ensure!(length <= FILE_BLOCK, "文件读取过大");
+        let limiter = lock(&self.file_rate).clone();
+        let length = if flags == 2
+            && let Some(limiter) = limiter
+        {
+            limiter.read_size(length, || {
+                native::pump();
+                self.valid(epoch) && self.file_allowed() && permitted()
+            })?
+        } else {
+            length
+        };
+        ensure!(
+            self.valid(epoch) && self.file_allowed() && permitted(),
+            "文件剪贴板读取已取消"
+        );
         // The official producer correlates by task_id. Serialize reads for each remote OLE object.
         let (id, w) = self.begin(
             epoch,

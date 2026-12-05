@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ViewerWindowMode {
-    #[default]
     Shared,
+    #[default]
     Separate,
 }
 

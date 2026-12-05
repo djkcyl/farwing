@@ -228,16 +228,12 @@ struct ScreenWindow {
     window: Window,
 }
 
-struct StoredConnectionScreens {
-    factory: ScreenPlayback,
-    sessions: HashMap<i32, Arc<NativeViewerSession>>,
-    shutdown: Arc<AtomicBool>,
-    catalog: Vec<RemoteScreen>,
-    active_screen: Option<i32>,
-}
-
 pub(super) struct ScreenWindows {
     windows: HashMap<WindowId, ScreenWindow>,
+    primary: WindowId,
+    root_visible: bool,
+    promoted_visible: bool,
+    connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
     sessions: HashMap<i32, Arc<NativeViewerSession>>,
     factory: ScreenPlayback,
     shutdown: Arc<AtomicBool>,
@@ -248,23 +244,34 @@ pub(super) struct ScreenWindows {
     topology_sequence: Option<i64>,
     topology_owner: Option<WindowId>,
     topology_focused: Option<i32>,
-    active_screen: Option<i32>,
-    active_connection: String,
-    connections: HashMap<String, StoredConnectionScreens>,
-    connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
-    requested_connection: Option<String>,
-    closed_connections: Vec<String>,
 }
 
 impl ScreenWindows {
     pub fn owns(&self, id: WindowId) -> bool {
         self.windows.contains_key(&id)
     }
-    pub fn focus(&self) {
-        if let Some(slot) = self.windows.values().next() {
-            slot.window.set_visible(true);
-            slot.window.focus_window();
+    pub fn primary_window(&self) -> Option<&Window> {
+        self.windows.get(&self.primary).map(|slot| &slot.window)
+    }
+    pub fn set_connection_tabs(
+        &mut self,
+        tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
+    ) {
+        self.connection_tabs = tabs;
+        self.sync_bars();
+    }
+    pub fn set_root_visible(&mut self, visible: bool) {
+        self.root_visible = visible;
+        if let Some(slot) = self.windows.get_mut(&self.primary) {
+            if let Some(app) = slot.app.as_mut() {
+                app.set_visible(&slot.window, visible);
+            }
+            slot.window.set_visible(visible);
+            if visible {
+                slot.window.request_redraw();
+            }
         }
+        self.sync_bars();
     }
     pub fn new(
         window: Window,
@@ -272,8 +279,8 @@ impl ScreenWindows {
         connecting: WindowsConnectionApp,
         proxy: EventLoopProxy<UiEvent>,
         generation: u64,
-        connection_key: String,
         connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
+        root_visible: bool,
     ) -> Result<Self> {
         let factory = session
             .take_screen_playback()
@@ -282,12 +289,13 @@ impl ScreenWindows {
         let screen_id = session.screen_id();
         let session = Arc::new(session);
         factory.register(Arc::clone(&session));
-        let app = ThreadedWindowsApp::from_session(
+        let mut app = ThreadedWindowsApp::from_session(
             &window,
             Arc::clone(&session),
             connecting,
             connection_tabs.clone(),
         )?;
+        app.set_visible(&window, root_visible);
         let catalog = factory.screens();
         let tabs = catalog.iter().map(|screen| screen.id).collect();
         let slot = ScreenWindow {
@@ -303,6 +311,10 @@ impl ScreenWindows {
             window,
         };
         let mut group = Self {
+            primary: slot.window.id(),
+            root_visible,
+            promoted_visible: false,
+            connection_tabs,
             windows: HashMap::from([(slot.window.id(), slot)]),
             sessions: HashMap::from([(session.track_index, session)]),
             factory,
@@ -314,371 +326,19 @@ impl ScreenWindows {
             topology_sequence: None,
             topology_owner: None,
             topology_focused: None,
-            active_screen: Some(screen_id),
-            active_connection: connection_key,
-            connections: HashMap::new(),
-            connection_tabs,
-            requested_connection: None,
-            closed_connections: Vec::new(),
         };
         group.sync_bars();
         Ok(group)
     }
 
-    fn connection_state(mut session: NativeViewerSession) -> Result<StoredConnectionScreens> {
-        let factory = session
-            .take_screen_playback()
-            .context("screen playback owner unavailable")?;
-        let shutdown = Arc::clone(&session.shutdown);
-        let active_screen = session.screen_id();
-        let session = Arc::new(session);
-        factory.register(Arc::clone(&session));
-        factory.set_visible(Vec::new());
-        let catalog = factory.screens();
-        let sessions = HashMap::from([(session.track_index, session)]);
-        Ok(StoredConnectionScreens {
-            factory,
-            sessions,
-            shutdown,
-            catalog,
-            active_screen: Some(active_screen),
-        })
-    }
-
-    pub fn add_connection(
-        &mut self,
-        key: String,
-        alias: String,
-        session: NativeViewerSession,
-    ) -> Result<()> {
-        if key == self.active_connection || self.connections.contains_key(&key) {
-            return self.replace_connection(key, alias, session);
-        }
-        let stored = Self::connection_state(session)?;
-        self.connection_tabs.add(key.clone(), alias);
-        self.connection_tabs.set_ready(&key);
-        self.connections.insert(key.clone(), stored);
-        let should_activate = self.requested_connection.as_deref() == Some(key.as_str())
-            || (self.active_screen.is_none() && self.active_connection == key);
-        if should_activate {
-            self.requested_connection = None;
-            if let Err(error) = self.activate_connection(&key) {
-                if let Some(mut stored) = self.connections.remove(&key) {
-                    for session in stored.sessions.values() {
-                        session.close_handle().close();
-                    }
-                    stored.sessions.clear();
-                    stored.factory.close_decoders();
-                }
-                self.connection_tabs.set_failed(&key, format!("{error:#}"));
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn replace_connection(
-        &mut self,
-        key: String,
-        alias: String,
-        session: NativeViewerSession,
-    ) -> Result<()> {
-        let replacement = Self::connection_state(session)?;
-        self.connection_tabs.add(key.clone(), alias.clone());
-        self.connection_tabs.set_ready(&key);
-        if key == self.active_connection {
-            let screen_id = replacement
-                .active_screen
-                .filter(|id| replacement.catalog.iter().any(|screen| screen.id == *id))
-                .or_else(|| replacement.catalog.first().map(|screen| screen.id))
-                .context("重连设备没有可用显示器")?;
-            let active_session = replacement
-                .catalog
-                .iter()
-                .find(|screen| screen.id == screen_id)
-                .and_then(|screen| replacement.sessions.get(&screen.video_track_index))
-                .cloned()
-                .or_else(|| replacement.sessions.values().next().cloned())
-                .context("重连设备的视频解码器不可用")?;
-            let tabs: Vec<_> = replacement.catalog.iter().map(|screen| screen.id).collect();
-            let root_id = self
-                .windows
-                .iter()
-                .find(|(_, slot)| slot.window.has_focus())
-                .map(|(id, _)| *id)
-                .or_else(|| self.windows.keys().next().copied())
-                .context("观看窗口已关闭")?;
-            {
-                let slot = self.windows.get_mut(&root_id).context("观看窗口已关闭")?;
-                let app = slot.app.as_mut().context("观看窗口播放器不可用")?;
-                if let Err(error) = app.replace_session(&slot.window, active_session) {
-                    for session in replacement.sessions.values() {
-                        session.close_handle().close();
-                    }
-                    replacement.factory.close_decoders();
-                    return Err(error);
-                }
-                slot.tabs = tabs;
-                slot.selected = Some(screen_id);
-                slot.pending.take();
-                slot.window
-                    .set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias));
-                slot.window.request_redraw();
-            }
-            let detached: Vec<_> = self
-                .windows
-                .keys()
-                .copied()
-                .filter(|id| *id != root_id)
-                .collect();
-            for id in detached {
-                if let Some(mut slot) = self.windows.remove(&id) {
-                    slot.window.set_visible(false);
-                    slot.pending.take();
-                    if let Some(app) = slot.app.as_mut() {
-                        app.mouse.release(&slot.window);
-                    }
-                    slot.app.take();
-                }
-            }
-            self.factory.close_decoders();
-            for old in self.sessions.values() {
-                old.close_handle().close();
-            }
-            self.sessions.clear();
-            self.factory = replacement.factory;
-            self.sessions = replacement.sessions;
-            self.shutdown = replacement.shutdown;
-            self.catalog = replacement.catalog;
-            self.active_screen = Some(screen_id);
-            self.topology_sequence = None;
-            self.topology_owner = Some(root_id);
-            self.topology_focused = Some(screen_id);
-        } else {
-            if let Some(mut old) = self.connections.remove(&key) {
-                for session in old.sessions.values() {
-                    session.close_handle().close();
-                }
-                old.sessions.clear();
-                old.factory.close_decoders();
-            }
-            self.connections.insert(key.clone(), replacement);
-            if self.requested_connection.as_deref() == Some(key.as_str()) {
-                self.requested_connection = None;
-                self.activate_connection(&key)?;
-            }
-        }
-        self.sync_bars();
-        Ok(())
-    }
-
-    fn store_active_connection(&mut self) {
-        self.factory.set_visible(Vec::new());
-        self.connections.insert(
-            self.active_connection.clone(),
-            StoredConnectionScreens {
-                factory: self.factory.clone(),
-                sessions: std::mem::take(&mut self.sessions),
-                shutdown: Arc::clone(&self.shutdown),
-                catalog: std::mem::take(&mut self.catalog),
-                active_screen: self.active_screen,
-            },
-        );
-    }
-
-    fn activate_connection(&mut self, key: &str) -> Result<()> {
-        if self.active_connection == key {
-            return Ok(());
-        }
-        let target = self.connections.get(key).context("连接已断开")?;
-        let screen_id = target
-            .active_screen
-            .filter(|id| target.catalog.iter().any(|screen| screen.id == *id))
-            .or_else(|| target.catalog.first().map(|screen| screen.id))
-            .context("目标设备没有可用显示器")?;
-        let active_session = target
-            .catalog
-            .iter()
-            .find(|screen| screen.id == screen_id)
-            .and_then(|screen| target.sessions.get(&screen.video_track_index))
-            .cloned()
-            .or_else(|| target.sessions.values().next().cloned())
-            .context("目标设备的视频解码器不可用")?;
-        let target_tabs: Vec<_> = target.catalog.iter().map(|screen| screen.id).collect();
-        let target_factory = target.factory.clone();
-        let target_sessions = target.sessions.clone();
-        let target_shutdown = Arc::clone(&target.shutdown);
-        let target_catalog = target.catalog.clone();
-        let root_id = self
-            .windows
-            .iter()
-            .find(|(_, slot)| slot.window.has_focus())
-            .map(|(id, _)| *id)
-            .or_else(|| self.windows.keys().next().copied())
-            .context("观看窗口已关闭")?;
-        let alias = self
-            .connection_tabs
-            .snapshot()
-            .iter()
-            .find(|tab| tab.key == key)
-            .map_or("设备", |tab| tab.alias.as_str())
-            .to_owned();
-
-        // Validate and swap the render/input session before moving ownership maps.
-        // If D3D setup fails, keep the old window and its old active key intact.
-        {
-            let root = self.windows.get_mut(&root_id).context("观看窗口已关闭")?;
-            let app = root.app.as_mut().context("观看窗口播放器不可用")?;
-            app.replace_session(&root.window, active_session)?;
-            root.pending.take();
-            root.tabs = target_tabs;
-            root.selected = Some(screen_id);
-            root.failed_screen = None;
-            root.close = false;
-            root.window
-                .set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias));
-            root.window.request_redraw();
-        }
-        // Device switching reuses one HWND. Detached display windows collapse
-        // back into the workspace; the remote display tabs remain available.
-        let detached: Vec<_> = self
-            .windows
-            .keys()
-            .copied()
-            .filter(|id| *id != root_id)
-            .collect();
-        for id in detached {
-            if let Some(mut slot) = self.windows.remove(&id) {
-                slot.window.set_visible(false);
-                slot.pending.take();
-                if let Some(app) = slot.app.as_mut() {
-                    app.mouse.release(&slot.window);
-                }
-                slot.app.take();
-            }
-        }
-        if !self.sessions.is_empty() {
-            self.store_active_connection();
-        }
-        let _target = self.connections.remove(key).context("连接已断开")?;
-        self.active_connection = key.to_owned();
-        self.active_screen = Some(screen_id);
-        self.factory = target_factory;
-        self.sessions = target_sessions;
-        self.shutdown = target_shutdown;
-        self.catalog = target_catalog;
-        self.topology_sequence = None;
-        self.topology_owner = Some(root_id);
-        self.topology_focused = Some(screen_id);
-        self.connection_tabs.select(key);
-        self.sync_bars();
-        Ok(())
-    }
-
-    /// Returns true when no live connection remains and the workspace should close.
-    pub fn remove_connection(&mut self, key: &str) -> bool {
-        let was_active = key == self.active_connection;
-        let next = self.connection_tabs.remove(key);
-        if was_active {
-            // Prefer a ready session already owned by the workspace. Activate it
-            // first so the HWND never points at a decoder we have just destroyed.
-            if let Some(next_key) = next.as_deref()
-                && self.connection_tabs.snapshot().iter().any(|tab| {
-                    tab.key == next_key
-                        && matches!(
-                            tab.state,
-                            crate::application::viewer::connection_tabs::ConnectionTabState::Ready
-                        )
-                })
-                && self.connections.contains_key(next_key)
-                && self.activate_connection(next_key).is_ok()
-            {
-                if let Some(mut retired) = self.connections.remove(key) {
-                    for session in retired.sessions.values() {
-                        session.close_handle().close();
-                    }
-                    retired.sessions.clear();
-                    retired.factory.close_decoders();
-                }
-                self.closed_connections.push(key.to_owned());
-                self.sync_bars();
-                return false;
-            }
-
-            for session in self.sessions.values() {
-                session.close_handle().close();
-            }
-            self.sessions.clear();
-            self.factory.close_decoders();
-            self.closed_connections.push(key.to_owned());
-
-            if let Some(next_key) = next {
-                // A connecting replacement has no session yet; hold the one
-                // workspace open and show its connection progress until Playing.
-                self.active_connection = next_key.clone();
-                self.active_screen = None;
-                self.topology_sequence = None;
-                self.topology_owner = self.windows.keys().next().copied();
-                self.topology_focused = None;
-                self.shutdown = Arc::new(AtomicBool::new(false));
-                self.catalog.clear();
-                if let Some(mut unusable) = self.connections.remove(&next_key) {
-                    for session in unusable.sessions.values() {
-                        session.close_handle().close();
-                    }
-                    unusable.sessions.clear();
-                    unusable.factory.close_decoders();
-                    self.connection_tabs
-                        .set_failed(&next_key, "切换到该设备失败");
-                }
-                let alias = self
-                    .connection_tabs
-                    .snapshot()
-                    .iter()
-                    .find(|tab| tab.key == next_key)
-                    .map_or("设备", |tab| tab.alias.as_str())
-                    .to_owned();
-                for slot in self.windows.values_mut() {
-                    slot.tabs.clear();
-                    slot.selected = None;
-                    slot.pending.take();
-                    if let Some(app) = slot.app.as_mut() {
-                        app.wait_for_connection(&slot.window);
-                    }
-                    slot.window
-                        .set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias));
-                    slot.window.request_redraw();
-                }
-                self.sync_bars();
-                return false;
-            }
-
-            for (other_key, mut stored) in self.connections.drain() {
-                self.closed_connections.push(other_key);
-                for session in stored.sessions.values() {
-                    session.close_handle().close();
-                }
-                stored.sessions.clear();
-                stored.factory.close_decoders();
-            }
-            return true;
-        }
-
-        if let Some(mut stored) = self.connections.remove(key) {
-            for session in stored.sessions.values() {
-                session.close_handle().close();
-            }
-            stored.sessions.clear();
-            stored.factory.close_decoders();
-        }
-        self.closed_connections.push(key.to_owned());
-        self.sync_bars();
-        false
-    }
-
     pub fn take_window(&mut self, preferred: Option<WindowId>) -> Option<Window> {
         let id = preferred
             .filter(|id| self.windows.contains_key(id))
+            .or_else(|| {
+                self.windows
+                    .contains_key(&self.primary)
+                    .then_some(self.primary)
+            })
             .or_else(|| self.windows.keys().next().copied())?;
         let mut slot = self.windows.remove(&id)?;
         if let Some(app) = slot.app.as_mut() {
@@ -687,10 +347,6 @@ impl ScreenWindows {
         slot.app.take();
         slot.pending.take();
         Some(slot.window)
-    }
-
-    pub fn take_closed_connections(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.closed_connections)
     }
 
     pub fn window_event(
@@ -718,11 +374,12 @@ impl ScreenWindows {
         if *event == WindowEvent::Focused(true)
             && let Some(id) = slot.selected
         {
-            self.active_screen = Some(id);
             self.factory.focus(id);
         }
         if *event == WindowEvent::RedrawRequested {
-            if slot.window.is_minimized().unwrap_or(false) {
+            if slot.window.is_minimized().unwrap_or(false)
+                || (id == self.primary && !self.root_visible)
+            {
                 slot.repaint = None;
                 return;
             }
@@ -734,6 +391,15 @@ impl ScreenWindows {
             }
             slot.repaint = None;
             slot.last_frame = Some(Instant::now());
+        }
+        if id == self.primary
+            && !self.root_visible
+            && !matches!(
+                event,
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            )
+        {
+            return;
         }
         if let Some(app) = slot.app.as_mut() {
             if let Err(error) = app.on_window_event(&slot.window, event, event_loop) {
@@ -830,6 +496,7 @@ impl ScreenWindows {
                 self.proxy.clone(),
                 self.generation,
             )?;
+            connecting.allow_show = window != self.primary || self.root_visible;
             connecting.render(&slot.window)?;
             (Some(connecting), display)
         };
@@ -877,7 +544,22 @@ impl ScreenWindows {
             app.mouse.release(&slot.window);
         }
         slot.app.take();
-        if let Some(target) = self.windows.values_mut().next() {
+        if self.primary == id
+            && let Some(next) = self.windows.keys().copied().min()
+        {
+            self.primary = next;
+            if let Some(slot) = self.windows.get_mut(&next) {
+                if !self.root_visible && slot.window.is_visible().unwrap_or(false) {
+                    self.root_visible = true;
+                    self.promoted_visible = true;
+                }
+                if let Some(app) = slot.app.as_mut() {
+                    app.set_visible(&slot.window, self.root_visible);
+                }
+                slot.window.set_visible(self.root_visible);
+            }
+        }
+        if let Some(target) = self.windows.get_mut(&self.primary) {
             for screen in slot.tabs {
                 if !target.tabs.contains(&screen) {
                     target.tabs.push(screen);
@@ -1001,8 +683,13 @@ impl ScreenWindows {
     }
 
     fn sync_bars(&mut self) {
-        for slot in self.windows.values_mut() {
+        for (id, slot) in &mut self.windows {
             if let Some(app) = slot.app.as_mut() {
+                app.connection_tabs = if *id == self.primary {
+                    self.connection_tabs.clone()
+                } else {
+                    Default::default()
+                };
                 app.screen_tabs.device_switch = self.factory.device_switch.clone();
                 app.screen_tabs.tabs = slot
                     .tabs
@@ -1016,8 +703,9 @@ impl ScreenWindows {
         }
         let mut visible: Vec<_> = self
             .windows
-            .values()
-            .flat_map(|slot| {
+            .iter()
+            .filter(|(id, _)| **id != self.primary || self.root_visible)
+            .flat_map(|(_, slot)| {
                 slot.selected
                     .into_iter()
                     .chain(slot.pending.as_ref().map(|pending| pending.id))
@@ -1026,6 +714,10 @@ impl ScreenWindows {
         visible.sort_unstable();
         visible.dedup();
         self.factory.set_visible(visible);
+    }
+
+    pub(super) fn take_visible_promotion(&mut self) -> bool {
+        std::mem::take(&mut self.promoted_visible)
     }
 
     fn refresh_catalog(&mut self) {
@@ -1133,6 +825,11 @@ impl ScreenWindows {
             .windows
             .iter_mut()
             .filter_map(|(id, slot)| {
+                // A hidden workspace root must not undo the capture pause by
+                // reopening a track when ScreenSources reports track=-1.
+                if *id == self.primary && !self.root_visible {
+                    return None;
+                }
                 if slot.pending.is_some() {
                     return None;
                 }
@@ -1195,82 +892,8 @@ impl ScreenWindows {
     }
 
     pub fn update(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        if self.connection_tabs.is_empty() || self.windows.is_empty() {
+        if self.shutdown.load(Ordering::Acquire) || self.windows.is_empty() {
             return false;
-        }
-        if self.shutdown.load(Ordering::Acquire) {
-            let active = self.active_connection.clone();
-            if self.remove_connection(&active) {
-                return false;
-            }
-            if self.connection_tabs.active_key().as_deref() == Some(active.as_str()) {
-                self.connection_tabs.set_failed(&active, "设备会话已断开");
-            }
-        }
-        if let Some(command) = self.connection_tabs.take_command() {
-            match command {
-                crate::application::viewer::connection_tabs::ConnectionTabCommand::Select(key) => {
-                    let stored = self.connections.contains_key(&key);
-                    let action = self.connection_tabs.selection_action(&key, stored);
-                    tracing::info!(
-                        key = %key,
-                        active = %self.active_connection,
-                        stored,
-                        ?action,
-                        "viewer device tab selection requested"
-                    );
-                    match action {
-                        crate::application::viewer::connection_tabs::ConnectionSelection::Activate => {
-                            let previous = self.active_connection.clone();
-                            match self.activate_connection(&key) {
-                                Ok(()) => {
-                                    self.connection_tabs.select(&key);
-                                    self.requested_connection = None;
-                                    tracing::info!(key = %key, "viewer device tab selected");
-                                }
-                                Err(error) => {
-                                    tracing::error!(key = %key, error = %error, "viewer device tab selection failed");
-                                    self.connection_tabs.set_failed(&key, format!("切换失败：{error:#}"));
-                                    self.connection_tabs.select(&previous);
-                                }
-                            }
-                        }
-                        crate::application::viewer::connection_tabs::ConnectionSelection::Defer => {
-                            self.requested_connection = Some(key.clone());
-                            tracing::info!(key = %key, "viewer device tab queued until media session is ready");
-                        }
-                        crate::application::viewer::connection_tabs::ConnectionSelection::Ignore => {}
-                    }
-                }
-                crate::application::viewer::connection_tabs::ConnectionTabCommand::Close(key) => {
-                    if self.remove_connection(&key) {
-                        return false;
-                    }
-                }
-            }
-        }
-        if self.active_screen.is_none() {
-            let ids: Vec<_> = self.windows.keys().copied().collect();
-            for id in ids {
-                let should_close = self.windows.get(&id).is_some_and(|slot| {
-                    slot.close || slot.app.as_ref().is_some_and(|app| app.close_requested)
-                });
-                if should_close {
-                    self.close_window(id);
-                }
-            }
-            if self.windows.is_empty() {
-                return false;
-            }
-            self.sync_bars();
-            let now = Instant::now();
-            if now >= self.next_refresh {
-                self.next_refresh = now + Duration::from_millis(250);
-                for slot in self.windows.values() {
-                    slot.window.request_redraw();
-                }
-            }
-            return self.wait_for_events(event_loop);
         }
         let ids: Vec<_> = self.windows.keys().copied().collect();
         for id in &ids {
@@ -1311,7 +934,11 @@ impl ScreenWindows {
                                 &slot.window,
                                 Arc::clone(&session),
                                 pending.connecting.take().expect("screen UI"),
-                                self.connection_tabs.clone(),
+                                if *id == self.primary {
+                                    self.connection_tabs.clone()
+                                } else {
+                                    Default::default()
+                                },
                             )
                             .map(|app| {
                                 slot.app = Some(app);
@@ -1319,9 +946,14 @@ impl ScreenWindows {
                         };
                         match connected {
                             Ok(()) => {
+                                if let Some(app) = slot.app.as_mut() {
+                                    app.set_visible(
+                                        &slot.window,
+                                        *id != self.primary || self.root_visible,
+                                    );
+                                }
                                 self.sessions.insert(session.track_index, session);
                                 slot.selected = Some(pending.id);
-                                self.active_screen = Some(pending.id);
                                 self.factory.focus(pending.id);
                                 tracing::debug!(screen_id = pending.id, "screen switch bound");
                             }
@@ -1383,11 +1015,20 @@ impl ScreenWindows {
             }
         }
         self.sync_bars();
+        let mut wake = self.next_refresh;
         for slot in self.windows.values_mut() {
             if !slot.window.has_focus()
                 && let Some(app) = slot.app.as_mut()
             {
                 app.refresh_mouse(&slot.window, event_loop);
+            }
+            if let Some(at) = slot.repaint {
+                if at <= now {
+                    slot.window.request_redraw();
+                    slot.repaint = None;
+                } else {
+                    wake = wake.min(at);
+                }
             }
         }
         // Retire old owners first; only the foreground window installs input
@@ -1397,22 +1038,6 @@ impl ScreenWindows {
                 && let Some(app) = slot.app.as_mut()
             {
                 app.refresh_mouse(&slot.window, event_loop);
-            }
-        }
-        self.wait_for_events(event_loop)
-    }
-
-    fn wait_for_events(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        let now = Instant::now();
-        let mut wake = self.next_refresh;
-        for slot in self.windows.values_mut() {
-            if let Some(at) = slot.repaint {
-                if at <= now {
-                    slot.window.request_redraw();
-                    slot.repaint = None;
-                } else {
-                    wake = wake.min(at);
-                }
             }
         }
         if self.windows.is_empty() {
@@ -1438,13 +1063,5 @@ impl Drop for ScreenWindows {
         self.windows.clear();
         self.sessions.clear();
         self.factory.close_decoders();
-        for stored in self.connections.values_mut() {
-            for session in stored.sessions.values() {
-                session.close_handle().close();
-            }
-            stored.sessions.clear();
-            stored.factory.close_decoders();
-        }
-        self.connections.clear();
     }
 }

@@ -6,6 +6,7 @@ use tokio::sync::{oneshot, watch};
 
 impl StreamControlHandle {
     pub(crate) fn bind_entitlements(&self, updates: watch::Receiver<Option<Arc<Entitlements>>>) {
+        self.transfer_rates.account(updates.clone());
         self.network.bind_entitlements(updates.clone());
         lock(&self.shared).entitlements = Some(updates);
     }
@@ -32,6 +33,7 @@ impl StreamControlHandle {
                 continue;
             }
             let table = updates.borrow_and_update().clone();
+            self.transfer_rates.wake();
             {
                 let snapshot = match &table {
                     Some(table) => table.snapshot.clone(),

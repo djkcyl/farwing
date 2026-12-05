@@ -34,6 +34,7 @@ pub(crate) mod qsv_allocator;
 pub(crate) mod registry;
 mod software_encoder;
 pub(crate) mod surface;
+pub(crate) mod suspend;
 pub(crate) mod system_power;
 pub(crate) mod transfer;
 pub(crate) mod virtual_audio;

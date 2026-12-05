@@ -145,6 +145,8 @@ pub(crate) struct Server {
 }
 impl Server {
     pub fn start() -> Result<Self> {
+        // Observe power changes before any user-side file/clipboard task exists.
+        let _ = crate::platform::suspend::subscribe()?;
         ensure!(
             vault::sid(std::process::id())? != "S-1-5-18",
             "用户后台不能使用SYSTEM身份"

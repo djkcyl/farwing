@@ -346,6 +346,7 @@ pub struct StreamControlSnapshot {
 
 #[derive(Clone)]
 pub struct StreamControlHandle {
+    pub(crate) transfer_rates: crate::features::transfer_rate::Rates,
     entitlement_connection: tokio::sync::watch::Sender<u64>,
     audio_mode: tokio::sync::watch::Sender<bool>,
     audio_quality: Arc<Mutex<audio_quality::State>>,
@@ -612,6 +613,13 @@ impl StreamControlHandle {
         };
         state.performance.set_quality(viewing_quality_label(&state));
         let audio = crate::media::audio::AudioPlayback::new();
+        let transfer_rates = crate::features::transfer_rate::Rates::default();
+        let clipboard = crate::features::clipboard::Clipboard::new();
+        clipboard.set_file_limiter(transfer_rates.clipboard.clone());
+        let files = Arc::new(crate::features::file_transfer::Transport::default());
+        files.set_file_limiter(transfer_rates.file.clone());
+        let drag_drop = crate::features::drag_drop::controller::Controller::default();
+        drag_drop.set_file_limiter(transfer_rates.clipboard.clone());
         audio.set_settings(crate::media::audio::AudioSettings {
             volume: 100,
             muted: profile.muted,
@@ -622,9 +630,10 @@ impl StreamControlHandle {
                 audio_mode: tokio::sync::watch::channel(profile.audio_only).0,
                 audio_quality: Arc::new(Mutex::new(audio_quality::State::new(profile.audio_only))),
                 microphone: crate::media::microphone::Microphone::new(),
-                clipboard: crate::features::clipboard::Clipboard::new(),
-                drag_drop: Default::default(),
-                files: Arc::new(crate::features::file_transfer::Transport::default()),
+                clipboard,
+                drag_drop,
+                files,
+                transfer_rates,
                 diagnostics: Default::default(),
                 mouse,
                 cursor,
