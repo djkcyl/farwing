@@ -62,17 +62,15 @@ impl State {
         }
         let mut screens = capture::screens()?;
         tracing::info!(screens = screens.len(), "host initial display selection");
-        // A screen the host creates (fallback, super screen) takes the
-        // controller's display size.
+        // The fallback screen the host creates takes the controller's
+        // display size.
         let virtual_size = options
             .display
             .filter(|d| d.width > 0 && d.height > 0)
             .map_or((1920, 1080), |d| (d.width, d.height));
         let mut automatic = None;
         let targets = Topology::query(true)?.metadata()?;
-        if !self.preferences.super_enabled
-            && !targets.iter().any(|t| t.available && !t.foreign())
-        {
+        if !targets.iter().any(|t| t.available && !t.foreign()) {
             automatic = fallback::ensure(
                 self.fallback_driver()?,
                 virtual_size.0,
@@ -81,10 +79,6 @@ impl State {
                 true,
             )?;
             screens = capture::screens()?;
-        }
-        if self.preferences.super_enabled {
-            let dpi = self.preferences.super_dpi;
-            return self.enter_super(virtual_size.0, virtual_size.1, dpi, lease);
         }
         let saved = self.preferences.manual.clone();
         ensure!(

@@ -16,14 +16,13 @@ pub(crate) struct Capabilities {
 pub(super) struct Cache(tokio::sync::Mutex<Option<Arc<Capabilities>>>);
 
 fn same_probe_source(a: &capture::Screen, b: &capture::Screen) -> bool {
-    // Placement, label, protocol ID, DPI and display refresh rate do not change
-    // this 720p/30fps encoder check. Keep actual source/graphics/size/HDR bounds.
-    a.identity == b.identity
-        && a.device_name == b.device_name
-        && a.adapter == b.adapter
-        && a.render_adapter == b.render_adapter
-        && a.width == b.width
-        && a.height == b.height
+    // The check encodes a 720p/30fps sample on each graphics adapter; its
+    // limits are the encoders' own. Which screen gives the sample (its name,
+    // size, placement) does not change it, only the adapters behind it and
+    // HDR: a virtual screen, made anew under a new name each time, reuses
+    // the result of the screen it replaced (15 s of encoder openings).
+    a.adapter == b.adapter
+        && a.render_adapter.unwrap_or(a.adapter) == b.render_adapter.unwrap_or(b.adapter)
         && a.hdr == b.hdr
 }
 impl Cache {
@@ -101,10 +100,6 @@ struct ProbeKey {
     adapters: Vec<(Option<crate::media::selection::GpuId>, u32, String, u64)>,
     source_adapter: Option<usize>,
     render_adapter: Option<usize>,
-    identity: Option<String>,
-    device_name: String,
-    width: u32,
-    height: u32,
     hdr: bool,
 }
 
@@ -119,11 +114,7 @@ impl ProbeKey {
                 .map(|a| (a.id, a.vendor, a.name.clone(), a.driver))
                 .collect(),
             source_adapter: index(screen.adapter),
-            render_adapter: screen.render_adapter.and_then(index),
-            identity: screen.identity.clone(),
-            device_name: screen.device_name.clone(),
-            width: screen.width,
-            height: screen.height,
+            render_adapter: index(screen.render_adapter.unwrap_or(screen.adapter)),
             hdr: screen.hdr,
         }
     }
@@ -386,5 +377,40 @@ impl Prepared {
             negotiated,
             config,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture, same_probe_source};
+
+    fn screen(device_name: &str, width: u32, adapter: u64, render_adapter: Option<u64>) -> capture::Screen {
+        capture::Screen {
+            id: 0,
+            device_name: device_name.into(),
+            display_name: String::new(),
+            width,
+            height: width * 9 / 16,
+            left: 0,
+            top: 0,
+            primary: true,
+            fps: 60,
+            dpi_scale: Some(100),
+            hdr: false,
+            adapter,
+            render_adapter,
+            identity: Some(device_name.to_ascii_lowercase()),
+        }
+    }
+
+    #[test]
+    fn a_new_virtual_screen_on_the_same_adapter_keeps_the_check() {
+        let panel = screen(r"\.\DISPLAY5", 2560, 7, None);
+        assert!(same_probe_source(&panel, &screen(r"\.\DISPLAY46", 1920, 7, Some(7))));
+        assert!(!same_probe_source(&panel, &screen(r"\.\DISPLAY46", 1920, 7, Some(9))));
+        assert!(!same_probe_source(&panel, &screen(r"\.\DISPLAY5", 2560, 9, None)));
+        let mut hdr = panel.clone();
+        hdr.hdr = true;
+        assert!(!same_probe_source(&panel, &hdr));
     }
 }

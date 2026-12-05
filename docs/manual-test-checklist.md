@@ -117,6 +117,8 @@
 | 4.9 | 双机（可选） | 用解码能力较弱的主控（如只有核显的旧笔记本）观看高分辨率 144 fps | H 日志每 10 s 有 `controller receive statistics`；主控解码跟不上时出现 `controller decoder frame-rate cap changed`，帧率被压到主控能解码的水平，画面不再积压；换回高性能主控后上限取消 |  |  |
 | 4.10 | 双机 | H 为 Radeon RX 7000 或 780M：选 AV1、1080p，原生观看；再用 Chrome 网页端观看；再在语音频道里共享整屏 | 都能出画面；原生画面底边没有多出的条，指针落点准确；网页端观看时 H 换用别的编码器（日志 `AV1 padding a viewer cannot crop; trying another encoder`），画面同样完整 |  |  |
 | 4.11 | 双机 | H 为 NVIDIA 显卡：打开文字多的网页或文档，选“高清”，分别用 AV1 和 H.265 观看，滚动后停下 | AV1 的文字不比 H.265 糊，停下后很快变清楚；H 日志没有 `NVENC rejected the two-pass mode` |  |  |
+| 4.12 | 双机 | C 进入超级屏后断开；再连一次 H | 断开后 H 的物理屏恢复；再次连接时不自动进入超级屏，H 的屏幕保持亮着 |  |  |
+| 4.13 | 双机 | C 连上后进入超级屏，再退出；断开后再连并进入超级屏 | 进入后约 2 秒内有画面；H 日志里进超级屏后没有新的 `host media capabilities prepared`（为 `reused` 或 `restored from disk`），连接准备的 `media_ms` 不再是十几秒 |  |  |
 
 ## 5. 弱网策略与观影模式（需要可控的弱网）
 

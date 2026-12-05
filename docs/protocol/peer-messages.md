@@ -303,7 +303,7 @@ TurnRequest {
 | `invalid` | bad_request | 尺寸或缩放无效 |
 | `failed` | internal | 其他失败，原因留在被控日志 |
 
-物理屏不支持的尺寸不会自动转成超级屏：主控先请用户确认，再发 `enter_exclusive`。进入超级屏时，发起者正在采集的屏幕暂停并等待原显示器回来；无论谁退出超级屏，这些屏幕都会在原显示器恢复后继续。
+物理屏不支持的尺寸不会自动转成超级屏：主控先请用户确认，再发 `enter_exclusive`。进入超级屏时，发起者正在采集的屏幕暂停并等待原显示器回来；无论谁退出超级屏，这些屏幕都会在原显示器恢复后继续。超级屏只在本次连接里有效：它会关掉被控的全部物理屏，被控不为下次连接记住它；本会话添加的虚拟屏仍按主控记住，下次连接时恢复。
 
 **麦克风请求**（`src/protocol/microphone.rs`）：成功回空响应，状态随后以 `MicrophoneState` 推送；拒绝的 `reason`：`component_unavailable`（unavailable，虚拟音频组件不可用）、`not_allowed`（forbidden，需要 `microphone` 能力与被控本机许可）、`initialization_failed`（internal）。
 

@@ -421,7 +421,7 @@ impl Session {
             .await
     }
     pub(crate) async fn quit_super(&self) -> Result<()> {
-        self.run(|state, _| state.quit_super(true)).await
+        self.run(|state, _| state.quit_super()).await
     }
     pub(crate) async fn set_resolution(
         &self,
@@ -660,9 +660,6 @@ impl State {
                 return Err(error);
             }
         };
-        self.preferences.super_enabled = true;
-        self.preferences.super_dpi = screen.dpi_scale.unwrap_or(dpi);
-        self.save_preferences()?;
         Ok(screen)
     }
     fn begin(&mut self) -> Result<()> {
@@ -706,9 +703,6 @@ impl State {
             .filter(|o| o.kind == 1)
             .cloned()
             .collect();
-        if let Some(super_screen) = self.journal.owned.iter().find(|o| o.kind == 2) {
-            self.preferences.super_dpi = super_screen.dpi;
-        }
         self.save_preferences()
     }
     fn applied(&mut self) -> Result<()> {
@@ -1171,7 +1165,7 @@ impl State {
         layout.apply()?;
         Ok(())
     }
-    fn quit_super(&mut self, explicit: bool) -> Result<()> {
+    fn quit_super(&mut self) -> Result<()> {
         if let Some(layout) = self.journal.super_baseline.clone() {
             if !layout.targets.is_empty() {
                 let restored = self.restore_layout(&layout, &self.journal.super_dpi, true)?;
@@ -1206,10 +1200,6 @@ impl State {
             self.journal.super_baseline = None;
             self.journal.super_dpi.clear();
             self.applied()?;
-        }
-        if explicit {
-            self.preferences.super_enabled = false;
-            self.save_preferences()?;
         }
         Ok(())
     }

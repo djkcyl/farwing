@@ -23,11 +23,9 @@ pub(super) struct Virtual {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Preference {
-    /// The controller used the super screen last time: it gets one again,
-    /// at its display's size and this scale.
-    pub super_enabled: bool,
-    pub super_dpi: u32,
-    /// The virtual displays it had added.
+    /// The virtual displays it had added. A super screen is not kept: it
+    /// replaces the host's layout and turns the host's own screens off, so
+    /// it lasts only while its controller asked for it.
     pub manual: Vec<Virtual>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
