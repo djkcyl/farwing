@@ -8,6 +8,7 @@
 //! known from `ScreenSources`.
 
 mod audio_quality;
+pub(crate) mod easter_egg;
 mod entitlements;
 use crate::diagnostics::performance::PerformanceMonitor;
 pub use crate::features::network_control::NetworkControlSnapshot;

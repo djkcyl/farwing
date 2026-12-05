@@ -22,11 +22,7 @@ impl DeviceCenterApp {
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.add_space(5.0);
-                    ui.label(
-                        RichText::new(crate::APP_NAME)
-                            .size(crate::ui::theme::TITLE)
-                            .strong(),
-                    );
+                    about_title(ui, &mut self.center_ui.stream_easter_egg);
                     ui.label(
                         RichText::new("兼容 UU 远程协议的独立第三方 Rust 客户端")
                             .size(crate::ui::theme::BODY)
@@ -266,4 +262,47 @@ impl DeviceCenterApp {
             ui.colored_label(AMBER, error);
         }
     }
+}
+
+fn about_title(
+    ui: &mut egui::Ui,
+    unlock: &mut crate::features::stream_control::easter_egg::Unlock,
+) {
+    use crate::features::stream_control::easter_egg;
+    let title = RichText::new(crate::APP_NAME)
+        .size(theme::TITLE)
+        .strong()
+        .color(TEXT);
+    let (pos, mut galley, _) = egui::Label::new(title).selectable(false).layout_in_ui(ui);
+    // Only the first glyph owns the click target. Paint the label ourselves
+    // so hover, focus and repeated clicks reveal no button decoration.
+    if let Some(glyph) = galley.rows.first().and_then(|row| row.glyphs.first()) {
+        let rect = egui::Rect::from_min_size(pos, vec2(glyph.advance_width, galley.size().y));
+        let response = ui.interact(rect, ui.id().with("about-title-o"), Sense::click());
+        if response.clicked_by(egui::PointerButton::Primary)
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|p| rect.contains(p))
+        {
+            if let Err(error) = unlock.click() {
+                crate::ui::controls::notice(
+                    ui.ctx(),
+                    "stream-easter-egg",
+                    "开启失败",
+                    crate::ui::controls::DialogIcon::Error,
+                    error.to_string(),
+                );
+            }
+        }
+    }
+    if easter_egg::enabled() {
+        let mut job = (*galley.job).clone();
+        let mut first = job.sections[0].clone();
+        first.byte_range = egui::text::ByteIndex(0)..egui::text::ByteIndex(1);
+        first.format.color = BLUE;
+        job.sections[0].byte_range.start = egui::text::ByteIndex(1);
+        job.sections.insert(0, first);
+        galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    }
+    ui.painter().galley(pos, galley, TEXT);
 }

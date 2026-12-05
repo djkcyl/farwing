@@ -152,6 +152,11 @@ pub(super) fn require(
     value: Option<serde_json::Value>,
     label: &str,
 ) -> Result<()> {
+    // Share the video-only override with the FPS-to-super-screen path. Its
+    // separate screen_super check (and every other feature) still applies.
+    if super::easter_egg::enabled() && matches!(feature, "screen_refresh_rate" | "screen_quality") {
+        return Ok(());
+    }
     if let Some(table) = state
         .entitlements
         .as_ref()
@@ -222,7 +227,7 @@ pub(super) fn can_save_auto_quality(state: &StreamControlState) -> bool {
         3 => "hd",
         _ => "general",
     };
-    table.allows("screen_quality", Some(serde_json::json!(saved)))
+    super::easter_egg::enabled() || table.allows("screen_quality", Some(serde_json::json!(saved)))
 }
 
 pub(crate) fn constrain_initial(
@@ -240,7 +245,9 @@ pub(crate) fn constrain_initial(
             quality: StreamQuality::Auto,
             custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
         });
-    if !table.allows("screen_refresh_rate", Some(json!(profile.stream_fps))) {
+    if !super::easter_egg::enabled()
+        && !table.allows("screen_refresh_rate", Some(json!(profile.stream_fps)))
+    {
         let fps = [144, 90, 60, 30]
             .into_iter()
             .filter(|fps| *fps <= profile.stream_fps)
@@ -255,7 +262,9 @@ pub(crate) fn constrain_initial(
         StreamQuality::Clear => Some("general"),
         _ => None,
     };
-    if quality.is_some_and(|q| !table.allows("screen_quality", Some(json!(q)))) {
+    if !super::easter_egg::enabled()
+        && quality.is_some_and(|q| !table.allows("screen_quality", Some(json!(q))))
+    {
         settings.quality = [
             (StreamQuality::Original, "bluray"),
             (StreamQuality::High, "hd"),

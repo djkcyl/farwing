@@ -72,6 +72,7 @@ pub(super) struct CenterUi {
     edit: Option<DeviceEdit>,
     power: Option<power::PowerConfirmation>,
     legal_document: Option<about::LegalDocument>,
+    stream_easter_egg: crate::features::stream_control::easter_egg::Unlock,
     logs: logs::LogUi,
     diagnostics: diagnostics_panel::ViewState,
     wol_setup: wol_setup::ViewState,
