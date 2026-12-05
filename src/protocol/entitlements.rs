@@ -1,4 +1,4 @@
-//! UU 4.48.1 ordered entitlement periods, shared by the two connection roles.
+//! UU ordered entitlement periods, verified through 4.50.0 and shared by both roles.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

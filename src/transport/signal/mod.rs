@@ -681,7 +681,7 @@ impl SignalSession {
             },
             None,
             None,
-            Some(host::Session::new(client)),
+            Some(host::Session::new(client)?),
         )
         .await
     }

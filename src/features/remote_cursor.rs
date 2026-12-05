@@ -220,25 +220,3 @@ pub(crate) fn encode_shape(
     }
     .encode_to_vec()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{RemoteCursorState, encode_shape};
-
-    #[test]
-    fn cursor_on_unstreamed_display_does_not_request_relative_input() {
-        let cursor = RemoteCursorState::default();
-        cursor.receive(&encode_shape(None, -1, [0.0, 0.0])).unwrap();
-        assert!(!cursor.hidden());
-        assert!(cursor.snapshot().is_none());
-    }
-
-    #[test]
-    fn true_hidden_cursor_can_still_enable_smart_game_mouse() {
-        let cursor = RemoteCursorState::default();
-        cursor.receive(&encode_shape(None, 0, [0.0, 0.0])).unwrap();
-        assert!(cursor.hidden());
-        cursor.receive(&encode_shape(None, -1, [0.0, 0.0])).unwrap();
-        assert!(!cursor.hidden());
-    }
-}

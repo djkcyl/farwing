@@ -667,16 +667,9 @@ pub(super) fn show(
 }
 
 fn parent(path: &str) -> String {
-    if path == ":/" || path == "/" {
-        return ":/".into();
-    }
-    let path = path.trim_end_matches(['\\', '/']);
-    match path.rfind(['\\', '/']) {
-        Some(0) if path.starts_with('/') => "/".into(),
-        Some(i) if i == 2 && path.as_bytes().get(1) == Some(&b':') => path[..=i].into(),
-        Some(i) if i > 1 => path[..i].into(),
-        _ => ":/".into(),
-    }
+    crate::features::file_transfer::paths::split(path)
+        .map_or(":/", |(parent, _)| parent)
+        .into()
 }
 
 fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
@@ -684,7 +677,12 @@ fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
     if path == ":/" {
         return result;
     }
-    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let posix = crate::features::file_transfer::paths::is_posix(path);
+    let sep = if !posix && path.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
     let mut current = if path.starts_with("\\\\") {
         "\\\\".to_string()
     } else if path.starts_with('/') {
@@ -695,12 +693,15 @@ fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
     if path == "/" {
         result.push(("/".into(), "/".into()));
     }
-    for segment in path.split(['\\', '/']).filter(|s| !s.is_empty()) {
-        if !current.is_empty() && !current.ends_with(['\\', '/']) {
+    for segment in path
+        .split(|ch| crate::features::file_transfer::paths::is_separator(path, ch))
+        .filter(|s| !s.is_empty())
+    {
+        if !current.is_empty() && !current.ends_with(sep) {
             current.push(sep);
         }
         current.push_str(segment);
-        if current.ends_with(':') {
+        if !posix && current.ends_with(':') {
             current.push(sep);
         }
         result.push((segment.into(), current.clone()));

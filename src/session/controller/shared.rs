@@ -18,6 +18,7 @@ pub(super) struct Session {
     ended: watch::Receiver<Option<Option<End>>>,
     viewing: AtomicBool,
     owner: Mutex<Option<CancellationToken>>,
+    power_epoch: u64,
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -34,6 +35,7 @@ pub(super) fn get(key: &str) -> Option<Arc<Session>> {
     pool.retain(|_, s| s.strong_count() > 0);
     pool.get(key).and_then(Weak::upgrade).filter(|s| {
         s.ended.borrow().is_none()
+            && crate::platform::suspend::valid(s.power_epoch)
             && lock(&s.owner)
                 .as_ref()
                 .is_none_or(|owner| !owner.is_cancelled())
@@ -54,14 +56,23 @@ pub(super) fn connection_gate(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     gates.insert(key.into(), Arc::downgrade(&gate));
     gate
 }
+pub(super) struct ConnectionGuard {
+    _mutex: tokio::sync::OwnedMutexGuard<()>,
+    _power: crate::platform::suspend::Cancellation,
+}
 pub(super) async fn acquire_connection(
     key: &str,
     cancel: &CancellationToken,
-) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-    cancellable(cancel, async {
+) -> Result<ConnectionGuard> {
+    let power = crate::platform::suspend::Cancellation::new(cancel)?;
+    let mutex = cancellable(cancel, async {
         Ok(connection_gate(key).lock_owned().await)
     })
-    .await
+    .await?;
+    Ok(ConnectionGuard {
+        _mutex: mutex,
+        _power: power,
+    })
 }
 fn jobs() -> &'static Mutex<Vec<(Weak<Session>, CancellationToken)>> {
     static JOBS: OnceLock<Mutex<Vec<(Weak<Session>, CancellationToken)>>> = OnceLock::new();
@@ -92,6 +103,7 @@ impl Session {
         forwarder: RtpForwarder,
         shutdown: oneshot::Sender<()>,
         task: tokio::task::JoinHandle<Result<()>>,
+        power_epoch: u64,
     ) -> Arc<Self> {
         let (tx, ended) = watch::channel(None);
         let done = CancellationToken::new();
@@ -112,6 +124,7 @@ impl Session {
             ended,
             viewing: AtomicBool::new(false),
             owner: Mutex::new(None),
+            power_epoch,
         });
         {
             let mut jobs = lock(jobs());
@@ -121,6 +134,10 @@ impl Session {
         session
     }
     pub fn lease(self: &Arc<Self>, viewing: bool) -> Result<ForwarderLease> {
+        anyhow::ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "系统休眠使原连接失效，请重新连接"
+        );
         let forwarder = if viewing {
             anyhow::ensure!(
                 self.viewing

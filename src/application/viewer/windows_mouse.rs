@@ -298,9 +298,9 @@ impl RawRouter {
             if let Some(previous) = slot.as_ref().filter(|p| {
                 p.hwnd == target.hwnd
                     && p.track == target.track
-                    && p.grabbed == target.grabbed
                     && p.control.mouse().same_session(target.control.mouse())
             }) {
+                // Keep queued releases valid across native grab transitions.
                 target.raw_since = previous.raw_since;
             } else {
                 target.raw_since = unsafe { GetTickCount64() };
@@ -426,10 +426,7 @@ impl RawRouter {
         let host_input = mouse.ulExtraInformation as usize
             == crate::platform::windows::input::system::INPUT_MARKER;
         let input = target.control.mouse();
-        let Some(relative) = target.routed_relative() else {
-            return false;
-        };
-        if host_input && (!input.accepts_host_input() || !relative) {
+        if host_input && (!input.accepts_host_input() || !input.relative_mode()) {
             return false;
         }
         // Host-injected button edges have a single owner: the window-message
@@ -448,6 +445,10 @@ impl RawRouter {
         {
             return false;
         }
+        let Some(relative) = target.routed_relative() else {
+            release_mouse_buttons(input, target.owner(), flags);
+            return false;
+        };
         let held = input.owner_holds_buttons(target.owner());
         if held && target.reverse_drag(msg.pt) {
             return false;
@@ -531,12 +532,13 @@ impl RawRouter {
         {
             return;
         }
+        let Some(relative) = target.routed_relative() else {
+            release_mouse_buttons(input, target.owner(), flags);
+            return;
+        };
         if target.reverse_drag(msg.pt) {
             return;
         }
-        let Some(relative) = target.routed_relative() else {
-            return;
-        };
         let position = if relative {
             None
         } else {
@@ -561,6 +563,23 @@ impl RawRouter {
                 input.button(target.owner(), button, down);
             }
         }
+    }
+}
+
+// A mode transition blocks motion and new presses, never an owed release.
+// Both RAWMOUSE and marked host messages share the original input owner ledger.
+fn release_mouse_buttons(input: &RemoteInput, owner: u64, flags: u16) {
+    for (button, down) in button_edges(flags).filter(|(_, down)| !down) {
+        let key = match button {
+            1 => 1,
+            2 => 2,
+            16 => 4,
+            32 => 5,
+            64 => 6,
+            _ => continue,
+        };
+        crate::plugins::hotkeys::key_event(owner, key, down);
+        input.button(owner, button, down);
     }
 }
 

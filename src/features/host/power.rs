@@ -85,6 +85,10 @@ impl Handle {
                 return true;
             }
         };
+        let power = crate::platform::suspend::state();
+        if power.suspended {
+            return true;
+        }
         let mut s = super::lock(&self.0);
         if s.busy || s.committed {
             return true;
@@ -112,6 +116,7 @@ impl Handle {
         }
         s.busy = true;
         let request = Request {
+            power_epoch: power.epoch,
             command,
             owner: self.clone(),
             binding: s.binding,
@@ -139,6 +144,7 @@ impl Handle {
     }
 }
 pub(crate) struct Request {
+    power_epoch: u64,
     command: Command,
     owner: Handle,
     binding: u64,
@@ -147,7 +153,11 @@ pub(crate) struct Request {
 impl Request {
     pub fn valid(&self) -> bool {
         let s = super::lock(&self.owner.0);
-        s.binding == self.binding && s.epoch == self.epoch && s.busy && !s.committed
+        crate::platform::suspend::valid(self.power_epoch)
+            && s.binding == self.binding
+            && s.epoch == self.epoch
+            && s.busy
+            && !s.committed
     }
     pub fn action(&self) -> Action {
         self.command.action
@@ -155,7 +165,11 @@ impl Request {
     fn claim(&self) -> Result<()> {
         let mut s = super::lock(&self.owner.0);
         ensure!(
-            s.binding == self.binding && s.epoch == self.epoch && s.busy && !s.committed,
+            crate::platform::suspend::valid(self.power_epoch)
+                && s.binding == self.binding
+                && s.epoch == self.epoch
+                && s.busy
+                && !s.committed,
             "电源请求已取消"
         );
         s.committed = true;

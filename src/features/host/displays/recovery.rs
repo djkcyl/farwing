@@ -2,6 +2,92 @@
 use super::*;
 use crate::platform::display::recovery as native;
 
+#[derive(Debug, thiserror::Error)]
+#[error("显示恢复尚未完成：{0}")]
+struct Incomplete(String);
+
+fn incomplete(error: impl std::fmt::Display) -> anyhow::Error {
+    Incomplete(error.to_string()).into()
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Progress {
+    generation: u64,
+    attempts: u8,
+    not_before: u64,
+}
+impl Progress {
+    fn restart(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.attempts = 0;
+        self.not_before = 0;
+    }
+    fn failed(&mut self, now: u64) {
+        self.not_before = now.saturating_add(match self.attempts {
+            1 => 1000,
+            2 => 3000,
+            3 => 5000,
+            _ => 0,
+        });
+    }
+}
+fn ticks() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+pub(super) fn close_owned(owner: &Arc<Mutex<State>>) -> Result<()> {
+    let (path, generation, result) = {
+        let _serial = native::Serial::acquire()?;
+        let mut state = lock(owner);
+        if !state.dirty {
+            state.fallback_pin.take();
+            return state.cleanup();
+        }
+        state.journal.retired = true;
+        state.journal.recovery.restart();
+        state.journal.recovery.attempts = 1;
+        state.save()?;
+        let result = state.cleanup();
+        if result.as_ref().is_err_and(|e| e.is::<Incomplete>()) {
+            state.journal.recovery.failed(ticks());
+            state.save()?;
+        }
+        (
+            state.path.clone(),
+            state.journal.recovery.generation,
+            result,
+        )
+    };
+    // Portable sessions have a guard. The resident has no guard process, so
+    // its tracked cleanup work owns the same persisted retry budget here.
+    let result = if crate::platform::windows::host_service::resident::is_owner()
+        && result.as_ref().is_err_and(|e| e.is::<Incomplete>())
+    {
+        retry(&path, generation)
+    } else {
+        result
+    };
+    let mut state = lock(owner);
+    state.fallback_pin.take();
+    if !path.exists() {
+        state.dirty = false;
+        state.driver.take();
+    }
+    result
+}
+
+// Read-only convergence after a successful mutation; never replays that mutation.
+fn observe<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(error) if std::time::Instant::now() >= deadline => return Err(incomplete(error)),
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct ModeChange {
     pub identity: String,
@@ -60,8 +146,6 @@ fn same_mode(a: &SavedTarget, b: &SavedTarget) -> bool {
         a.left,
         a.top,
         a.rotation,
-        a.refresh_numerator,
-        a.refresh_denominator,
         a.scan_line_ordering,
     ) == (
         b.width,
@@ -69,10 +153,9 @@ fn same_mode(a: &SavedTarget, b: &SavedTarget) -> bool {
         b.left,
         b.top,
         b.rotation,
-        b.refresh_numerator,
-        b.refresh_denominator,
         b.scan_line_ordering,
-    )
+    ) && u64::from(a.refresh_numerator) * u64::from(b.refresh_denominator)
+        == u64::from(b.refresh_numerator) * u64::from(a.refresh_denominator)
 }
 
 fn plan_restore(
@@ -126,8 +209,10 @@ fn plan_restore(
                 restore.targets.push(keep);
             }
             (None, Some(_)) => (), // The user unplugged/disabled it after our change.
-            (None, None) => restore.targets.push(original.clone()),
-            (Some(_), Some(_)) => restore.targets.push(original.clone()),
+            (None, None) | (Some(_), Some(_)) => {
+                restored.push(original.identity.clone());
+                restore.targets.push(original.clone());
+            }
             (Some(now), None) => {
                 let mut keep = now.clone();
                 keep.source_group = format!("current/{}", keep.source_group);
@@ -152,14 +237,16 @@ fn plan_restore(
 
 impl State {
     pub(super) fn restore_layout(
-        &self,
+        &mut self,
         baseline: &SavedTopology,
         dpi: &[(String, u32)],
         temporary: bool,
     ) -> Result<Vec<String>> {
         let started = std::time::Instant::now();
-        let current = Topology::query(true)?.snapshot()?;
-        let (restore, restored) = plan_restore(&self.journal, baseline, &current, temporary);
+        let current = Topology::query(true)
+            .and_then(|v| v.snapshot())
+            .map_err(incomplete)?;
+        let (restore, mut restored) = plan_restore(&self.journal, baseline, &current, temporary);
         let unchanged = restore.targets.len() == current.targets.len()
             && restore.targets.iter().all(|a| {
                 current
@@ -167,18 +254,60 @@ impl State {
                     .iter()
                     .any(|b| a.identity == b.identity && same_mode(a, b))
             });
-        if !restore.targets.is_empty() && !unchanged {
-            let missing = restore.apply()?;
-            if !missing.is_empty() {
-                tracing::warn!(
-                    targets = missing.len(),
-                    "unavailable display targets omitted during recovery"
-                );
+        let applied = if !restore.targets.is_empty() && !unchanged {
+            restore.apply()
+        } else {
+            Ok(Vec::new())
+        };
+        // A failed request grants no ownership over the following snapshot:
+        // another application may have changed this target in the meantime.
+        let missing = applied.map_err(incomplete)?;
+        let actual = observe(|| Topology::query(true).and_then(|v| v.snapshot()))?;
+        // An unplugged/unavailable target cannot be claimed indefinitely. The
+        // existing fallback policy must still be able to retire our old screens.
+        restored.retain(|id| !missing.contains(id));
+        if let Some(changes) = &mut self.journal.mode_changes {
+            changes.retain(|change| !missing.contains(&change.identity));
+        }
+        // Carry only targets owned by this attempt forward. A later writer's
+        // different mode will no longer match `after` on the next attempt.
+        // This also preserves recovery when Windows accepted an adjusted mode.
+        if (!unchanged && !restored.is_empty()) || !missing.is_empty() {
+            let changes = self.journal.mode_changes.get_or_insert_with(Vec::new);
+            for id in &restored {
+                let observed = actual.targets.iter().find(|t| &t.identity == id).cloned();
+                if let Some(change) = changes.iter_mut().find(|c| &c.identity == id) {
+                    change.after = observed;
+                } else {
+                    changes.push(ModeChange {
+                        identity: id.clone(),
+                        before: baseline.targets.iter().find(|t| &t.identity == id).cloned(),
+                        after: observed,
+                        pending: true,
+                    });
+                }
             }
+            self.save()?;
+        }
+        if !missing.is_empty() {
+            tracing::warn!(
+                targets = missing.len(),
+                "unavailable display targets omitted during recovery"
+            );
+        }
+        let verified = restored.iter().all(|id| {
+            let wanted = restore.targets.iter().find(|t| &t.identity == id);
+            let observed = actual.targets.iter().find(|t| &t.identity == id);
+            same_target(wanted, observed)
+        });
+        if !verified {
+            return Err(incomplete("实际显示模式与恢复目标不一致，保留恢复记录"));
         }
         let layout_ms = started.elapsed().as_millis();
         let started = std::time::Instant::now();
-        let targets = Topology::query(true)?.metadata()?;
+        let targets = Topology::query(true)
+            .and_then(|v| v.metadata())
+            .map_err(incomplete)?;
         for (identity, original) in dpi {
             let expected = self
                 .journal
@@ -193,7 +322,19 @@ impl State {
                     .as_ref()
                     .is_some_and(|d| Some(d.current) == expected && d.current != *original)
                 {
-                    target.set_dpi(*original, || true)?;
+                    target.set_dpi(*original, || true).map_err(incomplete)?;
+                    let actual = observe(current_dpi)?;
+                    if let Some((_, value)) = actual.iter().find(|(id, _)| id == identity) {
+                        self.journal.desired_dpi.retain(|(id, _)| id != identity);
+                        self.journal.applied_dpi.retain(|(id, _)| id != identity);
+                        self.journal.applied_dpi.push((identity.clone(), *value));
+                        self.save()?;
+                        if value != original {
+                            return Err(incomplete("实际DPI与恢复目标不一致，保留恢复记录"));
+                        }
+                    } else {
+                        return Err(incomplete("DPI恢复后目标暂不可用"));
+                    }
                 }
             }
         }
@@ -203,6 +344,12 @@ impl State {
             "host display layout restored"
         );
         Ok(restored)
+    }
+
+    pub(super) fn restore_initial_layout(&mut self) -> Result<()> {
+        let baseline = self.journal.baseline.clone();
+        let dpi = self.journal.dpi.clone();
+        self.restore_layout(&baseline, &dpi, false).map(|_| ())
     }
     pub(super) fn intend_layout(&mut self, layout: &SavedTopology) -> Result<()> {
         let current = Topology::query(true)?.snapshot()?;
@@ -288,18 +435,38 @@ pub(crate) fn watch(token: &str) -> Result<()> {
             break;
         }
     }
-    recover(&path)
-}
-
-fn recover(path: &std::path::Path) -> Result<()> {
-    let _serial = native::Serial::acquire()?;
-    let Some(journal) = store::read::<Journal>(path)? else {
+    let Some(journal) = store::read::<Journal>(&path)? else {
         return Ok(());
     };
+    retry(&path, journal.recovery.generation)
+}
+
+fn retry(path: &std::path::Path, generation: u64) -> Result<()> {
+    while !recover(path, generation)? {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+// true means completed or superseded; false means a persisted backoff is pending.
+fn recover(path: &std::path::Path, generation: u64) -> Result<bool> {
+    let _serial = native::Serial::acquire()?;
+    let Some(mut journal) = store::read::<Journal>(path)? else {
+        return Ok(true);
+    };
+    if journal.recovery.generation != generation {
+        return Ok(true);
+    }
     ensure!(
         journal.retired || !native::owner_alive(journal.owner_pid, journal.owner_birth)?,
         "显示拥有者仍在运行"
     );
+    if journal.recovery.attempts >= 4 {
+        return Err(incomplete("恢复重试次数已用尽，保留记录"));
+    }
+    if ticks() < journal.recovery.not_before {
+        return Ok(false);
+    }
+    journal.recovery.attempts += 1;
     let mut state = State {
         journal,
         path: path.into(),
@@ -312,7 +479,21 @@ fn recover(path: &std::path::Path) -> Result<()> {
         dirty: true,
         restoring: true,
     };
-    state.cleanup()
+    state.save()?;
+    match state.cleanup() {
+        Ok(()) => Ok(true),
+        Err(error) if error.is::<Incomplete>() => {
+            state.journal.recovery.failed(ticks());
+            state.save()?;
+            tracing::warn!(%error, attempts=state.journal.recovery.attempts, "display recovery remains pending");
+            if state.journal.recovery.attempts >= 4 {
+                Err(error)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn recover_abandoned() -> Result<()> {
@@ -325,13 +506,20 @@ pub(crate) fn recover_abandoned() -> Result<()> {
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let Some(journal) = store::read::<Journal>(&path)? else {
-            continue;
+        let generation = {
+            let _serial = native::Serial::acquire()?;
+            let Some(mut journal) = store::read::<Journal>(&path)? else {
+                continue;
+            };
+            if !journal.retired && native::owner_alive(journal.owner_pid, journal.owner_birth)? {
+                continue;
+            }
+            // A new startup/connection recovery supersedes old delayed work.
+            journal.recovery.restart();
+            store::write(&path, &journal)?;
+            journal.recovery.generation
         };
-        if !journal.retired && native::owner_alive(journal.owner_pid, journal.owner_birth)? {
-            continue;
-        }
-        recover(&path)?;
+        retry(&path, generation)?;
     }
     Ok(())
 }

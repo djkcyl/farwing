@@ -134,6 +134,7 @@ pub(super) async fn run(
     cancel: CancellationToken,
     scope: String,
     sequence: Arc<std::sync::atomic::AtomicI64>,
+    rates: crate::features::transfer_rate::Rates,
 ) {
     let mut input = lock(&receiver.0)
         .receiver
@@ -177,7 +178,7 @@ pub(super) async fn run(
         }
         let allowed = lease.file_access() && connected.load(Ordering::Acquire);
         let revision = backend.as_ref().map_or(0, |(_, b)| {
-            b.policy(allowed, lock(&receiver.0).capabilities)
+            b.policy(allowed, lock(&receiver.0).capabilities, rates.file_rate())
         });
         let sender = backend.as_ref().map(|(_, b)| b.input.clone());
         if let Some((_, b)) = &backend {

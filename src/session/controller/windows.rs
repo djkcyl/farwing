@@ -34,6 +34,7 @@ pub(crate) struct ViewerHandle {
     info: Arc<Mutex<ViewerInfo>>,
     result: Arc<Mutex<Option<std::result::Result<ViewerEnd, String>>>>,
     key: String,
+    target: watch::Receiver<Option<ViewerTarget>>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,7 +71,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 impl ViewerHandle {
     pub fn request_audio_only(&self, enabled: bool) {
-        if let Some(target) = lock(&self.info).target.as_ref()
+        if let Some(target) = self.target.borrow().as_ref()
             && let Some(session) =
                 super::shared::get(&super::shared::key(&self.controller_id, &target.device_id))
         {
@@ -84,7 +85,9 @@ impl ViewerHandle {
         self.cancel.cancel();
     }
     pub fn info(&self) -> Option<ViewerInfo> {
-        Some(lock(&self.info).clone())
+        let mut info = lock(&self.info).clone();
+        info.target = self.target.borrow().clone();
+        Some(info)
     }
     pub fn result(&self) -> Option<std::result::Result<ViewerEnd, String>> {
         lock(&self.result).clone()
@@ -150,6 +153,7 @@ pub(crate) fn start(
     let job_result = Arc::clone(&result);
     let job_info = Arc::clone(&info);
     let info_done = done.clone();
+    let handle_target = target_rx.clone();
     let information = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
@@ -194,5 +198,6 @@ pub(crate) fn start(
         info,
         result,
         key,
+        target: handle_target,
     }
 }

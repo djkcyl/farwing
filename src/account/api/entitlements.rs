@@ -1,4 +1,4 @@
-//! Account rights returned by the 4.48.1 endpoint, with nonce-bound server authentication.
+//! Windows account rights, verified against 4.50.0 with nonce-bound server authentication.
 use super::*;
 use crate::protocol::entitlements::{Schedule, Snapshot};
 use anyhow::ensure;
@@ -6,7 +6,7 @@ use base64::Engine as _;
 use std::collections::BTreeMap;
 
 const PATH: &str = "/api/v1/member/entitlements";
-// Public verification key embedded in the official 4.48.1 HTTP response verifier.
+// Public verification key shared by the inspected 4.48.1 and 4.50.0 response verifiers.
 const PUBLIC_KEY: &str = "MIIBCgKCAQEAxFwOA5SFhnnn3AbEa9IJt3dd7wuyMj3vuowmxM6xHogzjFY96OuwUmyGaBKd91nZla5/lbUZ/6rnsOQGo3TqBbiA4arexZULy129zwvTsA0jz6m6h/xjIxho3YkmAHKcK+AuGXPsy3r9fIqAqRx/VGB5vRtnJ0Hz/K1BZIUJgQAm0zhwqjPPTpQSgi7kWm61sNXwIrsYwetf1sZm0KEevUeBYZvkHCdFvTb0NqsS45VR+XaczUScssMdwkRJSIV8MAjdvx0ldM8u15HdynNUN7zFMuR7buqigCdJAhuVp+ZUFcXT34W05neUR8M4743qVU2Gn7HgpvTvQlyTzDYCGwIDAQAB";
 
 #[derive(Deserialize)]

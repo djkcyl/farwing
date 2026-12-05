@@ -589,6 +589,8 @@ impl DeviceInfo {
             3 => "iOS".to_owned(),
             4 => "macOS".to_owned(),
             5 => "TV".to_owned(),
+            8 => "Linux".to_owned(),
+            9 => "HarmonyOS".to_owned(),
             value => format!("未知平台 ({value})"),
         }
     }

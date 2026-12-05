@@ -6,6 +6,7 @@ use prost::Message as _;
 use std::sync::Arc;
 
 pub(crate) enum Event {
+    SystemPower,
     Change,
     Candidate(RTCIceCandidateInit),
     Poll,
@@ -27,6 +28,7 @@ impl Drop for PendingPeer {
     }
 }
 pub(crate) struct Session {
+    system_power: tokio::sync::watch::Receiver<crate::platform::suspend::State>,
     preferred_codec: Option<i32>,
     power: crate::features::host::power::Inbox,
     client: crate::session::host_client::HostClient,
@@ -44,8 +46,9 @@ pub(crate) struct Session {
     active_encoder: Option<Vec<(usize, i32, (u32, u32), String)>>,
 }
 impl Session {
-    pub(crate) fn new(client: crate::session::host_client::HostClient) -> Self {
-        Self {
+    pub(crate) fn new(client: crate::session::host_client::HostClient) -> Result<Self> {
+        Ok(Self {
+            system_power: crate::platform::suspend::subscribe()?,
             preferred_codec: None,
             power: client.host.power.bind(),
             desired: client.host.subscribe(),
@@ -61,7 +64,7 @@ impl Session {
             initialized: false,
             capabilities: Vec::new(),
             active_encoder: None,
-        }
+        })
     }
     pub(crate) async fn next(&mut self) -> Event {
         if !self.initialized {
@@ -69,6 +72,8 @@ impl Session {
             return Event::Change;
         }
         tokio::select! {
+            biased;
+            _=self.system_power.changed()=>Event::SystemPower,
             event=self.power.next()=>Event::Power(event),
             _=self.desired.changed()=>Event::Change,
             result=async { match &mut self.preparing { Some(p)=>(&mut p.task).await, None=>pending().await } }=>Event::Prepared(result.context("被控准备任务中断").and_then(|r|r)),
@@ -78,8 +83,18 @@ impl Session {
             _=tokio::time::sleep(Duration::from_millis(250))=>Event::Poll,
         }
     }
-    pub(crate) async fn apply(&mut self, event: Event, signal: &mut SignalSession) -> Result<()> {
+    pub(crate) async fn apply(
+        &mut self,
+        mut event: Event,
+        signal: &mut SignalSession,
+    ) -> Result<()> {
+        if matches!(event, Event::SystemPower) {
+            self.system_power.borrow_and_update();
+            self.client.host.power.invalidate();
+            event = Event::Change;
+        }
         match event {
+            Event::SystemPower => unreachable!(),
             Event::Power(crate::features::host::power::Event::Prepare(request)) => {
                 self.power.prepare(request, self.client.clone());
             }
@@ -153,6 +168,11 @@ impl Session {
                 self.active_displays = None;
                 self.authorization = None;
                 self.end_control(signal).await;
+                if crate::platform::suspend::state().suspended {
+                    self.client.host.update(false, false, "系统休眠，暂停接入");
+                    let _ = self.client.set_controllable(false).await;
+                    return Ok(());
+                }
                 if let Some(request) = request {
                     let lease = self.client.host.lease(&request);
                     if !lease.requested() {
@@ -300,7 +320,7 @@ impl Session {
         if !self.client.is_active() {
             return Ok(());
         }
-        if !self.client.host.requested() {
+        if !self.client.host.requested() || self.system_power.has_changed().unwrap_or(true) {
             if event == "be-controlled" {
                 // A controller can still submit a request while the cloud
                 // device list is stale (the official CLI can do this too).

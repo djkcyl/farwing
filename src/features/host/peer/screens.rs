@@ -147,6 +147,7 @@ pub(crate) struct Slot {
     awaiting_source: bool,
 }
 pub(crate) struct Screens {
+    transfer_rates: crate::features::transfer_rate::Rates,
     entitlements: Option<crate::protocol::entitlements::Snapshot>,
     inventory_revision: u64,
     layout_error: Option<String>,
@@ -300,6 +301,7 @@ impl Screens {
         displays: Arc<crate::features::host::displays::Session>,
         deferred: Option<Deferred>,
         entitlements: Option<crate::protocol::entitlements::Snapshot>,
+        transfer_rates: crate::features::transfer_rate::Rates,
     ) -> Result<Self> {
         let reports = Arc::new(Reports {
             media_ready: Arc::new(AtomicBool::new(false)),
@@ -347,6 +349,7 @@ impl Screens {
             });
         }
         let mut state = Self {
+            transfer_rates,
             entitlements,
             inventory_revision: 0,
             layout_error: None,
@@ -386,6 +389,7 @@ impl Screens {
             crate::protocol::entitlements::Snapshot::new(schedule, server_time)
         });
         self.entitlements = snapshot.as_ref().ok().cloned();
+        self.transfer_rates.snapshot(self.entitlements.clone());
         self.refresh_entitlement_limits();
         if let Ok(snapshot) = &snapshot {
             tracing::info!(
@@ -404,7 +408,7 @@ impl Screens {
     }
 
     pub fn refresh_entitlement_limits(&mut self) {
-        // 4.48.1 preserves the running capture on an entitlement update or
+        // 4.48.1/4.50.0 preserve the running capture on an entitlement update or
         // period boundary. A new capture/settings request resolves the current
         // limit; the transition notification itself does not reconfigure video.
         self.base.entitlement_quality_limit = self.entitlement_quality_limit();

@@ -140,6 +140,7 @@ pub(crate) fn run_connecting_viewer_window(
             connection_key: format!("standalone:{alias}"),
             connection_tabs: ConnectionTabs::default(),
             window_mode: ViewerWindowMode::Separate,
+            identity: None,
             cancel: tokio_util::sync::CancellationToken::new(),
             alias,
             progress,

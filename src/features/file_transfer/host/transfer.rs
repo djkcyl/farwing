@@ -5,6 +5,8 @@ use std::{collections::HashSet, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 struct Rpc {
+    power_epoch: u64,
+    rate: Arc<crate::features::transfer_rate::Limiter>,
     request_header: Correlation,
     reply_header: Correlation,
     direction: Direction,
@@ -16,6 +18,47 @@ struct Rpc {
     progress: notices::Progress,
 }
 impl Rpc {
+    /// Throttle a source block without blocking the engine's ingress or its
+    /// other tasks. ACKs and pause/cancel remain consumable even at zero rate.
+    async fn reserve_block(
+        &mut self,
+        bytes: usize,
+        index: i32,
+        pending: &mut contract::PendingBlocks,
+    ) -> Result<bool> {
+        let rate = self.rate.clone();
+        let stop = self.stop.clone();
+        let epoch = self.power_epoch;
+        let budget = rate.acquire(bytes, || {
+            !stop.is_cancelled() && crate::platform::suspend::valid(epoch)
+        });
+        tokio::pin!(budget);
+        loop {
+            tokio::select! {
+                biased;
+                _=self.stop.cancelled()=>anyhow::bail!("文件任务已暂停"),
+                message=self.rx.recv()=>{
+                    let message=message.context("文件连接已结束")?;
+                    ensure!(message.payload.task().is_some_and(|id| id.task_id==self.task), "文件任务编号不符");
+                    match message.payload {
+                        Payload::Response(Res::BlockConfirm(value))=>{
+                            self.check_response(&value.id,index)?;
+                            self.progress.advance(pending.confirm(&value)? as u64);
+                        }
+                        Payload::Response(Res::Result(value))=>super::super::success(value.file_error)?,
+                        Payload::Request(Req::Complete(value))=>{
+                            self.reply_header=message.header;
+                            self.progress.terminal(match value.error {10=>notices::PAUSED,7=>notices::CANCELLED,_=>notices::FAILED},super::super::error(value.error));
+                            self.result(-1,value.error).await?;
+                            return Ok(false);
+                        }
+                        _=>anyhow::bail!("文件块响应不符"),
+                    }
+                },
+                result=&mut budget=>{result?;return Ok(true);},
+            }
+        }
+    }
     fn id(&self, index: i32) -> Option<TaskId> {
         Some(TaskId {
             task_id: self.task,
@@ -23,6 +66,10 @@ impl Rpc {
         })
     }
     async fn send(&self, packet: Packet) -> Result<()> {
+        ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "系统休眠使文件发送失效"
+        );
         ensure!(packet.data.len() < PAYLOAD_LIMIT, "文件响应过大");
         tokio::select! {biased;_=self.stop.cancelled()=>anyhow::bail!("文件任务已暂停"),r=tokio::time::timeout(Duration::from_secs(30),self.output.send(packet))=>{r.context("文件发送队列超时")??;Ok(())}}
     }
@@ -88,9 +135,13 @@ pub(super) async fn run(
     discard: Arc<std::sync::atomic::AtomicBool>,
     capabilities: Capabilities,
     journal: notices::Journal,
+    rate: Arc<crate::features::transfer_rate::Limiter>,
+    power_epoch: u64,
 ) {
     let task = first.payload.task().expect("checked initial task").task_id;
     let mut rpc = Rpc {
+        power_epoch,
+        rate,
         // Official sender-initiated FileAsk/Block/Complete requests are routed
         // by task_id (4.41 S71ABB0), independently of the peer's init RPC ID.
         // Responses to peer requests still echo reply_header below.
@@ -177,6 +228,8 @@ async fn receive(
     );
     let id = v.id.clone();
     let init_store = store.clone();
+    let stopped = rpc.stop.clone();
+    let epoch = rpc.power_epoch;
     let initialized =
         tokio::task::spawn_blocking(move || -> Result<(Record, Vec<Reservation>, Reservation)> {
             v.file_op_strategy = contract::collision_policy(v.file_op_strategy)?;
@@ -205,8 +258,12 @@ async fn receive(
                     init_store.load(&v.task_unique_id)?.is_none(),
                     "任务标识已有记录，请继续原任务或先取消"
                 );
-                let root =
-                    filesystem::receiving_root(&destination, &v.folder_name, v.file_op_strategy)?;
+                let root = filesystem::receiving_root(
+                    &destination,
+                    &v.folder_name,
+                    v.file_op_strategy,
+                    || !stopped.is_cancelled() && crate::platform::suspend::valid(epoch),
+                )?;
                 Record {
                     key: uuid::Uuid::new_v4().to_string(),
                     remote_key: v.task_unique_id,
@@ -282,8 +339,12 @@ async fn receive(
                     let key = record.key.clone();
                     let policy = record.policy;
                     let item = info.clone();
+                    let stopped = rpc.stop.clone();
+                    let epoch = rpc.power_epoch;
                     let prepared = tokio::task::spawn_blocking(move || {
-                        storage::prepare(&root, &key, &item, policy, old.as_ref())
+                        storage::prepare(&root, &key, &item, policy, old.as_ref(), || {
+                            !stopped.is_cancelled() && crate::platform::suspend::valid(epoch)
+                        })
                     })
                     .await?;
                     let prepared = match prepared {
@@ -397,7 +458,10 @@ async fn receive(
                     }
                     let (current, p) = open.take().context("未打开的文件不能完成")?;
                     ensure!(current == index, "完成文件编号不符");
-                    let item = storage::finish(p, &record.root, &record.key, record.policy).await?;
+                    let item = storage::finish(p, &record.root, &record.key, record.policy, || {
+                        !rpc.stop.is_cancelled() && crate::platform::suspend::valid(rpc.power_epoch)
+                    })
+                    .await?;
                     rpc.progress.saved();
                     upsert(&mut record, item);
                     persist(&store, &record).await?;
@@ -534,6 +598,9 @@ async fn send(rpc: &mut Rpc, v: FileTransferSendRequest) -> Result<()> {
                 let len = BLOCK.min((info.size - position) as usize);
                 let mut data = vec![0; len];
                 tokio::select! {biased;_=rpc.stop.cancelled()=>anyhow::bail!("发送已暂停"),r=file.read_exact(&mut data)=>{r?;}}
+                if !rpc.reserve_block(len, index, &mut pending).await? {
+                    return Ok(());
+                }
                 sequence = sequence.checked_add(1).context("文件块编号溢出")?;
                 rpc.req(
                     Req::FileBlock(FileTransferBlock {
