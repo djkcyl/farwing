@@ -35,6 +35,13 @@ pub(super) async fn run_viewer_window(
     let background = hosted.as_ref().and_then(|h| h.background.clone());
     let takeover = hosted.as_mut().and_then(|h| h.takeover.take());
     let window_key = hosted.as_ref().map(|h| h.key.clone());
+    let identity =
+        hosted.as_ref().map(
+            |h| crate::application::viewer::windows_presenter::ViewerIdentity {
+                account: h.client.account_generation(),
+                target: h.target.subscribe(),
+            },
+        );
     let window_mode = if options.audio_only {
         crate::application::viewer::ViewerWindowMode::Separate
     } else {
@@ -128,6 +135,7 @@ pub(super) async fn run_viewer_window(
                 connection_tabs:
                     crate::application::viewer::connection_tabs::ConnectionTabs::default(),
                 window_mode,
+                identity,
                 cancel: cancel.clone(),
                 alias,
                 progress: progress_receiver,
@@ -376,6 +384,16 @@ pub(super) async fn run_viewer_connection_owner(
                     }
                     Some(request) = switch_receiver.recv() => {
                         if request.from != resolved.target_device_id || request.device.device_id == resolved.target_device_id { continue; }
+                        if hosted_client.is_some() {
+                            let focused = cancellable(cancel, crate::ui::window_manager::focus_viewer(
+                                resolved.client.account_generation(), request.device.device_id.clone(),
+                            )).await;
+                            match focused {
+                                Ok(true) => { switcher.focused_existing(); continue; }
+                                Ok(false) => {}
+                                Err(error) => { switcher.failed(format!("无法切换：{error}")); continue; }
+                            }
+                        }
                         // Revalidate the real ID while the old room continues playing.
                         let next = cancellable(cancel, resolve_connection_with_client(
                             Arc::clone(&resolved.client), &request.device.alias, options, None,
@@ -395,6 +413,9 @@ pub(super) async fn run_viewer_connection_owner(
                         let (display_tx, display_rx) = oneshot::channel();
                         *reporter = Arc::new(move |progress| { let _ = progress_tx.send(progress); });
                         reporter(ConnectionProgress::working(1, "切换设备", format!("正在连接 {}", next.summary.alias)));
+                        target.send_replace(Some(windows::ViewerTarget {
+                            device_id: next.target_device_id.clone(), alias: next.summary.alias.clone(),
+                        }));
                         if let Some(background)=next.background.clone(){reporter(ConnectionProgress::background(background));}
                         // The UI releases input and joins every old screen/decoder,
                         // retaining the window in which the user selected the device.

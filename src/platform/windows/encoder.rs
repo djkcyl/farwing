@@ -25,6 +25,10 @@ pub(crate) struct Runtime {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SwitchCandidate(pub String);
+/// A valid explicit setting needs a larger native rate representation.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ReconfigureRequired(pub String);
 impl Runtime {
     pub(crate) fn new() -> Result<Self> {
         unsafe {
@@ -128,11 +132,19 @@ impl Encoder {
             Self::Software(encoder) => encoder.maximum_size(),
         }
     }
-    pub(crate) fn configure_rate(&mut self, rate: super::format::Rate) -> Result<bool> {
+    pub(crate) fn configure_rate(
+        &mut self,
+        rate: super::format::Rate,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Acquire),
+            "编码已取消"
+        );
         match self {
             Self::Nvidia(e) => e.configure_rate(rate),
             Self::Amd(e) => e.configure(rate),
-            Self::Intel(e) => e.configure(rate),
+            Self::Intel(e) => e.configure(rate, cancel),
             Self::Software(encoder) => encoder.configure(rate),
         }
     }

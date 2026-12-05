@@ -10,7 +10,7 @@ use crate::ui::chrome::configure_dwm_window;
 pub(super) use crate::ui::chrome::title_bar_height_pixels;
 use crate::ui::window_manager::{Event as UiEvent, Repaint as UiRepaintEvent};
 use anyhow::{Context, Result, anyhow, bail};
-pub(crate) use connection::{ConnectingWindowsRunConfig, ConnectingWindowsRunner};
+pub(crate) use connection::{ConnectingWindowsRunConfig, ConnectingWindowsRunner, ViewerIdentity};
 pub(in crate::application::viewer) use connection::{
     WindowsConnectionApp, run, run_connecting, ui_frame_interval,
 };

@@ -303,13 +303,17 @@ impl FeaturePolicy {
     }
 
     pub(crate) fn supports(&self, feature: Feature) -> bool {
+        // An absent upper bound in a configuration is unlimited; an absent
+        // peer version is unknown and cannot satisfy a feature requirement.
+        let Some(version) = parse_version(&self.version) else {
+            return false;
+        };
         if matches!(feature, Feature::MultiScreen) && self.platform == 1 {
             // The Windows multi-screen entry uses this explicit minimum;
             // other supported platforms use the runtime feature table.
-            return parse_version(&self.version).is_some_and(|v| v >= [4, 0, 0, 0]);
+            return version >= [4, 0, 0, 0];
         }
         let state = self.catalog.state.lock().unwrap_or_else(|e| e.into_inner());
-        let version = feature_version(&self.version);
         state
             .map
             .get(&(self.platform, feature.name().to_owned()))

@@ -102,6 +102,7 @@ pub(super) async fn resolve(
     request: AssistRequest,
     reporter: Option<&ConnectionProgressReporter>,
 ) -> Result<ResolvedConnection> {
+    let power = crate::platform::suspend::Bound::new()?;
     request.validate()?;
     report_progress(reporter, 1, "验证本地会话", "正在恢复账号与本机设备身份");
     client.account_info().await?;
@@ -116,6 +117,7 @@ pub(super) async fn resolve(
     };
     let profile = options.resolve(display)?;
     Ok(ResolvedConnection {
+        power_epoch: power.epoch(),
         client,
         target_device_id: String::new(),
         controller_device_id,

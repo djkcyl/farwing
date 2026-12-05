@@ -11,6 +11,8 @@ use std::{
 const PREFIX: &str = r"\\.\pipe\OpenUUYC.Files.";
 #[derive(prost::Message)]
 struct Request {
+    #[prost(double, optional, tag = "7")]
+    file_rate: crate::features::transfer_rate::Rate,
     #[prost(message, optional, tag = "6")]
     capabilities: Option<Capabilities>,
     #[prost(uint64, tag = "5")]
@@ -34,7 +36,14 @@ struct Reply {
 pub(crate) struct Backend {
     pub notices: notices::Journal,
     pub input: mpsc::Sender<(u64, Vec<u8>)>,
-    policy: Arc<Mutex<(u64, bool, Capabilities)>>,
+    policy: Arc<
+        Mutex<(
+            u64,
+            bool,
+            Capabilities,
+            crate::features::transfer_rate::Rate,
+        )>,
+    >,
     pub ready: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
     pub output: mpsc::Receiver<(u64, Packet)>,
@@ -45,7 +54,7 @@ impl Backend {
     pub fn new(scope: String, stop: CancellationToken) -> Self {
         let (input, rx) = mpsc::channel(32);
         let (tx, output) = mpsc::channel(32);
-        let policy = Arc::new(Mutex::new((0, false, Capabilities::default())));
+        let policy = Arc::new(Mutex::new((0, false, Capabilities::default(), None)));
         let settings = policy.clone();
         let ready = Arc::new(AtomicBool::new(false));
         let available = ready.clone();
@@ -73,13 +82,19 @@ impl Backend {
             stop,
         }
     }
-    pub fn policy(&self, enabled: bool, capabilities: Capabilities) -> u64 {
+    pub fn policy(
+        &self,
+        enabled: bool,
+        capabilities: Capabilities,
+        rate: crate::features::transfer_rate::Rate,
+    ) -> u64 {
         let mut state = super::super::lock(&self.policy);
         if state.1 != enabled {
             state.0 = state.0.wrapping_add(1);
             state.1 = enabled;
         }
         state.2 = capabilities;
+        state.3 = rate;
         state.0
     }
     pub async fn close(self) -> Vec<notices::Notice> {
@@ -89,6 +104,8 @@ impl Backend {
     }
 }
 struct Local {
+    rate: Arc<Mutex<crate::features::transfer_rate::Rate>>,
+    limiter: Arc<crate::features::transfer_rate::Limiter>,
     journal: notices::Journal,
     scope: String,
     revision: u64,
@@ -100,7 +117,13 @@ struct Local {
 impl Local {
     fn new(scope: String) -> Result<Self> {
         let (tx, rx) = mpsc::channel(32);
+        let rate = Arc::new(Mutex::new(None));
+        let value = rate.clone();
+        let limiter =
+            crate::features::transfer_rate::Limiter::new(move || *super::super::lock(&value));
         Ok(Self {
+            rate,
+            limiter,
             journal: Default::default(),
             scope,
             revision: 0,
@@ -119,6 +142,25 @@ impl Local {
             request.scope == self.scope && request.packets.len() <= 4,
             "文件代理请求无效"
         );
+        if self.engine.as_ref().is_some_and(|engine| !engine.current()) {
+            self.runtime.block_on(self.engine.take().unwrap().close());
+            anyhow::bail!("系统休眠使原文件执行会话失效");
+        }
+        ensure!(
+            request
+                .file_rate
+                .is_none_or(|rate| rate.is_finite() && rate >= 0.0),
+            "文件速率策略无效"
+        );
+        let changed = {
+            let mut rate = super::super::lock(&self.rate);
+            let changed = *rate != request.file_rate;
+            *rate = request.file_rate;
+            changed
+        };
+        if changed {
+            self.limiter.wake();
+        }
         if (!request.enabled || request.close || request.revision != self.revision)
             && self.engine.is_some()
         {
@@ -140,6 +182,7 @@ impl Local {
                 &self.scope,
                 self.tx.clone(),
                 self.journal.clone(),
+                self.limiter.clone(),
             )?);
         }
         let mut packets = Vec::new();
@@ -237,7 +280,14 @@ fn worker(
     scope: String,
     mut input: mpsc::Receiver<(u64, Vec<u8>)>,
     output: mpsc::Sender<(u64, Packet)>,
-    policy: Arc<Mutex<(u64, bool, Capabilities)>>,
+    policy: Arc<
+        Mutex<(
+            u64,
+            bool,
+            Capabilities,
+            crate::features::transfer_rate::Rate,
+        )>,
+    >,
     ready: Arc<AtomicBool>,
     stop: CancellationToken,
     updates: notices::Journal,
@@ -266,7 +316,7 @@ fn worker(
                     Err(_) => break,
                 }
             }
-            let (revision, requested, capabilities) = *super::super::lock(&policy);
+            let (revision, requested, capabilities, file_rate) = *super::super::lock(&policy);
             let packets = packets
                 .into_iter()
                 .filter(|(g, _)| *g == revision)
@@ -286,6 +336,7 @@ fn worker(
             }
             ready.store(local.is_some() || remote.is_some(), Ordering::Release);
             let request = Request {
+                file_rate,
                 capabilities: Some(capabilities),
                 revision,
                 scope: scope.clone(),
@@ -331,6 +382,7 @@ fn worker(
     })();
     if let Some(remote) = remote {
         let close = Request {
+            file_rate: None,
             capabilities: None,
             revision: 0,
             scope,

@@ -695,6 +695,10 @@ impl Desktop {
                 Ok(raw)
             }
             Err(error) => {
+                if error.is::<super::transfer::pipeline::Unavailable>() {
+                    // Sharing is optional; its failure does not invalidate DXGI.
+                    return Err(error);
+                }
                 self.available = false;
                 if error
                     .downcast_ref::<windows::core::Error>()
@@ -940,6 +944,9 @@ impl Duplication {
     }
 
     fn raw_desc(&self) -> Result<(u32, u32, u32)> {
+        if let Some((_, desc)) = &self.latest {
+            return Ok((desc.Width, desc.Height, desc.Format.0 as u32));
+        }
         let desc = unsafe {
             self.duplication
                 .as_ref()

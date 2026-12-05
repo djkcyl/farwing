@@ -270,11 +270,24 @@ impl Encoder {
     pub fn maximum_size(&self) -> (u32, u32) {
         self.active.as_ref().map_or(self.size, Active::maximum_size)
     }
-    pub fn configure(&mut self, rate: Rate) -> Result<bool> {
+    pub fn configure(
+        &mut self,
+        rate: Rate,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
         self.active
             .as_mut()
             .context("QSV编码器已释放")?
-            .configure(rate)
+            .configure(rate, cancel)
+            .map_err(|error| {
+                if error.is::<super::encoder::ReconfigureRequired>()
+                    || error.is::<super::encoder::SwitchCandidate>()
+                {
+                    error
+                } else {
+                    super::encoder::SwitchCandidate(format!("QSV调参状态不确定：{error:#}")).into()
+                }
+            })
     }
     pub fn reconfigure_stream(
         &mut self,
@@ -363,7 +376,7 @@ impl Encoder {
                 let restored = (
                     active.params,
                     active.extensions.clone(),
-                    active.frame_rate.clone(),
+                    active.rate_control.clone(),
                 );
                 let rate = active.rate;
                 let color = active.conversion.color;
@@ -514,11 +527,13 @@ struct Active {
     conversion: Conversion,
     buffer: Vec<u8>,
     rate: Rate,
-    frame_rate: super::encoder_rate::Controller,
+    rate_control: super::encoder_rate::Controller,
     maximum: (u32, u32),
     order: u32,
     initialized: bool,
     timestamps: std::collections::VecDeque<(u64, i64)>,
+    ready: Vec<Encoded>,
+    reset_option: bool,
     format: Format,
 }
 impl Active {
@@ -629,11 +644,11 @@ impl Active {
             };
             set_rate(&mut params, rate);
             let mut extensions = Extensions::new(version, size, format, true, conversion.color);
-            let mut frame_rate = super::encoder_rate::Controller::new(rate);
+            let mut rate_control = super::encoder_rate::Controller::new(rate);
             if let Some((previous, previous_extensions, previous_rate)) = restored {
                 params = previous;
                 extensions = previous_extensions;
-                frame_rate = previous_rate;
+                rate_control = previous_rate;
             }
             extensions.bind(&mut params);
             let mut queried = params;
@@ -667,11 +682,13 @@ impl Active {
                 conversion,
                 buffer: vec![0; output_capacity(size, format, &params)?],
                 rate,
-                frame_rate,
+                rate_control,
                 maximum: size,
                 order: 0,
                 initialized: false,
                 timestamps: Default::default(),
+                ready: Vec::new(),
+                reset_option: false,
                 format,
             };
             let prepared_ms = started.elapsed().as_secs_f64() * 1000.;
@@ -705,8 +722,14 @@ impl Active {
                 "GetVideoParam",
             )?;
             validate(&this.params, size, format)?;
+            validate_rate(&this.params, rate)?;
+            ensure!(
+                av1_buffer_fits(&this.params, rate),
+                "QSV实际AV1缓冲无法覆盖所选码率范围"
+            );
             this.buffer
                 .resize(output_capacity(size, format, &this.params)?, 0);
+            this.reset_option = supports_reset_option(this.raw(), format);
             report_rate("initialized", &this.params, &this.extensions, rate);
             let init_ms = init_started.elapsed().as_secs_f64() * 1000.;
             let capabilities = std::time::Instant::now();
@@ -770,52 +793,154 @@ impl Active {
             result
         }
     }
-    pub fn configure(&mut self, rate: Rate) -> Result<bool> {
+    pub fn configure(
+        &mut self,
+        rate: Rate,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
         ensure!(self.resources.is_some(), "QSV编码会话已关闭");
-        let Some(update) = self.frame_rate.decide(rate) else {
+        let Some(update) = self.rate_control.decide(rate) else {
             return Ok(false);
         };
-        if self.surface.Data.Locked != 0 {
-            return Ok(false);
-        }
         let mut params = self.params;
-        set_rate(&mut params, update.rate);
-        self.extensions.bind(&mut params);
-        unsafe {
-            let status = v::MFXVideoENCODE_Reset(self.raw(), &mut params);
-            if status != 0 && status != 5 {
-                if update.control_changed {
-                    anyhow::bail!("QSV Reset 失败（{status}）");
+        set_live_rate(&mut params, update.rate)?;
+        let changed_quality = self.rate.quality != rate.quality;
+        if same_rate_parameters(&self.params, &params) {
+            self.rate = rate;
+            self.rate_control.commit(update);
+            return Ok(changed_quality);
+        }
+        // Every accepted input normally has synchronous output (AsyncDepth=1,
+        // no B frames). If any input is still outstanding, consume its output
+        // before Query/Reset and retain those bytes for the next delivery.
+        let drained = !self.timestamps.is_empty();
+        if drained {
+            for _ in 0..128 {
+                let frames = self.submit(None, false, cancel)?;
+                if frames.is_empty() {
+                    self.timestamps.clear();
+                    break;
                 }
-                tracing::warn!(
-                    status,
-                    "QSV rate feedback rejected; retaining configured rate"
-                );
+                self.ready.extend(frames);
+            }
+            ensure!(self.timestamps.is_empty(), "QSV调参前输出尚未排空");
+        }
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Acquire),
+            "编码已取消"
+        );
+        if self.surface.Data.Locked != 0 {
+            if !drained && !update.control_changed && self.rate_control.retry_later() {
                 return Ok(false);
             }
-            let mut effective = params;
-            let status = v::MFXVideoENCODE_GetVideoParam(self.raw(), &mut effective);
-            if status == 0 {
-                validate(&effective, self.size, self.format)?;
-                params = effective;
-            } else {
-                tracing::debug!(
-                    status,
-                    "QSV rate query failed; keeping requested parameters"
-                );
-            }
+            return Err(super::encoder::SwitchCandidate("QSV调参时表面持续占用".into()).into());
         }
-        let changed_quality = self.rate.quality != rate.quality;
+        let mut extensions = self.extensions.clone();
+        extensions.bind(&mut params);
+        let mut reset = v::mfxExtEncoderResetOption {
+            Header: header::<v::mfxExtEncoderResetOption>(v::MFX_EXTBUFF_ENCODER_RESET_OPTION),
+            StartNewSequence: v::MFX_CODINGOPTION_OFF as u16,
+            ..Default::default()
+        };
+        let continuous = self.reset_option && same_sequence_rate(&self.params, &params);
+        let mut pointers = extensions.pointers.clone();
+        if continuous {
+            pointers.push(ptr::from_mut(&mut reset.Header));
+            params.ExtParam = pointers.as_mut_ptr();
+            params.NumExtParam = pointers.len() as u16;
+            let mut queried = params;
+            let queried_extensions = extensions.clone();
+            let mut outcome = reset;
+            let mut query_pointers = queried_extensions.pointers.clone();
+            query_pointers.push(ptr::from_mut(&mut outcome.Header));
+            queried.ExtParam = query_pointers.as_mut_ptr();
+            queried.NumExtParam = query_pointers.len() as u16;
+            let status = unsafe { v::MFXVideoENCODE_Query(self.raw(), &mut params, &mut queried) };
+            if status != 0 && status != 5 {
+                return self.rate_failure(update, status, "续接查询", !drained);
+            }
+            ensure!(
+                outcome.StartNewSequence == v::MFX_CODINGOPTION_OFF as u16,
+                "QSV无法确认码率更新保持当前编码序列"
+            );
+            validate(&queried, self.size, self.format)?;
+            ensure!(
+                same_sequence_rate(&params, &queried),
+                "QSV码率查询改变了帧率或缓冲契约"
+            );
+            params = queried;
+            extensions = queried_extensions;
+            // Query's temporary extension array must not escape this block.
+            pointers = extensions.pointers.clone();
+            pointers.push(ptr::from_mut(&mut reset.Header));
+            params.ExtParam = pointers.as_mut_ptr();
+            params.NumExtParam = pointers.len() as u16;
+        }
+        let status = unsafe { v::MFXVideoENCODE_Reset(self.raw(), &mut params) };
+        if status != 0 && status != 5 {
+            return self.rate_failure(update, status, "Reset", !drained);
+        }
+        // Read back only normal coding extensions, not the reset-only option.
+        extensions.bind(&mut params);
+        check(
+            unsafe { v::MFXVideoENCODE_GetVideoParam(self.raw(), &mut params) },
+            "调参读回",
+        )?;
+        validate(&params, self.size, self.format)?;
+        validate_rate(&params, rate)?;
+        let info = unsafe { params.__bindgen_anon_1.mfx.FrameInfo };
+        ensure!(
+            info.FrameRateExtD != 0 && info.FrameRateExtN == rate.fps * info.FrameRateExtD,
+            "QSV实际帧率与请求不符"
+        );
+        if continuous {
+            ensure!(
+                same_sequence_rate(&self.params, &params),
+                "QSV调参改变了序列契约"
+            );
+        }
+        self.extensions = extensions;
+        self.extensions.bind(&mut params);
         self.params = params;
         let capacity = output_capacity(self.size, self.format, &self.params)?;
         if capacity > self.buffer.len() {
             self.buffer.resize(capacity, 0);
         }
+        tracing::debug!(
+            reason = update.reason(),
+            continuous,
+            requested_fps = rate.fps,
+            actual_fps_n = info.FrameRateExtN,
+            actual_fps_d = info.FrameRateExtD,
+            "QSV rate update applied"
+        );
         report_rate("reconfigured", &self.params, &self.extensions, update.rate);
-        self.surface.Info = unsafe { params.__bindgen_anon_1.mfx.FrameInfo };
+        self.surface.Info = info;
         self.rate = rate;
-        self.frame_rate.commit(update);
+        self.rate_control.commit(update);
         Ok(changed_quality)
+    }
+    fn rate_failure(
+        &mut self,
+        update: super::encoder_rate::Update,
+        status: v::mfxStatus,
+        operation: &str,
+        allow_defer: bool,
+    ) -> Result<bool> {
+        let busy = matches!(
+            status,
+            v::mfxStatus_MFX_WRN_DEVICE_BUSY | v::mfxStatus_MFX_WRN_IN_EXECUTION
+        );
+        if allow_defer && !update.control_changed && busy && self.rate_control.retry_later() {
+            tracing::warn!(
+                status,
+                operation,
+                reason = update.reason(),
+                "QSV rate update busy; retry deferred"
+            );
+            return Ok(false);
+        }
+        Err(super::encoder::SwitchCandidate(format!("QSV {operation}失败（{status}）")).into())
     }
     pub fn encode(
         &mut self,
@@ -838,25 +963,30 @@ impl Active {
         if self.surface.Data.Locked != 0 {
             return Ok(Vec::new());
         }
-        self.frame_rate.input(timestamp);
         self.conversion.convert(texture)?;
-        self.submit(timestamp, keyframe, cancel)
-            .map_err(|error| EncodeFailure(error).into())
+        let mut ready = std::mem::take(&mut self.ready);
+        ready.extend(
+            self.submit(Some(timestamp), keyframe, cancel)
+                .map_err(|error| anyhow::Error::from(EncodeFailure(error)))?,
+        );
+        Ok(ready)
     }
     fn submit(
         &mut self,
-        timestamp: i64,
+        timestamp: Option<i64>,
         keyframe: bool,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<Encoded>> {
-        self.surface.Data.TimeStamp = (timestamp.max(0) as u64) * 9 / 1000;
-        self.timestamps
-            .push_back((self.surface.Data.TimeStamp, timestamp));
-        while self.timestamps.len() > 128 {
-            self.timestamps.pop_front();
+        if let Some(timestamp) = timestamp {
+            self.surface.Data.TimeStamp = (timestamp.max(0) as u64) * 9 / 1000;
+            self.timestamps
+                .push_back((self.surface.Data.TimeStamp, timestamp));
+            while self.timestamps.len() > 128 {
+                self.timestamps.pop_front();
+            }
+            self.surface.Data.FrameOrder = self.order;
+            self.order = self.order.wrapping_add(1);
         }
-        self.surface.Data.FrameOrder = self.order;
-        self.order = self.order.wrapping_add(1);
         let mut control = v::mfxEncodeCtrl {
             FrameType: if keyframe {
                 (v::MFX_FRAMETYPE_I | v::MFX_FRAMETYPE_IDR | v::MFX_FRAMETYPE_REF) as u16
@@ -879,10 +1009,17 @@ impl Active {
                 let status = v::MFXVideoENCODE_EncodeFrameAsync(
                     self.raw(),
                     &mut control,
-                    &mut *self.surface,
+                    if timestamp.is_some() {
+                        &mut *self.surface
+                    } else {
+                        ptr::null_mut()
+                    },
                     &mut stream,
                     &mut sync,
                 );
+                if timestamp.is_none() && status == v::mfxStatus_MFX_ERR_MORE_DATA {
+                    return Ok(Vec::new());
+                }
                 // A positive warning WITH a sync point owns real output.
                 // Busy/not-ready without a sync point is bounded, not success.
                 match submit_action(status, !sync.is_null()) {
@@ -948,12 +1085,7 @@ impl Active {
             .checked_add(stream.DataLength as usize)
             .context("QSV码流长度溢出")?;
         ensure!(end <= self.buffer.len() && start < end, "QSV返回无效码流");
-        let output_time = self
-            .timestamps
-            .iter()
-            .position(|(clock, _)| *clock == stream.TimeStamp)
-            .and_then(|index| self.timestamps.remove(index))
-            .map_or(timestamp, |(_, original)| original);
+        let output_time = output_timestamp(&mut self.timestamps, stream.TimeStamp)?;
         Ok(vec![Encoded {
             data: self.buffer[start..end].to_vec(),
             keyframe: stream.FrameType & v::MFX_FRAMETYPE_IDR as u16 != 0
@@ -1015,6 +1147,13 @@ fn report_rate(stage: &str, params: &v::mfxVideoParam, extensions: &Extensions, 
             effective_peak_bps = u32::from(encoding.__bindgen_anon_3.MaxKbps) * factor * 1000,
             buffer_bytes = u32::from(encoding.BufferSizeInKB) * factor * 1000,
             rate_control = encoding.RateControlMethod,
+            brc_multiplier = factor,
+            initial_delay_bytes =
+                u32::from(encoding.__bindgen_anon_1.InitialDelayInKB) * factor * 1000,
+            nal_hrd = extensions.one.NalHrdConformance,
+            vui_hrd = extensions.one.VuiNalHrdParameters,
+            gop_frames = encoding.GopPicSize,
+            gop_reference_distance = encoding.GopRefDist,
             fps_n = mfx.FrameInfo.FrameRateExtN,
             fps_d = mfx.FrameInfo.FrameRateExtD,
             low_power = mfx.LowPower,
@@ -1041,22 +1180,165 @@ fn set_rate(params: &mut v::mfxVideoParam, rate: Rate) {
     unsafe {
         let mfx = &mut params.__bindgen_anon_1.mfx;
         let peak = rate.peak.max(rate.target) / 1000;
-        let factor = peak.div_ceil(u16::MAX as u32).max(1);
+        let factor = peak
+            .max(rate.quality_target.bitrate / 1000)
+            .div_ceil(u16::MAX as u32)
+            .max(1);
         mfx.BRCParamMultiplier = factor as u16;
         let encoding = &mut mfx.__bindgen_anon_1.__bindgen_anon_1;
-        encoding.__bindgen_anon_2.TargetKbps = (rate.target / 1000).div_ceil(factor).max(1) as u16;
-        encoding.__bindgen_anon_3.MaxKbps = peak.div_ceil(factor) as u16;
+        encoding.__bindgen_anon_2.TargetKbps = (rate.target / 1000 / factor).max(1) as u16;
+        encoding.__bindgen_anon_3.MaxKbps = (peak / factor).max(1) as u16;
         if mfx.CodecId == v::MFX_CODEC_AV1 as u32 {
-            encoding.BufferSizeInKB = (rate.target / rate.fps.max(1) / 8000)
-                .div_ceil(factor)
-                .max(1)
-                .min(u16::MAX as u32) as u16;
+            // VPL VBR requires at least two average frames plus 1 KB.
+            // Size against the selected ceiling now; a later bandwidth rise
+            // must not make Query enlarge a supposedly immutable live VBV.
+            encoding.BufferSizeInKB = av1_minimum_buffer_kb(rate)
+                .div_ceil(u64::from(factor))
+                .min(u64::from(u16::MAX)) as u16;
             encoding.__bindgen_anon_1.InitialDelayInKB = 0;
         }
         mfx.FrameInfo.FrameRateExtN = rate.fps;
         mfx.FrameInfo.FrameRateExtD = 1;
     }
 }
+
+fn av1_minimum_buffer_kb(rate: Rate) -> u64 {
+    u64::from(rate.target.max(rate.quality_target.bitrate))
+        .div_ceil(u64::from(rate.fps.max(1)) * 8000)
+        * 2
+        + 1
+}
+fn av1_buffer_fits(params: &v::mfxVideoParam, rate: Rate) -> bool {
+    unsafe {
+        let mfx = params.__bindgen_anon_1.mfx;
+        mfx.CodecId != v::MFX_CODEC_AV1 as u32
+            || u64::from(mfx.__bindgen_anon_1.__bindgen_anon_1.BufferSizeInKB)
+                * u64::from(mfx.BRCParamMultiplier).max(1)
+                >= av1_minimum_buffer_kb(rate)
+    }
+}
+
+fn output_timestamp(
+    pending: &mut std::collections::VecDeque<(u64, i64)>,
+    driver_time: u64,
+) -> Result<i64> {
+    // GopRefDist=1 is validated: missing driver PTS still has FIFO submission
+    // identity. Retire that entry as well, instead of inventing PTS 0 during a
+    // drain or mistaking already delivered inputs for cached encoder output.
+    let index = pending
+        .iter()
+        .position(|(clock, _)| *clock == driver_time)
+        .unwrap_or(0);
+    pending
+        .remove(index)
+        .map(|(_, original)| original)
+        .context("QSV输出缺少对应输入时间戳")
+}
+
+fn supports_reset_option(session: v::mfxSession, format: Format) -> bool {
+    let mut option = v::mfxExtEncoderResetOption {
+        Header: header::<v::mfxExtEncoderResetOption>(v::MFX_EXTBUFF_ENCODER_RESET_OPTION),
+        ..Default::default()
+    };
+    let mut pointers = [ptr::from_mut(&mut option.Header)];
+    let mut query = v::mfxVideoParam {
+        ExtParam: pointers.as_mut_ptr(),
+        NumExtParam: 1,
+        ..Default::default()
+    };
+    query.__bindgen_anon_1.mfx.CodecId = codec(format);
+    let status = unsafe { v::MFXVideoENCODE_Query(session, ptr::null_mut(), &mut query) };
+    tracing::debug!(
+        status,
+        supported = status == 0,
+        "QSV sequence-reset option support"
+    );
+    status == 0
+}
+fn set_live_rate(params: &mut v::mfxVideoParam, rate: Rate) -> Result<()> {
+    if !av1_buffer_fits(params, rate) {
+        return Err(super::encoder::ReconfigureRequired(
+            "QSV新FPS或码率上限需要更大的AV1缓冲".into(),
+        )
+        .into());
+    }
+    unsafe {
+        let mfx = &mut params.__bindgen_anon_1.mfx;
+        let factor = u32::from(mfx.BRCParamMultiplier).max(1);
+        let target = (rate.target / 1000 / factor).max(1);
+        let peak = (rate.peak.max(rate.target) / 1000 / factor).max(1);
+        if peak > u32::from(u16::MAX) || target > u32::from(u16::MAX) {
+            return Err(
+                super::encoder::ReconfigureRequired("QSV新码率超过当前表示范围".into()).into(),
+            );
+        }
+        let encoding = &mut mfx.__bindgen_anon_1.__bindgen_anon_1;
+        encoding.__bindgen_anon_2.TargetKbps = target as u16;
+        encoding.__bindgen_anon_3.MaxKbps = peak as u16;
+        // Preserve the effective VBV, initial delay and multiplier, including AV1.
+        mfx.FrameInfo.FrameRateExtN = rate.fps;
+        mfx.FrameInfo.FrameRateExtD = 1;
+    }
+    Ok(())
+}
+fn validate_rate(params: &v::mfxVideoParam, requested: Rate) -> Result<()> {
+    unsafe {
+        let mfx = params.__bindgen_anon_1.mfx;
+        let encoding = mfx.__bindgen_anon_1.__bindgen_anon_1;
+        let quantum = u64::from(mfx.BRCParamMultiplier).max(1) * 1000;
+        let target = u64::from(encoding.__bindgen_anon_2.TargetKbps) * quantum;
+        let peak = u64::from(encoding.__bindgen_anon_3.MaxKbps) * quantum;
+        let wanted_target = u64::from(requested.target);
+        let wanted_peak = u64::from(requested.peak.max(requested.target));
+        ensure!(
+            target > 0
+                && target <= wanted_target
+                && wanted_target - target < quantum
+                && peak >= target
+                && peak <= wanted_peak
+                && wanted_peak - peak < quantum,
+            "QSV实际码率偏离请求：目标{target}/{wanted_target}，峰值{peak}/{wanted_peak}"
+        );
+    }
+    Ok(())
+}
+
+fn same_sequence_rate(a: &v::mfxVideoParam, b: &v::mfxVideoParam) -> bool {
+    unsafe {
+        let a = a.__bindgen_anon_1.mfx;
+        let b = b.__bindgen_anon_1.mfx;
+        let ar = a.__bindgen_anon_1.__bindgen_anon_1;
+        let br = b.__bindgen_anon_1.__bindgen_anon_1;
+        let af = u64::from(a.BRCParamMultiplier).max(1);
+        let bf = u64::from(b.BRCParamMultiplier).max(1);
+        a.FrameInfo.FrameRateExtD != 0
+            && b.FrameInfo.FrameRateExtD != 0
+            && u64::from(a.FrameInfo.FrameRateExtN) * u64::from(b.FrameInfo.FrameRateExtD)
+                == u64::from(b.FrameInfo.FrameRateExtN) * u64::from(a.FrameInfo.FrameRateExtD)
+            && ar.RateControlMethod == br.RateControlMethod
+            && u64::from(ar.BufferSizeInKB) * af == u64::from(br.BufferSizeInKB) * bf
+            && u64::from(ar.__bindgen_anon_1.InitialDelayInKB) * af
+                == u64::from(br.__bindgen_anon_1.InitialDelayInKB) * bf
+    }
+}
+fn same_rate_parameters(a: &v::mfxVideoParam, b: &v::mfxVideoParam) -> bool {
+    if !same_sequence_rate(a, b) {
+        return false;
+    }
+    unsafe {
+        let a = a.__bindgen_anon_1.mfx;
+        let b = b.__bindgen_anon_1.mfx;
+        let ar = a.__bindgen_anon_1.__bindgen_anon_1;
+        let br = b.__bindgen_anon_1.__bindgen_anon_1;
+        let af = u64::from(a.BRCParamMultiplier).max(1);
+        let bf = u64::from(b.BRCParamMultiplier).max(1);
+        u64::from(ar.__bindgen_anon_2.TargetKbps) * af
+            == u64::from(br.__bindgen_anon_2.TargetKbps) * bf
+            && u64::from(ar.__bindgen_anon_3.MaxKbps) * af
+                == u64::from(br.__bindgen_anon_3.MaxKbps) * bf
+    }
+}
+
 fn validate(params: &v::mfxVideoParam, size: (u32, u32), format: Format) -> Result<()> {
     unsafe {
         let mfx = params.__bindgen_anon_1.mfx;

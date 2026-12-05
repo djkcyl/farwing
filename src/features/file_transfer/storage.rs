@@ -256,7 +256,12 @@ pub(super) fn open_source(root: &Path, item: &FileInfo) -> Result<File> {
 }
 // Hold ancestor directory handles without FILE_SHARE_DELETE until finalization.
 // This prevents a selected parent being swapped for a junction during a write.
-pub(super) fn parents(root: &Path, relative: &Path, create: bool) -> Result<Vec<File>> {
+pub(super) fn parents(
+    root: &Path,
+    relative: &Path,
+    create: bool,
+    permitted: &impl Fn() -> bool,
+) -> Result<Vec<File>> {
     let mut locks = Vec::new();
     let mut p = root.to_path_buf();
     let lock_dir = |p: &Path| -> Result<File> {
@@ -274,6 +279,7 @@ pub(super) fn parents(root: &Path, relative: &Path, create: bool) -> Result<Vec<
         for c in parent.components() {
             p.push(c);
             if create && !p.exists() {
+                ensure!(permitted(), "文件操作已撤销");
                 std::fs::create_dir(&p)?;
             }
             locks.push(lock_dir(&p)?);
@@ -293,17 +299,19 @@ pub(super) fn prepare(
     item: &FileInfo,
     policy: i32,
     old: Option<&PartialFile>,
+    permitted: impl Fn() -> bool,
 ) -> Result<Option<Receiving>> {
+    ensure!(permitted(), "文件接收已暂停");
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "续传任务身份无效");
     let rel = safe_relative(&item.rel_path)?;
-    let mut locks = parents(root, &rel, true)?;
+    let mut locks = parents(root, &rel, true, &permitted)?;
     if let Some(old) = old {
         ensure!(old.info == *item, "源文件已变化，不能续传");
         if old.done || old.skipped {
             return Ok(None);
         }
         let target_rel = safe_relative(&old.target)?;
-        locks.extend(parents(root, &target_rel, false)?);
+        locks.extend(parents(root, &target_rel, false, &permitted)?);
         let temp = temp_path(root, &target_rel, key);
         let file = OpenOptions::new()
             .read(true)
@@ -352,6 +360,7 @@ pub(super) fn prepare(
         }
     }
     let temp = temp_path(root, &target, key);
+    ensure!(permitted(), "文件接收已暂停");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -383,6 +392,7 @@ pub(super) async fn finish(
     root: &Path,
     key: &str,
     policy: i32,
+    permitted: impl Fn() -> bool,
 ) -> Result<PartialFile> {
     ensure!(
         v.position == v.partial.info.size,
@@ -390,6 +400,7 @@ pub(super) async fn finish(
     );
     v.file.sync_all().await?;
     let file = v.file.into_std().await;
+    ensure!(permitted(), "文件接收已暂停，保留临时文件");
     if v.partial.info.modified_time != 0
         && let Some(time) =
             UNIX_EPOCH.checked_add(std::time::Duration::from_secs(v.partial.info.modified_time))
@@ -415,6 +426,7 @@ pub(super) async fn finish(
         .chain(Some(0))
         .collect::<Vec<_>>();
     unsafe {
+        ensure!(permitted(), "文件接收已暂停，保留临时文件");
         windows::Win32::Storage::FileSystem::MoveFileExW(
             windows::core::PCWSTR(from.as_ptr()),
             windows::core::PCWSTR(to.as_ptr()),
@@ -433,7 +445,7 @@ pub(super) fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<(
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "续传任务身份无效");
     for item in items.iter().filter(|i| !i.done && !i.skipped) {
         let rel = safe_relative(&item.target)?;
-        let _locks = parents(root, &rel, false)?;
+        let _locks = parents(root, &rel, false, &|| true)?;
         let p = temp_path(root, &rel, key);
         match std::fs::symlink_metadata(&p) {
             Ok(m) => {
@@ -506,4 +518,34 @@ impl Store {
         }
         result
     }
+}
+
+pub(super) fn remove_tree(path: &Path, permitted: &impl Fn() -> bool, depth: usize) -> Result<()> {
+    ensure!(permitted() && depth < 128, "目录删除已取消或层级过深");
+    let m = std::fs::symlink_metadata(path)?;
+    ensure!(
+        m.is_dir() && m.file_attributes() & 0x400 == 0,
+        "删除目标不是普通目录"
+    );
+    let held = parents(
+        path,
+        Path::new(".openuuyc-directory-lock"),
+        false,
+        permitted,
+    )?;
+    for child in std::fs::read_dir(path)? {
+        let p = child?.path();
+        let m = std::fs::symlink_metadata(&p)?;
+        ensure!(m.file_attributes() & 0x400 == 0, "不能递归删除重解析点");
+        if m.is_dir() {
+            remove_tree(&p, permitted, depth + 1)?
+        } else {
+            ensure!(permitted(), "目录删除已取消");
+            std::fs::remove_file(p)?;
+        }
+    }
+    drop(held);
+    ensure!(permitted(), "目录删除已取消");
+    std::fs::remove_dir(path)?;
+    Ok(())
 }

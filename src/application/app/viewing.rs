@@ -13,6 +13,30 @@ pub(super) struct Session {
     pub handle: crate::session::controller::windows::ViewerHandle,
     pub closing: bool,
 }
+impl Session {
+    fn current_device(&self) -> Option<String> {
+        self.handle
+            .info()
+            .and_then(|info| info.target)
+            .map(|target| target.device_id)
+            .or_else(|| self.device_id.clone())
+    }
+    pub fn matches_device(&self, id: &str) -> bool {
+        self.current_device().as_deref() == Some(id)
+    }
+    pub fn matches_key(&self, key: &Key) -> bool {
+        match key {
+            Key::Device(id) => self.matches_device(id),
+            Key::Assistance(_) => {
+                self.key == *key
+                    && self
+                        .device_id
+                        .as_ref()
+                        .is_none_or(|old| self.current_device().as_ref() == Some(old))
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Registry {
     pub active: Vec<Session>,
@@ -27,14 +51,7 @@ impl Registry {
         !self.active.is_empty() || !self.opening.is_empty()
     }
     pub fn begin(&mut self, key: Key, generation: u64) -> bool {
-        if self.opening.contains_key(&key)
-            || self.active.iter().any(|s| {
-                s.key == key
-                    || key
-                        .device()
-                        .is_some_and(|id| s.device_id.as_deref() == Some(id))
-            })
-        {
+        if self.opening.contains_key(&key) || self.active.iter().any(|s| s.matches_key(&key)) {
             return false;
         }
         self.opening.insert(
@@ -57,18 +74,17 @@ impl Registry {
         !self.opening.remove(key).unwrap().cancelled
     }
     pub fn for_device(&self, id: &str) -> Option<&Session> {
-        self.active
-            .iter()
-            .find(|s| s.device_id.as_deref() == Some(id))
+        self.active.iter().find(|s| s.matches_device(id))
     }
     pub fn waits_for_device(&self, id: &str) -> bool {
-        self.active
-            .iter()
-            .any(|s| s.device_id.as_deref().is_none_or(|target| target == id))
-            || self
-                .opening
-                .keys()
-                .any(|key| key.device().is_none_or(|target| target == id))
+        self.active.iter().any(|s| {
+            s.current_device()
+                .as_deref()
+                .is_none_or(|target| target == id)
+        }) || self
+            .opening
+            .keys()
+            .any(|key| key.device().is_none_or(|target| target == id))
     }
     pub fn stop_device(&mut self, id: &str) {
         for (key, pending) in &mut self.opening {
@@ -77,7 +93,7 @@ impl Registry {
             }
         }
         for session in &mut self.active {
-            if session.device_id.as_deref() == Some(id) {
+            if session.matches_device(id) {
                 session.handle.request_close();
                 session.closing = true;
             }
@@ -102,6 +118,14 @@ impl Registry {
         let mut finished = Vec::new();
         self.active.retain_mut(|session| {
             if let Some(target) = session.handle.info().and_then(|info| info.target) {
+                if matches!(session.key, Key::Device(_))
+                    || session
+                        .device_id
+                        .as_ref()
+                        .is_some_and(|old| *old != target.device_id)
+                {
+                    session.key = Key::Device(target.device_id.clone());
+                }
                 session.device_id = Some(target.device_id);
                 session.alias = target.alias;
             }

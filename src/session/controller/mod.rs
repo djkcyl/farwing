@@ -356,6 +356,8 @@ impl ControllerConnection {
         purpose: crate::session::negotiation::ControlPurpose,
     ) -> Result<Self> {
         let saved_preferences = preferences;
+        let mut awake = crate::platform::suspend::Bound::new()?;
+        let power_epoch = awake.epoch();
         let _membership_slot = cancellable(cancel, async {
             Ok(account.membership.connecting.lock().await)
         })
@@ -616,10 +618,24 @@ impl ControllerConnection {
         let (signal_shutdown, signal_shutdown_receiver) = oneshot::channel();
         let signal_peer = Arc::clone(&peer);
         let signal_control = control.clone();
+        if !awake.valid() {
+            let _ = peer.close().await;
+            let _ = signal.close().await;
+            return Err(anyhow!("系统休眠使本次连接准备失效"));
+        }
+        let suspend_control = peer.stream_control_handle();
         let shutdown = async move {
             crate::account::membership::RoomExpiration::during(&mut expiration, async {
-                let _ = signal_shutdown_receiver.await;
-                Ok(())
+                tokio::select! {
+                    biased;
+                    _ = awake.interrupted() => {
+                        suspend_control.mouse().disable();
+                        suspend_control.audio().suspend();
+                        suspend_control.set_viewing_enabled(false);
+                        Err(anyhow!("系统休眠，原观看会话已结束，请重新连接"))
+                    },
+                    _ = signal_shutdown_receiver => Ok(()),
+                }
             })
             .await
         };
@@ -635,6 +651,7 @@ impl ControllerConnection {
             forwarder,
             signal_shutdown,
             signal_task,
+            power_epoch,
         );
         let sync = session.peer.stream_control_handle();
         let ended = session.end_waiter();

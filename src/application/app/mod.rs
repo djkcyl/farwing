@@ -72,7 +72,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
             Ok(mode) => (mode, None),
             Err(error) => (
                 crate::application::viewer::ViewerWindowMode::default(),
-                Some(format!("读取设备窗口模式失败，暂用共享窗口：{error:#}")),
+                Some(format!("读取设备窗口模式失败，暂用独立窗口：{error:#}")),
             ),
         };
     let display_warning = match (display_warning, mode_warning) {
@@ -1116,10 +1116,7 @@ impl DeviceCenterApp {
             return;
         };
         if let Some(session) = self.viewers.active.iter().find(|s| {
-            s.key == key
-                || device_id
-                    .as_ref()
-                    .is_some_and(|id| s.device_id.as_ref() == Some(id))
+            s.matches_key(&key) || device_id.as_ref().is_some_and(|id| s.matches_device(id))
         }) {
             if !session.closing {
                 session.handle.request_audio_only(audio_only);

@@ -180,12 +180,8 @@ pub(super) fn show(
                         [row.left_bottom(), row.right_bottom()],
                         egui::Stroke::new(1., theme::LINE),
                     );
-                    let name = r
-                        .source
-                        .trim_end_matches(['\\', '/'])
-                        .rsplit(['\\', '/'])
-                        .next()
-                        .unwrap_or(&r.source);
+                    let name =
+                        crate::features::file_transfer::paths::name(&r.source).unwrap_or(&r.source);
                     let icon = Rect::from_center_size(
                         cols[0].left_center() + vec2(18., 0.),
                         vec2(18., 18.),

@@ -33,11 +33,20 @@ pub(in crate::application::viewer) struct PlayerTitleBar<'a> {
     pub(in crate::application::viewer) move_state: Option<&'a mut WindowMoveState>,
 }
 
-pub(super) fn draw_connection_tabs(ui: &mut egui::Ui, connections: &ConnectionTabs) {
+pub(super) fn draw_connection_tabs(
+    ui: &mut egui::Ui,
+    window: &Window,
+    connections: &ConnectionTabs,
+) {
+    let strip = ui.max_rect();
     egui::ScrollArea::horizontal()
         .id_salt("connection-tabs")
         .auto_shrink([false, false])
         .max_width(ui.available_width())
+        .scroll_source(
+            egui::scroll_area::ScrollSource::SCROLL_BAR
+                | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+        )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 for tab in connections.snapshot() {
@@ -51,36 +60,69 @@ pub(super) fn draw_connection_tabs(ui: &mut egui::Ui, connections: &ConnectionTa
                     let (response, close_clicked) = ui
                         .push_id(("connection-tab", tab.key.as_str()), |ui| {
                             crate::ui::controls::screen_tab(
-                                ui, &label, selected, pending, false, true,
+                                ui, &label, selected, pending, true, true,
                             )
                         })
                         .inner;
                     if close_clicked {
                         connections.request_close(tab.key.clone());
                     } else if response.clicked() {
-                        tracing::info!(
-                            key = %tab.key,
-                            alias = %tab.alias,
-                            pending,
-                            selected,
-                            "viewer device tab clicked"
-                        );
-                        if let Some(error) = connections.failure_detail(&tab.key) {
-                            crate::ui::controls::notice(
-                                ui.ctx(),
-                                format!("viewer-connection-tab-error-{}", tab.key),
-                                &format!("{} 连接失败", tab.alias),
-                                crate::ui::controls::DialogIcon::Error,
-                                error,
-                            );
-                        } else {
-                            connections.request_select(tab.key.clone());
+                        connections.request_select(tab.key.clone());
+                    }
+                    response.context_menu(|ui| {
+                        if crate::ui::controls::menu_row(
+                            ui,
+                            "在独立窗口打开",
+                            "",
+                            None,
+                            connections.len() > 1,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            connections.request_detach(tab.key.clone(), None);
+                            ui.close();
+                        }
+                    });
+                    if response.drag_started()
+                        && let Ok(hwnd) = window_hwnd(window)
+                    {
+                        unsafe {
+                            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                         }
                     }
+                    if response.drag_stopped() {
+                        let mut point = windows::Win32::Foundation::POINT::default();
+                        if unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point)
+                        }
+                        .is_ok()
+                            && let Ok(origin) = window.inner_position()
+                        {
+                            let ppp = ui.ctx().pixels_per_point();
+                            let local = egui::pos2(
+                                (point.x - origin.x) as f32 / ppp,
+                                (point.y - origin.y) as f32 / ppp,
+                            );
+                            let caption = egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(window.inner_size().width as f32 / ppp, strip.bottom()),
+                            );
+                            if !caption.contains(local) {
+                                connections.request_detach(
+                                    tab.key.clone(),
+                                    Some(PhysicalPosition::new(point.x - 100, point.y - 18)),
+                                );
+                            }
+                        }
+                        let _ = unsafe {
+                            windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture()
+                        };
+                    }
                     response.on_hover_text(match &tab.state {
-                        ConnectionTabState::Connecting { detail } => detail.as_str(),
-                        ConnectionTabState::Ready => "切换到此设备会话",
-                        ConnectionTabState::Failed { detail } => detail.as_str(),
+                        ConnectionTabState::Connecting { detail }
+                        | ConnectionTabState::Failed { detail } => detail.as_str(),
+                        ConnectionTabState::Ready => "切换设备；拖出或右键可独立开窗",
                     });
                 }
             });
@@ -234,7 +276,7 @@ pub(in crate::application::viewer) fn player_title_bar(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         tabs_ui.set_clip_rect(connection_tabs_rect);
-        draw_connection_tabs(&mut tabs_ui, bar.connections);
+        draw_connection_tabs(&mut tabs_ui, bar.window, bar.connections);
     }
     if !bar.screens.tabs.is_empty() {
         let mut tabs = ui.new_child(
@@ -593,6 +635,19 @@ pub(super) fn fit_window_in_work_area(window: &Window, centered: bool) {
         let _ = window.request_inner_size(target);
     }
     window.set_outer_position(contained_position(work, window.outer_size(), center));
+}
+
+pub(super) fn contain_window_position(window: &Window) {
+    if let Some(work) = monitor_work_area(window)
+        && let Ok(origin) = window.outer_position()
+    {
+        let size = window.outer_size();
+        let center = (
+            2 * i64::from(origin.x) + i64::from(size.width),
+            2 * i64::from(origin.y) + i64::from(size.height),
+        );
+        window.set_outer_position(contained_position(work, size, center));
+    }
 }
 
 pub(in crate::application::viewer) fn constrain_window_aspect(

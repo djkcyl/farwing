@@ -12,7 +12,7 @@ pub(crate) struct Encoder {
     size: (u32, u32),
     format: Format,
     rate: Rate,
-    frame_rate: super::encoder_rate::Controller,
+    rate_control: super::encoder_rate::Controller,
 }
 impl Encoder {
     pub fn new(
@@ -55,7 +55,7 @@ impl Encoder {
             size,
             format,
             rate,
-            frame_rate: super::encoder_rate::Controller::new(rate),
+            rate_control: super::encoder_rate::Controller::new(rate),
         })
     }
     pub fn request_keyframe(&mut self) {
@@ -65,13 +65,13 @@ impl Encoder {
         openuuyc_codec::encoder::maximum_size(self.format.codec.media())
     }
     pub fn configure(&mut self, rate: Rate) -> Result<bool> {
-        let Some(update) = self.frame_rate.decide(rate) else {
+        let Some(update) = self.rate_control.decide(rate) else {
             return Ok(false);
         };
         self.core.configure(update.rate.fps, update.rate.target)?;
         let key = self.rate.quality != rate.quality;
         self.rate = rate;
-        self.frame_rate.commit(update);
+        self.rate_control.commit(update);
         tracing::debug!(
             requested_fps = rate.fps,
             configured_fps = update.rate.fps,
@@ -87,7 +87,6 @@ impl Encoder {
         key: bool,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Vec<Encoded>> {
-        self.frame_rate.input(timestamp);
         if key {
             self.core.request_keyframe();
         }
