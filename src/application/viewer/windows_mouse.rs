@@ -1,5 +1,8 @@
 //! Consume RAWMOUSE transitions directly, without winit's per-packet final-state
 //! reduction. Wheel input uses the window path, including precision touchpads.
+mod activation;
+
+use activation::Activation;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, POINT};
@@ -10,10 +13,10 @@ use windows::Win32::UI::Input::{
     RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, MSG, PostMessageW, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, MSG, PostMessageW, WM_INPUT,
+    WM_INPUT_DEVICE_CHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Cursor, CursorGrabMode, CursorIcon, CustomCursor, Window};
@@ -34,6 +37,7 @@ pub(super) struct Target {
     output: [u32; 2],
     top: u32,
     resize_edges: bool,
+    grabbed: bool,
     raw_since: u64,
 }
 
@@ -70,6 +74,7 @@ impl Target {
             output: [size.width, size.height],
             top: title_bar_height_pixels(window),
             resize_edges: !window.is_maximized() && window.fullscreen().is_none(),
+            grabbed: false,
             raw_since: 0,
         })
     }
@@ -78,6 +83,18 @@ impl Target {
     }
     fn focused(&self) -> bool {
         unsafe { GetForegroundWindow().0 as isize == self.hwnd }
+    }
+
+    fn routed_relative(&self) -> Option<bool> {
+        let relative = self.control.mouse().relative_mode();
+        // The peer can change the mode between two window events. Do not route
+        // motion into either mode until the corresponding native grab is ready.
+        (relative == self.grabbed).then_some(relative)
+    }
+
+    fn over_video(&self, point: POINT) -> bool {
+        unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) }.0 as isize == self.hwnd
+            && self.position(point, false).is_some()
     }
 
     fn reverse_drag(&self, point: POINT) -> bool {
@@ -202,7 +219,10 @@ impl RawRouter {
         {
             return false;
         }
-        if target.top == 0 || target.control.mouse().relative_mode() {
+        let Some(relative) = target.routed_relative() else {
+            return false;
+        };
+        if target.top == 0 || relative {
             return true;
         }
         let mut point = POINT::default();
@@ -257,7 +277,10 @@ impl RawRouter {
         if unsafe { GetCursorPos(&mut point) }.is_err() {
             return;
         }
-        if !input.relative_mode() {
+        let Some(relative) = target.routed_relative() else {
+            return;
+        };
+        if !relative {
             let Some((screen, x, y)) = target.position(point, input.owner_holds_buttons(owner))
             else {
                 return;
@@ -277,6 +300,7 @@ impl RawRouter {
                     && p.track == target.track
                     && p.control.mouse().same_session(target.control.mouse())
             }) {
+                // Keep queued releases valid across native grab transitions.
                 target.raw_since = previous.raw_since;
             } else {
                 target.raw_since = unsafe { GetTickCount64() };
@@ -421,11 +445,14 @@ impl RawRouter {
         {
             return false;
         }
+        let Some(relative) = target.routed_relative() else {
+            release_mouse_buttons(input, target.owner(), flags);
+            return false;
+        };
         let held = input.owner_holds_buttons(target.owner());
         if held && target.reverse_drag(msg.pt) {
             return false;
         }
-        let relative = input.relative_mode();
         // Captured relative input is already accepted independently of pointer
         // position. Avoid contending with egui/layout on every high-rate report.
         let position = if relative {
@@ -505,10 +532,13 @@ impl RawRouter {
         {
             return;
         }
+        let Some(relative) = target.routed_relative() else {
+            release_mouse_buttons(input, target.owner(), flags);
+            return;
+        };
         if target.reverse_drag(msg.pt) {
             return;
         }
-        let relative = input.relative_mode();
         let position = if relative {
             None
         } else {
@@ -533,6 +563,23 @@ impl RawRouter {
                 input.button(target.owner(), button, down);
             }
         }
+    }
+}
+
+// A mode transition blocks motion and new presses, never an owed release.
+// Both RAWMOUSE and marked host messages share the original input owner ledger.
+fn release_mouse_buttons(input: &RemoteInput, owner: u64, flags: u16) {
+    for (button, down) in button_edges(flags).filter(|(_, down)| !down) {
+        let key = match button {
+            1 => 1,
+            2 => 2,
+            16 => 4,
+            32 => 5,
+            64 => 6,
+            _ => continue,
+        };
+        crate::plugins::hotkeys::key_event(owner, key, down);
+        input.button(owner, button, down);
     }
 }
 
@@ -578,12 +625,18 @@ fn button_edges(flags: u16) -> impl Iterator<Item = (u32, bool)> {
         })
 }
 
+fn cursor_point() -> Option<POINT> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
+}
+
 pub(super) struct WindowMouse {
     drag: crate::features::drag_drop::controller::Controller,
     owner: u64,
     _session_notifications: super::windows_keyboard::SessionNotifications,
     input: RemoteInput,
     grabbed: bool,
+    activation: Activation,
     capture_center: Option<POINT>,
     restore_position: Option<winit::dpi::PhysicalPosition<f64>>,
     shape: Option<Arc<crate::features::remote_cursor::CursorImage>>,
@@ -600,6 +653,8 @@ impl WindowMouse {
     pub fn new(window: &Window, control: &StreamControlHandle, context: &egui::Context) -> Self {
         let owner = crate::platform::graphics::window_hwnd(window).map_or(0, |hwnd| hwnd.0 as u64);
         let ctx = context.clone();
+        let mut activation = Activation::default();
+        activation.reset(cursor_point().map(|p| (p.x, p.y)));
         Self {
             drag: control.drag_drop().clone(),
             owner,
@@ -608,6 +663,7 @@ impl WindowMouse {
             ),
             input: control.mouse().clone(),
             grabbed: false,
+            activation,
             capture_center: None,
             restore_position: None,
             shape: None,
@@ -622,6 +678,15 @@ impl WindowMouse {
     }
 
     pub fn release(&mut self, window: &Window) {
+        self.pause(window);
+        self.activation.reset(cursor_point().map(|p| (p.x, p.y)));
+    }
+
+    pub fn grabbed(&self) -> bool {
+        self.grabbed
+    }
+
+    fn pause(&mut self, window: &Window) {
         if self.drag.handoff_pending() {
             return;
         }
@@ -652,8 +717,9 @@ impl WindowMouse {
             self.grabbed = false;
             self.capture_center = None;
             window.set_cursor_visible(true);
+            let restore_position = self.restore_position.take();
             if window.has_focus()
-                && let Some(position) = self.restore_position.take()
+                && let Some(position) = restore_position
                 && let Err(error) = window.set_cursor_position(position)
             {
                 self.input.fail(format!("恢复鼠标位置失败：{error}"));
@@ -673,6 +739,7 @@ impl WindowMouse {
         video_size: &VideoSize,
         intercept_shortcuts: bool,
         menu_open: bool,
+        local_motion: bool,
         event_loop: &ActiveEventLoop,
     ) {
         let mode = self.input.mode();
@@ -691,9 +758,23 @@ impl WindowMouse {
             self.release(window);
             return;
         }
+        let Some(mut target) = Target::for_window(window, control, context, track, video_size)
+        else {
+            self.release(window);
+            return;
+        };
+        let point = cursor_point();
+        let mut hovering = point.is_some_and(|p| target.over_video(p));
+        let entered = self
+            .activation
+            .update(point.map(|p| (p.x, p.y)), hovering, local_motion);
+        if relative && !self.grabbed && !entered {
+            self.pause(window);
+            return;
+        }
         if !relative {
-            let mut remote_position = None;
             if let Some(point) = control.take_mouse_restore_point(track)
+                && self.grabbed
                 && let Some((width, height, rotation)) = frame_size
             {
                 let (width, height) = if matches!(rotation, 90 | 270) {
@@ -710,7 +791,7 @@ impl WindowMouse {
                     size.width,
                     size.height.saturating_sub(top).max(1),
                 );
-                remote_position = Some(winit::dpi::PhysicalPosition::new(
+                self.restore_position = Some(winit::dpi::PhysicalPosition::new(
                     f64::from(rect.left)
                         + (point[0] * f64::from(rect.right - rect.left))
                             .min(f64::from((rect.right - rect.left - 1).max(0))),
@@ -720,37 +801,20 @@ impl WindowMouse {
                             .min(f64::from((rect.bottom - rect.top - 1).max(0))),
                 ));
             }
-            // Smart cursor transitions change pointer presentation, not the
-            // user's held-button state. Explicit pause/exit uses release().
-            if remote_position.is_some() {
-                self.restore_position = remote_position;
-            }
-            if !self.release_capture(window) {
-                return;
-            }
-            // Capture was already released while waiting for a capture RPC.
-            // Still apply the one-shot remote restore after Smart is confirmed.
-            if remote_position.is_some()
-                && let Some(position) = self.restore_position.take()
-                && let Err(error) = window.set_cursor_position(position)
-            {
-                self.input.fail(format!("恢复鼠标位置失败：{error}"));
-                self.release(window);
-                return;
+            // Only unwind a capture held by this viewer. A peer restore report
+            // received during startup/reconnect must not move the local pointer.
+            if self.grabbed {
+                if !self.release_capture(window) {
+                    return;
+                }
+                let point = cursor_point();
+                hovering = point.is_some_and(|p| target.over_video(p));
+                if !hovering {
+                    self.activation.reset(point.map(|p| (p.x, p.y)));
+                }
             }
         }
         let size = window.inner_size();
-        let target = Target {
-            hwnd: self.owner as isize,
-            control: control.clone(),
-            context: context.clone(),
-            track,
-            video_size: video_size.clone(),
-            output: [size.width, size.height],
-            top: title_bar_height_pixels(window),
-            resize_edges: !window.is_maximized() && window.fullscreen().is_none(),
-            raw_since: 0,
-        };
         if relative && let Some((width, height, rotation)) = frame_size {
             let (width, height) = if matches!(rotation, 90 | 270) {
                 (height, width)
@@ -807,9 +871,6 @@ impl WindowMouse {
                 self.capture_center = Some(center);
             }
         }
-        let mut point = POINT::default();
-        let hovering =
-            unsafe { GetCursorPos(&mut point) }.is_ok() && target.position(point, false).is_some();
         if !relative && hovering {
             if let Some(remote) = control.remote_cursor() {
                 let changed = self
@@ -914,6 +975,7 @@ impl WindowMouse {
         // forced-relative modes also hide the local pointer, as official UU.
         window.set_cursor_visible(!relative && (!hovering || !control.remote_cursor_hidden()));
         self.using_cursor |= relative;
+        target.grabbed = self.grabbed;
         router().install(target);
         super::windows_keyboard::set_target(self.owner, &self.input, intercept_shortcuts);
     }
