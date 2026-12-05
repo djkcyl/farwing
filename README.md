@@ -12,7 +12,7 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方 Windows 客户端，支持主�
 
 最新稳定版为 [v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)。
 
-最新测试版为 [v1.0.2-beta.11](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.11)。新增多设备共享／独立窗口模式，改进 Windows 被控编码能力复用与超级屏恢复，并修复显示设置面板空白和观看窗口越界。
+最新测试版为 [v1.0.2-beta.12](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.12)。跟进官方 4.50，改进采集编码、休眠恢复与显示恢复，修复多设备窗口、鼠标捕获和关闭登录自启后的托盘行为。
 
 接收测试版更新提醒：在“关于”中开启“允许测试版”（默认关闭）。
 
