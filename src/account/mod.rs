@@ -15,4 +15,5 @@ pub(crate) mod server_changed;
 pub(crate) mod session_restore;
 
 pub(crate) mod feature_ability;
+pub(crate) mod hardware;
 pub(crate) mod reporting;
