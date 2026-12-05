@@ -114,14 +114,19 @@ impl AnnotationUi {
     ) {
         let ctx = ui.ctx().clone();
         let snapshot = self.control.annotation_snapshot();
+        // A failure is shown once: reopening the panel or the next click
+        // does not bring it back.
+        if let Some(error) = self.control.annotation_take_error()
+            && (self.open || snapshot.enabled)
+        {
+            self.error = Some(error);
+        }
         crate::ui::controls::observe_notice(
             ui.ctx(),
             "annotation-error",
             t().viewer.annotation_failed,
             crate::ui::controls::DialogIcon::Error,
-            self.error
-                .as_deref()
-                .or(snapshot.error.as_deref().filter(|_| self.open)),
+            self.error.as_deref(),
         );
         crate::ui::controls::progress_notice(
             &ctx,

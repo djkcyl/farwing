@@ -43,6 +43,13 @@ impl Refusal {
 
 pub(crate) type Outcome = std::result::Result<(), Refusal>;
 
+/// Requests that may wait for the renderer: as many as a controller keeps
+/// in flight (`stream_control::annotation::MAX_PENDING`).
+pub(crate) const QUEUE: usize = 512;
+/// A request that waited this long for the renderer is refused (the
+/// controller gives up on an answer after 10 s).
+const STALE: Duration = Duration::from_secs(5);
+
 struct Work {
     generation: u64,
     submitted: std::time::Instant,
@@ -73,7 +80,7 @@ impl Receiver {
             viewing,
             reset: false,
         }));
-        let (input, incoming) = mpsc::sync_channel::<Work>(64);
+        let (input, incoming) = mpsc::sync_channel::<Work>(QUEUE);
         let state = binding.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
         let worker = tokio::task::spawn_blocking(move || {
@@ -121,7 +128,7 @@ impl Receiver {
                             Some(Refusal::NotAllowed)
                         } else if w.generation != current {
                             Some(Refusal::Off)
-                        } else if w.reply.is_closed() || w.submitted.elapsed() >= Duration::from_secs(2) {
+                        } else if w.reply.is_closed() || w.submitted.elapsed() >= STALE {
                             Some(Refusal::Failed)
                         } else {
                             None
@@ -205,13 +212,15 @@ impl Receiver {
         !enabled
     }
     /// An `ANNOTATION` frame on `channel`; a request is answered once applied.
+    /// Takes one request, in order. Its answer goes when the renderer has
+    /// it: the next request does not wait, so strokes that queued up are
+    /// drawn together.
     pub async fn receive(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<bool> {
         let Some(received) = protocol::decode(bytes)? else {
             return Ok(false);
         };
         let id = received.request_id;
         anyhow::ensure!(id != 0 && !received.response, "annotation frame that is not a request");
-        let current = || super::lock(&self.binding).channel.ptr_eq(&Arc::downgrade(channel));
         let generation = {
             let b = super::lock(&self.binding);
             if !b.channel.ptr_eq(&Arc::downgrade(channel)) {
@@ -219,36 +228,59 @@ impl Receiver {
             }
             b.generation
         };
-        let outcome = match received.body.ok().and_then(|message| message.op) {
-            Some(op) if model::valid(&op) => {
-                let show = match op {
-                    Op::Show(on) => Some(on),
-                    _ => None,
-                };
-                let (reply, result) = tokio::sync::oneshot::channel();
-                let outcome = match self.input.try_send(Work {
-                    generation,
-                    submitted: std::time::Instant::now(),
-                    op,
-                    reply,
-                }) {
-                    Ok(()) => result.await.unwrap_or(Err(Refusal::Failed)),
-                    Err(_) => Err(Refusal::Failed),
-                };
-                if let Some(enabled) = show {
-                    tracing::info!(enabled, ?outcome, "host annotation toggle completed");
-                }
-                outcome
-            }
-            _ => Err(Refusal::Invalid),
+        let op = match received.body.ok().and_then(|message| message.op) {
+            Some(op) if model::valid(&op) => op,
+            _ => return self.answer(channel, id, Err(Refusal::Invalid)).await.map(|()| true),
         };
-        if current() {
+        let show = match op {
+            Op::Show(on) => Some(on),
+            _ => None,
+        };
+        let (reply, result) = tokio::sync::oneshot::channel();
+        if self
+            .input
+            .try_send(Work {
+                generation,
+                submitted: std::time::Instant::now(),
+                op,
+                reply,
+            })
+            .is_err()
+        {
+            tracing::warn!("annotation renderer queue full; request refused");
+            return self.answer(channel, id, Err(Refusal::Failed)).await.map(|()| true);
+        }
+        let this = self.clone();
+        let channel = channel.clone();
+        tokio::spawn(async move {
+            let outcome = result.await.unwrap_or(Err(Refusal::Failed));
+            if let Some(enabled) = show {
+                tracing::info!(enabled, ?outcome, "host annotation toggle completed");
+            }
+            if let Err(error) = this.answer(&channel, id, outcome).await {
+                tracing::debug!(%error, "annotation answer not sent");
+            }
+        });
+        Ok(true)
+    }
+    /// Refuses a request that found no room (its answer still goes).
+    pub async fn refuse(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<()> {
+        if let Some(received) = protocol::decode(bytes)?
+            && received.request_id != 0
+            && !received.response
+        {
+            self.answer(channel, received.request_id, Err(Refusal::Failed)).await?;
+        }
+        Ok(())
+    }
+    async fn answer(&self, channel: &Arc<RTCDataChannel>, id: u32, outcome: Outcome) -> Result<()> {
+        if super::lock(&self.binding).channel.ptr_eq(&Arc::downgrade(channel)) {
             crate::transport::outbox::send(
                 channel,
                 bytes::Bytes::from(protocol::response(id, outcome.map_err(Refusal::reason))),
             )
             .await?;
         }
-        Ok(true)
+        Ok(())
     }
 }

@@ -230,7 +230,8 @@ pub(super) async fn bind_channel(
         sender
     });
     let annotations = text.then(|| {
-        let (sender, requests) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let (sender, requests) =
+            tokio::sync::mpsc::channel::<Bytes>(crate::features::host::annotation::QUEUE);
         tokio::spawn(serve_annotation(
             requests,
             annotation.clone(),
@@ -251,6 +252,7 @@ pub(super) async fn bind_channel(
         let diagnostics = diagnostics.clone();
         let business = business.clone();
         let annotations = annotations.clone();
+        let annotation = annotation.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return;
@@ -314,9 +316,13 @@ pub(super) async fn bind_channel(
                 }
                 Some(FrameType::Annotation) => {
                     if let Some(annotations) = &annotations
-                        && annotations.try_send(message.data).is_err()
+                        && let Err(full) = annotations.try_send(message.data)
                     {
-                        tracing::warn!("annotation requests piled up; one dropped");
+                        // Never silently: the controller waits for an answer.
+                        tracing::warn!("annotation requests piled up; one refused");
+                        if let Err(error) = annotation.refuse(&channel, &full.into_inner()).await {
+                            tracing::debug!(%error, "annotation refusal not sent");
+                        }
                     }
                 }
                 // Only the participant's current session channel.

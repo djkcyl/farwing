@@ -14,6 +14,10 @@ const MAX_POINTS: usize = 32_768;
 const MAX_STROKES: usize = 1024;
 const MAX_PENDING: usize = 512;
 const MAX_HISTORY: usize = 32;
+/// How long a request may wait for the host's answer. A lossy path holds
+/// reliable messages for seconds (retransmissions, path switches); the
+/// host answers every request it takes.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 const BOARD_SLOT_IDS: u32 = 128;
 const BOARD_IDS: u32 = 256 * BOARD_SLOT_IDS;
 
@@ -316,7 +320,6 @@ pub(crate) struct Snapshot {
     pub can_undo: bool,
     pub can_redo: bool,
     pub uncertain: bool,
-    pub error: Option<String>,
     pub generation: u64,
 }
 
@@ -350,9 +353,12 @@ impl StreamControlHandle {
             can_undo: !a.busy() && !a.uncertain && !a.undo.is_empty(),
             can_redo: !a.busy() && !a.uncertain && !a.redo.is_empty(),
             uncertain: a.uncertain,
-            error: a.error.clone(),
             generation: a.generation,
         }
+    }
+    /// The last failure, once: a viewer shows it until dismissed.
+    pub(crate) fn annotation_take_error(&self) -> Option<String> {
+        lock(&self.shared).annotation.error.take()
     }
     pub(crate) fn annotation_line_scale(&self, screen: i32, rendered_width: f32) -> f32 {
         let s = lock(&self.shared);
@@ -430,7 +436,10 @@ impl StreamControlHandle {
         let live = kind != DrawingKind::Stroke;
         let mut s = lock(&self.shared);
         ensure_ready(&s)?;
-        if !s.annotation.enabled || s.annotation.toggling() || s.annotation.uncertain {
+        // After an unconfirmed request new strokes still go on; only undo,
+        // redo and erase wait for a clear (the host may hold strokes this
+        // side does not know).
+        if !s.annotation.enabled || s.annotation.toggling() {
             bail!("{}", t().features.annotation_not_ready);
         }
         if s.annotation.drawing.is_some()
@@ -640,7 +649,7 @@ impl StreamControlHandle {
             .annotation
             .pending
             .values()
-            .find(|p| p.sent.elapsed() >= Duration::from_secs(3));
+            .find(|p| p.sent.elapsed() >= ANSWER_TIMEOUT);
         if let Some(request) = timed_out {
             if let Pending::Toggle(enable) = request.effect {
                 s.annotation.enabled = !enable;
