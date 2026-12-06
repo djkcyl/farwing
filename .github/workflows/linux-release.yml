@@ -57,6 +57,12 @@ jobs:
           # 产物落到同一个 target/，打包时只认一处。
           (cd crates/vkms && CARGO_TARGET_DIR=../../target cargo build --release --locked)
 
+      - name: Strip symbols
+        # The release profile only drops debug info; its ~20 MB symbol table
+        # made the archive and the single binary much larger than the deb,
+        # which cargo-deb strips the same way.
+        run: strip target/release/OpenUUYC target/release/openuuyc-vkms
+
       - name: Verify the binary runs
         run: ./target/release/OpenUUYC --version
 
@@ -85,7 +91,7 @@ jobs:
             install -Dm644 "$file" "$stage/$file"
           done
           cp -r assets/licenses "$stage/assets/licenses"
-          tar --zstd -cf "$stage.tar.zst" "$stage"
+          tar -I 'zstd -19 -T0' -cf "$stage.tar.zst" "$stage"
           sha256sum "$stage.tar.zst" > "$stage.tar.zst.sha256"
           install -Dm755 target/release/OpenUUYC OpenUUYC
           ls -lh "$stage.tar.zst" OpenUUYC
