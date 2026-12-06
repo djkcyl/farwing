@@ -168,6 +168,8 @@ pub(crate) fn failure_reply(bytes: &[u8]) -> Result<bool> {
     Ok((2..=12).contains(&code))
 }
 pub(crate) struct Engine {
+    power_epoch: u64,
+    rate: Arc<crate::features::transfer_rate::Limiter>,
     journal: notices::Journal,
     store: Arc<filesystem::Store>,
     output: mpsc::Sender<Packet>,
@@ -191,8 +193,11 @@ impl Engine {
         scope: &str,
         output: mpsc::Sender<Packet>,
         journal: notices::Journal,
+        rate: Arc<crate::features::transfer_rate::Limiter>,
     ) -> Result<Self> {
         Ok(Self {
+            power_epoch: crate::platform::suspend::Bound::new()?.epoch(),
+            rate,
             journal,
             store: Arc::new(filesystem::Store::new(scope)?),
             output,
@@ -205,6 +210,7 @@ impl Engine {
         })
     }
     pub async fn receive(&mut self, bytes: &[u8], capabilities: Capabilities) -> Result<()> {
+        ensure!(self.current(), "系统休眠使文件会话失效");
         while let Some(done) = self.work.try_join_next() {
             if let Ok(Some((id, generation))) = done
                 && self
@@ -324,6 +330,7 @@ impl Engine {
         let output = self.output.clone();
         let stop = self.stop.child_token();
         let journal = self.journal.clone();
+        let power_epoch = self.power_epoch;
         if initial {
             ensure!(self.tasks.len() < 8, "同时传输的文件任务过多");
             let id = message.payload.task().context("文件任务缺少编号")?.task_id;
@@ -352,6 +359,7 @@ impl Engine {
                     key,
                 },
             );
+            let rate = self.rate.clone();
             self.work.spawn(async move {
                 transfer::run(
                     message,
@@ -362,6 +370,8 @@ impl Engine {
                     discard,
                     capabilities,
                     journal,
+                    rate,
+                    power_epoch,
                 )
                 .await;
                 Some((id, generation))
@@ -371,7 +381,7 @@ impl Engine {
                 let header = message.header;
                 let sending = stop.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    filesystem::operation(message, &store, &stop, capabilities)
+                    filesystem::operation(message, &store, &stop, capabilities, power_epoch)
                 })
                 .await;
                 match result {
@@ -392,6 +402,9 @@ impl Engine {
         self.stop.cancel();
         self.tasks.clear();
         while self.work.join_next().await.is_some() {}
+    }
+    fn current(&self) -> bool {
+        crate::platform::suspend::valid(self.power_epoch) && !self.stop.is_cancelled()
     }
     fn revoked(&self) -> Vec<Packet> {
         self.tasks

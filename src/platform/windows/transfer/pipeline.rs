@@ -7,7 +7,14 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("采集共享纹理不可用：{0}")]
+pub(crate) struct Unavailable(pub String);
+
 pub(crate) struct Sender {
+    source: ID3D11Device,
+    destination: ID3D11Device,
+    layout: (u32, u32, DXGI_FORMAT),
     context: ID3D11DeviceContext4,
     slots: Vec<Arc<Slot>>,
     next: usize,
@@ -110,6 +117,9 @@ impl Sender {
                 }));
             }
             Ok(Self {
+                source: source.clone(),
+                destination: destination.clone(),
+                layout: (desc.Width, desc.Height, desc.Format),
                 context,
                 slots,
                 next: 0,
@@ -127,6 +137,19 @@ impl Sender {
                     .any(|slot| slot.failed.load(Ordering::Acquire)),
                 "采集交付fence失效"
             );
+            // DuplicateOutput1's advertised mode can be FP16 while a returned
+            // desktop surface is BGRA8. CopyResource cannot convert formats.
+            // Old leases retain their slots/allocations until GPU consumption;
+            // replacing this ring only retires its unleased resources.
+            let mut actual = D3D11_TEXTURE2D_DESC::default();
+            image.GetDesc(&mut actual);
+            let layout = (actual.Width, actual.Height, actual.Format);
+            if self.layout != layout {
+                tracing::info!(previous = ?self.layout, actual = ?layout,
+                    "capture sharing layout follows acquired surface");
+                *self = Self::new(&self.source, &self.destination, actual)
+                    .map_err(|error| Unavailable(format!("{error:#}")))?;
+            }
             let Some(index) = (0..self.slots.len())
                 .map(|i| (self.next + i) % self.slots.len())
                 .find(|&i| {

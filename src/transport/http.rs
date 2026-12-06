@@ -51,6 +51,8 @@ fn credential(name: &str) -> bool {
             | "smscode"
             | "captcha"
             | "qrcode"
+            | "qrcodejumpurl"
+            | "statusqueryticket"
             | "credential"
             | "icepwd"
             | "iceufrag"
@@ -143,7 +145,7 @@ impl Redaction {
         }
         static FIELDS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
-            r#"(?i)([\"']?\b(?:password|passwd|access_token|refresh_token|token|secret|signature|sign|backup_sign|verification_code|verify_code|connect_code|auth_code|authorization|cookie)[\"']?\s*[:=]\s*)(?:\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|[^\s,;}]+)"#).unwrap()
+            r#"(?i)([\"']?\b(?:password|passwd|access_token|refresh_token|token|secret|signature|sign|backup_sign|verification_code|verify_code|connect_code|auth_code|authorization|cookie|status[-_]?query[-_]?ticket|qr[-_]?code[-_]?jump[-_]?url)[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*(?:\"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;}]+)"#).unwrap()
         });
         FIELDS.replace_all(&text, "$1\"<redacted>\"").into_owned()
     }

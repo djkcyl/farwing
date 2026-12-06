@@ -152,6 +152,7 @@ impl SendTarget {
                 centered: false,
                 notification: false,
                 floating: true,
+                tray_on_start: false,
             },
             factory: Box::new(move |context, _| {
                 theme::configure(context);

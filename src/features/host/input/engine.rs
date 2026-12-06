@@ -43,6 +43,7 @@ enum MouseMode {
 }
 
 pub(crate) struct Engine {
+    power_epoch: u64,
     device: Option<hid::Device>,
     keys: BTreeMap<u16, HeldKey>,
     buttons: u8,
@@ -81,6 +82,7 @@ impl Engine {
     ) -> Result<Self> {
         let now = Instant::now();
         Ok(Self {
+            power_epoch: crate::platform::suspend::Bound::new()?.epoch(),
             device: None,
             keys: BTreeMap::new(),
             buttons: 0,
@@ -196,6 +198,10 @@ impl Engine {
         self.device.is_some() && foreground != self.origin
     }
     pub fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
+        if !crate::platform::suspend::valid(self.power_epoch) {
+            self.release()?;
+            anyhow::bail!("系统休眠使本次输入会话失效");
+        }
         if geometry != self.geometry {
             self.release()?;
             self.geometry = geometry;

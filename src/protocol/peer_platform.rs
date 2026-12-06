@@ -7,6 +7,7 @@ pub(crate) enum PeerPlatform {
     Mac,
     Android,
     Ios,
+    Linux,
     Unknown,
 }
 impl PeerPlatform {
@@ -16,6 +17,7 @@ impl PeerPlatform {
             2 => Self::Android,
             3 => Self::Windows,
             4 => Self::Mac,
+            5 => Self::Linux,
             _ => Self::Unknown,
         }
     }
@@ -25,6 +27,7 @@ impl PeerPlatform {
             Self::Android => Some(2),
             Self::Ios => Some(3),
             Self::Mac => Some(4),
+            Self::Linux => Some(8),
             Self::Unknown => None,
         }
     }

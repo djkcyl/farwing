@@ -36,6 +36,11 @@ pub(crate) enum Request {
         done: tokio::sync::oneshot::Sender<Result<()>>,
     },
     Focus(String),
+    FocusViewer {
+        account: String,
+        device: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
 }
 fn dispatcher() -> &'static Mutex<Option<EventLoopProxy<Event>>> {
     static DISPATCHER: OnceLock<Mutex<Option<EventLoopProxy<Event>>>> = OnceLock::new();
@@ -60,4 +65,14 @@ pub(crate) async fn viewer(
     let (done, closed) = tokio::sync::oneshot::channel();
     send(Request::Viewer { key, config, done })?;
     closed.await.context("观看窗口已关闭")?
+}
+
+pub(crate) async fn focus_viewer(account: String, device: String) -> Result<bool> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    send(Request::FocusViewer {
+        account,
+        device,
+        reply,
+    })?;
+    result.await.context("观看窗口管理器已关闭")
 }

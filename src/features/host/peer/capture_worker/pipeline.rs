@@ -18,13 +18,15 @@ pub(crate) struct Stats {
     pub encoded_bytes: u64,
     pub keyframes: u64,
     pub forced_keyframes: u64,
-    pub scene_keyframes: u64,
+    pub unrequested_keyframes: u64,
+    pub unknown_keyframes: u64,
     pub keyframe_bytes: u64,
     pub encode_count: u64,
     pub encode_total: Duration,
     pub encode_max: Duration,
     pub send_drops: u64,
     pub busy: u64,
+    pub coalesced: u64,
 }
 
 #[cfg(windows)]
@@ -43,13 +45,15 @@ mod real {
         encoded_bytes: AtomicU64,
         keyframes: AtomicU64,
         forced_keyframes: AtomicU64,
-        scene_keyframes: AtomicU64,
+        unrequested_keyframes: AtomicU64,
+        unknown_keyframes: AtomicU64,
         keyframe_bytes: AtomicU64,
         encode_count: AtomicU64,
         encode_ns: AtomicU64,
         encode_max_ns: AtomicU64,
         send_drops: AtomicU64,
         busy: AtomicU64,
+        coalesced: AtomicU64,
     }
     impl Shared {
         fn new() -> Arc<Self> {
@@ -59,13 +63,15 @@ mod real {
                 encoded_bytes: AtomicU64::new(0),
                 keyframes: AtomicU64::new(0),
                 forced_keyframes: AtomicU64::new(0),
-                scene_keyframes: AtomicU64::new(0),
+                unrequested_keyframes: AtomicU64::new(0),
+                unknown_keyframes: AtomicU64::new(0),
                 keyframe_bytes: AtomicU64::new(0),
                 encode_count: AtomicU64::new(0),
                 encode_ns: AtomicU64::new(0),
                 encode_max_ns: AtomicU64::new(0),
                 send_drops: AtomicU64::new(0),
                 busy: AtomicU64::new(0),
+                coalesced: AtomicU64::new(0),
             })
         }
         fn retry(&self, revision: u64) {
@@ -193,13 +199,16 @@ mod real {
             &mut self,
             desktop: &mut capture::Desktop,
             timeout: u32,
+            pending_revision: Option<u64>,
             quality: i32,
             hdr: bool,
             maximum: (u32, u32),
         ) -> Result<Option<capture::RawCapture>> {
             anyhow::ensure!(!self.output.is_closed(), "画面发送队列已关闭");
             let submitted = (self.output.capacity() > 0).then(|| {
-                if self.keyframe.load(Ordering::Acquire) {
+                if let Some(revision) = pending_revision {
+                    revision
+                } else if self.keyframe.load(Ordering::Acquire) {
                     0
                 } else {
                     self.stats.submitted.load(Ordering::Acquire)
@@ -247,7 +256,8 @@ mod real {
                 encoded_bytes: self.stats.encoded_bytes.swap(0, Ordering::AcqRel),
                 keyframes: self.stats.keyframes.swap(0, Ordering::AcqRel),
                 forced_keyframes: self.stats.forced_keyframes.swap(0, Ordering::AcqRel),
-                scene_keyframes: self.stats.scene_keyframes.swap(0, Ordering::AcqRel),
+                unrequested_keyframes: self.stats.unrequested_keyframes.swap(0, Ordering::AcqRel),
+                unknown_keyframes: self.stats.unknown_keyframes.swap(0, Ordering::AcqRel),
                 keyframe_bytes: self.stats.keyframe_bytes.swap(0, Ordering::AcqRel),
                 encode_count: count,
                 encode_total: Duration::from_nanos(ns),
@@ -256,6 +266,7 @@ mod real {
                 ),
                 send_drops: self.stats.send_drops.swap(0, Ordering::AcqRel),
                 busy: self.stats.busy.swap(0, Ordering::AcqRel),
+                coalesced: self.stats.coalesced.swap(0, Ordering::AcqRel),
             }
         }
 
@@ -340,8 +351,20 @@ mod real {
                 stats.retry(job.capture.revision);
                 continue;
             }
+            // Only unencoded inputs may be superseded. Release old leases
+            // before entering the encoder; never discard encoded references.
+            for _ in 0..2 {
+                let Ok(newest) = rx.try_recv() else {
+                    break;
+                };
+                stats.coalesced.fetch_add(1, Ordering::Relaxed);
+                job = newest;
+            }
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
             job.capture.lease.wait()?;
-            let reconfigured = encoder.configure_rate(job.rate)?;
+            let reconfigured = encoder.configure_rate(job.rate, &cancel)?;
             if reconfigured {
                 keyframe.store(true, Ordering::Release);
             }
@@ -371,6 +394,7 @@ mod real {
                     encode_started,
                     job.capture.is_new,
                     job.capture.hdr_metadata,
+                    force,
                 ),
             );
             while metadata.len() > 2048 {
@@ -403,6 +427,8 @@ mod real {
             }
             let encode_finished = Instant::now();
             for mut frame in encoded {
+                let input = metadata.remove(&frame.timestamp_100ns);
+                let requested_keyframe = input.as_ref().map(|(_, _, _, _, force)| *force);
                 stats
                     .encoded_bytes
                     .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
@@ -411,21 +437,26 @@ mod real {
                     stats
                         .keyframe_bytes
                         .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
-                    if force {
-                        stats.forced_keyframes.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        stats.scene_keyframes.fetch_add(1, Ordering::Relaxed);
+                    match requested_keyframe {
+                        Some(true) => {
+                            stats.forced_keyframes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some(false) => {
+                            stats.unrequested_keyframes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        None => {
+                            stats.unknown_keyframes.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     tracing::debug!(
                         bytes = frame.data.len(),
-                        forced = force,
-                        bitrate_bps = job.rate.target,
+                        forced = requested_keyframe == Some(true),
+                        request_known = requested_keyframe.is_some(),
+                        target_bps = job.rate.target,
                         "host keyframe encoded"
                     );
                 }
-                if let Some((captured, input_started, is_new, hdr)) =
-                    metadata.remove(&frame.timestamp_100ns)
-                {
+                if let Some((captured, input_started, is_new, hdr, _)) = input {
                     frame.is_new = is_new;
                     frame.color.hdr_metadata = if frame.color.transfer == 16 {
                         hdr
@@ -497,6 +528,7 @@ impl Pipeline {
         &mut self,
         _desktop: &mut capture::Desktop,
         _timeout: u32,
+        _pending_revision: Option<u64>,
         _quality: i32,
         _hdr: bool,
         _maximum: (u32, u32),

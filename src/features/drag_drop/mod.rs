@@ -72,7 +72,8 @@ impl Ticket {
     pub fn snapshot(&self) -> Snapshot {
         let mut value = lock(&self.snapshot).clone();
         let current = self.binding.upgrade().is_some_and(|s| {
-            !s.stop.is_cancelled()
+            crate::platform::suspend::valid(s.power_epoch)
+                && !s.stop.is_cancelled()
                 && s.enabled.load(Ordering::Acquire)
                 && s.peer_enabled.load(Ordering::Acquire)
                 && s.token.load(Ordering::Acquire) == self.token
@@ -117,6 +118,8 @@ pub(crate) struct Outgoing {
     pub data: Vec<u8>,
 }
 struct Shared {
+    power_epoch: u64,
+    file_rate: Mutex<Option<Arc<crate::features::transfer_rate::Limiter>>>,
     output_ready: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     enabled: AtomicBool,
     ready: AtomicBool,
@@ -208,6 +211,9 @@ impl Command {
     }
 }
 impl Endpoint {
+    pub(crate) fn set_file_limiter(&self, limiter: Arc<crate::features::transfer_rate::Limiter>) {
+        *lock(&self.shared.file_rate) = Some(limiter);
+    }
     pub fn new(role: Role) -> (Self, mpsc::Receiver<Outgoing>) {
         Self::with_input_flags(
             role,
@@ -222,6 +228,8 @@ impl Endpoint {
     ) -> (Self, mpsc::Receiver<Outgoing>) {
         let stop = CancellationToken::new();
         let shared = Arc::new(Shared {
+            power_epoch: crate::platform::suspend::state().epoch,
+            file_rate: Mutex::new(None),
             output_ready: Mutex::new(None),
             enabled: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -271,7 +279,8 @@ impl Endpoint {
         }
     }
     pub fn available(&self) -> bool {
-        self.shared.enabled.load(Ordering::Acquire)
+        crate::platform::suspend::valid(self.shared.power_epoch)
+            && self.shared.enabled.load(Ordering::Acquire)
             && self.shared.peer_enabled.load(Ordering::Acquire)
             && self.shared.ready.load(Ordering::Acquire)
             && !self.shared.stop.is_cancelled()
@@ -476,6 +485,10 @@ impl Actor {
         loop {
             let command = tokio::select! { biased; _=self.shared.stop.cancelled()=>break,
             command=receiver.recv()=>match command { Some(c)=>Some(c), None=>break }, _=tick.tick(), if !self.entries.is_empty()=>None };
+            if !crate::platform::suspend::valid(self.shared.power_epoch) {
+                self.shared.stop.cancel();
+                break;
+            }
             let drag = command.as_ref().and_then(Command::drag);
             let result = match command {
                 Some(command) => self.command(command).await,
@@ -566,10 +579,14 @@ impl Actor {
                 && state.enabled.load(Ordering::Acquire)
                 && state.peer_enabled.load(Ordering::Acquire)
                 && state.token.load(Ordering::Acquire) == token
+                && crate::platform::suspend::valid(state.power_epoch)
                 && !state.stop.is_cancelled()
                 && crate::features::host::clipboard::agent::desktop_available()
         });
         let (clipboard, mut offers) = Clipboard::isolated_files(guard);
+        if let Some(rate) = lock(&self.shared.file_rate).clone() {
+            clipboard.set_file_limiter(rate);
+        }
         clipboard.set_enabled(true)?;
         clipboard.policy(true, true);
         let outgoing = self.input.clone();

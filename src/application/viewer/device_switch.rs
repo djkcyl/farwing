@@ -57,6 +57,13 @@ impl DeviceSwitcher {
         state.error = Some(message);
     }
 
+    pub(crate) fn focused_existing(&self) {
+        let mut state = super::mutex_lock(&self.state);
+        state.switching = false;
+        state.error = None;
+        state.takeover = None;
+    }
+
     pub(crate) fn require_takeover(&self, device: DeviceInfo, window: WindowId) {
         let mut state = super::mutex_lock(&self.state);
         state.switching = false;
@@ -208,12 +215,19 @@ impl DeviceSwitcher {
                             ui.spacing_mut().item_spacing.y = row_gap;
                             for device in &state.devices {
                                 let selected = device.device_id == self.current;
-                                let unavailable =
-                                    if !device.controlled_support || !device.controllable {
-                                        Some("暂不可连接")
-                                    } else {
-                                        None
-                                    };
+                                let already_viewing =
+                                    crate::session::controller::gui_connection_activity(
+                                        &self.client.device_id(),
+                                        &device.device_id,
+                                    )
+                                    .is_some_and(|activity| activity.viewing);
+                                let unavailable = if !already_viewing
+                                    && (!device.controlled_support || !device.controllable)
+                                {
+                                    Some("暂不可连接")
+                                } else {
+                                    None
+                                };
                                 let alias = if device.alias.is_empty() {
                                     &device.device_id
                                 } else {
@@ -234,12 +248,6 @@ impl DeviceSwitcher {
                                 } else {
                                     alias.to_owned()
                                 };
-                                let occupied = device.participant_count() > 0
-                                    && !selected
-                                    && !crate::session::controller::has_gui_connection(
-                                        &self.client.device_id(),
-                                        &device.device_id,
-                                    );
                                 let device_status =
                                     crate::application::app::device_status::connection_status(
                                         device,
@@ -262,12 +270,10 @@ impl DeviceSwitcher {
                                     })
                                     .inner;
                                 if response.clicked() {
-                                    if occupied {
-                                        self.require_takeover(device.clone(), window);
-                                        ui.close();
-                                    } else {
-                                        self.request_switch(device.clone(), window, None);
-                                    }
+                                    // The connection owner first checks existing local
+                                    // viewers, then revalidates takeover for a new target.
+                                    self.request_switch(device.clone(), window, None);
+                                    ui.close();
                                 }
                             }
                         });

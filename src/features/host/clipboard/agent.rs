@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
 const PREFIX: &str = r"\\.\pipe\OpenUUYC.Clipboard.";
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Policy {
+    file_rate: crate::features::transfer_rate::Rate,
     revision: u64,
     settings: Settings,
     drag: HostPolicy,
@@ -27,6 +28,7 @@ struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            file_rate: None,
             revision: 0,
             drag: HostPolicy::default(),
             official_drop: false,
@@ -128,9 +130,19 @@ impl Backend {
             worker,
         })
     }
-    pub fn policy(&self, settings: Settings, drag: HostPolicy, official_drop: bool) {
+    pub fn policy(
+        &self,
+        settings: Settings,
+        drag: HostPolicy,
+        official_drop: bool,
+        file_rate: crate::features::transfer_rate::Rate,
+    ) {
         let mut p = super::super::lock(&self.policy);
-        let changed = p.drag != drag || p.settings != settings || p.official_drop != official_drop;
+        let changed = p.drag != drag
+            || p.settings != settings
+            || p.official_drop != official_drop
+            || p.file_rate != file_rate;
+        p.file_rate = file_rate;
         p.drag = drag;
         if p.settings != settings || p.official_drop != official_drop {
             p.revision = p.revision.wrapping_add(1);
@@ -213,9 +225,18 @@ impl Local {
             .enable_all()
             .thread_name("clipboard-send")
             .build()?;
-        clipboard.platform(platform.account_code().unwrap_or(0));
+        // Recognizing an identity does not enable unverified native clipboard
+        // or file conversions. Linux keeps the previous generic path for now.
+        clipboard.platform(match platform {
+            PeerPlatform::Linux => 0,
+            other => other.account_code().unwrap_or(0),
+        });
         let policy = Arc::new(Mutex::new(Policy::default()));
         let state = policy.clone();
+        let rates = policy.clone();
+        clipboard.set_file_limiter(crate::features::transfer_rate::Limiter::new(move || {
+            super::super::lock(&rates).file_rate
+        }));
         let (send, output) = mpsc::sync_channel(32);
         let sent = wake.clone();
         let future = clipboard.sender(move |epoch, packet| {
@@ -249,6 +270,7 @@ impl Local {
         let drag_changed = old.drag != policy.drag;
         if !changed
             && !drag_changed
+            && old.file_rate == policy.file_rate
             && old.official_drop == policy.official_drop
             && self
                 .checked
@@ -262,10 +284,18 @@ impl Local {
             self.clipboard.suspend();
         }
         *super::super::lock(&self.policy) = policy.clone();
+        if old.file_rate != policy.file_rate
+            && let Some(rate) = self.clipboard.file_limiter()
+        {
+            rate.wake();
+        }
         let desktop = desktop_available();
         if policy.drag.token != 0 && self.drag.borrow().is_none() {
             let _runtime = self._runtime.enter();
             let (endpoint, output) = Endpoint::new(Role::Host);
+            if let Some(rate) = self.clipboard.file_limiter() {
+                endpoint.set_file_limiter(rate);
+            }
             let wake = self.wake.clone();
             endpoint.on_output(Arc::new(move || wake.notify()));
             *self.drag.borrow_mut() = Some(Drag { endpoint, output });

@@ -28,6 +28,7 @@ pub(crate) fn open(
             centered: true,
             notification: false,
             floating: false,
+            tray_on_start: false,
         },
         factory: Box::new(move |ctx, _| {
             theme::configure(ctx);

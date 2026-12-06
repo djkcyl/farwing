@@ -66,7 +66,6 @@ impl Encoder {
         cancel: &Arc<AtomicBool>,
     ) -> Result<Vec<Encoded>> {
         ensure!(image.size() == self.size, "采集画面尺寸与编码器不一致");
-        self.frame_rate.input(timestamp);
         if key {
             self.core.request_keyframe();
         }

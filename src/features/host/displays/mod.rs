@@ -133,6 +133,7 @@ impl Session {
             state: Arc::new(Mutex::new(State {
                 path: root.join("recovery").join(format!("{token}.json")),
                 journal: Journal {
+                    recovery: Default::default(),
                     mode_changes: Some(Vec::new()),
                     owner_pid: std::process::id(),
                     owner_birth: display::recovery::current_birth()?,
@@ -413,7 +414,7 @@ impl Session {
                 && current.targets[0].identity == identity
                 && !state.journal.baseline.targets.is_empty()
             {
-                state.restore_layout(&state.journal.baseline, &state.journal.dpi, false)?;
+                state.restore_initial_layout()?;
             }
             let guid = uuid::Uuid::parse_str(&state.journal.owned[index].guid)?;
             lock(&state.driver()?.driver).remove(guid)?;
@@ -746,15 +747,7 @@ impl Session {
         let activity = crate::platform::host_service::activity::Work::new();
         tokio::task::spawn_blocking(move || {
             let _activity = activity;
-            let _serial = display::recovery::Serial::acquire()?;
-            let mut state = lock(&state);
-            if state.dirty {
-                state.journal.retired = true;
-                state.save()?;
-            }
-            state.cleanup()?;
-            state.fallback_pin.take();
-            Ok(())
+            recovery::close_owned(&state)
         })
         .await?
     }
@@ -768,19 +761,14 @@ impl Drop for Session {
             return;
         }
         let state = self.state.clone();
+        let activity = crate::platform::host_service::activity::Work::new();
         let _ = std::thread::Builder::new()
             .name("display-cleanup".into())
             .spawn(move || -> Result<()> {
-                let _serial = display::recovery::Serial::acquire()?;
-                let mut state = lock(&state);
-                if state.dirty {
-                    state.journal.retired = true;
-                    state.save()?;
-                }
-                if let Err(error) = state.cleanup() {
+                let _activity = activity;
+                if let Err(error) = recovery::close_owned(&state) {
                     tracing::error!(%error,"display recovery remains pending");
                 }
-                state.fallback_pin.take();
                 Ok(())
             });
     }
@@ -1117,7 +1105,7 @@ impl State {
     fn driver(&mut self) -> Result<&Heartbeat> {
         if self.driver.is_none() {
             let instance = Driver::device_instance()?;
-            let targets = Topology::query(false)?.targets()?;
+            let targets = Topology::query(false)?.metadata()?;
             for target in targets.iter().filter(|t| t.available) {
                 ensure!(!target.adapter_path.is_empty(), "无法核实显示器的驱动归属");
                 let path = target
@@ -1428,7 +1416,7 @@ impl State {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let target = loop {
             ensure!(lease.requested(), "显示操作已取消");
-            let targets = Topology::query(false)?.targets()?;
+            let targets = Topology::query(false)?.metadata()?;
             if let Some(target) = targets
                 .into_iter()
                 .find(|t| t.adapter == output.adapter && t.target == output.target)
@@ -1629,7 +1617,8 @@ impl State {
     fn quit_super(&mut self, explicit: bool) -> Result<()> {
         if let Some(layout) = self.journal.super_baseline.clone() {
             if !layout.targets.is_empty() {
-                let restored = self.restore_layout(&layout, &self.journal.super_dpi, true)?;
+                let dpi = self.journal.super_dpi.clone();
+                let restored = self.restore_layout(&layout, &dpi, true)?;
                 if let Some(changes) = self.journal.mode_changes.as_mut() {
                     for change in changes
                         .iter_mut()
@@ -1707,7 +1696,7 @@ impl State {
             self.driver.take();
             return Ok(());
         }
-        self.restore_layout(&self.journal.baseline, &self.journal.dpi, false)?;
+        self.restore_initial_layout()?;
         #[cfg(windows)]
         if !self.journal.owned.is_empty() && self.fallback_pin.is_some() {
             let leaving: Vec<_> = self

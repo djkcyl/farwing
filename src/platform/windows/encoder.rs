@@ -1,200 +1,12 @@
 //! Hardware first; negotiated Rust software codecs share the capture lifecycle.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use windows::{
     Win32::{Graphics::Direct3D11::*, System::Com::*},
     core::Interface,
 };
 
-pub(crate) fn probe(
-    desktop: &mut super::capture::Desktop,
-    is_active: impl Fn() -> bool,
-) -> Result<Vec<super::format::Capability>> {
-    use super::format::{Backend, Capability, Codec, Format, Rate};
-    let desc = unsafe {
-        desktop
-            .device
-            .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()?
-            .GetAdapter()?
-            .GetDesc()?
-    };
-    let adapter =
-        (u64::from(desc.AdapterLuid.HighPart as u32) << 32) | u64::from(desc.AdapterLuid.LowPart);
-    let mut candidates = Vec::new();
-    let mut adapters = super::capture::encoding_adapters()?;
-    adapters.sort_by_key(|candidate| candidate.luid != adapter);
-    for candidate in adapters {
-        let luid = candidate.luid;
-        let backend = match candidate.vendor {
-            0x10de => Backend::Nvidia,
-            0x1002 => Backend::Amd,
-            0x8086 => Backend::Intel,
-            _ => continue,
-        };
-        let device = if luid == adapter {
-            desktop.device.clone()
-        } else {
-            match super::capture::create_device(luid) {
-                Ok((device, _)) => device,
-                Err(error) => {
-                    tracing::debug!(%error,luid,"encoder adapter unavailable");
-                    continue;
-                }
-            }
-        };
-        for codec in [Codec::H264, Codec::H265, Codec::Av1] {
-            for chroma in [1, 3] {
-                for depth in [8, 10] {
-                    let format = Format {
-                        codec,
-                        chroma,
-                        depth,
-                    };
-                    if backend.accepts(format) {
-                        candidates.push((luid, device.clone(), backend, format));
-                    }
-                }
-            }
-        }
-    }
-    candidates.push((
-        adapter,
-        desktop.device.clone(),
-        Backend::Software,
-        Format::AVC,
-    ));
-    // Capability verification needs an input sample, not a new desktop present
-    // for every candidate. Keep one owned converted sample per input format.
-    let mut samples = [None::<super::capture::Frame>, None];
-    let mut result = Vec::new();
-    let mut last_failure = None;
-    let mut acquired_frame = false;
-    for (adapter, device, backend, format) in candidates {
-        if !is_active() {
-            anyhow::bail!("被控准备已取消");
-        }
-        let probe = (|| -> Result<Capability> {
-            let cached = &mut samples[usize::from(format.depth == 10)];
-            for _ in 0..if cached.is_none() { 20 } else { 0 } {
-                if !is_active() {
-                    anyhow::bail!("被控准备已取消");
-                }
-                if let Some(frame) = desktop.next(50, 1, false, format.depth == 10, (1280, 720))? {
-                    acquired_frame = true;
-                    *cached = Some(frame);
-                    break;
-                }
-            }
-            let frame = cached.as_ref().context("尚未取得所选桌面画面")?;
-            let rate = Rate {
-                target: 2_000_000,
-                peak: 2_000_000,
-                fps: 30,
-                quality: 1,
-                quality_target: super::format::QualityTarget {
-                    bitrate: 2_000_000,
-                    fps: 30,
-                },
-            };
-            let sample_device: ID3D11Device = unsafe { frame.image.GetDevice()? };
-            let mut transfer = if device != sample_device {
-                Some(super::transfer::Transfer::new(
-                    &sample_device,
-                    &device,
-                    frame,
-                )?)
-            } else {
-                None
-            };
-            let mut encoder = if backend == Backend::Software {
-                Encoder::software_format(&device, (frame.width, frame.height), format, rate)?
-            } else {
-                Encoder::hardware_format(
-                    &device,
-                    backend,
-                    (frame.width, frame.height),
-                    format,
-                    rate,
-                    if format.depth == 10 {
-                        super::format::Color::Hdr
-                    } else {
-                        super::format::Color::Sdr
-                    },
-                )?
-            };
-            let mut output = None;
-            for i in 0..20 {
-                if !is_active() {
-                    anyhow::bail!("被控准备已取消");
-                }
-                let delivery = if let Some(transfer) = transfer.as_mut() {
-                    match transfer.copy(frame, &is_active)? {
-                        Some(frame) => Some(frame),
-                        None => {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let frames = encoder.encode(
-                    delivery.as_ref().map_or(&frame.image, |d| &d.frame.image),
-                    i * 333333,
-                    true,
-                )?;
-                drop(delivery);
-                output = frames.iter().find_map(|frame| {
-                    crate::media::video_format::parse_stream_format(
-                        format.codec.media(),
-                        &frame.data,
-                    )
-                });
-                if output.is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let output = output.context("编码器未输出可验证的序列头")?;
-            ensure!(
-                output.chroma_format_idc == format.chroma
-                    && output.bit_depth_luma == format.depth
-                    && output.bit_depth_chroma == format.depth
-                    && (output.visible_width, output.visible_height) == (frame.width, frame.height),
-                "编码器实际码流与请求格式不一致"
-            );
-            Ok(Capability {
-                adapter,
-                backend,
-                format,
-                maximum: encoder.maximum_size(),
-            })
-        })();
-        match probe {
-            Ok(cap) => {
-                tracing::debug!(
-                    ?cap,
-                    "host encoder capability verified from sequence header"
-                );
-                result.push(cap)
-            }
-            Err(error) => {
-                tracing::debug!(?backend,?format,%error,"host encoder capability rejected");
-                last_failure = Some(format!("{error:#}"));
-            }
-        }
-    }
-    ensure!(
-        acquired_frame,
-        "所选桌面尚未提供可采集的画面：{}",
-        last_failure.as_deref().unwrap_or("未取得桌面首帧")
-    );
-    ensure!(
-        !result.is_empty(),
-        "所选桌面没有可用的视频编码器：{}",
-        last_failure.as_deref().unwrap_or("没有编码候选")
-    );
-    Ok(result)
-}
+mod probe;
+pub(crate) use probe::ProbeCache;
 
 // Driver busy paths use the SDK's bounded spin/yield/backoff schedule.
 pub(super) fn retry_pause(attempt: usize) {
@@ -216,6 +28,10 @@ pub(crate) struct Runtime {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SwitchCandidate(pub String);
+/// A valid explicit setting needs a larger native rate representation.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ReconfigureRequired(pub String);
 impl Runtime {
     pub(crate) fn new() -> Result<Self> {
         unsafe {
@@ -323,11 +139,19 @@ impl Encoder {
             Self::Software(encoder) => encoder.maximum_size(),
         }
     }
-    pub(crate) fn configure_rate(&mut self, rate: super::format::Rate) -> Result<bool> {
+    pub(crate) fn configure_rate(
+        &mut self,
+        rate: super::format::Rate,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Acquire),
+            "编码已取消"
+        );
         match self {
             Self::Nvidia(e) => e.configure_rate(rate),
             Self::Amd(e) => e.configure(rate),
-            Self::Intel(e) => e.configure(rate),
+            Self::Intel(e) => e.configure(rate, cancel),
             Self::Software(encoder) => encoder.configure(rate),
         }
     }

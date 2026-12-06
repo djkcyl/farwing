@@ -41,6 +41,8 @@ pub(super) struct Physical {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Journal {
+    #[serde(default)]
+    pub recovery: super::recovery::Progress,
     /// None denotes a journal written before per-target mutation ownership.
     #[serde(default)]
     pub mode_changes: Option<Vec<super::recovery::ModeChange>>,

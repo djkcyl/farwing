@@ -7,6 +7,7 @@ use crate::transport::rtc::{
     EncodedVideoFrame, FrameSenderTiming, VideoFrameSink, VideoReceiverFeedback,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use connection_tabs::ConnectionTabs;
 use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
 pub(super) use hud::{PerformancePanelMode, show_performance_overlay};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,11 +26,14 @@ mod screens;
 mod stream_menu;
 
 mod annotation;
+pub(crate) mod connection_tabs;
 mod display_transition;
 mod fullscreen_chrome;
 mod input_gate;
 mod polling_warning;
 mod touch;
+mod window_mode;
+pub(crate) use window_mode::ViewerWindowMode;
 
 #[cfg(windows)]
 mod windows_cursor;
@@ -169,6 +173,11 @@ pub(crate) fn run_connecting_viewer_window(
 ) -> Result<()> {
     {
         presenter::run_connecting(presenter::ConnectingWindowsRunConfig {
+            connection_key: format!("standalone:{alias}"),
+            connection_tabs: ConnectionTabs::default(),
+            window_mode: ViewerWindowMode::Separate,
+            identity: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
             alias,
             progress,
             session,
@@ -183,6 +192,7 @@ pub(crate) enum ViewerWindowEvent {
     Playing(Box<NativeViewerSession>),
     Reconnect {
         alias: String,
+        audio_only: bool,
         window: Option<winit::window::WindowId>,
         progress: std_mpsc::Receiver<ConnectionProgress>,
         display: oneshot::Sender<ViewerDisplayHandle>,

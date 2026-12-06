@@ -2,6 +2,7 @@
 use super::chrome::borderless_resize;
 use super::player::ThreadedWindowsApp;
 use super::screen_windows::ScreenWindows;
+use crate::application::viewer::connection_tabs::ConnectionTabs;
 use crate::application::viewer::windows_ui::{UiPresenter, UiTimingAudit};
 use crate::application::viewer::{
     ConnectionProgress, ConnectionProgressApp, NativeViewerSession, ViewerDisplayHandle,
@@ -15,6 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -35,6 +37,11 @@ pub(in crate::application::viewer) fn run(session: NativeViewerSession) -> Resul
         .map_err(|_| anyhow!("queue existing viewer session"))?;
     run_player(
         ConnectingWindowsRunConfig {
+            connection_key: format!("standalone:{alias}"),
+            connection_tabs: Default::default(),
+            window_mode: crate::application::viewer::ViewerWindowMode::Separate,
+            identity: None,
+            cancel: CancellationToken::new(),
             alias,
             progress: std_mpsc::channel().1,
             session: receiver,
@@ -44,7 +51,18 @@ pub(in crate::application::viewer) fn run(session: NativeViewerSession) -> Resul
     )
 }
 
+pub(crate) struct ViewerIdentity {
+    pub account: String,
+    pub target:
+        tokio::sync::watch::Receiver<Option<crate::session::controller::windows::ViewerTarget>>,
+}
+
 pub(crate) struct ConnectingWindowsRunConfig {
+    pub connection_key: String,
+    pub connection_tabs: ConnectionTabs,
+    pub window_mode: crate::application::viewer::ViewerWindowMode,
+    pub identity: Option<ViewerIdentity>,
+    pub cancel: CancellationToken,
     pub alias: String,
     pub progress: std_mpsc::Receiver<ConnectionProgress>,
     pub session: std_mpsc::Receiver<ViewerWindowEvent>,
@@ -95,6 +113,14 @@ pub(in crate::application::viewer) fn run_player(
 }
 
 pub(crate) struct ConnectingWindowsRunner {
+    pub(crate) connection_key: String,
+    pub(crate) connection_tabs: ConnectionTabs,
+    pub(crate) identity: Option<ViewerIdentity>,
+    cancel: CancellationToken,
+    root_visible: bool,
+    audio_only: bool,
+    separate_requested: bool,
+    initial_geometry: bool,
     audio_restore_geometry: Option<(
         winit::dpi::PhysicalSize<u32>,
         bool,
@@ -127,6 +153,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             Ok(window) => {
                 crate::ui::branding::set_taskbar_icon(&window);
                 configure_dwm_window(&window);
+                super::chrome::fit_window_in_work_area(&window, !self.initial_geometry);
                 let progress = self
                     .progress
                     .take()
@@ -140,6 +167,8 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                     self.ui_generation,
                 ) {
                     Ok((mut app, display)) => {
+                        app.connection_tabs = self.connection_tabs.clone();
+                        app.allow_show = self.root_visible;
                         if let Err(error) = app.render(&window) {
                             self.fail(
                                 event_loop,
@@ -162,6 +191,9 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                         }
                         self.window = Some(window);
                         self.connecting = Some(app);
+                        if !self.embedded {
+                            self.focus();
+                        }
                         if let Some(window) = self.window.as_ref() {
                             window.request_redraw();
                         }
@@ -212,7 +244,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
         if event == WindowEvent::RedrawRequested {
             // Input events still enter egui immediately; coalesce their draw
             // requests to the local monitor cadence, never the stream's FPS.
-            if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) {
+            if window.is_minimized().unwrap_or(false) || !self.root_visible {
                 self.next_repaint = None;
                 return;
             }
@@ -245,6 +277,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
         if let Some(window) = &self.window {
             window.set_visible(false);
         }
+        self.cancel.cancel();
         self.screens.take();
         self.playing.take();
         self.connecting.take();
@@ -296,6 +329,25 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.cancel.is_cancelled() {
+            self.close_requested = true;
+        }
+        if let Some(app) = &mut self.connecting {
+            app.progress.drain();
+            match &app.progress.current.state {
+                crate::application::viewer::ConnectionProgressState::Ready => {
+                    self.connection_tabs.set_ready(&self.connection_key);
+                }
+                crate::application::viewer::ConnectionProgressState::Failed => {
+                    self.connection_tabs
+                        .set_failed(&self.connection_key, app.progress.current.detail.clone());
+                }
+                _ => {
+                    self.connection_tabs
+                        .set_progress(&self.connection_key, app.progress.current.detail.clone());
+                }
+            }
+        }
         if let Err(error) = self.receive_session_events() {
             self.fail(event_loop, format!("update player session: {error:#}"));
             return;
@@ -305,7 +357,12 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             return;
         }
         if let Some(screens) = self.screens.as_mut() {
-            if !screens.update(event_loop) {
+            let alive = screens.update(event_loop);
+            if screens.take_visible_promotion() {
+                self.root_visible = true;
+                self.separate_requested = true;
+            }
+            if !alive {
                 self.exit(event_loop);
             }
             return;
@@ -367,9 +424,21 @@ impl ConnectingWindowsRunner {
         proxy: EventLoopProxy<UiEvent>,
         embedded: bool,
     ) -> Self {
+        config
+            .connection_tabs
+            .add(config.connection_key.clone(), config.alias.clone());
         Self {
+            connection_key: config.connection_key,
+            connection_tabs: config.connection_tabs,
+            identity: config.identity,
+            cancel: config.cancel,
+            root_visible: true,
+            audio_only: false,
+            separate_requested: false,
+            initial_geometry: false,
             audio_restore_geometry: None,
             attributes: WindowAttributes::default()
+                .with_active(false)
                 .with_drag_and_drop(false)
                 .with_visible(false)
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
@@ -396,7 +465,7 @@ impl ConnectingWindowsRunner {
             screens: None,
         }
     }
-    pub(in crate::application::viewer) fn exit(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn exit(&mut self, event_loop: &ActiveEventLoop) {
         self.close_requested = true;
         if !self.embedded {
             event_loop.exit();
@@ -412,15 +481,110 @@ impl ConnectingWindowsRunner {
         self.window.as_ref().is_some_and(|w| w.id() == id)
             || self.screens.as_ref().is_some_and(|s| s.owns(id))
     }
-    pub(crate) fn focus(&self) {
+    pub(crate) fn root_visible(&self) -> bool {
+        self.root_visible
+    }
+    pub(crate) fn audio_only(&self) -> bool {
+        self.audio_only
+    }
+    pub(crate) fn take_separate_request(&mut self) -> bool {
+        std::mem::take(&mut self.separate_requested)
+    }
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+    pub(crate) fn matches_target(&self, account: &str, device: &str) -> bool {
+        !self.closed()
+            && !self.cancelled()
+            && self.identity.as_ref().is_some_and(|identity| {
+                identity.account == account
+                    && identity
+                        .target
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|target| target.device_id == device)
+            })
+    }
+    pub(crate) fn primary_window(&self) -> Option<&Window> {
+        self.window.as_ref().or_else(|| {
+            self.screens
+                .as_ref()
+                .and_then(ScreenWindows::primary_window)
+        })
+    }
+    pub(crate) fn initial_geometry(
+        &mut self,
+        position: winit::dpi::PhysicalPosition<i32>,
+        size: winit::dpi::PhysicalSize<u32>,
+    ) {
+        self.initial_geometry = true;
+        self.attributes = self
+            .attributes
+            .clone()
+            .with_position(position)
+            .with_inner_size(size);
+    }
+    pub(crate) fn set_connection_tabs(&mut self, tabs: ConnectionTabs) {
+        self.connection_tabs = tabs.clone();
+        if let Some(app) = &mut self.connecting {
+            app.connection_tabs = tabs.clone();
+        }
+        if let Some(screens) = &mut self.screens {
+            screens.set_connection_tabs(tabs);
+        }
+    }
+    pub(crate) fn set_root_visible(&mut self, visible: bool) {
+        self.root_visible = visible;
+        if let Some(app) = &mut self.connecting {
+            app.allow_show = visible;
+        }
         if let Some(window) = &self.window {
+            window.set_visible(visible);
+            if visible {
+                window.request_redraw();
+            }
+        }
+        if let Some(screens) = &mut self.screens {
+            screens.set_root_visible(visible);
+        }
+    }
+    pub(crate) fn focus(&self) {
+        if let Some(window) = self.primary_window() {
+            window.set_minimized(false);
             window.set_visible(true);
             window.focus_window();
-        } else if let Some(screens) = &self.screens {
-            screens.focus();
+            window.request_redraw();
+        }
+    }
+    pub(crate) fn detach_position(&self, at: Option<winit::dpi::PhysicalPosition<i32>>) {
+        let Some(window) = self.primary_window() else {
+            return;
+        };
+        let expanded = window.is_maximized() || window.fullscreen().is_some();
+        crate::ui::chrome::set_fullscreen(window, None);
+        window.set_maximized(false);
+        if expanded && !self.audio_only {
+            let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+        }
+        let at = at.or_else(|| {
+            window.outer_position().ok().map(|p| {
+                winit::dpi::PhysicalPosition::new(p.x.saturating_add(48), p.y.saturating_add(48))
+            })
+        });
+        if let Some(at) = at {
+            window.set_outer_position(at);
+        }
+        if self.audio_only {
+            super::chrome::contain_window_position(window);
+        } else {
+            super::chrome::fit_window_in_work_area(window, false);
         }
     }
     pub(in crate::application::viewer) fn receive_session_events(&mut self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            self.close_requested = true;
+            return Ok(());
+        }
         while let Ok(event) = self.session.try_recv() {
             if self.close_requested {
                 continue;
@@ -428,6 +592,8 @@ impl ConnectingWindowsRunner {
             match event {
                 ViewerWindowEvent::Close => self.close_requested = true,
                 ViewerWindowEvent::Listening(audio) => {
+                    self.audio_only = true;
+                    self.connection_tabs.set_ready(&self.connection_key);
                     let window = self.window.as_ref().context("音频窗口已关闭")?;
                     self.audio_restore_geometry.get_or_insert_with(|| {
                         (
@@ -440,16 +606,37 @@ impl ConnectingWindowsRunner {
                     self.connecting.as_mut().context("音频界面尚未准备")?.audio = Some(audio);
                     window.request_redraw();
                 }
-                ViewerWindowEvent::Playing(session) => self.start_playing(*session)?,
+                ViewerWindowEvent::Playing(session) => {
+                    self.audio_only = false;
+                    self.connection_tabs.set_ready(&self.connection_key);
+                    self.start_playing(*session)?;
+                }
                 ViewerWindowEvent::Reconnect {
                     alias,
+                    audio_only,
                     window: preferred,
                     progress,
                     display,
                 } => {
+                    self.audio_only = audio_only;
+                    self.connection_tabs
+                        .set_alias(&self.connection_key, alias.clone());
+                    self.connection_tabs
+                        .set_progress(&self.connection_key, "正在重新连接");
                     self.alias = alias;
                     if let Some(mut screens) = self.screens.take() {
                         self.window = screens.take_window(preferred);
+                        if !self.root_visible
+                            && self
+                                .window
+                                .as_ref()
+                                .is_some_and(|window| window.is_visible().unwrap_or(false))
+                        {
+                            // A device switch can originate in a visible detached
+                            // monitor while this workspace's root is hidden.
+                            self.root_visible = true;
+                            self.separate_requested = true;
+                        }
                     }
                     // Keep the OS window, but join and discard the old room's
                     // render/decoder owners before attaching a new media peer.
@@ -473,6 +660,8 @@ impl ConnectingWindowsRunner {
                         self.repaint_proxy.clone(),
                         self.ui_generation,
                     )?;
+                    app.connection_tabs = self.connection_tabs.clone();
+                    app.allow_show = self.root_visible;
                     app.render(window)?;
                     self.connecting = Some(app);
                     display
@@ -506,6 +695,7 @@ impl ConnectingWindowsRunner {
         {
             let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
         }
+        super::chrome::fit_window_in_work_area(&window, false);
         let connecting = self
             .connecting
             .take()
@@ -516,6 +706,8 @@ impl ConnectingWindowsRunner {
             connecting,
             self.repaint_proxy.clone(),
             self.ui_generation,
+            self.connection_tabs.clone(),
+            self.root_visible,
         )?);
         Ok(())
     }
@@ -535,6 +727,8 @@ impl ConnectingWindowsRunner {
 }
 
 pub(in crate::application::viewer) struct WindowsConnectionApp {
+    connection_tabs: ConnectionTabs,
+    pub(in crate::application::viewer) allow_show: bool,
     audio: Option<crate::application::viewer::AudioView>,
     pub(in crate::application::viewer) progress: ConnectionProgressApp,
     pub(in crate::application::viewer) presenter: UiPresenter,
@@ -581,6 +775,8 @@ impl WindowsConnectionApp {
         let presenter = UiPresenter::from_device(window, renderer_device, renderer_context)?;
         Ok((
             Self {
+                connection_tabs: Default::default(),
+                allow_show: true,
                 audio: None,
                 progress: ConnectionProgressApp::new(alias, receiver),
                 presenter,
@@ -631,6 +827,11 @@ impl WindowsConnectionApp {
                 self.close_requested |=
                     window_title_bar(ui, window, &self.progress.alias, None, self.audio.is_none());
             });
+            if self.connection_tabs.len() > 1 {
+                title_bar_panel(ui, "connecting-device-tabs", title_bar_height(), |ui| {
+                    super::chrome::draw_connection_tabs(ui, window, &self.connection_tabs);
+                });
+            }
             if let Some(audio) = &mut self.audio {
                 self.close_requested |= audio.show(ui);
             } else {
@@ -663,7 +864,7 @@ impl WindowsConnectionApp {
         let presented = self
             .presenter
             .render(&self.egui_context, renderer_output, false)?;
-        if presented.ready() && window.is_visible() == Some(false) {
+        if self.allow_show && presented.ready() && window.is_visible() == Some(false) {
             window.set_visible(true);
         }
         if let Some(audit) = UiTimingAudit::active(&mut self.timing_audit, started) {
@@ -706,5 +907,5 @@ fn restore_video_window_constraints(window: &Window) {
     window.set_max_inner_size(None::<LogicalSize<f32>>);
     window.set_resizable(true);
     window.set_enabled_buttons(winit::window::WindowButtons::all());
-    window.set_min_inner_size(Some(LogicalSize::new(760.0, 520.0)));
+    window.set_min_inner_size(Some(super::chrome::video_window_minimum(window)));
 }

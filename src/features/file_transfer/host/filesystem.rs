@@ -205,21 +205,28 @@ fn parent_locks(path: &Path) -> Result<Vec<File>> {
         parent != path && rel.components().count() > 0,
         "不能修改磁盘根目录"
     );
-    storage::parents(&root, rel, false)
+    storage::parents(&root, rel, false, &|| true)
 }
-pub(super) fn receiving_root(destination: &Path, folder: &str, policy: i32) -> Result<PathBuf> {
+pub(super) fn receiving_root(
+    destination: &Path,
+    folder: &str,
+    policy: i32,
+    permitted: impl Fn() -> bool,
+) -> Result<PathBuf> {
+    ensure!(permitted(), "文件接收已暂停");
     if folder.is_empty() {
         return storage::canonical_dir(destination);
     }
     let rel = storage::safe_relative(folder)?;
     ensure!(rel.components().count() == 1, "接收文件夹名称无效");
-    let _locks = storage::parents(destination, &rel, false)?;
+    let _locks = storage::parents(destination, &rel, false, &permitted)?;
     let mut path = destination.join(&rel);
     if policy == 2 {
         for i in 0..10000 {
             if i > 0 {
                 path = destination.join(format!("{folder} ({i})"));
             }
+            ensure!(permitted(), "文件接收已暂停");
             match std::fs::create_dir(&path) {
                 Ok(()) => return storage::canonical_dir(&path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -229,6 +236,7 @@ pub(super) fn receiving_root(destination: &Path, folder: &str, policy: i32) -> R
         anyhow::bail!("无法分配接收文件夹")
     }
     if !path.exists() {
+        ensure!(permitted(), "文件接收已暂停");
         std::fs::create_dir(&path)?;
     }
     storage::canonical_dir(&path)
@@ -261,12 +269,14 @@ pub(super) fn operation(
     store: &Arc<Store>,
     stop: &CancellationToken,
     capabilities: Capabilities,
+    power_epoch: u64,
 ) -> Result<Option<Packet>> {
+    let permitted = || !stop.is_cancelled() && crate::platform::suspend::valid(power_epoch);
     let Payload::Request(req) = message.payload else {
         return Ok(None);
     };
     let result = (|| -> Result<Option<Res>> {
-        ensure!(!stop.is_cancelled(), "文件操作已撤销");
+        ensure!(permitted(), "文件操作已撤销");
         Ok(Some(match &req {
             Req::ReadDir(v) => {
                 let path = if v.path == ":/" {
@@ -327,7 +337,7 @@ pub(super) fn operation(
                 let _lock = Reservation::acquire(store.clone(), &parent)?;
                 let mut made = None;
                 for n in 0..10000 {
-                    ensure!(!stop.is_cancelled(), "文件操作已撤销");
+                    ensure!(permitted(), "文件操作已撤销");
                     let name = if n == 0 {
                         "新建文件夹".to_owned()
                     } else {
@@ -335,7 +345,7 @@ pub(super) fn operation(
                     };
                     let p = parent.join(&name);
                     let _parents = parent_locks(&p)?;
-                    ensure!(!stop.is_cancelled(), "文件操作已撤销");
+                    ensure!(permitted(), "文件操作已撤销");
                     match std::fs::create_dir(&p) {
                         Ok(()) => {
                             made = Some(p);
@@ -363,7 +373,7 @@ pub(super) fn operation(
                 )?;
                 let _parents = parent_locks(&from)?;
                 ensure!(!to.try_exists()?, "目标名称已经存在");
-                ensure!(!stop.is_cancelled(), "文件操作已撤销");
+                ensure!(permitted(), "文件操作已撤销");
                 std::fs::rename(&from, &to)?;
                 Res::OperationResult(FileOperationResult {
                     file_error: 1,
@@ -376,7 +386,7 @@ pub(super) fn operation(
                 let _lock = Reservation::acquire(store.clone(), &p)?;
                 let _parents = parent_locks(&p)?;
                 ensure!(std::fs::symlink_metadata(&p)?.is_file(), "指定路径不是文件");
-                ensure!(!stop.is_cancelled(), "文件操作已撤销");
+                ensure!(permitted(), "文件操作已撤销");
                 std::fs::remove_file(&p)?;
                 Res::OperationResult(FileOperationResult {
                     file_error: 1,
@@ -389,9 +399,9 @@ pub(super) fn operation(
                 let _lock = Reservation::acquire(store.clone(), &p)?;
                 let _parents = parent_locks(&p)?;
                 if v.recursive {
-                    remove_tree(&p, stop, 0)?;
+                    storage::remove_tree(&p, &permitted, 0)?;
                 } else {
-                    ensure!(!stop.is_cancelled(), "文件操作已撤销");
+                    ensure!(permitted(), "文件操作已撤销");
                     std::fs::remove_dir(&p)?;
                 }
                 Res::Result(FileTransferResult {
@@ -402,7 +412,7 @@ pub(super) fn operation(
             }
             Req::ClearSendTemp(v) => {
                 let _lock = Reservation::acquire(store.clone(), &store.directory)?;
-                ensure!(!stop.is_cancelled(), "文件操作已撤销");
+                ensure!(permitted(), "文件操作已撤销");
                 store.clear(&v.task_unique_id)?;
                 return Ok(None);
             }
@@ -441,31 +451,6 @@ fn reply_directory(requested: &str, resolved: &str) -> String {
         requested.to_owned()
     }
 }
-fn remove_tree(path: &Path, stop: &CancellationToken, depth: usize) -> Result<()> {
-    ensure!(
-        !stop.is_cancelled() && depth < 128,
-        "目录删除已取消或层级过深"
-    );
-    let m = std::fs::symlink_metadata(path)?;
-    ensure!(m.is_dir() && !storage::is_link(&m), "删除目标不是普通目录");
-    let held = storage::parents(path, Path::new(".openuuyc-directory-lock"), false)?;
-    for child in std::fs::read_dir(path)? {
-        let p = child?.path();
-        let m = std::fs::symlink_metadata(&p)?;
-        ensure!(!storage::is_link(&m), "不能递归删除重解析点或符号链接");
-        if m.is_dir() {
-            remove_tree(&p, stop, depth + 1)?
-        } else {
-            ensure!(!stop.is_cancelled(), "目录删除已取消");
-            std::fs::remove_file(p)?;
-        }
-    }
-    drop(held);
-    ensure!(!stop.is_cancelled(), "目录删除已取消");
-    std::fs::remove_dir(path)?;
-    Ok(())
-}
-
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;

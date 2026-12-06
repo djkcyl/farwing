@@ -140,3 +140,15 @@ pub(crate) fn ready(token: &str) -> Result<()> {
     std::fs::write(ready_marker(token)?, [])?;
     Ok(())
 }
+
+/// Milliseconds since boot, the clock persisted recovery backoff is kept in
+/// (Windows' `GetTickCount64`; `CLOCK_BOOTTIME` also counts suspended time).
+pub(crate) fn ticks() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid out-pointer for a clock every Linux kernel has.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}

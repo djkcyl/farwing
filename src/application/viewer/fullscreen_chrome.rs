@@ -52,7 +52,7 @@ impl FullscreenChrome {
     pub(in crate::application::viewer) fn owns_pointer(
         &self,
         ctx: &egui::Context,
-        relative: bool,
+        mouse_grabbed: bool,
     ) -> bool {
         // Game input keeps its locked cursor: hovering never opens the bar
         // then, the release-control shortcut does. A tap on the ball or the
@@ -65,7 +65,7 @@ impl FullscreenChrome {
         };
         self.active
             && (((self.ball_enabled || self.touch_opened) && self.expanded)
-                || (!relative
+                || (!mouse_grabbed
                     && rect.is_some_and(|rect| {
                         ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)))
                     })))
@@ -137,7 +137,7 @@ impl FullscreenChrome {
     pub(in crate::application::viewer) fn show<R: Default>(
         &mut self,
         ctx: &egui::Context,
-        relative: bool,
+        mouse_grabbed: bool,
         menu_open: bool,
         pending: bool,
         caption: impl FnOnce(&mut egui::Ui) -> R,
@@ -145,7 +145,7 @@ impl FullscreenChrome {
         if self.ball_enabled {
             return self.show_ball(ctx, caption);
         }
-        self.show_strip(ctx, relative, menu_open, pending, caption)
+        self.show_strip(ctx, mouse_grabbed, menu_open, pending, caption)
     }
 
     /// Neither the activation ball nor the caption reserves video space.
@@ -233,7 +233,7 @@ impl FullscreenChrome {
     fn show_strip<R: Default>(
         &mut self,
         ctx: &egui::Context,
-        relative: bool,
+        mouse_grabbed: bool,
         menu_open: bool,
         pending: bool,
         caption: impl FnOnce(&mut egui::Ui) -> R,
@@ -253,7 +253,7 @@ impl FullscreenChrome {
             }
         }
         let now = Instant::now();
-        let hovering = self.owns_pointer(ctx, relative);
+        let hovering = self.owns_pointer(ctx, mouse_grabbed);
         let menu_open = menu_open || ctx.any_popup_open();
         let busy = menu_open || pending || ctx.input(|i| i.pointer.any_down());
         if hovering || busy {
@@ -308,7 +308,7 @@ impl FullscreenChrome {
                     // Keep the collapsed handle genuinely immersive: moving the
                     // pointer across the top edge must not open the toolbar.
                     // A click is deliberate and still works with local input.
-                    if !relative && inside && expand.clicked() {
+                    if !mouse_grabbed && inside && expand.clicked() {
                         self.expanded = true;
                         self.last_used = Some(now);
                         ctx.request_repaint();
@@ -478,7 +478,7 @@ mod tests {
         ctx: &egui::Context,
         chrome: &mut FullscreenChrome,
         events: Vec<egui::Event>,
-        relative: bool,
+        mouse_grabbed: bool,
     ) {
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -490,7 +490,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                chrome.show(ui.ctx(), relative, false, false, |ui| {
+                chrome.show(ui.ctx(), mouse_grabbed, false, false, |ui| {
                     ui.label("toolbar");
                 });
             },
@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn only_a_deliberate_click_expands_the_handle_with_an_unlocked_pointer() {
-        for relative in [false, true] {
+        for mouse_grabbed in [false, true] {
             let ctx = egui::Context::default();
             let mut chrome = FullscreenChrome::default();
             chrome.sync_mode(true, false);
@@ -510,7 +510,7 @@ mod tests {
                     &ctx,
                     &mut chrome,
                     vec![egui::Event::PointerMoved(at)],
-                    relative,
+                    mouse_grabbed,
                 );
             }
             for pressed in [true, false] {
@@ -523,10 +523,10 @@ mod tests {
                         pressed,
                         modifiers: egui::Modifiers::NONE,
                     }],
-                    relative,
+                    mouse_grabbed,
                 );
             }
-            assert_eq!(chrome.expanded, !relative);
+            assert_eq!(chrome.expanded, !mouse_grabbed);
         }
     }
 

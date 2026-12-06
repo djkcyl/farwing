@@ -6,6 +6,7 @@ use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelSta
 pub(crate) struct Controller(Arc<Mutex<Binding>>, Arc<AtomicU64>, Arc<AtomicU64>);
 #[derive(Default)]
 struct Binding {
+    file_rate: Option<Arc<crate::features::transfer_rate::Limiter>>,
     text: Weak<RTCDataChannel>,
     file: Weak<RTCDataChannel>,
     endpoint: Option<Endpoint>,
@@ -42,6 +43,13 @@ impl Drop for Binding {
     }
 }
 impl Controller {
+    pub(crate) fn set_file_limiter(&self, rate: Arc<crate::features::transfer_rate::Limiter>) {
+        let mut binding = lock(&self.0);
+        if let Some(endpoint) = &binding.endpoint {
+            endpoint.set_file_limiter(rate.clone());
+        }
+        binding.file_rate = Some(rate);
+    }
     pub fn bind(&self, channel: &Arc<RTCDataChannel>) {
         let mut binding = lock(&self.0);
         binding.input_flags = Some((self.1.clone(), self.2.clone()));
@@ -65,6 +73,9 @@ impl Controller {
         };
         let (endpoint, mut output) =
             Endpoint::with_input_flags(Role::Controller, self.1.clone(), self.2.clone());
+        if let Some(rate) = &binding.file_rate {
+            endpoint.set_file_limiter(rate.clone());
+        }
         endpoint.enable(binding.enabled);
         let (control_tx, control_rx) = mpsc::channel(16);
         let (bulk_tx, bulk_rx) = mpsc::channel(8);

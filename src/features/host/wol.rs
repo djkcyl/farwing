@@ -41,11 +41,15 @@ struct Control {
 #[derive(Clone, Default)]
 pub(crate) struct Handle(Arc<Control>);
 struct Queued {
+    power_epoch: u64,
     target: Target,
     revision: u64,
     room: CancellationToken,
     received: Instant,
     network_revision: u64,
+}
+fn current_awake(epoch: u64, received: Instant) -> bool {
+    crate::platform::suspend::valid(epoch) && received.elapsed() <= Duration::from_secs(5)
 }
 impl Handle {
     pub fn revision(&self) -> u64 {
@@ -76,12 +80,14 @@ impl Handle {
                 return true;
             }
         };
-        if !self.0.online.load(Ordering::Acquire) || room.is_cancelled() {
+        let power = crate::platform::suspend::state();
+        if power.suspended || !self.0.online.load(Ordering::Acquire) || room.is_cancelled() {
             return true;
         }
         if let Some((_, sender)) = &*super::lock(&self.0.binding) {
             if sender
                 .try_send(Queued {
+                    power_epoch: power.epoch,
                     target,
                     revision: self.revision(),
                     room: room.clone(),
@@ -282,7 +288,7 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
             },
             request=requests.recv()=>{
                 let Some(request)=request else{break;};
-                if !client.host.wol_permitted() || !allowed(&client,request.revision,&stop)||request.room.is_cancelled()||request.network_revision!=changes.revision.load(Ordering::Acquire){continue;}
+                if !crate::platform::suspend::valid(request.power_epoch) || !client.host.wol_permitted() || !allowed(&client,request.revision,&stop)||request.room.is_cancelled()||request.network_revision!=changes.revision.load(Ordering::Acquire){continue;}
                 if request.received.elapsed()>Duration::from_secs(5){status.skipped+=1;status.error=Some("唤醒请求已过期".into());client.host.wol_status(request.revision,status.clone());continue;}
                 recent.retain(|(_,at)|at.elapsed()<Duration::from_secs(2));
                 if recent.iter().any(|(target,_)|*target==request.target){status.skipped+=1;client.host.wol_status(request.revision,status.clone());continue;}
@@ -294,8 +300,9 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
                     let interface=interfaces.into_iter().find(|i|request.target.matches(i.ip,i.prefix)).ok_or_else(||anyhow::anyhow!("目标网段与本机物理网络不匹配"))?;
                     let packet=request.target.packet();let destinations=request.target.destinations();
                     let sender=client.clone();let stopped=stop.clone();let network_changes=changes.clone();let room=request.room.clone();let revision=request.revision;
+                    let power_epoch=request.power_epoch; let received=request.received;
                     tokio::task::spawn_blocking(move||network::send(&interface,&packet,&destinations,||{
-                        sender.host.wol_permitted() && allowed(&sender,revision,&stopped)&&!room.is_cancelled()&&network_changes.revision.load(Ordering::Acquire)==network_revision
+                        current_awake(power_epoch, received) && sender.host.wol_permitted() && allowed(&sender,revision,&stopped)&&!room.is_cancelled()&&network_changes.revision.load(Ordering::Acquire)==network_revision
                     })).await.map_err(|_|anyhow::anyhow!("唤醒发送任务中断"))?
                 }.await;
                 match result {Ok(sent)=>{status.packets_sent+=u64::from(sent.sent);status.last_sent_at=Some(chrono::Utc::now().timestamp());status.message=format!("已发送 {}/{} 个唤醒报文",sent.sent,sent.attempted);status.error=None;tracing::info!(sent=sent.sent,attempted=sent.attempted,"WoL relay packets submitted");},Err(e)=>{status.skipped+=1;status.error=Some(e.to_string());tracing::warn!(%e,"WoL relay request not completed");}}

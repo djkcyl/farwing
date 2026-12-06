@@ -230,6 +230,10 @@ struct ScreenWindow {
 
 pub(super) struct ScreenWindows {
     windows: HashMap<WindowId, ScreenWindow>,
+    primary: WindowId,
+    root_visible: bool,
+    promoted_visible: bool,
+    connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
     sessions: HashMap<i32, Arc<NativeViewerSession>>,
     factory: ScreenPlayback,
     shutdown: Arc<AtomicBool>,
@@ -246,11 +250,28 @@ impl ScreenWindows {
     pub fn owns(&self, id: WindowId) -> bool {
         self.windows.contains_key(&id)
     }
-    pub fn focus(&self) {
-        if let Some(slot) = self.windows.values().next() {
-            slot.window.set_visible(true);
-            slot.window.focus_window();
+    pub fn primary_window(&self) -> Option<&Window> {
+        self.windows.get(&self.primary).map(|slot| &slot.window)
+    }
+    pub fn set_connection_tabs(
+        &mut self,
+        tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
+    ) {
+        self.connection_tabs = tabs;
+        self.sync_bars();
+    }
+    pub fn set_root_visible(&mut self, visible: bool) {
+        self.root_visible = visible;
+        if let Some(slot) = self.windows.get_mut(&self.primary) {
+            if let Some(app) = slot.app.as_mut() {
+                app.set_visible(&slot.window, visible);
+            }
+            slot.window.set_visible(visible);
+            if visible {
+                slot.window.request_redraw();
+            }
         }
+        self.sync_bars();
     }
     pub fn new(
         window: Window,
@@ -258,6 +279,8 @@ impl ScreenWindows {
         connecting: WindowsConnectionApp,
         proxy: EventLoopProxy<UiEvent>,
         generation: u64,
+        connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
+        root_visible: bool,
     ) -> Result<Self> {
         let factory = session
             .take_screen_playback()
@@ -266,7 +289,13 @@ impl ScreenWindows {
         let screen_id = session.screen_id();
         let session = Arc::new(session);
         factory.register(Arc::clone(&session));
-        let app = ThreadedWindowsApp::from_session(&window, Arc::clone(&session), connecting)?;
+        let mut app = ThreadedWindowsApp::from_session(
+            &window,
+            Arc::clone(&session),
+            connecting,
+            connection_tabs.clone(),
+        )?;
+        app.set_visible(&window, root_visible);
         let catalog = factory.screens();
         let tabs = catalog.iter().map(|screen| screen.id).collect();
         let slot = ScreenWindow {
@@ -282,6 +311,10 @@ impl ScreenWindows {
             window,
         };
         let mut group = Self {
+            primary: slot.window.id(),
+            root_visible,
+            promoted_visible: false,
+            connection_tabs,
             windows: HashMap::from([(slot.window.id(), slot)]),
             sessions: HashMap::from([(session.track_index, session)]),
             factory,
@@ -301,6 +334,11 @@ impl ScreenWindows {
     pub fn take_window(&mut self, preferred: Option<WindowId>) -> Option<Window> {
         let id = preferred
             .filter(|id| self.windows.contains_key(id))
+            .or_else(|| {
+                self.windows
+                    .contains_key(&self.primary)
+                    .then_some(self.primary)
+            })
             .or_else(|| self.windows.keys().next().copied())?;
         let mut slot = self.windows.remove(&id)?;
         if let Some(app) = slot.app.as_mut() {
@@ -339,7 +377,9 @@ impl ScreenWindows {
             self.factory.focus(id);
         }
         if *event == WindowEvent::RedrawRequested {
-            if slot.window.is_minimized().unwrap_or(false) {
+            if slot.window.is_minimized().unwrap_or(false)
+                || (id == self.primary && !self.root_visible)
+            {
                 slot.repaint = None;
                 return;
             }
@@ -351,6 +391,15 @@ impl ScreenWindows {
             }
             slot.repaint = None;
             slot.last_frame = Some(Instant::now());
+        }
+        if id == self.primary
+            && !self.root_visible
+            && !matches!(
+                event,
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            )
+        {
+            return;
         }
         if let Some(app) = slot.app.as_mut() {
             if let Err(error) = app.on_window_event(&slot.window, event, event_loop) {
@@ -447,6 +496,7 @@ impl ScreenWindows {
                 self.proxy.clone(),
                 self.generation,
             )?;
+            connecting.allow_show = window != self.primary || self.root_visible;
             connecting.render(&slot.window)?;
             (Some(connecting), display)
         };
@@ -494,7 +544,22 @@ impl ScreenWindows {
             app.mouse.release(&slot.window);
         }
         slot.app.take();
-        if let Some(target) = self.windows.values_mut().next() {
+        if self.primary == id
+            && let Some(next) = self.windows.keys().copied().min()
+        {
+            self.primary = next;
+            if let Some(slot) = self.windows.get_mut(&next) {
+                if !self.root_visible && slot.window.is_visible().unwrap_or(false) {
+                    self.root_visible = true;
+                    self.promoted_visible = true;
+                }
+                if let Some(app) = slot.app.as_mut() {
+                    app.set_visible(&slot.window, self.root_visible);
+                }
+                slot.window.set_visible(self.root_visible);
+            }
+        }
+        if let Some(target) = self.windows.get_mut(&self.primary) {
             for screen in slot.tabs {
                 if !target.tabs.contains(&screen) {
                     target.tabs.push(screen);
@@ -618,8 +683,13 @@ impl ScreenWindows {
     }
 
     fn sync_bars(&mut self) {
-        for slot in self.windows.values_mut() {
+        for (id, slot) in &mut self.windows {
             if let Some(app) = slot.app.as_mut() {
+                app.connection_tabs = if *id == self.primary {
+                    self.connection_tabs.clone()
+                } else {
+                    Default::default()
+                };
                 app.screen_tabs.device_switch = self.factory.device_switch.clone();
                 app.screen_tabs.tabs = slot
                     .tabs
@@ -633,8 +703,9 @@ impl ScreenWindows {
         }
         let mut visible: Vec<_> = self
             .windows
-            .values()
-            .flat_map(|slot| {
+            .iter()
+            .filter(|(id, _)| **id != self.primary || self.root_visible)
+            .flat_map(|(_, slot)| {
                 slot.selected
                     .into_iter()
                     .chain(slot.pending.as_ref().map(|pending| pending.id))
@@ -643,6 +714,10 @@ impl ScreenWindows {
         visible.sort_unstable();
         visible.dedup();
         self.factory.set_visible(visible);
+    }
+
+    pub(super) fn take_visible_promotion(&mut self) -> bool {
+        std::mem::take(&mut self.promoted_visible)
     }
 
     fn refresh_catalog(&mut self) {
@@ -750,6 +825,11 @@ impl ScreenWindows {
             .windows
             .iter_mut()
             .filter_map(|(id, slot)| {
+                // A hidden workspace root must not undo the capture pause by
+                // reopening a track when ScreenSources reports track=-1.
+                if *id == self.primary && !self.root_visible {
+                    return None;
+                }
                 if slot.pending.is_some() {
                     return None;
                 }
@@ -854,6 +934,11 @@ impl ScreenWindows {
                                 &slot.window,
                                 Arc::clone(&session),
                                 pending.connecting.take().expect("screen UI"),
+                                if *id == self.primary {
+                                    self.connection_tabs.clone()
+                                } else {
+                                    Default::default()
+                                },
                             )
                             .map(|app| {
                                 slot.app = Some(app);
@@ -861,6 +946,12 @@ impl ScreenWindows {
                         };
                         match connected {
                             Ok(()) => {
+                                if let Some(app) = slot.app.as_mut() {
+                                    app.set_visible(
+                                        &slot.window,
+                                        *id != self.primary || self.root_visible,
+                                    );
+                                }
                                 self.sessions.insert(session.track_index, session);
                                 slot.selected = Some(pending.id);
                                 self.factory.focus(pending.id);

@@ -7,6 +7,7 @@ use super::connection::WindowsConnectionApp;
 use super::screen_windows::ScreenTabBar;
 use super::swapchain::fit_rect;
 use super::worker::{RenderCommand, RenderWorker};
+use crate::application::viewer::connection_tabs::ConnectionTabs;
 use crate::application::viewer::windows_ui::{UiPresenter, UiTimingAudit, VideoWindow};
 use crate::application::viewer::{
     ConnectionProgressApp, NativeViewerSession, PerformancePanelMode, StreamControlUi, mutex_lock,
@@ -68,6 +69,7 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
     pub(in crate::application::viewer) performance_mode: PerformancePanelMode,
     pub(in crate::application::viewer) intercept_shortcuts: bool,
     pub(in crate::application::viewer) startup_backdrop: Option<ConnectionProgressApp>,
+    pub(in crate::application::viewer) connection_tabs: ConnectionTabs,
     pub(in crate::application::viewer) last_window_size: PhysicalSize<u32>,
     pub(in crate::application::viewer) pending_aspect_size: Option<PhysicalSize<u32>>,
     pub(in crate::application::viewer) last_aspect_video_size: Option<(u32, u32)>,
@@ -86,6 +88,39 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
 }
 
 impl ThreadedWindowsApp {
+    pub(super) fn set_visible(&mut self, window: &Window, visible: bool) {
+        if !visible {
+            self.stream_control
+                .cancel_display_change(self.bound_screen as u32 as i32);
+            let minimum = self.window_resize.min_size;
+            self.window_move = Default::default();
+            self.window_resize = Default::default();
+            self.window_resize.min_size = minimum;
+            let _ = self
+                .egui_winit
+                .on_window_event(window, &WindowEvent::Focused(false));
+            self.egui_context.stop_dragging();
+            self.annotation.finish();
+            self.stream_control.drag_drop().cancel_gesture(true);
+            if let Some(drag) = &self.drag {
+                drag.geometry(None);
+            }
+            self.renderer.plugins.disarm();
+            self.mouse.release(window);
+            if let Ok(hwnd) = window_hwnd(window) {
+                crate::application::viewer_shortcuts::set_text_owner(hwnd.0 as u64, false);
+                unsafe {
+                    if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    }
+                }
+            }
+            self.modifiers = winit::keyboard::ModifiersState::empty();
+            self.performance.pause_presentation();
+        }
+        self.renderer.send(RenderCommand::Occluded(!visible));
+    }
+
     pub(in crate::application::viewer) fn replace_session(
         &mut self,
         window: &Window,
@@ -134,6 +169,7 @@ impl ThreadedWindowsApp {
         window: &Window,
         session: Arc<NativeViewerSession>,
         connecting: WindowsConnectionApp,
+        connection_tabs: ConnectionTabs,
     ) -> Result<Self> {
         let title = session.title.clone();
         let performance = session.performance.clone();
@@ -186,6 +222,7 @@ impl ThreadedWindowsApp {
             performance_mode: preferences.performance_mode,
             intercept_shortcuts: preferences.intercept_shortcuts,
             startup_backdrop: Some(connecting.progress),
+            connection_tabs,
             last_window_size: window.inner_size(),
             pending_aspect_size: None,
             last_aspect_video_size: None,
@@ -288,6 +325,9 @@ impl ThreadedWindowsApp {
             window.request_redraw();
         }
         match event {
+            WindowEvent::ScaleFactorChanged { .. } => {
+                window.set_min_inner_size(Some(super::chrome::video_window_minimum(window)));
+            }
             WindowEvent::Resized(size) => {
                 self.enforce_aspect_after_resize(window, *size);
                 self.resize_targets(window, *size)?;
@@ -299,7 +339,9 @@ impl ThreadedWindowsApp {
             }
             _ => {}
         }
-        self.refresh_mouse(window, event_loop);
+        let local_motion = matches!(event, WindowEvent::CursorMoved { .. })
+            && !crate::platform::windows::input::system::own_message();
+        self.refresh_mouse_after_event(window, event_loop, local_motion);
         if let WindowEvent::MouseWheel { delta, .. } = event {
             self.mouse.wheel(*delta);
         }
@@ -367,6 +409,15 @@ impl ThreadedWindowsApp {
     }
 
     pub(super) fn refresh_mouse(&mut self, window: &Window, event_loop: &ActiveEventLoop) {
+        self.refresh_mouse_after_event(window, event_loop, false);
+    }
+
+    fn refresh_mouse_after_event(
+        &mut self,
+        window: &Window,
+        event_loop: &ActiveEventLoop,
+        local_motion: bool,
+    ) {
         self.sync_device_view_preferences(window);
         let display_aspect = self
             .stream_control
@@ -408,10 +459,9 @@ impl ThreadedWindowsApp {
         // The visible transition owns the obscured desktop, like a local menu.
         // Release held input while it is shown; the title bar remains interactive.
         let display_transition = self.stream_control.annotation_snapshot().enabled
-            || self.fullscreen_chrome.owns_pointer(
-                &self.egui_context,
-                self.stream_control.mouse().relative_mode(),
-            )
+            || self
+                .fullscreen_chrome
+                .owns_pointer(&self.egui_context, self.mouse.grabbed())
             || self
                 .stream_control
                 .remote_upgrade()
@@ -486,6 +536,7 @@ impl ThreadedWindowsApp {
                 || self.plugin_menu_open
                 || self.screen_tabs.is_pending()
                 || display_transition,
+            local_motion,
             event_loop,
         );
     }
@@ -517,7 +568,7 @@ impl ThreadedWindowsApp {
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             if fullscreen {
-                let relative = self.stream_control.mouse().relative_mode();
+                let mouse_grabbed = self.mouse.grabbed();
                 if self.fullscreen_chrome.dismisses_menu(&ctx) {
                     self.stream_control_ui.open = false;
                     self.plugin_menu_open = false;
@@ -526,11 +577,12 @@ impl ThreadedWindowsApp {
                 let pending = self.screen_tabs.is_pending();
                 chrome_action =
                     self.fullscreen_chrome
-                        .show(&ctx, relative, menu_open, pending, |ui| {
+                        .show(&ctx, mouse_grabbed, menu_open, pending, |ui| {
                             player_title_bar(
                                 ui,
                                 PlayerTitleBar {
                                     screens: &mut self.screen_tabs,
+                                    connections: &self.connection_tabs,
                                     window,
                                     title: &self.title,
                                     performance: &self.performance,
@@ -553,6 +605,7 @@ impl ThreadedWindowsApp {
                             ui,
                             PlayerTitleBar {
                                 screens: &mut self.screen_tabs,
+                                connections: &self.connection_tabs,
                                 window,
                                 title: &self.title,
                                 performance: &self.performance,

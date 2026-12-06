@@ -310,7 +310,7 @@ impl Backend {
 /// Linux has no ring, so one is never made: [`Desktop::raw_desc`] is always
 /// `None` and the capture loop stays on the serial path.
 pub(crate) struct RawCapture {
-    pub captured: Instant,
+    pub revision: u64,
     pub is_new: bool,
     _never: std::convert::Infallible,
 }

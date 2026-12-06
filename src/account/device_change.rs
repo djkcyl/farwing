@@ -96,7 +96,7 @@ impl DeviceChange {
     }
 
     pub fn bound_device(&self) -> Option<DeviceInfo> {
-        if self.kind != ChangeKind::Bound || !matches!(self.fields.platform?, 1..=5) {
+        if self.kind != ChangeKind::Bound || !matches!(self.fields.platform?, 1..=5 | 8 | 9) {
             return None;
         }
         Some(DeviceInfo {
@@ -178,7 +178,7 @@ impl DeviceChange {
             }
             if !known
                 && let Some(device) = self.bound_device()
-                && matches!(device.platform, 1 | 4)
+                && matches!(device.platform, 1 | 4 | 8)
             {
                 list.my_binded_devices.push(device);
             }
@@ -201,7 +201,7 @@ impl DeviceChange {
                 } else {
                     self.apply_device(&mut devices[index]);
                     let platform = devices[index].platform;
-                    if self.fields.platform.is_some() && matches!(platform, 1..=5) {
+                    if self.fields.platform.is_some() && matches!(platform, 1..=5 | 8 | 9) {
                         found = Some(devices.remove(index));
                     }
                 }
@@ -212,8 +212,8 @@ impl DeviceChange {
         }
         if let Some(device) = found {
             match device.platform {
-                1 | 4 => groups.desktop_devices.push(device),
-                2 | 3 => groups.mobile_devices.push(device),
+                1 | 4 | 8 => groups.desktop_devices.push(device),
+                2 | 3 | 9 => groups.mobile_devices.push(device),
                 5 => groups.tv_devices.push(device),
                 _ => unreachable!(),
             }

@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct ResolvedConnection {
+    pub(super) power_epoch: u64,
     pub(super) client: Arc<AuthenticatedClient>,
     pub(super) target_device_id: String,
     pub(super) controller_device_id: String,
@@ -89,6 +90,10 @@ impl ResolvedConnection {
     ) -> Result<ControllerConnection> {
         let key = shared::key(&self.controller_device_id, &self.target_device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
+        anyhow::ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "系统已休眠，原连接请求已结束，请重新连接"
+        );
         if self.refresh_after_upgrade && self.assist.is_none() {
             self.wait_for_updated_target(reporter, cancel).await?;
         }
@@ -450,6 +455,7 @@ pub(super) async fn resolve_connection_with_client(
     takeover: Option<takeover::Approval>,
     force_takeover: bool,
 ) -> Result<ResolvedConnection> {
+    let power = crate::platform::suspend::Bound::new()?;
     report_progress(
         reporter,
         1,
@@ -544,6 +550,7 @@ pub(super) async fn resolve_connection_with_client(
         display_detection_warning,
     };
     Ok(ResolvedConnection {
+        power_epoch: power.epoch(),
         client,
         target_device_id,
         controller_device_id,

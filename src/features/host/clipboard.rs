@@ -132,6 +132,7 @@ pub(super) async fn run(
     connected: Arc<AtomicBool>,
     cancel: CancellationToken,
     platform: PeerPlatform,
+    rates: crate::features::transfer_rate::Rates,
     input: super::input::Receiver,
     screens: impl Fn() -> (Vec<crate::media::capture::Screen>, bool) + Send + Sync + 'static,
 ) {
@@ -151,6 +152,7 @@ pub(super) async fn run(
                 &connected,
                 &cancel,
                 platform,
+                &rates,
                 channel.clone(),
                 &input,
                 &screens,
@@ -191,6 +193,7 @@ async fn binding(
     connected: &Arc<AtomicBool>,
     cancel: &CancellationToken,
     platform: PeerPlatform,
+    rates: &crate::features::transfer_rate::Rates,
     channel: Arc<RTCDataChannel>,
     input: &super::input::Receiver,
     screens: &impl Fn() -> (Vec<crate::media::capture::Screen>, bool),
@@ -281,7 +284,7 @@ async fn binding(
                     && send_routes.borrow().clipboard == level
                     && send_routes.borrow().text.as_ref().is_some_and(|c| c.ptr_eq(&Arc::downgrade(&channel)))
             };
-            backend.policy(policy, native, official_drop);
+            backend.policy(policy, native, official_drop, rates.clipboard_rate());
             if permission != Some(policy.files && policy.enabled) {
                 let files = policy.files && policy.enabled;
                 let data = bytes::Bytes::from(crate::features::stream_control::publisher::clipboard_permission(files));

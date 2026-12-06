@@ -390,6 +390,8 @@ impl Peer {
         let mut settings = ConnectionCore::settings();
         settings.enable_sender_rtx(true);
         settings.enable_sender_rsfec(true);
+        let started = std::time::Instant::now();
+        tracing::debug!("creating host WebRTC core");
         let core = ConnectionCore::new(
             media,
             registry,
@@ -405,6 +407,8 @@ impl Peer {
             },
         )
         .await?;
+        let core_ms = started.elapsed().as_millis();
+        let started = std::time::Instant::now();
         let connection = core.connection.clone();
         // Failed construction cancels role workers; the core owns transport cleanup.
         let construction = cancel.clone().drop_guard();
@@ -430,6 +434,7 @@ impl Peer {
         let audio_sender = connection
             .add_track(audio_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
             .await?;
+        let audio_track_ms = started.elapsed().as_millis();
         let audio = super::audio::Audio::new(
             handle.clone(),
             cancel.clone(),
@@ -438,6 +443,14 @@ impl Peer {
         );
         audio.enable_quality_control(audio_control, audio_only);
         audio.set_media_allowed(!data_only);
+        let started = std::time::Instant::now();
+        tracing::debug!(
+            core_ms,
+            audio_track_ms,
+            "preparing host video tracks and screen inventory"
+        );
+        let transfer_rates = crate::features::transfer_rate::Rates::default();
+        transfer_rates.snapshot(entitlements.clone());
         let screen_pool = screens::Screens::new(
             connection.clone(),
             handle.clone(),
@@ -450,8 +463,13 @@ impl Peer {
             displays,
             deferred,
             entitlements,
+            transfer_rates.clone(),
         )
         .await?;
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "host video tracks and screen inventory ready"
+        );
         let sender = screen_pool.slots[0].sender.clone();
         let reports = screen_pool.reports.clone();
         let input_reports = reports.clone();
@@ -572,7 +590,9 @@ impl Peer {
         );
         let state_annotation = annotation.clone();
         let state_ports = ports.clone();
+        let state_rates = transfer_rates.clone();
         connection.on_peer_connection_state_change(Box::new(move |state| {
+            state_rates.peer_state(state);
             tracing::info!(?state, "host peer connection state changed");
             state_transport.network(state == RTCPeerConnectionState::Connected);
             let was_ready =
@@ -615,10 +635,12 @@ impl Peer {
         }));
 
         let route_transport = transport.clone();
+        let route_rates = transfer_rates.clone();
         sender
             .transport()
             .ice_transport()
             .on_selected_candidate_pair_change(Box::new(move |pair| {
+                route_rates.selected_pair(&pair);
                 tracing::info!(local_type=?pair.local.typ, remote_type=?pair.remote.typ,
                     local_relay_protocol=%pair.local.relay_protocol,
                     remote_relay_protocol=%pair.remote.relay_protocol,
@@ -683,6 +705,7 @@ impl Peer {
             connected.clone(),
             cancel.clone(),
             clipboard_platform,
+            transfer_rates.clone(),
             input.receiver(),
             move || {
                 let viewing = clipboard_screens
@@ -705,6 +728,7 @@ impl Peer {
             cancel.clone(),
             handle.file_scope(),
             reports.sequence.clone(),
+            transfer_rates.clone(),
         ));
         let publisher = tokio::spawn(publish_state(
             screens.clone(),

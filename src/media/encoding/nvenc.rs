@@ -168,7 +168,7 @@ pub(crate) struct Registered(nv::NV_ENC_REGISTERED_PTR, u32);
 /// An initialized NVENC session with its output bitstream buffer.
 pub(crate) struct Session {
     diagnostics: timing::Diagnostics,
-    frame_rate: super::rate::Controller,
+    rate_control: super::rate::Controller,
     api: Api,
     session: *mut c_void,
     bitstream: nv::NV_ENC_OUTPUT_PTR,
@@ -218,7 +218,7 @@ impl Session {
         let (preset_guid, tuning) = api.preset(format.codec);
         let mut encoder = Self {
             diagnostics: timing::Diagnostics::default(),
-            frame_rate: super::rate::Controller::new(Rate { quality: 0, ..rate }),
+            rate_control: super::rate::Controller::new(Rate { quality: 0, ..rate }),
             api,
             session: ptr::null_mut(),
             bitstream: ptr::null_mut(),
@@ -321,7 +321,7 @@ impl Session {
             config.rcParams.lookaheadDepth = 0;
             config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
             config.rcParams.lowDelayKeyFrameScale = u8::from(encoder.api.level >= 0xa0);
-            set_rate(&mut config, format.codec, rate, fps, (width, height));
+            set_rate(&mut config, format.codec, rate, (width, height));
             if format.codec == Codec::Av1 {
                 config.profileGUID = nv::NV_ENC_AV1_PROFILE_MAIN_GUID;
                 let av1 = &mut config.encodeCodecConfig.av1Config;
@@ -494,7 +494,7 @@ impl Session {
             (1..=144).contains(&rate.fps) && rate.target > 0,
             "NVENC 重配参数无效"
         );
-        let Some(update) = self.frame_rate.decide(rate) else {
+        let Some(update) = self.rate_control.decide(rate) else {
             return Ok(false);
         };
         let fps = update.rate.fps;
@@ -505,7 +505,6 @@ impl Session {
             &mut config,
             self.format.codec,
             update.rate,
-            update.buffer_fps,
             (self.init.encodeWidth, self.init.encodeHeight),
         );
         let mut params = nv::NV_ENC_RECONFIGURE_PARAMS::default();
@@ -513,27 +512,41 @@ impl Session {
         params.reInitEncodeParams = self.init;
         params.reInitEncodeParams.frameRateNum = fps;
         params.reInitEncodeParams.encodeConfig = &mut config;
-        let result = unsafe {
-            self.api.check(
-                self.session,
-                self.api.functions.nvEncReconfigureEncoder.unwrap()(self.session, &mut params),
-                "ReconfigureEncoder",
-            )
+        let status = unsafe {
+            self.api.functions.nvEncReconfigureEncoder.unwrap()(self.session, &mut params)
         };
+        let result = self.api.check(self.session, status, "ReconfigureEncoder");
         if let Err(error) = result {
             if update.control_changed {
                 return Err(error);
             }
-            // T C37450: rejected feedback leaves the committed configuration
-            // intact; unlike failed frame controls it does not discard a frame.
-            tracing::warn!(%error, "NVENC rate feedback rejected; retaining configured rate");
-            return Ok(false);
+            let busy = matches!(
+                status,
+                nv::NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY | nv::NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY
+            );
+            if busy && self.rate_control.retry_later() {
+                tracing::warn!(%error, reason = update.reason(), "NVENC rate update busy; retry deferred");
+                return Ok(false);
+            }
+            return Err(crate::platform::encoder::SwitchCandidate(format!(
+                "NVENC调参失败：{error:#}"
+            ))
+            .into());
         }
         self.config = config;
         self.init = params.reInitEncodeParams;
         self.init.encodeConfig = ptr::null_mut();
         self.quality = quality;
-        self.frame_rate.commit(update);
+        self.rate_control.commit(update);
+        tracing::debug!(
+            reason = update.reason(),
+            requested_fps = rate.fps,
+            configured_fps = self.init.frameRateNum,
+            target_bps = self.config.rcParams.averageBitRate,
+            peak_bps = self.config.rcParams.maxBitRate,
+            vbv_bits = self.config.rcParams.vbvBufferSize,
+            "NVENC rate parameters applied"
+        );
         Ok(changed_quality)
     }
 
@@ -550,7 +563,6 @@ impl Session {
         keyframe: bool,
         timing: &mut timing::Frame,
     ) -> Result<Vec<super::Encoded>> {
-        self.frame_rate.input(timestamp_100ns);
         unsafe {
             let f = &self.api.functions;
             let mut map = nv::NV_ENC_MAP_INPUT_RESOURCE::default();
@@ -637,20 +649,14 @@ fn codec_guid(format: Format) -> nv::GUID {
         Codec::Av1 => nv::NV_ENC_CODEC_AV1_GUID,
     }
 }
-fn set_rate(
-    config: &mut nv::NV_ENC_CONFIG,
-    codec: Codec,
-    rate: Rate,
-    buffer_fps: u32,
-    size: (u32, u32),
-) {
+fn set_rate(config: &mut nv::NV_ENC_CONFIG, codec: Codec, rate: Rate, size: (u32, u32)) {
     config.rcParams.averageBitRate = rate.target;
     config.rcParams.maxBitRate = rate.peak.max(rate.target);
     // VBV is a bit allocation window, not queued input frames. A time floor
     // preserves detail during IDR recovery at high FPS; retain the existing
-    // larger allowance when input FPS is low. No startup buffering is added.
+    // larger allowance at a low configured FPS. No startup buffering is added.
     let frames = if codec == Codec::Av1 { 1 } else { 5 };
-    config.rcParams.vbvBufferSize = (u64::from(rate.target) * frames / u64::from(buffer_fps.max(1)))
+    config.rcParams.vbvBufferSize = (u64::from(rate.target) * frames / u64::from(rate.fps.max(1)))
         .max(u64::from(rate.target) / 8)
         .min(u64::from(u32::MAX)) as u32;
     config.rcParams.vbvInitialDelay = 0;

@@ -1,99 +1,101 @@
-//! Configured FPS and VBV FPS have separate roles (T C48020..C48EC0).
+//! Apply explicit stream settings and significant network bitrate feedback.
+//! Input cadence never changes the configured FPS or the VBV time budget.
 use super::Rate;
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// The driver decision and the last committed decision are separate. A failed
 /// reconfigure must not consume a change (T C48760 / C480B0).
 #[derive(Clone, Copy)]
 pub(crate) struct Update {
     pub rate: Rate,
-    pub buffer_fps: u32,
     pub control_changed: bool,
-    maximum: u32,
-    feedback: Option<(u32, u32, u32)>,
+}
+impl Update {
+    pub fn reason(self) -> &'static str {
+        if self.control_changed {
+            "stream_settings"
+        } else {
+            "network_budget"
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct Controller {
-    frames: FrameRate,
-    applied: Update,
-    feedback: Option<(u32, u32, u32)>,
+    applied: Rate,
+    feedback: Option<(u32, u32)>,
+    retry: Option<(Instant, u32)>,
 }
 impl Controller {
     pub fn new(rate: Rate) -> Self {
         Self {
-            frames: FrameRate::new(rate.fps),
+            applied: rate,
             feedback: None,
-            applied: Update {
-                rate,
-                buffer_fps: rate.fps,
-                control_changed: false,
-                maximum: rate.fps,
-                feedback: None,
-            },
+            retry: None,
         }
-    }
-    pub fn input(&mut self, timestamp: i64) {
-        self.frames.input(timestamp);
     }
     pub fn decide(&mut self, rate: Rate) -> Option<Update> {
-        self.frames.set_maximum(rate.fps);
         let old = self.applied;
-        let control_changed = old.maximum != rate.fps
-            || old.rate.quality != rate.quality
-            || old.rate.quality_target != rate.quality_target;
+        let control_changed = old.fps != rate.fps
+            || old.quality != rate.quality
+            || old.quality_target != rate.quality_target;
         if control_changed {
-            // Apply configuration and the latest network allowance together;
-            // a quality change must not spend another frame at an old rate.
+            // Apply explicit settings and the latest network allowance together.
             return Some(Update {
-                rate: Rate {
-                    fps: self.frames.configured,
-                    quality: rate.quality,
-                    quality_target: rate.quality_target,
-                    ..rate
-                },
-                buffer_fps: old.buffer_fps.min(rate.fps).max(1),
+                rate,
                 control_changed: true,
-                maximum: rate.fps,
-                feedback: None,
             });
         }
-        // Settling depends on elapsed time even when feedback is unchanged.
-        // Advance it before consulting the feedback cache.
-        let (configured, observed) = self.frames.settings(rate.fps);
-        let feedback = (rate.target, rate.peak, observed);
-        if self.feedback == Some(feedback) && old.rate.fps == configured {
+        let feedback = (rate.target, rate.peak);
+        if self.feedback == Some(feedback) {
+            self.retry = None;
             return None;
         }
-        if !control_changed
-            && !bitrate_changed(old.rate.target, rate.target)
-            && !bitrate_changed(old.rate.peak, rate.peak)
-            && old.rate.fps == configured
-            && old.buffer_fps.abs_diff(observed) <= 5
-        {
+        if !bitrate_changed(old.target, rate.target) && !bitrate_changed(old.peak, rate.peak) {
+            // Compare future feedback with the last applied rate, so small
+            // changes can accumulate without repeatedly configuring the driver.
             self.feedback = Some(feedback);
+            self.retry = None;
+            return None;
+        }
+        if self.retry.is_some_and(|(at, _)| Instant::now() < at) {
             return None;
         }
         Some(Update {
-            rate: Rate {
-                fps: configured,
-                ..rate
-            },
-            buffer_fps: observed,
-            control_changed,
-            maximum: rate.fps,
-            feedback: Some(feedback),
+            rate,
+            control_changed: false,
         })
     }
     pub fn commit(&mut self, update: Update) {
-        // A driver failure must leave the same feedback eligible for retry.
-        // Control changes invalidate the old sample so the next rate decision
-        // is evaluated against the newly committed FPS/quality settings.
-        self.feedback = update.feedback;
-        self.applied = update;
+        // Failed driver updates leave identical feedback eligible for retry.
+        self.feedback = Some((update.rate.target, update.rate.peak));
+        self.applied = update.rate;
+        self.retry = None;
+    }
+    /// AMF properties can succeed independently. A later withdrawal must be
+    /// compared with those actual values, not a stale whole-request snapshot.
+    /// AMF applies some rate properties and refuses others; no Linux backend
+    /// reports a partial update.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn record_partial(&mut self, applied: Rate) {
+        if self.applied != applied {
+            self.applied = applied;
+            self.feedback = None;
+        }
+    }
+    /// Only temporarily busy drivers may retry. New network samples are
+    /// coalesced by decide; they must not restart this session's retry budget.
+    /// False asks the backend to fail instead of hammering a stuck driver.
+    pub fn retry_later(&mut self) -> bool {
+        let attempts = self.retry.map_or(1, |(_, n)| n + 1);
+        if attempts > 3 {
+            return false;
+        }
+        self.retry = Some((
+            Instant::now() + Duration::from_millis(50 << (attempts - 1)),
+            attempts,
+        ));
+        true
     }
 }
 fn bitrate_changed(previous: u32, wanted: u32) -> bool {
@@ -109,108 +111,4 @@ fn bitrate_changed(previous: u32, wanted: u32) -> bool {
     previous == 0
         || u64::from(difference) * 100 >= u64::from(previous) * percent
         || difference >= absolute
-}
-
-#[derive(Clone)]
-struct FrameRate {
-    maximum: u32,
-    configured: u32,
-    observed: u32,
-    inputs: VecDeque<i64>,
-    first: Option<i64>,
-    lower: VecDeque<u32>,
-    lowering_since: Option<Instant>,
-}
-impl FrameRate {
-    pub fn new(maximum: u32) -> Self {
-        Self {
-            maximum,
-            configured: maximum,
-            observed: maximum,
-            inputs: VecDeque::new(),
-            first: None,
-            lower: VecDeque::new(),
-            lowering_since: None,
-        }
-    }
-    pub fn input(&mut self, time_100ns: i64) {
-        if self.inputs.back().is_some_and(|&last| time_100ns <= last) {
-            self.inputs.clear();
-            self.first = None;
-        }
-        self.inputs.push_back(time_100ns);
-        let first = *self.first.get_or_insert(time_100ns);
-        while self.inputs.len() > 2
-            && self
-                .inputs
-                .front()
-                .is_some_and(|&t| time_100ns - t > 10_000_000)
-        {
-            self.inputs.pop_front();
-        }
-        if time_100ns - first >= 10_000_000 {
-            let span = time_100ns - self.inputs[0];
-            if span > 0 {
-                self.observed = (((self.inputs.len() - 1) as f64 * 10_000_000.0 / span as f64)
-                    .round() as u32)
-                    .clamp(1, self.maximum);
-            }
-        }
-    }
-    fn set_maximum(&mut self, maximum: u32) {
-        let maximum = maximum.max(1);
-        if self.maximum != maximum {
-            // C48EC0 resets the configured tier, not the input-rate producer.
-            // Raising the limit does not imply that input already reached it.
-            self.maximum = maximum;
-            self.configured = maximum;
-            self.observed = self.observed.min(maximum);
-            self.lower.clear();
-            self.lowering_since = None;
-        }
-    }
-    pub fn settings(&mut self, maximum: u32) -> (u32, u32) {
-        self.set_maximum(maximum);
-        let maximum = self.maximum;
-        let observed = self.observed.min(maximum).max(1);
-        let minimum = 30.min(maximum);
-        let wanted = (observed * 110).div_ceil(100).clamp(minimum, maximum);
-        let tier = (minimum + (wanted - minimum).div_ceil(5) * 5).min(maximum);
-        // The one-second input window rises gradually even after an abrupt
-        // source-rate increase. Comparing consecutive samples for a 25% jump
-        // misses that recovery and reconfigures every five FPS instead. QSV
-        // starts a new coded sequence for each FPS change, creating an IDR
-        // burst. Recover the requested ceiling once input outgrows the current
-        // tier's headroom; retain the four-second settling rule for decreases.
-        if tier > self.configured && self.configured < maximum {
-            self.configured = maximum;
-            self.lower.clear();
-            self.lowering_since = None;
-        } else if tier >= self.configured {
-            self.configured = tier;
-            self.lower.clear();
-            self.lowering_since = None;
-        } else {
-            let since = *self.lowering_since.get_or_insert_with(Instant::now);
-            self.lower.push_back(tier);
-            if self.lower.len() > 5 {
-                self.lower.pop_front();
-            }
-            if self.lower.len() >= 5 && since.elapsed() >= Duration::from_millis(4000) {
-                let settling = self
-                    .lower
-                    .iter()
-                    .zip(self.lower.iter().skip(1))
-                    .all(|(a, b)| a >= b);
-                self.configured = if settling {
-                    *self.lower.back().unwrap()
-                } else {
-                    *self.lower.iter().max().unwrap()
-                };
-                self.lower.clear();
-                self.lowering_since = None;
-            }
-        }
-        (self.configured, observed)
-    }
 }

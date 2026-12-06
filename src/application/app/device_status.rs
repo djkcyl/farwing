@@ -94,7 +94,7 @@ fn resolve(
         State::Unknown
     } else if device.participant_count() > 0 {
         State::OtherDevice
-    } else if matches!(device.platform, 1 | 4)
+    } else if matches!(device.platform, 1 | 4 | 8)
         && (!device.controllable || !device.controlled_support)
     {
         State::Restricted

@@ -27,6 +27,8 @@ pub(crate) async fn receive(
     permitted: impl Fn() -> bool,
     mut read: impl FnMut(usize, u64, usize) -> Result<Vec<u8>>,
 ) -> Result<Report> {
+    let power = crate::platform::suspend::Bound::new()?;
+    let permitted = || power.valid() && permitted();
     storage::validate_manifest(&items.iter().map(|i| i.info.clone()).collect::<Vec<_>>())?;
     let root = storage::canonical_dir(&root)?;
     let mut report = Report {
@@ -42,8 +44,9 @@ pub(crate) async fn receive(
         let result = async {
             let relative = storage::safe_relative(&item.info.rel_path)?;
             if item.directory {
-                let _locks = storage::parents(&root, &relative, true)?;
+                let _locks = storage::parents(&root, &relative, true, &permitted)?;
                 let path = root.join(&relative);
+                ensure!(permitted(), "文件接收已取消");
                 match std::fs::create_dir(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -51,7 +54,7 @@ pub(crate) async fn receive(
                 }
                 storage::canonical_dir(&path)?;
             } else {
-                let mut receiving = storage::prepare(&root, &key, &item.info, 2, None)?
+                let mut receiving = storage::prepare(&root, &key, &item.info, 2, None, &permitted)?
                     .context("文件接收未创建")?;
                 let partial = receiving.partial.clone();
                 let transfer = async {
@@ -67,7 +70,7 @@ pub(crate) async fn receive(
                         receiving.position += bytes.len() as u64;
                     }
                     ensure!(permitted(), "文件接收已取消");
-                    storage::finish(receiving, &root, &key, 2).await?;
+                    storage::finish(receiving, &root, &key, 2, &permitted).await?;
                     Ok::<_, anyhow::Error>(())
                 }
                 .await;

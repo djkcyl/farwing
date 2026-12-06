@@ -10,6 +10,64 @@ use anyhow::{Context, Result, bail, ensure};
 
 pub(crate) use crate::media::encoding::{Encoded, FrameTiming};
 
+/// The verified capabilities of the last probed source. Windows probes each
+/// adapter with a synthetic texture and caches per format; Linux encoders take
+/// what capture hands them (CUDA from NvFBC, dmabuf for VA-API, BGRA), so the
+/// probe encodes a real frame of the selected desktop and is reused while the
+/// source and the adapters stay the same.
+#[derive(Default)]
+pub(crate) struct ProbeCache {
+    verified: Option<(
+        super::capture::Screen,
+        Vec<super::capture::EncodingAdapter>,
+        Vec<Capability>,
+    )>,
+}
+
+/// Placement, label, protocol ID, DPI and refresh rate do not change this
+/// 720p/30fps encoder check; the source, its graphics, size and HDR do.
+fn same_probe_source(a: &super::capture::Screen, b: &super::capture::Screen) -> bool {
+    a.identity == b.identity
+        && a.device_name == b.device_name
+        && a.adapter == b.adapter
+        && a.render_adapter == b.render_adapter
+        && a.width == b.width
+        && a.height == b.height
+        && a.hdr == b.hdr
+}
+
+impl ProbeCache {
+    pub(crate) fn prepare(
+        &mut self,
+        screen: &super::capture::Screen,
+        _source_adapter: u64,
+        _render_adapter: u64,
+        adapters: &[super::capture::EncodingAdapter],
+        gpu_compatibility: bool,
+        is_active: impl Fn() -> bool,
+    ) -> Result<Vec<Capability>> {
+        if let Some((source, verified, codecs)) = &self.verified
+            && same_probe_source(source, screen)
+            && verified == adapters
+        {
+            tracing::info!("host media capabilities reused");
+            return Ok(codecs.clone());
+        }
+        let started = std::time::Instant::now();
+        let _runtime = Runtime::with_gpu_compatibility(gpu_compatibility)?;
+        let mut desktop = Desktop::open_selected(screen)?;
+        let codecs = probe(&mut desktop, &is_active)?;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis(),
+            screen_id = screen.id,
+            capabilities = codecs.len(),
+            "host media capabilities prepared"
+        );
+        self.verified = Some((screen.clone(), adapters.to_vec(), codecs.clone()));
+        Ok(codecs)
+    }
+}
+
 /// 50 ms polls for the first picture: five seconds.
 const FIRST_PICTURE_TRIES: u32 = 100;
 
@@ -179,6 +237,12 @@ pub(crate) struct Runtime;
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SwitchCandidate(pub String);
+/// A valid explicit setting needs a larger native rate representation. Only
+/// Windows' QSV/AMF rate controls have such a limit; no Linux backend raises it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct ReconfigureRequired(pub String);
 impl Runtime {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self)
@@ -272,7 +336,13 @@ impl Encoder {
             Self::Software(encoder) => encoder.maximum_size(),
         }
     }
-    pub(crate) fn configure_rate(&mut self, rate: Rate) -> Result<bool> {
+    /// `_cancel` lets Windows' QSV/AMF give up a blocking reconfiguration; the
+    /// Linux backends reconfigure without blocking on the device.
+    pub(crate) fn configure_rate(
+        &mut self,
+        rate: Rate,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
         match self {
             Self::Nvidia(encoder) => encoder.configure_rate(rate),
             Self::Vaapi(encoder, _) => Ok(encoder.configure_rate(rate)?),

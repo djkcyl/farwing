@@ -198,10 +198,7 @@ pub(super) async fn create_directory(
     name: String,
     stop: CancellationToken,
 ) -> Result<String> {
-    ensure!(
-        storage::safe_relative(&name)?.components().count() == 1,
-        "文件夹名称无效"
-    );
+    super::paths::validate_name(&parent, &name)?;
     // The official request takes a parent. The host allocates a unique new-folder name.
     let created = operation(
         wire.clone(),
@@ -211,20 +208,13 @@ pub(super) async fn create_directory(
         stop.clone(),
     )
     .await?;
-    let normalized = created.replace('\\', "/");
-    let (actual_parent, actual_name) = normalized
-        .rsplit_once('/')
-        .context("被控端未返回新目录路径")?;
+    let (actual_parent, actual_name) =
+        super::paths::split(&created).context("被控端未返回新目录路径")?;
     ensure!(
-        actual_parent
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(&parent.replace('\\', "/").trim_end_matches('/')),
+        super::paths::same_directory(&parent, actual_parent),
         "被控端返回的新目录不在指定位置"
     );
-    ensure!(
-        storage::safe_relative(actual_name)?.components().count() == 1,
-        "被控端返回的新目录名称无效"
-    );
+    super::paths::validate_name(&parent, actual_name)?;
     let target = super::service::join_remote(&parent, &name);
     if actual_name != name {
         operation(
@@ -296,7 +286,7 @@ pub(super) async fn run(
         } else {
             TaskState::Done
         }
-    } else if stop.is_cancelled() {
+    } else if stop.is_cancelled() || !crate::platform::suspend::valid(wire.power_epoch) {
         TaskState::Paused
     } else {
         TaskState::Failed
@@ -515,13 +505,12 @@ async fn upload(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()> 
 }
 async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()> {
     if !r.started {
-        let name = r
-            .source
-            .trim_end_matches(['\\', '/'])
-            .rsplit(['\\', '/'])
-            .next()
-            .context("远端源文件无效")?;
+        let name = super::paths::name(&r.source).context("远端源文件无效")?;
         let relative = storage::safe_relative(name)?;
+        ensure!(
+            relative.components().count() == 1,
+            "远端名称不能保存为Windows文件名"
+        );
         if r.policy == 3 && PathBuf::from(&r.destination).join(relative).exists() {
             r.state = TaskState::Skipped;
             return Ok(());
@@ -589,6 +578,8 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
         let dest = PathBuf::from(&r.destination);
         let folder = r.folder.clone();
         let policy = r.policy;
+        let stopped = rpc.stop.clone();
+        let gate = rpc.wire.clone();
         r.local_root = Some(
             tokio::task::spawn_blocking(move || -> Result<PathBuf> {
                 let root = storage::canonical_dir(&dest)?;
@@ -608,6 +599,10 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
                     ensure!(!target.exists(), "无法分配目标目录");
                 }
                 if !target.exists() {
+                    ensure!(
+                        !stopped.is_cancelled() && gate.allowed() && gate.supported(),
+                        "文件接收已暂停"
+                    );
                     std::fs::create_dir(&target)?;
                 }
                 storage::canonical_dir(&target)
@@ -646,8 +641,12 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
                 let key = r.key.clone();
                 let policy = r.policy;
                 let item = info.clone();
+                let stopped = rpc.stop.clone();
+                let gate = rpc.wire.clone();
                 let prepared = tokio::task::spawn_blocking(move || {
-                    storage::prepare(&dir, &key, &item, policy, old.as_ref())
+                    storage::prepare(&dir, &key, &item, policy, old.as_ref(), || {
+                        !stopped.is_cancelled() && gate.allowed() && gate.supported()
+                    })
                 })
                 .await??;
                 let skip = prepared.is_none();
@@ -716,7 +715,10 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
                 }
                 let (active, file) = open.take().context("远端完成了未打开的文件")?;
                 ensure!(index == active, "完成文件序号不符");
-                let partial = storage::finish(file, &root, &r.key, r.policy).await?;
+                let partial = storage::finish(file, &root, &r.key, r.policy, || {
+                    !rpc.stop.is_cancelled() && rpc.wire.allowed() && rpc.wire.supported()
+                })
+                .await?;
                 upsert(r, partial);
                 repo.save(r)?;
                 completed.insert(index);

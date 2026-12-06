@@ -220,6 +220,15 @@ impl NativePeer {
             terminal,
         );
         let microphone = data_channels.stream_control.microphone().clone();
+        let rates = data_channels.stream_control.transfer_rates.clone();
+        connection
+            .sctp()
+            .transport()
+            .ice_transport()
+            .on_selected_candidate_pair_change(Box::new(move |pair| {
+                rates.selected_pair(&pair);
+                Box::pin(async {})
+            }));
         data_channels.workers.spawn(async move {
             microphone.send(audio_track).await;
         });
@@ -253,6 +262,7 @@ impl NativePeer {
         let (connection_state_tx, connection_states) = mpsc::unbounded_channel();
         let mouse_transport = data_channels.stream_control.clone();
         connection.on_peer_connection_state_change(Box::new(move |state| {
+            mouse_transport.transfer_rates.peer_state(state);
             mouse_transport.set_mouse_transport_ready(state == RTCPeerConnectionState::Connected);
             let connection_state_tx = connection_state_tx.clone();
             // 18A25C/18B44F -> 18874E -> 149E08 -> 1DFE68. An initial

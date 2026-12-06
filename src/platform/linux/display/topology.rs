@@ -103,6 +103,18 @@ pub(crate) struct Monitor {
     pub primary: bool,
 }
 
+/// A source's mode list, the Windows split's second half. `metadata` already
+/// carries the modes RandR reported with the outputs, so this only reads them
+/// again for callers that ask separately.
+pub(crate) fn modes(source: &str) -> Result<Vec<Mode>> {
+    Ok(Topology::query(false)?
+        .targets()?
+        .into_iter()
+        .find(|target| target.source == source)
+        .map(|target| target.modes)
+        .unwrap_or_default())
+}
+
 pub(crate) fn identity(name: &str) -> String {
     format!("x11/{name}")
 }

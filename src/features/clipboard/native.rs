@@ -1512,6 +1512,7 @@ impl FileOffer {
             offset,
             length,
             2,
+            || self.0.valid().is_ok(),
         )
     }
     pub fn status(&self) -> FileOfferStatus {
@@ -2066,6 +2067,7 @@ impl ISequentialStream_Impl for RemoteStream_Impl {
                         offset,
                         length,
                         2,
+                        || self.offer.valid().is_ok(),
                     )?;
                     self.offer.valid()?;
                     if data.is_empty() {

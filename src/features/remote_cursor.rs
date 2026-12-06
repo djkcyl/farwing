@@ -84,7 +84,9 @@ impl RemoteCursorState {
             y = shape.coordinate_y_scale,
             "remote cursor state"
         );
-        let hidden = shape.cursor_type == -1;
+        // A hidden report without a display also represents a visible pointer
+        // on another (not streamed) monitor. It cannot imply game-mouse mode.
+        let hidden = shape.cursor_type == -1 && shape.screen_id >= 0;
         let parsed = parse_shape(shape);
         match parsed {
             Ok(cursor) => self.publish(cursor, hidden),

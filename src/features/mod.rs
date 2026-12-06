@@ -11,4 +11,5 @@ pub(crate) mod remote_input;
 pub(crate) mod remote_upgrade;
 pub mod stream_control;
 pub(crate) mod terminal;
+pub(crate) mod transfer_rate;
 pub(crate) mod viewing_settings;
