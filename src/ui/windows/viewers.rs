@@ -1,7 +1,6 @@
 //! Device windows own their media; a workspace only selects the visible root.
 use super::*;
-use crate::application::viewer::windows_presenter::ConnectingWindowsRunConfig;
-use crate::application::viewer::windows_presenter::ConnectingWindowsRunner;
+use crate::application::viewer::presenter::{ConnectingWindowsRunConfig, ConnectingWindowsRunner};
 use crate::application::viewer::{
     ViewerWindowMode,
     connection_tabs::{ConnectionTabCommand, ConnectionTabs},
@@ -299,6 +298,23 @@ impl Viewers {
             viewer.runner.window_event(event_loop, id, event);
         }
         self.retire(event_loop);
+    }
+    /// Raw motion has no WindowId. Only the focused viewer may send it;
+    /// broadcasting it would move the pointer in several remote sessions.
+    #[cfg(target_os = "linux")]
+    pub fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        device: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let Some(viewer) = self
+            .entries
+            .values_mut()
+            .find(|viewer| viewer.runner.has_focus())
+        {
+            viewer.runner.device_event(event_loop, device, event);
+        }
     }
     pub fn repaint(&mut self, event_loop: &ActiveEventLoop, event: Repaint) {
         if let Some(viewer) = self

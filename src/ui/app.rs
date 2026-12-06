@@ -27,6 +27,9 @@ pub(crate) struct WindowConfig {
     pub viewport: egui::ViewportBuilder,
     pub centered: bool,
     pub notification: bool,
+    /// No caption and no placement of its own: the app positions and shows
+    /// the window itself (a drop zone that appears during a drag).
+    pub floating: bool,
     /// For a tray-capable control center, false defers the icon until activation.
     pub tray_on_start: bool,
 }

@@ -19,6 +19,9 @@ pub(super) fn retry_pause(attempt: usize) {
     }
 }
 
+/// Whether the host settings offer the GPU scheduling choice.
+pub(crate) const GPU_SCHEDULING: bool = true;
+
 pub(crate) struct Runtime {
     _scheduling: Option<super::gpu_scheduling::Lease>,
 }
@@ -82,8 +85,12 @@ impl Encoder {
             _ => Ok(false),
         }
     }
+    /// The adapter's vendor picks the encoder; `_backend`, the candidate's,
+    /// was derived from that same adapter. Linux needs it to choose between
+    /// NVENC and VA-API on one display.
     pub(crate) fn hardware_format(
         device: &ID3D11Device,
+        _backend: super::format::Backend,
         size: (u32, u32),
         format: super::format::Format,
         rate: super::format::Rate,

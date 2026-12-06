@@ -36,6 +36,7 @@ impl Cache {
             ensure!(active(), "媒体准备已取消");
             let adapters = capture::encoding_adapters()?;
             let codecs = cache.encoders.prepare(
+                &screen,
                 screen.adapter,
                 screen.render_adapter.unwrap_or(screen.adapter),
                 &adapters,

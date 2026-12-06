@@ -23,6 +23,7 @@ pub(crate) mod peer;
 pub(crate) mod power;
 mod protection;
 mod settings;
+pub(crate) mod terminal;
 mod track;
 mod transport;
 pub(crate) mod update_resume;
@@ -43,6 +44,16 @@ pub(crate) use encoding_settings::{EncoderCodec, EncoderMode, EncodingSettings};
 
 pub(crate) fn enroll_settings(account: &str, device: &str) -> anyhow::Result<()> {
     settings::Store::new(account, device)?.enroll()
+}
+/// Where one account's settings for one device are stored.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn settings_entry(account: &str, device: &str) -> anyhow::Result<(String, String)> {
+    settings::entry_name(account, device)
+}
+/// Saved settings narrowed to what the login screen offers.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn login_screen_settings(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    settings::login_screen(bytes)
 }
 pub(crate) fn restore_portable_settings(account: &str, device: &str) -> anyhow::Result<()> {
     settings::Store::new(account, device)?.restore_portable()

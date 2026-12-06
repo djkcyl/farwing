@@ -20,8 +20,9 @@ pub async fn run_saved_viewer_window(
     alias: String,
     options: ConnectionMediaOptions,
     target_id: Option<String>,
+    force_takeover: bool,
 ) -> Result<()> {
-    run_viewer_window(alias, options, target_id, None, None).await
+    run_viewer_window(alias, options, target_id, None, None, force_takeover).await
 }
 
 pub(super) async fn run_viewer_window(
@@ -30,18 +31,18 @@ pub(super) async fn run_viewer_window(
     target_id: Option<String>,
     assist: Option<crate::account::assist::AssistRequest>,
     mut hosted: Option<windows::WindowContext>,
+    force_takeover: bool,
 ) -> Result<()> {
     let owns_presence = hosted.is_none();
     let background = hosted.as_ref().and_then(|h| h.background.clone());
     let takeover = hosted.as_mut().and_then(|h| h.takeover.take());
     let window_key = hosted.as_ref().map(|h| h.key.clone());
-    let identity =
-        hosted.as_ref().map(
-            |h| crate::application::viewer::windows_presenter::ViewerIdentity {
-                account: h.client.account_generation(),
-                target: h.target.subscribe(),
-            },
-        );
+    let identity = hosted
+        .as_ref()
+        .map(|h| crate::application::viewer::presenter::ViewerIdentity {
+            account: h.client.account_generation(),
+            target: h.target.subscribe(),
+        });
     let window_mode = if options.audio_only {
         crate::application::viewer::ViewerWindowMode::Separate
     } else {
@@ -76,6 +77,10 @@ pub(super) async fn run_viewer_window(
         .as_ref()
         .map(|h| (h.target.clone(), h.target.subscribe()))
         .unwrap_or_else(|| tokio::sync::watch::channel(None));
+    // Only a standalone `connect` process ends with its viewer. Once tokio
+    // listens for SIGTERM the default action is gone for the whole process,
+    // so a viewer hosted in the GUI must not, or the GUI would outlive it.
+    let terminate = owns_presence;
     let owner_task = tokio::spawn(async move {
         tokio::select! {
             biased;
@@ -83,6 +88,35 @@ pub(super) async fn run_viewer_window(
             _ = async {
                 if let Err(error) = tokio::signal::ctrl_c().await {
                     tracing::warn!(%error, "Ctrl+C listener unavailable");
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                owner_cancel.cancel();
+                let _ = close_sender.send(ViewerWindowEvent::Close);
+            },
+            // SIGTERM (例如 timeout、服务管理结束进程) 也走干净关闭：
+            // 数据通道正常关闭后主机立即释放会话，避免 ~40s 的
+            // keepalive 超时锁导致重连被"设备正在被其他设备使用"拒绝。
+            _ = async {
+                if !terminate {
+                    std::future::pending::<()>().await;
+                }
+                #[cfg(unix)]
+                {
+                    match tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    ) {
+                        Ok(mut terminate) => {
+                            terminate.recv().await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "SIGTERM listener unavailable");
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
                     std::future::pending::<()>().await;
                 }
             } => {
@@ -108,6 +142,7 @@ pub(super) async fn run_viewer_window(
                 assist,
                 client: hosted.map(|h| h.client),
                 takeover,
+                force_takeover,
             },
             &task_cancel,
             &mut reporter,
@@ -130,7 +165,7 @@ pub(super) async fn run_viewer_window(
     let window_result = if let Some(key) = window_key {
         crate::ui::window_manager::viewer(
             key.clone(),
-            crate::application::viewer::windows_presenter::ConnectingWindowsRunConfig {
+            crate::application::viewer::presenter::ConnectingWindowsRunConfig {
                 connection_key: key.clone(),
                 connection_tabs:
                     crate::application::viewer::connection_tabs::ConnectionTabs::default(),
@@ -173,6 +208,7 @@ pub(super) struct ViewerConnectionWindow {
     pub(super) target_id: Option<String>,
     pub(super) assist: Option<crate::account::assist::AssistRequest>,
     pub(super) takeover: Option<takeover::Approval>,
+    pub(super) force_takeover: bool,
 }
 
 pub(super) async fn run_viewer_connection_owner(
@@ -192,6 +228,7 @@ pub(super) async fn run_viewer_connection_owner(
         assist,
         client: hosted_client,
         takeover,
+        force_takeover,
     } = window;
     let presence_stop = CancellationToken::new();
     let mut presence_task = None;
@@ -202,7 +239,7 @@ pub(super) async fn run_viewer_connection_owner(
         let mut resolved = if let Some(request) = assist {
             cancellable(cancel, assist::resolve(client, &alias, options, request, Some(reporter))).await?
         } else {
-            cancellable(cancel, resolve_connection_with_client(client, &alias, options, Some(reporter), target_id.as_deref(), takeover)).await?
+            cancellable(cancel, resolve_connection_with_client(client, &alias, options, Some(reporter), target_id.as_deref(), takeover, force_takeover)).await?
         };
         // Standalone processes keep the host presence room (设备在线状态；
         // 被控权限开关已从界面移除，不开放被控). The account-ended token
@@ -289,7 +326,11 @@ pub(super) async fn run_viewer_connection_owner(
                     if update_attempt && !cancel.is_cancelled() && retry_session_failure(&error) && retries<5 {
                         retries+=1;
                         resolved.refresh_after_upgrade=true;
-                        display=update_reconnect_display(&resolved,reporter,cancel,&viewer_sender,update_started.context("更新等待状态已丢失")?).await?;
+                        display = match update_started {
+                            Some(started) => update_reconnect_display(&resolved,reporter,cancel,&viewer_sender,started).await?,
+                            None if resolved.waiting_for_session => session_reconnect_display(&resolved,reporter,cancel,&viewer_sender).await?,
+                            None => anyhow::bail!("更新等待状态已丢失"),
+                        };
                         cancellable(cancel,async {tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;Ok(())}).await?;
                         continue;
                     }
@@ -300,7 +341,7 @@ pub(super) async fn run_viewer_connection_owner(
             // decoder replacement and shared file/port connections. Also keep it
             // across video/audio-only mode changes: display audio can disappear
             // when Windows idles the monitor. Each device owns its own request.
-            let power_request = match crate::platform::windows::power_request::Request::viewing() {
+            let power_request = match crate::platform::power_request::Request::viewing() {
                 Ok(request) => Some(request),
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"),
@@ -397,7 +438,7 @@ pub(super) async fn run_viewer_connection_owner(
                         // Revalidate the real ID while the old room continues playing.
                         let next = cancellable(cancel, resolve_connection_with_client(
                             Arc::clone(&resolved.client), &request.device.alias, options, None,
-                            Some(&request.device.device_id), request.takeover)).await;
+                            Some(&request.device.device_id), request.takeover, false)).await;
                         let next = match next {
                             Ok(next) => next,
                             Err(error) => {
@@ -468,6 +509,21 @@ pub(super) async fn run_viewer_connection_owner(
                 continue;
             }
             if let Some(upgrade) = &upgrade { upgrade.retire(); }
+            if !cancel.is_cancelled() && session_control.session_changed_recently() {
+                // The host said its system session changed and then left the
+                // room: the Linux login-screen service hands over to the
+                // desktop at login. Wait for the device to come back online
+                // and rejoin, as after an update, instead of ending here.
+                tracing::info!("host left the room after a session change; waiting for it to return");
+                resolved.preferences = Some(session_control.preferences());
+                resolved.audio_preferences = Some(session_control.audio().settings());
+                resolved.refresh_after_upgrade = true;
+                resolved.waiting_for_session = true;
+                resolved.takeover = None;
+                retries = 0;
+                display = session_reconnect_display(&resolved,reporter,cancel,&viewer_sender).await?;
+                continue;
+            }
             match result {
                 Err(error) if retry_session_failure(&error) => {
                     resolved.preferences = Some(session_control.preferences());
@@ -501,6 +557,40 @@ pub(super) async fn run_viewer_connection_owner(
     } else {
         result
     }
+}
+
+async fn session_reconnect_display(
+    resolved: &ResolvedConnection,
+    reporter: &mut ConnectionProgressReporter,
+    cancel: &CancellationToken,
+    sender: &std::sync::mpsc::Sender<ViewerWindowEvent>,
+) -> Result<ViewerDisplayHandle> {
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let (display_tx, display_rx) = oneshot::channel();
+    *reporter = Arc::new(move |progress| {
+        let _ = progress_tx.send(progress);
+    });
+    reporter(ConnectionProgress::working(
+        1,
+        "等待被控端重新上线",
+        "被控端切换了系统会话（例如有人登录），重新上线后自动连接",
+    ));
+    if let Some(background) = resolved.background.clone() {
+        reporter(ConnectionProgress::background(background));
+    }
+    sender
+        .send(ViewerWindowEvent::Reconnect {
+            alias: resolved.summary.alias.clone(),
+            audio_only: resolved.profile.audio_only,
+            window: None,
+            progress: progress_rx,
+            display: display_tx,
+        })
+        .map_err(|_| anyhow!("等待窗口已关闭"))?;
+    cancellable(cancel, async {
+        display_rx.await.context("等待窗口已关闭")
+    })
+    .await
 }
 
 async fn update_reconnect_display(
