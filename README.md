@@ -163,11 +163,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now openuuyc-vkms.socket
 
 - **运行环境**：登录态存系统密钥环（Secret Service，无明文回退）；托盘使用 StatusNotifierItem（GNOME 需 AppIndicator 扩展，无托盘时关窗即退出）；粘贴远端文件需 `fuse3`，拖出预览图需 `gio` 与 `rsvg-convert`；Wayland 被控需 XWayland（缩放桌面需 XWayland ≥ 23.1 且具备 `WAYLAND_DISPLAY`）。
 - **开机自启**：桌面接入 `graphical-session.target` 时使用 systemd 用户单元 `app-openuuyc.service`（日志见 `journalctl --user -u app-openuuyc`），否则写 `~/.config/autostart/openuuyc.desktop`；无管理的合成器请自行启动 `OpenUUYC gui --background`。
-- **登录界面被控**：在「设置 → 启动」经 pkexec 安装后台服务 `openuuyc-host.service`（仅支持 deb / AUR 包与 GDM 的 X11 登录界面；若为 Wayland 需在 `/etc/gdm3/custom.conf` 或 `/etc/gdm/custom.conf` 的 `[daemon]` 设 `WaylandEnable=false` 并重启）。服务以非 root 的 `openuuyc` 用户运行，登录界面仅开放画面与键鼠，日志见 `journalctl -u openuuyc-host`。
+- **登录界面被控**：在「设置 → 启动」经 pkexec 安装后台服务 `openuuyc-host.service`（仅支持 deb / AUR 包与 GDM 的 X11 登录界面；若为 Wayland 需在 `/etc/gdm3/custom.conf` 或 `/etc/gdm/custom.conf` 的 `[daemon]` 设 `WaylandEnable=false` 并重启）。服务以非 root 的 `openuuyc` 用户运行，登录界面仅开放画面与键鼠（没有桌面声音），日志见 `journalctl -u openuuyc-host`。登录后连接要交给桌面里的控制中心，原连接会断开：被控端先发出「系统会话变化」通知，OpenUUYC 主控会等设备重新上线（约 10 秒）后自动重连，官方主控需手动重连。
 - **终端（被控 / 主控）**：
   - 被控终端默认关闭（root 不可用），shell 跑在 pty 上断线保留，可在侧边栏「终端会话」页或 `OpenUUYC terminal [--list | --new [名字] | 编号]` 本地管理；本机新建的会话默认不对主控可见，需额外开启「允许主控接入本机终端会话」。
   - 主控终端经系统终端模拟器（优先 `$TERMINAL`）与 `$XDG_RUNTIME_DIR` 中转接入对端；该设备的观看窗口开启时不可用。
-- **休眠与电源**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`。
+- **休眠与电源**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`。
 - **邀请链接与更新**：安装包通过 `openuuyc.desktop` 注册 `uuremote://`（可用 `xdg-mime default` 更改）；「关于」页检查本 fork Release，仅提醒并打开发布页，不自动安装。
 - **Gamescope 与手柄**：SteamOS 游戏模式将原生程序添加为非 Steam 游戏即可，无需兼容层；Linux 主控通过系统 SDL2（`sdl2-compat` / `libsdl2-2.0-0`，≥ 2.0.6，震动 ≥ 2.0.9）转发标准手柄，焦点位于播放窗口并开启远控输入后生效。
 - **环境变量与探测**：`OPENUUYC_CAPTURE` 指定采集顺序（如 `nvfbc`、`wlr`、`x11,portal`）；`OPENUUYC_BACKEND=gl|vulkan` 指定界面后端；`OPENUUYC_ZEROCOPY=1` 开启 VA-API dmabuf 零拷贝（仅 Intel 验证）；`OPENUUYC_CAPTURE_DMABUF=1` 与 `OPENUUYC_GPU_CONVERT=1` 为门户采集实验开关。零拷贝与 GPU 转换探测工具见 [`devtools/probes/`](devtools/probes/README.md)。

@@ -533,6 +533,11 @@ fn main() -> Result<()> {
         }
     }
     drop(_instance);
+    #[cfg(target_os = "linux")]
+    if result.is_ok() {
+        drop(_logging);
+        openuuyc::application::relaunch_after_resume()?;
+    }
     #[cfg(windows)]
     if result.is_ok() && openuuyc::application::take_installed_handoff() {
         openuuyc::application::launch_installed(std::env::args_os().skip(1))?;

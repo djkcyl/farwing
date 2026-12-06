@@ -278,6 +278,26 @@ fn clear_session(state: &mut Ownership) {
 }
 
 impl Handle {
+    /// Before this host goes away because the system session changed (the
+    /// Linux login-screen service at login), tell a connected controller so
+    /// it can wait and reconnect to the host that takes over.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn announce_session_change(&self) {
+        let notice = {
+            let state = lock(&self.ownership);
+            (state.status.connected && !state.status.assistance)
+                .then(|| state.update_notice.clone())
+                .flatten()
+        };
+        if let Some(notice) = notice {
+            match notice.send_session_change().await {
+                Ok(()) => tracing::info!("session change announced to the controller"),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "session change notice not delivered")
+                }
+            }
+        }
+    }
     pub(crate) async fn prepare_update(&self) -> anyhow::Result<()> {
         let notice = {
             let mut state = lock(&self.ownership);

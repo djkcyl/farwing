@@ -38,6 +38,31 @@ pub fn terminal_controller(
     crate::features::terminal::cli::run(session, list, new, device, device_id, via_gui)
 }
 
+/// Linux: after a resume the control center exits to drop a GPU device the
+/// sleep left slow (`ui::relaunch`); this replaces the finished process with
+/// a fresh one. Returns only on failure.
+#[cfg(target_os = "linux")]
+pub fn relaunch_after_resume() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::process::CommandExt as _;
+    let Some(arguments) = crate::ui::relaunch::take() else {
+        return Ok(());
+    };
+    // A package upgrade replaces the file under a running process; the link
+    // then reads "… (deleted)" and the new file at the same path is the one
+    // to start.
+    let executable = std::env::current_exe().context("找不到当前程序")?;
+    let executable = executable
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+        .map_or(executable.clone(), std::path::PathBuf::from);
+    tracing::info!(?arguments, "唤醒后重新启动控制中心");
+    let error = std::process::Command::new(&executable)
+        .args(arguments)
+        .exec();
+    Err(error).with_context(|| format!("无法重新启动 {}", executable.display()))
+}
+
 /// Hand the GUI to the installed copy when one exists. Linux has no
 /// installed copy: the built binary is the application.
 pub fn route_installed_gui() -> anyhow::Result<bool> {

@@ -21,6 +21,11 @@ pub(crate) mod control;
 #[path = "shutdown_linux.rs"]
 pub(crate) mod shutdown;
 
+/// 唤醒后重启控制中心，换掉睡眠拖慢的 GPU 设备。
+#[cfg(target_os = "linux")]
+#[path = "relaunch_linux.rs"]
+pub(crate) mod relaunch;
+
 pub(crate) mod window_manager;
 mod windows;
 

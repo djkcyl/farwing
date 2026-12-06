@@ -721,6 +721,7 @@ impl DeviceCenterApp {
                                 self.assist.list_failure(error.clone());
                             } else {
                                 self.assist.last_list_error = None;
+                                self.assist.user_refresh = false;
                             }
                             self.assist.lists = Some(lists);
                         }
@@ -772,7 +773,7 @@ impl DeviceCenterApp {
             };
             if self.devices.is_some() && !self.logout_pending {
                 self.refresh_pending = self.worker.commands.send(GuiCommand::Refresh).is_ok();
-                self.request_assist_refresh();
+                self.request_assist_refresh_quietly();
             }
         }
         if self.takeover_confirmation.is_none() && !self.logout_pending && !self.exit_requested {

@@ -27,6 +27,43 @@ impl UpdateNotice {
             screens,
         })
     }
+    /// Tell the controller the system session is changing (ReportError -9)
+    /// before this host goes away: best effort, one second at most, and the
+    /// connection is not retired when it fails.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn send_session_change(&self) -> Result<()> {
+        let operation = async {
+            let channel = self
+                .routes
+                .borrow()
+                .text
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .context("会话变化通知通道尚未就绪")?;
+            ensure!(
+                channel.ready_state() == RTCDataChannelState::Open,
+                "会话变化通知通道尚未就绪"
+            );
+            let bytes = crate::features::stream_control::publisher::session_changed();
+            channel
+                .send_text_bytes(&bytes::Bytes::from(bytes))
+                .await
+                .context("会话变化通知发送失败")?;
+            while channel.buffered_amount().await != 0
+                && channel.ready_state() == RTCDataChannelState::Open
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            _ = self.cancel.cancelled() => Ok(()),
+            result = operation => result,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                anyhow::bail!("会话变化通知未在限定时间内送达")
+            }
+        }
+    }
     pub(crate) async fn send(&self) -> Result<()> {
         let mut completed = self.completed.lock().await;
         if *completed {

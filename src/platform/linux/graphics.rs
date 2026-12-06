@@ -80,13 +80,31 @@ impl Graphics {
 /// window qualifies. On a hybrid laptop the X screen belongs to the iGPU, and
 /// a Vulkan device of the other GPU (or an EGL device opened without the
 /// window's display) enumerates fine but cannot present there.
+static SHARED: std::sync::OnceLock<std::result::Result<Graphics, String>> =
+    std::sync::OnceLock::new();
+
 pub(crate) fn create_device(event_loop: &ActiveEventLoop, window: &Window) -> Result<Graphics> {
-    static SHARED: std::sync::OnceLock<std::result::Result<Graphics, String>> =
-        std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| create_graphics(event_loop, window).map_err(|error| format!("{error:#}")))
         .clone()
         .map_err(anyhow::Error::msg)
+}
+
+/// Whether a system sleep leaves this process's UI device unusable.
+///
+/// After a resume, writes into the NVIDIA driver's mappings of the device a
+/// process created before the sleep stay slow for good: on an RTX 5060 laptop
+/// (driver 580, `PreserveVideoMemoryAllocations=1`) the control center's main
+/// thread spent 98% of its time in `memmove` under egui-wgpu's render, and
+/// video fell to a few frames per second, while a new process drew at full
+/// speed. Every window shares this one device, and egui keeps no pixels to
+/// re-upload into a new one, so the control center restarts instead.
+pub(crate) fn resume_invalidates_device() -> bool {
+    const NVIDIA: u32 = 0x10de;
+    SHARED
+        .get()
+        .and_then(|shared| shared.as_ref().ok())
+        .is_some_and(|graphics| graphics.adapter.get_info().vendor == NVIDIA)
 }
 
 fn create_graphics(event_loop: &ActiveEventLoop, window: &Window) -> Result<Graphics> {

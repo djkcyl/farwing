@@ -148,6 +148,23 @@ pub(crate) fn audio_device_event(action: i32) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// Official desktop ReportError(-9): the host's system session changed (a
+/// lock, a logon). Controllers show a short notice; ours also reconnect when
+/// the room ends right after it (`StreamControlHandle::session_changed_recently`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn session_changed() -> Vec<u8> {
+    PbControlMessage {
+        payload: Some(PbPayload::ReportError(super::wire::PbReportError {
+            action: 0,
+            error_code: -9,
+            error_msg: String::new(),
+            type_value: 0,
+        })),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 /// Official desktop ReportError(-6), Message oneof tag 12. This announces a
 /// locally confirmed installation; it is not a request to download software.
 pub(crate) fn update_started() -> Vec<u8> {

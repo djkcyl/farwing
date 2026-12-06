@@ -79,6 +79,10 @@ const DEFAULT_CUSTOM_BITRATE_MBPS: u32 = 30;
 pub const MAX_CUSTOM_BITRATE_MBPS: u32 = 500;
 const CAPTURE_RESULT_FPS_ADJUSTED: i32 = -3;
 
+/// How long after a session change notice the end of the room is read as the
+/// host coming back elsewhere, not as an ordinary disconnect.
+const SESSION_CHANGE_RECONNECT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamQuality {
@@ -441,6 +445,8 @@ struct StreamControlState {
     custom_bitrate_limit: u32,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, &'static str)>,
+    /// When the host last reported a system session change (ReportError -9).
+    session_changed_at: Option<Instant>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
     device_preferences_loaded: bool,
     device_preference_updates:
@@ -534,6 +540,7 @@ impl StreamControlHandle {
             device_persistence_error: None,
             restore_input_pending: false,
             remote_notice: None,
+            session_changed_at: None,
             remote_cursor: cursor.clone(),
             peer_mouse_relative: None,
             cursor_sync_needed: false,
@@ -869,6 +876,16 @@ impl StreamControlHandle {
 
     pub(crate) fn remote_upgrade(&self) -> Option<crate::features::remote_upgrade::RemoteUpgrade> {
         lock(&self.shared).remote_upgrade.clone()
+    }
+
+    /// The host reported a system session change shortly before now. An
+    /// official Windows host keeps the connection through one; a host that
+    /// ends the room right after it (the Linux login-screen service handing
+    /// over to the desktop at login) comes back as a new process.
+    pub(crate) fn session_changed_recently(&self) -> bool {
+        lock(&self.shared)
+            .session_changed_at
+            .is_some_and(|at| at.elapsed() < SESSION_CHANGE_RECONNECT)
     }
 
     pub(crate) fn preference_updates(

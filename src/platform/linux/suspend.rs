@@ -24,6 +24,18 @@ pub(crate) struct State {
 }
 static VALUE: AtomicU64 = AtomicU64::new(0);
 static CHANGES: OnceLock<watch::Sender<State>> = OnceLock::new();
+/// Called on the logind thread after each resume. Linux only: the GUI uses it
+/// to drop a GPU device the NVIDIA driver leaves slow after a sleep.
+static ON_RESUME: std::sync::Mutex<Vec<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(Vec::new());
+
+/// Run `callback` after every resume from now on, and start listening.
+pub(crate) fn on_resume(callback: impl Fn() + Send + 'static) {
+    ON_RESUME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Box::new(callback));
+    let _ = subscribe();
+}
 
 pub(crate) fn state() -> State {
     let value = VALUE.load(Ordering::Acquire);
@@ -69,6 +81,11 @@ fn transition(suspended: bool) {
             *published = now;
             true
         });
+    }
+    if !suspended {
+        for callback in ON_RESUME.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            callback();
+        }
     }
 }
 

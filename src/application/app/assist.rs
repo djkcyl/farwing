@@ -19,6 +19,11 @@ pub(super) struct AssistUi {
     pub message_until: Option<Instant>,
     pub error_dialog: Option<String>,
     pub last_list_error: Option<String>,
+    /// The pending list load was asked for on the page (the refresh button).
+    /// Background loads (startup, back online after a network drop or a
+    /// system sleep) report failures inline only: the network is often still
+    /// coming back, and they retry when presence is online again.
+    pub user_refresh: bool,
     pub favorite_editor: Option<FavoriteEditor>,
     pub delete_prompt: Option<DeletePrompt>,
 }
@@ -93,8 +98,10 @@ impl AssistUi {
     }
 
     pub fn list_failure(&mut self, message: String) {
-        if self.last_list_error.as_ref() != Some(&message) {
+        if std::mem::take(&mut self.user_refresh) {
             self.error_dialog = Some(message.clone());
+        } else {
+            tracing::warn!(error = %message, "远程协助记录在后台刷新失败");
         }
         self.last_list_error = Some(message);
     }
@@ -141,12 +148,22 @@ pub(super) async fn execute(
 }
 
 impl DeviceCenterApp {
+    /// A load the user asked for (the page opened, the refresh button): a
+    /// failure gets a dialog.
     pub(super) fn request_assist_refresh(&mut self) {
+        self.start_assist_refresh(true);
+    }
+    /// A load the app starts on its own: a failure is shown inline only.
+    pub(super) fn request_assist_refresh_quietly(&mut self) {
+        self.start_assist_refresh(false);
+    }
+    fn start_assist_refresh(&mut self, user: bool) {
         if self.logout_pending || self.assist.loading {
             return;
         }
         if self.worker.commands.send(GuiCommand::RefreshAssist).is_ok() {
             self.assist.loading = true;
+            self.assist.user_refresh = user;
         }
     }
     pub(super) fn request_assist_connect(&mut self, value: String, code: String) {

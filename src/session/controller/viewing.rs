@@ -326,7 +326,11 @@ pub(super) async fn run_viewer_connection_owner(
                     if update_attempt && !cancel.is_cancelled() && retry_session_failure(&error) && retries<5 {
                         retries+=1;
                         resolved.refresh_after_upgrade=true;
-                        display=update_reconnect_display(&resolved,reporter,cancel,&viewer_sender,update_started.context("更新等待状态已丢失")?).await?;
+                        display = match update_started {
+                            Some(started) => update_reconnect_display(&resolved,reporter,cancel,&viewer_sender,started).await?,
+                            None if resolved.waiting_for_session => session_reconnect_display(&resolved,reporter,cancel,&viewer_sender).await?,
+                            None => anyhow::bail!("更新等待状态已丢失"),
+                        };
                         cancellable(cancel,async {tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;Ok(())}).await?;
                         continue;
                     }
@@ -505,6 +509,21 @@ pub(super) async fn run_viewer_connection_owner(
                 continue;
             }
             if let Some(upgrade) = &upgrade { upgrade.retire(); }
+            if !cancel.is_cancelled() && session_control.session_changed_recently() {
+                // The host said its system session changed and then left the
+                // room: the Linux login-screen service hands over to the
+                // desktop at login. Wait for the device to come back online
+                // and rejoin, as after an update, instead of ending here.
+                tracing::info!("host left the room after a session change; waiting for it to return");
+                resolved.preferences = Some(session_control.preferences());
+                resolved.audio_preferences = Some(session_control.audio().settings());
+                resolved.refresh_after_upgrade = true;
+                resolved.waiting_for_session = true;
+                resolved.takeover = None;
+                retries = 0;
+                display = session_reconnect_display(&resolved,reporter,cancel,&viewer_sender).await?;
+                continue;
+            }
             match result {
                 Err(error) if retry_session_failure(&error) => {
                     resolved.preferences = Some(session_control.preferences());
@@ -538,6 +557,40 @@ pub(super) async fn run_viewer_connection_owner(
     } else {
         result
     }
+}
+
+async fn session_reconnect_display(
+    resolved: &ResolvedConnection,
+    reporter: &mut ConnectionProgressReporter,
+    cancel: &CancellationToken,
+    sender: &std::sync::mpsc::Sender<ViewerWindowEvent>,
+) -> Result<ViewerDisplayHandle> {
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let (display_tx, display_rx) = oneshot::channel();
+    *reporter = Arc::new(move |progress| {
+        let _ = progress_tx.send(progress);
+    });
+    reporter(ConnectionProgress::working(
+        1,
+        "等待被控端重新上线",
+        "被控端切换了系统会话（例如有人登录），重新上线后自动连接",
+    ));
+    if let Some(background) = resolved.background.clone() {
+        reporter(ConnectionProgress::background(background));
+    }
+    sender
+        .send(ViewerWindowEvent::Reconnect {
+            alias: resolved.summary.alias.clone(),
+            audio_only: resolved.profile.audio_only,
+            window: None,
+            progress: progress_rx,
+            display: display_tx,
+        })
+        .map_err(|_| anyhow!("等待窗口已关闭"))?;
+    cancellable(cancel, async {
+        display_rx.await.context("等待窗口已关闭")
+    })
+    .await
 }
 
 async fn update_reconnect_display(

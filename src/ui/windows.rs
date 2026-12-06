@@ -62,6 +62,8 @@ pub(super) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
     if let Err(error) = super::shutdown::install() {
         tracing::warn!(error = %format!("{error:#}"), "退出信号处理不可用");
     }
+    #[cfg(target_os = "linux")]
+    super::relaunch::install();
     event_loop
         .run_app(&mut runner)
         .context("run desktop event loop")?;
@@ -1011,6 +1013,13 @@ impl ApplicationHandler<Event> for Windows {
                 }
             }
             Event::Request(Request::Exit) => {
+                #[cfg(target_os = "linux")]
+                super::relaunch::note_visible(
+                    self.main
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.window.is_visible().unwrap_or(true)),
+                );
                 if let Some(state) = &mut self.main.state {
                     state.exiting = true;
                     state.close_requested = true;

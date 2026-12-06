@@ -59,6 +59,14 @@ async fn serve() -> Result<()> {
     result
 }
 
+/// seat0 now shows a user's session rather than the login screen.
+fn user_logged_in() -> bool {
+    super::logind::seat0_active()
+        .ok()
+        .flatten()
+        .is_some_and(|session| session.class == "user")
+}
+
 async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
     while !stop.is_cancelled() {
         let client = HostClient::from(Arc::new(
@@ -96,6 +104,13 @@ async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
             if presence.task.is_finished() {
                 break;
             }
+        }
+        // Stopped because someone logged in: the connection cannot follow to
+        // the desktop (another process, another display), so tell the
+        // controller the session changed; OpenUUYC controllers then wait for
+        // the desktop's control center and rejoin by themselves.
+        if stop.is_cancelled() && user_logged_in() {
+            client.host.announce_session_change().await;
         }
         preparation.cancel();
         let _ = preparing.await;
