@@ -915,9 +915,13 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        // 写端关了：再读就是 EOF。
+        // 写端关了：再读就是 EOF。我们写过去的字节它没读，内核关闭时可能
+        // 回一个 RST，这时读到的是 ECONNRESET，同样说明连接已经关了。
         answer.clear();
-        assert_eq!(reader.read_line(&mut answer).unwrap(), 0);
+        match reader.read_line(&mut answer) {
+            Ok(read) => assert_eq!(read, 0),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        }
     }
 
     /// 一个 uid 占不满全部连接位；连接位还回去以后能再用。
