@@ -101,8 +101,8 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 和 
 | 远程关机 / 重启 | ✅ | ✅ | ✅ | ✅ logind，受 polkit 约束 | ✅ logind，受 polkit 约束 |
 | 远程开机（WoL） | ✅ | ✅ 含网卡配置 | ✅ | ⚠️ 网卡需手动 ethtool | ⚠️ 网卡需手动 ethtool |
 | 息屏点亮与防休眠 | ✅ 观看时防休眠 | ✅ | ✅ 观看时防休眠 | ✅ DPMS 点亮 | ⚠️ 视桌面，Hyprland 等不能点亮 |
-| 锁屏 / 登录界面被控 | — | ✅ 需安装服务 | — | ❌ 无常驻服务 | ❌ 无常驻服务 |
-| 开机自启 | ✅ 登录后进托盘 | ✅ 服务开机即可接入 | ✅ 登录后进托盘 | ⚠️ 登录桌面后才能被控 | ⚠️ 登录桌面后才能被控 |
+| 锁屏 / 登录界面被控 | — | ✅ 需安装服务 | — | ⚠️ GDM 的 X11 登录界面，需在设置里安装后台服务；只提供画面与键鼠 | ❌ 登录界面须为 X11（GDM 关掉 Wayland 后桌面也是 X11） |
+| 开机自启 | ✅ 登录后进托盘 | ✅ 服务开机即可接入 | ✅ 登录后进托盘 | ⚠️ 登录桌面后才能被控；装了登录界面被控后开机即可接入 | ⚠️ 登录桌面后才能被控 |
 | 托盘与被控红角标 | ✅ | ✅ | ✅ SNI，GNOME 需扩展 | ✅ | ✅ |
 | 访问通知 | — | ✅ 浮窗 / 系统通知 | — | ✅ 浮窗 / 桌面通知 | ✅ 浮窗位置由合成器定 |
 | 性能监控 / 异常图标 / 全屏操作栏 | ✅ | — | ✅ | — | — |
@@ -250,6 +250,7 @@ sudo pacman -S --needed xdg-desktop-portal-gnome   # KDE 为 xdg-desktop-portal-
 
 - **运行环境**：登录态存在系统密钥环（Secret Service，需要 gnome-keyring、KWallet 等，没有明文回退）。托盘用 StatusNotifierItem，GNOME 需要 AppIndicator 扩展（Ubuntu 默认启用），桌面没有托盘时关闭窗口即退出；面板比程序晚起来时每 2 秒重试，托盘一出现就改回关闭收进托盘。粘贴远端文件要 `fuse3`。Wayland 会话被控也要有 XWayland（显示器列表与输入注入器都先连 X 服务器）；缩放（含分数缩放）的桌面上，门户共享的屏幕按合成器 `xdg-output` 布局里的输出名与所选显示器配对，需要 XWayland 23.1 及以上（输出以连接器命名）且程序能拿到 `WAYLAND_DISPLAY`，配不上时报错，不会采错屏。拖出文件的预览图要 `gio` 与 `rsvg-convert`。
 - **开机自启**：桌面接进 `graphical-session.target` 时是 systemd 用户单元 `app-openuuyc.service`（`journalctl --user -u app-openuuyc` 看日志）。单元名与 `openuuyc.desktop` 对应，门户才认得出这是 OpenUUYC，KDE 记下的屏幕共享授权才能沿用；旧版本启用的 `openuuyc.service` 在程序启动时迁移过去，迁移前的那次登录由它转发。否则写 `~/.config/autostart/openuuyc.desktop`。两者都不处理的合成器（无 uwsm 的 sway、Hyprland 等）请自行启动 `OpenUUYC gui --background`。再次启动程序会经 `$XDG_RUNTIME_DIR/openuuyc/control.sock` 唤起已运行的控制中心。
+- **登录界面被控**：在「设置 → 启动 → 登录界面被控」安装后台服务（pkexec 管理员授权）并开启，开机或注销后停在登录界面时也能被自己的账号控制。只支持 deb / AUR 包安装（便携运行不提供）和 GDM 的 X11 登录界面：登录界面是 Wayland 时设置页与 `OpenUUYC service status` 会提示，在 `/etc/gdm3/custom.conf`（Arch 为 `/etc/gdm/custom.conf`）的 `[daemon]` 下设 `WaylandEnable=false` 后重启。服务 `openuuyc-host.service` 以系统用户 `openuuyc` 运行（不是 root），账号副本存在 `/var/lib/openuuyc`（0700），注销账号或卸载服务时删除；登录界面经 GDM 自启动条目 `openuuyc-greeter.desktop` 把 `localuser:openuuyc` 加进它的 X 访问列表。登录界面上只提供画面与键鼠，终端、文件传输、剪贴板、协助码、端口转发与远程电源都关闭；登录桌面后由控制中心接管在线，注销后交还服务。日志：`journalctl -u openuuyc-host`。
 - **协助邀请链接**：安装包的 `openuuyc.desktop` 登记了 `x-scheme-handler/uuremote`，没有 Windows 那样的接管开关，可用 `xdg-mime default <程序>.desktop x-scheme-handler/uuremote` 改。便携运行时把链接作为唯一参数传给程序。
 - **被控终端**：默认关闭，在被控设置的访问权限里打开，打开时会确认一次；以 root 运行时不提供，本机也不能新建。shell 跑在 pty 上，断线后保留、重连可接回（重开同一会话即接管，旧连接不再收输出），接回时重画当前屏幕，不带回已滚出屏幕的输出；主控开的会话在退出或切换账号、关闭终端开关、禁止被控或在本机断开连接时结束，两端都没有附着 30 分钟后也会结束。设置页显示运行中的会话数，可一键结束全部。
   - **终端会话页**：侧边栏常驻，列出全部会话，可结束；也能在本机新建会话，或用系统终端接上任一会话（`$TERMINAL` 优先，再找常见的终端模拟器）。命令行是 `OpenUUYC terminal [编号或名字]`、`--list`、`--new [名字]`，控制中心没在跑时新建和接入会以 `gui --background` 把它拉起来。本机经 `$XDG_RUNTIME_DIR/openuuyc/terminal.sock` 接入，只有同一用户能连。本机与主控同时附着时输入输出同步，终端按两边较小的尺寸显示；关掉本地终端只断开这一端。本机开的会话不会因空闲被结束，shell 退出后从列表消失。

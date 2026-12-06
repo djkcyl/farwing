@@ -103,5 +103,7 @@ impl DeviceCenterApp {
         if readable && let Some(reason) = &unavailable {
             ui.colored_label(AMBER, format!("开机自启不可用：{reason}"));
         }
+        #[cfg(target_os = "linux")]
+        self.login_screen_settings(ui);
     }
 }

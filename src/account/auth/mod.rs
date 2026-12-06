@@ -10,6 +10,9 @@ use anyhow::{Context, Result, bail};
 use keyring::{Entry, Error as KeyringError};
 mod generation;
 mod secret;
+/// The Linux login-screen service keeps its own copy of the account.
+#[cfg(target_os = "linux")]
+pub(crate) mod unattended;
 pub(crate) use secret::SecretEntry;
 
 pub(crate) fn enroll_resident() -> Result<()> {

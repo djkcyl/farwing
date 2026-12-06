@@ -25,6 +25,8 @@ mod remote_diagnostics;
 mod startup;
 mod terminal_control;
 mod terminal_sessions;
+#[cfg(target_os = "linux")]
+mod unattended_linux;
 mod update_dialog;
 mod wol_setup;
 
@@ -83,6 +85,8 @@ pub(super) struct CenterUi {
     diagnostics: diagnostics_panel::ViewState,
     wol_setup: wol_setup::ViewState,
     startup: startup::ViewState,
+    #[cfg(target_os = "linux")]
+    login_screen: unattended_linux::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
     host_assist_settings_open: bool,
     host_assist_show_code: bool,

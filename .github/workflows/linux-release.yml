@@ -77,6 +77,9 @@ jobs:
             packaging/linux/openuuyc.service \
             packaging/linux/openuuyc-vkms.socket \
             packaging/linux/openuuyc-vkms.service \
+            packaging/linux/openuuyc-host.service \
+            packaging/linux/openuuyc-sysusers.conf \
+            packaging/linux/openuuyc-greeter.desktop \
             packaging/omarchy/omarchy-menu.jsonc assets/icon-256.png \
             LICENSE THIRD_PARTY_NOTICES; do
             install -Dm644 "$file" "$stage/$file"

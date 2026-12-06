@@ -1,22 +1,25 @@
-//! The unattended host service, as far as Linux has one: a per-user systemd
-//! unit that follows the graphical session.
+//! The unattended host service as far as Linux has one.
 //!
-//! Windows installs a system service that keeps the account online and owns
-//! controlled sessions without a signed-in desktop, with its credentials in a
-//! machine vault. Linux has no equivalent and cannot get one cheaply: capture,
-//! clipboard and audio all come from the compositor session, so a host with
-//! nobody signed in has no picture to send. What Linux does have is
-//! [`startup`]: a systemd user unit, `WantedBy=graphical-session.target`, that
-//! runs the control center with `--background` the way Sunshine runs (or, on
-//! desktops that never reach that target, an XDG autostart entry), so the
-//! desktop client still owns its own account and presence, and every answer
-//! below is still the portable mode's. A machine-wide service would only be
-//! worth it together with a capture path that does not need the session (KMS),
-//! or a virtual display, and would replace these answers.
+//! Windows installs a system service whose resident owns the account in every
+//! session, with the user's GUI managed through it. Linux keeps the desktop
+//! client hosting its own session, because capture, clipboard, audio and the
+//! terminal all come from that session, and adds [`super::unattended`]: a
+//! system service that takes over only the login screen, while nobody is
+//! signed in. So [`resident::managed`] stays false here; [`resident::is_owner`]
+//! marks the service's own processes, whose [`vault`] is the service's state
+//! directory. [`startup`] is the desktop client's own login startup, a systemd
+//! user unit (`WantedBy=graphical-session.target`) the way Sunshine runs, or an
+//! XDG autostart entry on desktops that never reach that target.
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 
-const NO_SERVICE: &str = "Linux 尚未提供后台被控服务";
+const NO_SERVICE: &str = "Linux 的后台服务只接管登录界面";
+
+/// The owner's saved host settings also reach the login-screen service's
+/// copy, so the login screen offers what the desktop allows.
+pub(crate) fn settings_saved() {
+    super::unattended::client::settings_saved();
+}
 
 /// Whether an install, update or uninstall is replacing the service now.
 pub(crate) fn maintaining() -> bool {
@@ -26,16 +29,22 @@ pub(crate) fn maintaining() -> bool {
 pub(crate) mod vault {
     use super::*;
 
-    /// Credentials stay in the user's Secret Service keyring.
+    /// Only the login-screen service keeps a vault: there it is the service's
+    /// own state directory, written by nobody else. The desktop client keeps its
+    /// credentials in the user's Secret Service keyring.
     pub(crate) fn applies() -> Result<bool> {
-        Ok(false)
+        Ok(super::resident::is_owner())
     }
     pub(crate) fn root() -> Result<PathBuf> {
-        bail!(NO_SERVICE)
+        anyhow::ensure!(super::resident::is_owner(), NO_SERVICE);
+        Ok(PathBuf::from(super::super::unattended::STATE_DIR))
     }
     pub(crate) fn owner() -> Result<Option<String>> {
         Ok(None)
     }
+    /// Windows names the vault's users by SID; the Linux service never asks,
+    /// so this only keeps the module the same shape.
+    #[allow(dead_code)]
     pub(crate) fn sid(_pid: u32) -> Result<String> {
         bail!(NO_SERVICE)
     }
@@ -46,11 +55,60 @@ pub(crate) mod vault {
             Sha256::digest(format!("{service}\0{account}"))
         )
     }
-    pub(crate) fn read(_key: &str) -> Result<Option<Vec<u8>>> {
-        bail!(NO_SERVICE)
+    fn path(key: &str) -> Result<PathBuf> {
+        anyhow::ensure!(
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+                && !key.starts_with('.'),
+            "保管库记录名无效"
+        );
+        Ok(root()?.join("secrets").join(key))
     }
-    pub(crate) fn write(_key: &str, _value: Option<&[u8]>) -> Result<()> {
-        bail!(NO_SERVICE)
+    pub(crate) fn read(key: &str) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(path(key)?) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("无法读取登录界面被控服务的保管库"),
+        }
+    }
+    /// Written whole through a private temporary file, so a reader never sees
+    /// half a record.
+    pub(crate) fn write(key: &str, value: Option<&[u8]>) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let path = path(key)?;
+        let Some(value) = value else {
+            return match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(error).context("无法删除登录界面被控服务保管库里的记录")
+                }
+                _ => Ok(()),
+            };
+        };
+        let directory = path.parent().context("保管库路径无效")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)
+            .context("无法创建登录界面被控服务的保管库")?;
+        let temporary = directory.join(format!(".{key}.{}", std::process::id()));
+        let result = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(value)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.context("无法写入登录界面被控服务的保管库")
     }
 }
 
@@ -58,11 +116,20 @@ pub(crate) mod resident {
     use super::*;
     pub(crate) use crate::session::resident::{Reply, Request, Snapshot};
 
-    /// This process is never the service's resident account owner.
+    static OWNER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Whether this process is the login-screen service or its host child, the
+    /// processes that own the service's copy of the account.
     pub(crate) fn is_owner() -> bool {
-        false
+        OWNER.load(std::sync::atomic::Ordering::Acquire)
     }
-    /// The desktop client always owns the account itself.
+    /// Called first thing by the service roles, before logging picks its
+    /// directory from the vault.
+    pub(crate) fn become_owner() {
+        OWNER.store(true, std::sync::atomic::Ordering::Release);
+    }
+    /// The desktop client always hosts its own session; the login-screen
+    /// service only takes the login screen, handed over in [`reserve_presence`].
     pub(crate) fn managed() -> bool {
         false
     }
@@ -661,11 +728,36 @@ pub(crate) mod startup {
 
 /// Holds the per-user lock that lets only one process keep a device's
 /// presence room; two owners would keep kicking each other off the server.
-pub(crate) struct PresenceReservation(#[allow(dead_code)] std::fs::File);
+/// With the login-screen service installed for this user it also holds the
+/// service off the room until the desktop client goes offline.
+pub(crate) struct PresenceReservation {
+    _lock: std::fs::File,
+    _service: Option<super::unattended::client::Hold>,
+}
 
 /// Reserve the device's presence room, or `None` while another process of
-/// this user holds it.
+/// this user holds it, or while the login-screen service is still handing
+/// the room over.
 pub(crate) fn reserve_presence(device: &str) -> Result<Option<PresenceReservation>> {
+    let Some(lock) = presence_lock(device)? else {
+        return Ok(None);
+    };
+    if resident::is_owner() {
+        return Ok(Some(PresenceReservation {
+            _lock: lock,
+            _service: None,
+        }));
+    }
+    match super::unattended::client::hold_step() {
+        super::unattended::client::Step::Pending => Ok(None),
+        super::unattended::client::Step::Ready(service) => Ok(Some(PresenceReservation {
+            _lock: lock,
+            _service: service,
+        })),
+    }
+}
+
+fn presence_lock(device: &str) -> Result<Option<std::fs::File>> {
     anyhow::ensure!(
         !device.is_empty()
             && device
@@ -687,7 +779,7 @@ pub(crate) fn reserve_presence(device: &str) -> Result<Option<PresenceReservatio
         .open(&path)
         .with_context(|| format!("无法打开在线状态锁 {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(PresenceReservation(file))),
+        Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }

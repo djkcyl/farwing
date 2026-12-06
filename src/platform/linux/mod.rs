@@ -30,6 +30,7 @@ pub(crate) mod surface;
 pub(crate) mod system_power;
 pub(crate) mod terminal;
 pub(crate) mod transfer;
+pub(crate) mod unattended;
 mod vaapi_encoder;
 mod video_layer;
 pub(crate) mod virtual_audio;

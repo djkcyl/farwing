@@ -18,13 +18,76 @@ struct Segment {
     id: u32,
     address: *mut u8,
     size: usize,
+    /// A memfd mapping (`munmap`) rather than a SysV attachment (`shmdt`).
+    mapped: bool,
 }
 
 // The segment is only touched from the capture thread that owns the grab.
 unsafe impl Send for Segment {}
 
 impl Segment {
+    /// MIT-SHM 1.2 takes the segment as a file descriptor, which the server
+    /// maps whatever user it runs as. A SysV segment is `0600`, so it works
+    /// only when this process and the X server share a user: the unattended
+    /// service captures the login screen as its own user.
     fn new(connection: &RustConnection, size: usize) -> Result<Self> {
+        let fd_capable = connection
+            .shm_query_version()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|version| (version.major_version, version.minor_version) >= (1, 2));
+        if fd_capable {
+            match Self::memfd(connection, size) {
+                Ok(segment) => return Ok(segment),
+                Err(error) => {
+                    tracing::debug!(error = %format!("{error:#}"), "MIT-SHM 文件描述符附加失败，改用 SysV 共享内存");
+                }
+            }
+        }
+        Self::sysv(connection, size)
+    }
+
+    fn memfd(connection: &RustConnection, size: usize) -> Result<Self> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        // SAFETY: plain memfd/mmap calls with every failure checked; the
+        // descriptor is closed once both the mapping and the server hold it.
+        let fd = unsafe { libc::memfd_create(c"openuuyc-x11-capture".as_ptr(), libc::MFD_CLOEXEC) };
+        ensure!(fd >= 0, "分配共享内存失败");
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let length = libc::off_t::try_from(size).context("共享内存过大")?;
+        ensure!(
+            unsafe { libc::ftruncate(fd.as_raw_fd(), length) } == 0,
+            "分配共享内存失败"
+        );
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        ensure!(address != libc::MAP_FAILED, "映射共享内存失败");
+        let id = connection.generate_id()?;
+        let attached = connection
+            .shm_attach_fd(id, fd, false)
+            .map_err(anyhow::Error::from)
+            .and_then(|cookie| cookie.check().map_err(anyhow::Error::from));
+        if let Err(error) = attached {
+            unsafe { libc::munmap(address, size) };
+            return Err(error.context("X 服务器无法附加共享内存"));
+        }
+        Ok(Self {
+            id,
+            address: address.cast(),
+            size,
+            mapped: true,
+        })
+    }
+
+    fn sysv(connection: &RustConnection, size: usize) -> Result<Self> {
         // SAFETY: plain SysV shared memory calls; every failure is checked and
         // the segment is marked for removal as soon as the server holds it, so
         // it cannot outlive this process.
@@ -49,6 +112,7 @@ impl Segment {
             id,
             address: address.cast(),
             size,
+            mapped: false,
         })
     }
 
@@ -67,7 +131,11 @@ impl Segment {
 
 impl Drop for Segment {
     fn drop(&mut self) {
-        unsafe { libc::shmdt(self.address.cast()) };
+        if self.mapped {
+            unsafe { libc::munmap(self.address.cast(), self.size) };
+        } else {
+            unsafe { libc::shmdt(self.address.cast()) };
+        }
     }
 }
 

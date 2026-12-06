@@ -36,6 +36,10 @@ pub(crate) fn reserve_presence(device: &str) -> anyhow::Result<Option<PresenceRe
     Ok((unsafe { GetLastError() } != ERROR_ALREADY_EXISTS).then_some(handle))
 }
 
+/// Saved host settings reach the resident through `Request::Settings`, so
+/// there is nothing more to do here (Linux syncs its login-screen service).
+pub(crate) fn settings_saved() {}
+
 /// Whether an install, update or uninstall is replacing the service now.
 pub(crate) fn maintaining() -> bool {
     super::components::maintaining()

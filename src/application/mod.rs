@@ -113,6 +113,77 @@ pub fn purge_machine_data() -> anyhow::Result<()> {
     crate::platform::windows::components::application::purge_machine_data()
 }
 
+/// The Linux login-screen service roles of the same executable.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnattendedRole {
+    /// The system service (`openuuyc-host.service`).
+    Run,
+    /// The service's child that hosts on the login screen.
+    Host,
+    /// Root, through pkexec: install and enable for the invoking user.
+    Install,
+    /// Root, through pkexec: disable and remove the service's account copy.
+    Uninstall,
+    /// GDM's login screen asks the service for access.
+    GreeterGrant,
+    /// The owner, from a shell: print the service's state.
+    Status,
+    /// The owner, from a shell: turn login-screen control on or off.
+    Configure(bool),
+}
+
+#[cfg(target_os = "linux")]
+impl UnattendedRole {
+    /// The service and its child own the service's account copy; they must say
+    /// so before logging picks its directory.
+    pub fn begin(self) {
+        if matches!(self, Self::Run | Self::Host) {
+            crate::platform::host_service::resident::become_owner();
+        }
+    }
+    /// Only the service and its child keep a log, in the service's state
+    /// directory; the root and login-screen helpers report on stderr.
+    pub fn logs(self) -> bool {
+        matches!(self, Self::Run | Self::Host)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn unattended(role: UnattendedRole) -> anyhow::Result<()> {
+    use crate::platform::linux::unattended;
+    match role {
+        UnattendedRole::Run => unattended::service::run(),
+        UnattendedRole::Host => unattended::host::run(),
+        UnattendedRole::Install => unattended::install::install(),
+        UnattendedRole::Uninstall => unattended::install::uninstall(),
+        UnattendedRole::GreeterGrant => unattended::greeter::run(),
+        UnattendedRole::Status => {
+            let status = unattended::client::status()?;
+            println!(
+                "登录界面被控：{}\n账号副本：{}\n登录界面：{}\n正在被控：{}\n控制中心占用在线：{}",
+                if status.login_screen { "开" } else { "关" },
+                if status.synced { "有" } else { "无" },
+                if status.greeter {
+                    "已授权"
+                } else if status.wayland_greeter {
+                    unattended::WAYLAND_GREETER
+                } else {
+                    "未显示"
+                },
+                if status.hosting { "是" } else { "否" },
+                if status.held { "是" } else { "否" },
+            );
+            Ok(())
+        }
+        UnattendedRole::Configure(enabled) => {
+            unattended::client::configure(enabled)?;
+            println!("已{}登录界面被控", if enabled { "开启" } else { "关闭" });
+            Ok(())
+        }
+    }
+}
+
 /// Internal crash-recovery role of the same executable.
 pub fn display_recovery(token: &str) -> anyhow::Result<()> {
     crate::features::host::displays::recovery::watch(token)

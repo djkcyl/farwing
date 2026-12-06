@@ -86,6 +86,13 @@ package() {
         "$pkgdir/usr/lib/systemd/system/openuuyc-vkms.socket"
     install -Dm644 packaging/linux/openuuyc-vkms.service \
         "$pkgdir/usr/lib/systemd/system/openuuyc-vkms.service"
+    # 登录界面被控服务：装包不启用，在控制中心里安装时才启用。
+    install -Dm644 packaging/linux/openuuyc-host.service \
+        "$pkgdir/usr/lib/systemd/system/openuuyc-host.service"
+    install -Dm644 packaging/linux/openuuyc-sysusers.conf \
+        "$pkgdir/usr/lib/sysusers.d/openuuyc-sysusers.conf"
+    install -Dm644 packaging/linux/openuuyc-greeter.desktop \
+        "$pkgdir/usr/share/gdm/greeter/autostart/openuuyc-greeter.desktop"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 THIRD_PARTY_NOTICES \
         "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES"

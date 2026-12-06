@@ -45,6 +45,11 @@ assets = [
     ["packaging/linux/60-openuuyc-uinput.rules", "usr/lib/udev/rules.d/", "644"],
     ["packaging/linux/app-openuuyc.service", "usr/lib/systemd/user/", "644"],
     ["packaging/linux/openuuyc.service", "usr/lib/systemd/user/", "644"],
+    # 登录界面被控：系统用户、登录界面里报到的自启动条目。服务单元
+    # openuuyc-host.service 由下面的 systemd-units 装进 /usr/lib/systemd/system。
+    # 文件名保持原样：cargo-deb 生成的 postinst 按这个名字执行 systemd-sysusers。
+    ["packaging/linux/openuuyc-sysusers.conf", "usr/lib/sysusers.d/", "644"],
+    ["packaging/linux/openuuyc-greeter.desktop", "usr/share/gdm/greeter/autostart/", "644"],
     ["README.md", "usr/share/doc/openuuyc/", "644"],
     ["THIRD_PARTY_NOTICES", "usr/share/doc/openuuyc/", "644"],
     ["assets/licenses/*", "usr/share/doc/openuuyc/licenses/", "644"],
@@ -55,7 +60,11 @@ assets = [
 # 要用虚拟屏的人自己 `systemctl enable --now openuuyc-vkms.socket`；以前 enable 过的，
 # 升级后保持 enable。
 maintainer-scripts = "packaging/linux"
-systemd-units = { unit-name = "openuuyc-vkms", enable = false, start = false }
+# openuuyc-host 同样不 enable、不 start：由控制中心经 pkexec 安装时启用。
+systemd-units = [
+    { unit-name = "openuuyc-vkms", enable = false, start = false },
+    { unit-name = "openuuyc-host", enable = false, start = false },
+]
 
 [dependencies]
 anyhow = "1.0"

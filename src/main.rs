@@ -106,6 +106,17 @@ enum Commands {
         #[command(flatten)]
         removal: openuuyc::application::RemovalOptions,
     },
+    /// 登录界面被控服务（由 systemd 与控制中心调用）
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// 登录界面向被控服务申请授权（由 GDM 登录界面启动）
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    GreeterGrant,
     #[command(hide = true)]
     DisplayRecovery { token: String },
     /// 列出或接上本机正在运行的被控终端会话，或指定远端设备上的终端
@@ -184,6 +195,43 @@ enum Commands {
         #[arg(long)]
         force_takeover: bool,
     },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Subcommand, Clone, Copy)]
+enum ServiceAction {
+    /// 运行服务（systemd 单元）
+    Run,
+    /// 服务的子进程：在登录界面上被控
+    Host,
+    /// 以 root 安装并启用，属主是发起的用户
+    Install,
+    /// 以 root 停用并卸载
+    Uninstall,
+    /// 属主：查看服务状态
+    Status,
+    /// 属主：开启登录界面被控（先同步当前账号）
+    Enable,
+    /// 属主：关闭登录界面被控
+    Disable,
+}
+
+#[cfg(target_os = "linux")]
+fn unattended_role(command: &Commands) -> Option<openuuyc::application::UnattendedRole> {
+    use openuuyc::application::UnattendedRole;
+    match command {
+        Commands::Service { action } => Some(match action {
+            ServiceAction::Run => UnattendedRole::Run,
+            ServiceAction::Host => UnattendedRole::Host,
+            ServiceAction::Install => UnattendedRole::Install,
+            ServiceAction::Uninstall => UnattendedRole::Uninstall,
+            ServiceAction::Status => UnattendedRole::Status,
+            ServiceAction::Enable => UnattendedRole::Configure(true),
+            ServiceAction::Disable => UnattendedRole::Configure(false),
+        }),
+        Commands::GreeterGrant => Some(UnattendedRole::GreeterGrant),
+        _ => None,
+    }
 }
 
 /// panic 也写进日志文件。默认钩子只打到 stderr，而桌面会话里 stderr 进
@@ -269,7 +317,15 @@ fn main() -> Result<()> {
     };
     #[cfg(windows)]
     let uninstalling = matches!(command, Commands::Uninstall { .. });
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let uninstalling = {
+        let role = unattended_role(&command);
+        if let Some(role) = role {
+            role.begin();
+        }
+        role.is_some_and(|role| !role.logs())
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let uninstalling = false;
     let _logging = if uninstalling {
         None
@@ -362,6 +418,10 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Commands::CaptureAgent { pipe, parent } => {
             openuuyc::application::capture_agent(&pipe, parent)
+        }
+        #[cfg(target_os = "linux")]
+        Commands::Service { .. } | Commands::GreeterGrant => {
+            openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
         }
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
         Commands::Terminal {
@@ -487,6 +547,8 @@ fn internal_role(command: &Commands) -> bool {
         Commands::PluginHost { .. }
         | Commands::PluginVideoHost
         | Commands::DisplayRecovery { .. } => true,
+        #[cfg(target_os = "linux")]
+        Commands::Service { .. } | Commands::GreeterGrant => true,
         #[cfg(windows)]
         Commands::Notification { .. }
         | Commands::Component { .. }

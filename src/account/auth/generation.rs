@@ -1,7 +1,7 @@
 //! Registration/auth format boundary: discard prior records, never migrate them.
 use super::{IDENTITY_ACCOUNT, SERVICE, SESSION_ACCOUNT, SecretEntry, credential_store_lock};
 use anyhow::{Context, Result};
-use keyring::{Entry, Error};
+use keyring::Error;
 use std::sync::{LazyLock, Mutex};
 
 pub(super) const ACCOUNT: &str = "registration-generation";
@@ -39,13 +39,16 @@ pub(super) fn ensure() -> Result<()> {
         marker.set_secret(CURRENT)?;
         tracing::info!("local registration and authentication reset for real-device registration");
     }
+    // Windows only: there the vault is shared with the user's GUI. The Linux
+    // service never touches the owner's keyring.
+    #[cfg(windows)]
     if managed && vault::sid(std::process::id())? != "S-1-5-18" {
         // SYSTEM cannot clean the enrolled user's Credential Manager. The
         // user's GUI discards those inactive portable copies once as well.
-        let local = Entry::new(SERVICE, ACCOUNT)?;
+        let local = keyring::Entry::new(SERVICE, ACCOUNT)?;
         if !is_current(local.get_secret())? {
             for name in [IDENTITY_ACCOUNT, SESSION_ACCOUNT] {
-                deleted(Entry::new(SERVICE, name)?.delete_credential())?;
+                deleted(keyring::Entry::new(SERVICE, name)?.delete_credential())?;
             }
             local.set_secret(CURRENT)?;
         }

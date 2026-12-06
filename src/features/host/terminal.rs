@@ -1192,10 +1192,17 @@ pub(crate) fn end_all() {
 /// user, is told the same thing the service would answer and does not offer
 /// a switch every connection would refuse.
 pub(crate) fn unavailable() -> Option<&'static str> {
-    crate::platform::terminal::unavailable().or_else(|| {
-        crate::platform::host_service::resident::managed()
-            .then_some("无人值守模式以 SYSTEM 身份运行，不提供终端")
-    })
+    crate::platform::terminal::unavailable()
+        .or_else(|| {
+            crate::platform::host_service::resident::managed()
+                .then_some("无人值守模式以 SYSTEM 身份运行，不提供终端")
+        })
+        // The service's own processes (the Linux login-screen service runs as
+        // its system user): a shell there would be that user's, not anyone's
+        // who signed in. Its saved settings keep the terminal off as well.
+        .or_else(|| {
+            crate::platform::host_service::resident::is_owner().then_some("后台服务不提供终端")
+        })
 }
 
 /// Why the local user cannot open a shell from this machine's sessions page
