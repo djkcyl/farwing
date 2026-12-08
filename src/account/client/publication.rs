@@ -258,10 +258,14 @@ async fn synchronize(
 
     // The account snapshot and verify_owner bind this job to this application's
     // current registered identity. Hardware descriptions are not identity proofs.
-    let content_type = image_content_type(&image).context(crate::i18n::t().session.wallpaper_format_unsupported)?;
+    anyhow::ensure!(
+        farwing_protocol::wallpaper::split(&image).is_some(),
+        "{}",
+        crate::i18n::t().session.wallpaper_format_unsupported
+    );
     reporting::update(|s| s.wallpaper = crate::i18n::t().session.wallpaper_uploading.into());
     verify_owner(&device, &identity, &session).await?;
-    let binding = api.upload_wallpaper(image, content_type).await;
+    let binding = api.upload_wallpaper(image).await;
     verify_owner(&device, &identity, &session).await?;
     let uploaded_url = match &binding {
         Ok(url) => url.clone(),
@@ -300,15 +304,3 @@ async fn synchronize(
     bail!("wallpaper upload accepted but readback differs; upload not replayed")
 }
 
-/// Content type of an encoded wallpaper image, from its magic bytes.
-fn image_content_type(image: &[u8]) -> Option<&'static str> {
-    if image.starts_with(&[0x89, b'P', b'N', b'G']) {
-        Some("image/png")
-    } else if image.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if image.starts_with(b"BM") {
-        Some("image/bmp")
-    } else {
-        None
-    }
-}

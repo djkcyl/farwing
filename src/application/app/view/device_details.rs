@@ -595,11 +595,11 @@ impl DeviceCenterApp {
         let texture = self
             .center_ui
             .wallpapers
-            .texture(ui.ctx(), &id, &device.wallpaper_url);
+            .texture(ui.ctx(), &id, &device.wallpaper_url, crate::application::wallpaper::Size::Full);
         let text = &t().center;
         let wallpaper_note = if device.wallpaper_url.is_empty() {
             text.no_wallpaper
-        } else if self.center_ui.wallpapers.failed(&id) {
+        } else if self.center_ui.wallpapers.failed(&id, crate::application::wallpaper::Size::Full) {
             text.wallpaper_failed
         } else {
             text.loading_wallpaper

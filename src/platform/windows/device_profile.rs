@@ -1,6 +1,6 @@
 //! Windows device facts and the registered user's static desktop wallpaper.
 use crate::i18n::t;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf};
 use windows::{
@@ -568,13 +568,13 @@ pub(crate) fn wallpaper_image(source: &WallpaperSource) -> Result<Vec<u8>> {
     let orientation = decoder.orientation()?;
     let mut decoded = image::DynamicImage::from_decoder(decoder)?;
     decoded.apply_orientation(orientation);
-    let jpeg = compose_wallpaper(decoded)?;
+    let upload = compose_wallpaper(decoded)?;
     ensure!(
         wallpaper_source_inner(&user)? == *source,
         "{}",
         t().system.wallpaper_changed
     );
-    Ok(jpeg)
+    Ok(upload)
 }
 fn compose_wallpaper(decoded: image::DynamicImage) -> Result<Vec<u8>> {
     // Device cards use 16:9: crop centrally without stretching the source.
@@ -588,15 +588,61 @@ fn compose_wallpaper(decoded: image::DynamicImage) -> Result<Vec<u8>> {
         width,
         height,
     );
-    // The user's wallpaper as it is: no logo or other marks on it.
-    let wallpaper = if width > 3200 {
-        crop.resize_exact(3200, 1800, image::imageops::FilterType::Lanczos3)
-            .to_rgb8()
-    } else {
-        crop.to_rgb8()
+    // The user's wallpaper as it is: no logo or other marks on it. Two lossy
+    // WebP sizes, scaled down keeping the ratio (`farwing_protocol::wallpaper`).
+    use farwing_protocol::wallpaper::{FULL, SMALL, join};
+    let scaled = |(w, h): (u32, u32)| {
+        if width > w {
+            crop.resize_exact(w, h, image::imageops::FilterType::Lanczos3).to_rgb8()
+        } else {
+            crop.to_rgb8()
+        }
     };
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 88)
-        .encode_image(&image::DynamicImage::ImageRgb8(wallpaper))?;
-    Ok(jpeg)
+    let (full, small) = (scaled(FULL), scaled(SMALL));
+    let small = webp(&small, 75.0)?;
+    // Lower the full image's quality until both fit the server's limit.
+    for quality in [80.0, 70.0, 60.0, 45.0, 30.0] {
+        let full = webp(&full, quality)?;
+        if full.len() + small.len() <= farwing_protocol::limits::MAX_WALLPAPER_BYTES {
+            return Ok(join(&full, &small));
+        }
+    }
+    bail!("{}", t().system.wallpaper_too_large)
+}
+fn webp(pixels: &image::RgbImage, quality: f32) -> Result<Vec<u8>> {
+    let encoded = webp::Encoder::from_rgb(pixels.as_raw(), pixels.width(), pixels.height())
+        .encode_simple(false, quality)
+        .map_err(|error| anyhow::anyhow!("WebP: {error:?}"))?;
+    Ok(encoded.to_vec())
+}
+
+#[cfg(test)]
+mod wallpaper_tests {
+    #[test]
+    fn a_4k_wallpaper_becomes_two_webp_sizes_within_the_limit() {
+        // A busy picture: noise compresses worst.
+        let mut seed = 0x2545_f491_u32;
+        let noisy = image::RgbImage::from_fn(3840, 2400, |x, y| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            image::Rgb([(x / 15) as u8, (y / 10) as u8, (seed & 0xff) as u8])
+        });
+        let started = std::time::Instant::now();
+        let upload = super::compose_wallpaper(image::DynamicImage::ImageRgb8(noisy)).unwrap();
+        let (full, small) = farwing_protocol::wallpaper::split(&upload).unwrap();
+        let size = |data: &[u8]| {
+            let decoded = image::load_from_memory_with_format(data, image::ImageFormat::WebP).unwrap();
+            (decoded.width(), decoded.height())
+        };
+        assert_eq!(size(full), (1920, 1080));
+        assert_eq!(size(small), (640, 360));
+        assert!(upload.len() <= farwing_protocol::limits::MAX_WALLPAPER_BYTES);
+        println!(
+            "full {} KiB, small {} KiB, {} ms",
+            full.len() / 1024,
+            small.len() / 1024,
+            started.elapsed().as_millis()
+        );
+    }
 }

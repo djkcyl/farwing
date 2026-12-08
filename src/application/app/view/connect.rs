@@ -453,7 +453,7 @@ impl DeviceCenterApp {
         let texture =
             self.center_ui
                 .wallpapers
-                .texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
+                .texture(ui.ctx(), &device.device_id, &device.wallpaper_url, crate::application::wallpaper::Size::Small);
         let chips: Vec<(&str, Color32)> = if on_lan {
             vec![(t().center.on_lan, GREEN)]
         } else {

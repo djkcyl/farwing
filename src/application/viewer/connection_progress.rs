@@ -171,7 +171,10 @@ impl ConnectionProgressApp {
         let texture = self.last_frame_texture.clone().or_else(|| {
             self.background
                 .as_ref()
-                .and_then(|s| self.wallpapers.texture(&ctx, &s.device_id, &s.url))
+                .and_then(|s| {
+                    self.wallpapers
+                        .texture(&ctx, &s.device_id, &s.url, crate::application::wallpaper::Size::Full)
+                })
         });
         if let Some(texture) = &texture {
             controls::connection_wallpaper(ui, texture, self.details_open);

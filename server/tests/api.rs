@@ -750,16 +750,26 @@ async fn wallpaper_upload_download() {
 
     let send_raw = |dev: &Dev, bytes: Vec<u8>| {
         srv.signed(Method::PUT, "/api/v2/devices/self/wallpaper", dev, bytes)
-            .header("content-type", "application/octet-stream")
+            .header("content-type", "image/webp")
     };
-    srv.send(send_raw(&a, b"GIF89a....".to_vec()))
-        .await
-        .err(400, "bad_request");
-    let too_big = {
-        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
-        v.resize(4 * 1024 * 1024 + 1, 0);
-        v
+    let webp = |payload: &[u8]| {
+        let mut file = b"RIFF".to_vec();
+        file.extend(((payload.len() + 4) as u32).to_le_bytes());
+        file.extend(b"WEBP");
+        file.extend(payload);
+        if payload.len() % 2 == 1 {
+            file.push(0);
+        }
+        file
     };
+    let full = webp(&[7u8; 4000]);
+    let small = webp(&[5u8; 900]);
+    // One image, or anything else, is refused.
+    srv.send(send_raw(&a, full.clone())).await.err(400, "bad_request");
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[7u8; 1000]);
+    srv.send(send_raw(&a, png)).await.err(400, "bad_request");
+    let too_big = [webp(&vec![1u8; 1024 * 1024]), small.clone()].concat();
     srv.send(send_raw(&a, too_big))
         .await
         .err(413, "payload_too_large");
@@ -774,9 +784,7 @@ async fn wallpaper_upload_download() {
     .await
     .err(413, "payload_too_large");
 
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    png.extend_from_slice(&[7u8; 1000]);
-    let r = srv.send(send_raw(&a, png.clone())).await;
+    let r = srv.send(send_raw(&a, [full.clone(), small.clone()].concat())).await;
     let url = r.ok()["wallpaper_url"].as_str().unwrap().to_owned();
     assert!(
         url.starts_with(&format!("/api/v2/devices/{}/wallpaper?v=", a.id)),
@@ -788,10 +796,11 @@ async fn wallpaper_upload_download() {
 
     let resp = srv.req(Method::GET, &url, &b).send().await.unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers()["content-type"], "image/png");
+    assert_eq!(resp.headers()["content-type"], "image/webp");
+    assert_eq!(resp.headers()["cache-control"], "private, max-age=31536000, immutable");
     let etag = resp.headers()["etag"].to_str().unwrap().to_owned();
     assert!(url.contains(&etag.trim_matches('"')[..16]));
-    assert_eq!(resp.bytes().await.unwrap().to_vec(), png);
+    assert_eq!(resp.bytes().await.unwrap().to_vec(), full);
     let resp = srv
         .req(Method::GET, &url, &b)
         .header("if-none-match", &etag)
@@ -799,6 +808,34 @@ async fn wallpaper_upload_download() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 304);
+
+    let small_url = farwing_protocol::wallpaper::small_url(&url);
+    let resp = srv.req(Method::GET, &small_url, &b).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_ne!(resp.headers()["etag"].to_str().unwrap(), etag);
+    assert_eq!(resp.bytes().await.unwrap().to_vec(), small);
+
+    // A URL naming another version is not cached.
+    let stale = format!("/api/v2/devices/{}/wallpaper?v=0000", a.id);
+    let resp = srv.req(Method::GET, &stale, &b).send().await.unwrap();
+    assert_eq!(resp.headers()["cache-control"], "private, no-cache");
+
+    // A new upload replaces the files of the old one.
+    let next = [webp(&[9u8; 3000]), webp(&[3u8; 700])].concat();
+    let r = srv.send(send_raw(&a, next)).await;
+    let next_url = r.ok()["wallpaper_url"].as_str().unwrap().to_owned();
+    assert_ne!(next_url, url);
+    let files = std::fs::read_dir(srv.cfg.wallpaper_dir())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&a.id)
+        })
+        .count();
+    assert_eq!(files, 2);
 
     srv.shutdown().await;
 }

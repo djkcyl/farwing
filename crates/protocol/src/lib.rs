@@ -20,6 +20,7 @@ pub mod error;
 pub mod ids;
 pub mod realtime;
 pub mod session;
+pub mod wallpaper;
 
 #[cfg(feature = "crypto")]
 pub mod crypto;
@@ -59,8 +60,8 @@ pub mod headers {
 pub mod limits {
     /// Maximum HTTPS JSON request body.
     pub const MAX_JSON_BODY: usize = 64 * 1024;
-    /// Maximum wallpaper upload.
-    pub const MAX_WALLPAPER_BYTES: usize = 4 * 1024 * 1024;
+    /// Maximum wallpaper upload: both WebP sizes together (`wallpaper`).
+    pub const MAX_WALLPAPER_BYTES: usize = 1024 * 1024;
     /// Maximum realtime frame.
     pub const MAX_WS_FRAME: usize = 1024 * 1024;
     /// Maximum SDP carried by `rtc.offer`/`rtc.answer`.

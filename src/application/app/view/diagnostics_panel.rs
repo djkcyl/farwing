@@ -307,6 +307,7 @@ impl DeviceCenterApp {
                 ui.ctx(),
                 &snapshot.device_id,
                 &snapshot.wallpaper_url,
+                crate::application::wallpaper::Size::Small,
             ) {
                 let width = ui.available_width().min(640.0);
                 ui.add(

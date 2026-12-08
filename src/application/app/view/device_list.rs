@@ -34,7 +34,7 @@ pub(super) fn known_picture(
         .chain(&list.shared)
         .find(|d| d.device_id == id)?;
     Some((
-        wallpapers.texture(ctx, &device.device_id, &device.wallpaper_url),
+        wallpapers.texture(ctx, &device.device_id, &device.wallpaper_url, crate::application::wallpaper::Size::Small),
         device.platform,
     ))
 }

@@ -223,6 +223,7 @@ impl DeviceCenterApp {
                 ui.ctx(),
                 &device.device_id,
                 &device.wallpaper_url,
+                crate::application::wallpaper::Size::Small,
             );
             let status = self.device_status(device);
             let chips: Vec<(&str, Color32)> = if *current {
@@ -282,7 +283,12 @@ fn own_row(
     wallpapers: &mut crate::application::wallpaper::Wallpapers,
 ) -> Option<Action> {
     let device = &entry.device;
-    let texture = wallpapers.texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
+    let texture = wallpapers.texture(
+        ui.ctx(),
+        &device.device_id,
+        &device.wallpaper_url,
+        crate::application::wallpaper::Size::Small,
+    );
     let text = &t().center;
     let chips: Vec<(&str, Color32)> = if entry.current {
         vec![(text.page_this_device, theme::ACCENT)]

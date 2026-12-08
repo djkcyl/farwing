@@ -1,7 +1,7 @@
 // A device as a card: wallpaper, name, state and "watch in the browser".
 import { useEffect, useState } from 'react';
 import { useT } from '../i18n/react';
-import { fetchBlob } from '../lib/api';
+import { fetchBlob, wallpaperUrl } from '../lib/api';
 import { ago, deviceIdText, displayName, platformText, shareSummary } from '../lib/format';
 import { Link, navigate } from '../lib/router';
 import type { Device } from '../lib/types';
@@ -9,35 +9,54 @@ import { viewBlocker } from '../lib/devices';
 import { Icon } from './icons';
 import { Button, Online } from './kit';
 
+/// Wallpapers already loaded on this page, by URL. A wallpaper URL names one
+/// version of the image, so an entry never goes stale; the browser keeps the
+/// files themselves (the server marks them immutable).
+const shots = new Map<string, Promise<string>>();
+const MAX_SHOTS = 128;
+
+function loadShot(url: string): Promise<string> {
+  let shot = shots.get(url);
+  if (!shot) {
+    shot = fetchBlob(url).then((blob) => URL.createObjectURL(blob));
+    shot.catch(() => shots.delete(url));
+    shots.set(url, shot);
+    if (shots.size > MAX_SHOTS) {
+      const [oldest, gone] = shots.entries().next().value!;
+      shots.delete(oldest);
+      gone.then((objectUrl) => URL.revokeObjectURL(objectUrl)).catch(() => undefined);
+    }
+  }
+  return shot;
+}
+
 /// A device's desktop (its wallpaper), or its system's mark: a browser
-/// shows a globe, a computer without a wallpaper a screen.
+/// shows a globe, a computer without a wallpaper a screen. Cards take the
+/// small image (360p), the device page the full one (1080p).
 export function DeviceShot({
   device,
   className = 'device-shot',
   iconSize = 34,
+  size = 'small',
 }: {
   device?: Pick<Device, 'wallpaper_url' | 'platform'>;
   className?: string;
   iconSize?: number;
+  size?: 'small' | 'full';
 }) {
-  const [url, setUrl] = useState<string>();
-  const wallpaper = device?.wallpaper_url;
+  const wallpaper = device?.wallpaper_url ? wallpaperUrl(device.wallpaper_url, size) : '';
+  const [shown, setShown] = useState<{ wallpaper: string; url: string }>();
   useEffect(() => {
     if (!wallpaper) return;
     let alive = true;
-    let objectUrl: string | undefined;
-    fetchBlob(wallpaper)
-      .then((blob) => {
-        objectUrl = URL.createObjectURL(blob);
-        if (alive) setUrl(objectUrl);
-        else URL.revokeObjectURL(objectUrl);
-      })
+    loadShot(wallpaper)
+      .then((url) => alive && setShown({ wallpaper, url }))
       .catch(() => undefined);
     return () => {
       alive = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [wallpaper]);
+  const url = shown?.wallpaper === wallpaper ? shown.url : undefined;
   return (
     <div className={className} style={url ? { backgroundImage: `url(${url})` } : undefined}>
       {!url && <Icon name={device?.platform === 'web' ? 'globe' : 'monitor'} size={iconSize} />}

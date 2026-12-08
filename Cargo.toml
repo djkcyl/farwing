@@ -42,6 +42,7 @@ sonora = "0.3"
 realfft = "3.5"
 hyper = { version = "1.11.1", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif", "webp"] }
+webp = { version = "0.3.1", default-features = false }
 keyring = "4.1.6"
 keyring-core = "=1.0.0"
 kcp = { path = "vendor/kcp" }

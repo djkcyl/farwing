@@ -133,7 +133,7 @@ export default function DeviceDetail({ params }: { params: Record<string, string
       />
       <div className="grid grid-2">
         <Card title={m.info}>
-          {device && <DeviceShot device={device} className="device-shot detail-shot" />}
+          {device && <DeviceShot device={device} className="device-shot detail-shot" size="full" />}
           <Rows>
             <Row label={t.account.deviceId}>
               <Copy text={d.device_id} display={deviceIdText(d.device_id)} />

@@ -68,7 +68,7 @@ Farwing Protocol 是 Farwing Client 与 Farwing Server 之间、以及两个 Far
 | 项 | 值 |
 |----|----|
 | HTTPS JSON 请求体 | 64 KiB（超出 `413 payload_too_large`） |
-| 壁纸上传 | 4 MiB |
+| 壁纸上传 | 1 MiB（两张 WebP 合计） |
 | WSS 单帧 / SDP | 1 MiB / 1 MiB |
 | 单个候选（序列化后） | 2 KiB |
 | 每次尝试、每个方向的候选数 | 256 |
@@ -216,7 +216,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 | `POST /devices/{id}/power` | 账号 | `{action}` | `PowerReceipt` |
 | `PUT /devices/self/policy` | 任一 | `DevicePolicy` | 规范化后的 `DevicePolicy` |
 | `GET /devices/self/friend-access` | 账号 | — | `FriendAccessList`（§3.12） |
-| `PUT /devices/self/wallpaper` | 账号 | PNG/JPEG/BMP 原始字节（≤ 4 MiB） | `{wallpaper_url}` |
+| `PUT /devices/self/wallpaper` | 账号 | 两张有损 WebP 紧接着：1080p 全图在前、360p 小图在后（合计 ≤ 1 MiB） | `{wallpaper_url}` |
 | `PUT /devices/self/wol` | 账号 | `{mac, inner_ip, subnet_mask}` | `{supported}` |
 | `POST /power/{request_id}/result` | 任一 | `{code, message, state}` | `{}` |
 | `GET /updates/{platform}?channel=stable\|beta` | 无 | — | `{latest: ReleaseInfo \| null}` |
@@ -323,7 +323,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 - `DeviceDetail`：`{device_id, alias, platform, os, version, online, registered_at, last_seen_at, connect_id, hardware, owner}`；好友设备不含 `connect_id` 与 `hardware`。
 - 改名（1–64 个可打印字符）与删除只限本账号设备（好友设备 `403`）。删除即解绑：令牌吊销、实时连接以 `4003` 断开。
 - `PUT /devices/self/policy` 设置主人策略；变化时推送 `device.changed{updated}`。
-- 壁纸：上传按内容识别 PNG/JPEG/BMP；读取对本账号与好友可见的设备有效，支持 `ETag` / `If-None-Match`。
+- 壁纸：被控把桌面壁纸裁成 16:9，等比缩到 1920×1080（全图）与 640×360（小图），各编码为有损 WebP，一次上传（`farwing_protocol::wallpaper`：每张都是 RIFF 文件，头部给出长度；两张合计超过 1 MiB 时降低全图质量）。服务器只收这种格式，每个版本存成两个文件。读取对本账号与好友可见的设备有效：`wallpaper_url` 为全图，加 `size=small` 为小图（设备列表与卡片用小图，设备详情与连接时的背景用全图）；`wallpaper_url` 带版本 `v`，与当前版本一致时回 `Cache-Control: private, max-age=31536000, immutable`，否则 `no-cache`；支持 `ETag` / `If-None-Match`（小图的 ETag 另带 `-small`）。客户端按 URL 缓存：原生客户端把下载的 WebP 原样存在 `cache/wallpapers/v2`，网页端在页面内与浏览器缓存里各留一份。
 
 ### 3.9 配置与更新
 

@@ -1,4 +1,7 @@
 //! Bounded wallpaper memory/disk cache; downloads never use account credentials.
+//! A device's wallpaper comes in two WebP sizes (`farwing_protocol::wallpaper`):
+//! lists and cards take the small one, large views the full one. Its URL names
+//! its version, so what is cached for a URL never goes stale.
 mod disk;
 use anyhow::{Context, Result, bail};
 use std::{
@@ -29,6 +32,29 @@ impl std::fmt::Debug for Source {
     }
 }
 
+/// Which of a wallpaper's two images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Size {
+    /// 360p: device lists and cards.
+    Small,
+    /// 1080p: device details, the connection's backdrop.
+    Full,
+}
+impl Size {
+    fn url(self, url: &str) -> String {
+        match self {
+            Self::Small => farwing_protocol::wallpaper::small_url(url),
+            Self::Full => url.to_owned(),
+        }
+    }
+    fn bounds(self) -> (u32, u32) {
+        match self {
+            Self::Small => farwing_protocol::wallpaper::SMALL,
+            Self::Full => farwing_protocol::wallpaper::FULL,
+        }
+    }
+}
+
 struct Entry {
     url: String,
     ticket: u64,
@@ -38,18 +64,18 @@ struct Entry {
 }
 
 struct Loaded {
-    id: String,
+    id: (String, Size),
     ticket: u64,
     pixels: Option<egui::ColorImage>,
     complete: bool,
 }
 
 pub(crate) struct Wallpapers {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<(String, Size), Entry>,
     tasks: HashMap<u64, CancellationToken>,
     sender: mpsc::Sender<Loaded>,
     receiver: mpsc::Receiver<Loaded>,
-    refresh: HashSet<String>,
+    refresh: HashSet<(String, Size)>,
     next: u64,
     clock: u64,
 }
@@ -79,16 +105,25 @@ impl Wallpapers {
     }
 
     pub fn invalidate(&mut self, id: &str) {
-        if let Some(entry) = self.entries.remove(id)
+        for size in [Size::Small, Size::Full] {
+            self.drop_entry(&(id.to_owned(), size));
+        }
+    }
+
+    fn drop_entry(&mut self, key: &(String, Size)) {
+        if let Some(entry) = self.entries.remove(key)
             && let Some(cancel) = self.tasks.get(&entry.ticket)
         {
             cancel.cancel();
         }
     }
 
+    /// Both images of device `id` are downloaded again.
     pub fn refresh(&mut self, id: &str) {
         self.invalidate(id);
-        self.refresh.insert(id.into());
+        for size in [Size::Small, Size::Full] {
+            self.refresh.insert((id.into(), size));
+        }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
@@ -117,24 +152,30 @@ impl Wallpapers {
         }
     }
 
-    pub fn failed(&self, id: &str) -> bool {
-        self.entries.get(id).is_some_and(|e| e.failed)
+    pub fn failed(&self, id: &str, size: Size) -> bool {
+        self.entries
+            .get(&(id.to_owned(), size))
+            .is_some_and(|e| e.failed)
     }
 
+    /// `url`: the device's `wallpaper_url`; `size` picks the image.
     pub fn texture(
         &mut self,
         ctx: &egui::Context,
         id: &str,
         url: &str,
+        size: Size,
     ) -> Option<egui::TextureHandle> {
         self.clock = self.clock.wrapping_add(1);
-        if let Some(entry) = self.entries.get_mut(id)
+        let key = (id.to_owned(), size);
+        let url = size.url(url);
+        if let Some(entry) = self.entries.get_mut(&key)
             && entry.url == url
         {
             entry.touched = self.clock;
             return entry.texture.clone();
         }
-        self.invalidate(id);
+        self.drop_entry(&key);
         if url.is_empty() || self.tasks.len() >= 3 {
             return None;
         }
@@ -145,15 +186,15 @@ impl Wallpapers {
                 .min_by_key(|(_, e)| e.touched)
                 .map(|(id, _)| id.clone())
         {
-            self.invalidate(&oldest);
+            self.drop_entry(&oldest);
         }
         self.next = self.next.wrapping_add(1);
         let ticket = self.next;
         let cancel = CancellationToken::new();
         self.entries.insert(
-            id.into(),
+            key.clone(),
             Entry {
-                url: url.into(),
+                url: url.clone(),
                 ticket,
                 touched: self.clock,
                 texture: None,
@@ -162,17 +203,17 @@ impl Wallpapers {
         );
         self.tasks.insert(ticket, cancel.clone());
         let sender = self.sender.clone();
-        let key = id.to_owned();
+        let address = url.clone();
+        let disk_path = disk::path(id, &url);
+        let force_refresh = self.refresh.remove(&key);
         let id = key.clone();
-        let address = url.to_owned();
-        let disk_path = disk::path(&id, url);
-        let force_refresh = self.refresh.remove(&id);
         let repaint = ctx.clone();
         let result = std::thread::Builder::new()
             .name("wallpaper".into())
             .spawn(move || {
                 let pixels = load(
                     &address,
+                    size.bounds(),
                     disk_path.as_deref(),
                     force_refresh,
                     &cancel,
@@ -211,16 +252,17 @@ impl Drop for Wallpapers {
     }
 }
 
-fn decode(bytes: Vec<u8>) -> Result<image::RgbaImage> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Result<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes));
+    reader.set_format(image::ImageFormat::WebP);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode()?;
-    Ok(if image.width() > 960 || image.height() > 540 {
-        image.thumbnail(960, 540)
+    Ok(if image.width() > width || image.height() > height {
+        image.thumbnail(width, height)
     } else {
         image
     }
@@ -236,6 +278,7 @@ fn color_image(pixels: &image::RgbaImage) -> egui::ColorImage {
 
 fn load(
     address: &str,
+    bounds: (u32, u32),
     path: Option<&Path>,
     force_refresh: bool,
     cancel: &CancellationToken,
@@ -244,11 +287,11 @@ fn load(
     if cancel.is_cancelled() {
         bail!("cancelled");
     }
-    if let Some((pixels, fresh)) = path
+    if let Some(pixels) = path
         .and_then(|path| disk::read(path).ok())
-        .and_then(|(bytes, fresh)| decode(bytes).ok().map(|pixels| (pixels, fresh)))
+        .and_then(|bytes| decode(&bytes, bounds).ok())
     {
-        if fresh && !force_refresh {
+        if !force_refresh {
             return Ok(color_image(&pixels));
         }
         // Keep the old image visible if the background refresh fails.
@@ -267,12 +310,10 @@ fn load(
     if cancel.is_cancelled() {
         bail!("cancelled");
     }
-    let pixels = decode(bytes)?;
+    let pixels = decode(&bytes, bounds)?;
+    // The WebP as the server sent it: small, and decoded again in a moment.
     if let Some(path) = path {
-        let mut png = Cursor::new(Vec::new());
-        if pixels.write_to(&mut png, image::ImageFormat::Png).is_ok() {
-            let _ = disk::write(path, png.get_ref(), cancel);
-        }
+        let _ = disk::write(path, &bytes, cancel);
     }
     Ok(color_image(&pixels))
 }

@@ -7,7 +7,7 @@ use crate::db::{self, DeviceRow, UserRow};
 use crate::error::{ApiError, ApiResult};
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use farwing_protocol::api::{
@@ -535,53 +535,76 @@ pub async fn set_policy(
     Ok(Json(policy))
 }
 
-fn sniff_image(data: &[u8]) -> Option<&'static str> {
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if data.len() >= 26 && data.starts_with(b"BM") {
-        Some("image/bmp")
-    } else {
-        None
-    }
+/// The files of one wallpaper version: the full image and the small one.
+/// Each upload gets new names, so a URL never serves another version's
+/// image while an upload is being stored.
+fn wallpaper_files(app: &App, device_id: &str, etag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = app.cfg().wallpaper_dir();
+    let version = &etag[..etag.len().min(16)];
+    (
+        dir.join(format!("{device_id}-{version}.webp")),
+        dir.join(format!("{device_id}-{version}.small.webp")),
+    )
 }
 
-fn wallpaper_path(app: &App, device_id: &str) -> std::path::PathBuf {
-    app.cfg().wallpaper_dir().join(device_id)
-}
-
-/// `PUT /api/v2/devices/self/wallpaper` (raw PNG/JPEG/BMP body).
+/// `PUT /api/v2/devices/self/wallpaper`: two WebP images, the full one and
+/// then the small one (`farwing_protocol::wallpaper`), at most 1 MiB.
 pub async fn put_wallpaper(
     State(app): State<App>,
     auth: AccountAuth,
     req: Request,
 ) -> ApiResult<Json<WallpaperResponse>> {
     let body = super::read_body(req, limits::MAX_WALLPAPER_BYTES).await?;
-    let Some(content_type) = sniff_image(&body) else {
-        return Err(ApiError::bad_request("wallpaper must be PNG, JPEG or BMP"));
+    let Some((full, small)) = farwing_protocol::wallpaper::split(&body) else {
+        return Err(ApiError::bad_request(
+            "wallpaper must be two WebP images, the full one and then the small one",
+        ));
     };
     let etag = sha256_hex(&body);
     let dir = app.cfg().wallpaper_dir();
-    let path = wallpaper_path(&app, &auth.device.id);
-    let tmp = dir.join(format!(
-        "{}.tmp-{}",
-        auth.device.id,
-        crate::crypto::new_uuid()
-    ));
+    let device = auth.device.id.clone();
+    let (full_path, small_path) = wallpaper_files(&app, &device, &etag);
+    let store = |path: std::path::PathBuf, data: Vec<u8>| {
+        let tmp = dir.join(format!("{device}.tmp-{}", crate::crypto::new_uuid()));
+        async move {
+            let result = async {
+                tokio::fs::write(&tmp, &data).await?;
+                tokio::fs::rename(&tmp, &path).await
+            }
+            .await;
+            if result.is_err() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            result
+        }
+    };
     let write = async {
         tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::write(&tmp, &body).await?;
-        tokio::fs::rename(&tmp, &path).await
+        store(full_path.clone(), full.to_vec()).await?;
+        store(small_path.clone(), small.to_vec()).await
     };
     if let Err(e) = write.await {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(anyhow::anyhow!("storing wallpaper: {e}").into());
     }
-    let (id, e2) = (auth.device.id.clone(), etag.clone());
+    let (id, e2) = (device.clone(), etag.clone());
     app.db
-        .call(move |c| db::set_wallpaper(c, &id, Some(&e2), Some(content_type)))
+        .call(move |c| db::set_wallpaper(c, &id, Some(&e2), Some("image/webp")))
         .await?;
+    // Earlier versions are not served any more.
+    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+        let prefix = format!("{device}-");
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (name.starts_with(&prefix) || *name == *device)
+                && path != full_path
+                && path != small_path
+            {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
     let mut row = auth.device.clone();
     row.wallpaper_etag = Some(etag);
     notify_changed(&app, &row.id, DeviceChangeKind::Updated, false).await;
@@ -590,27 +613,56 @@ pub async fn put_wallpaper(
     }))
 }
 
-/// `GET /api/v2/devices/{id}/wallpaper` (own and shared devices).
+#[derive(serde::Deserialize)]
+pub struct WallpaperQuery {
+    /// The version the URL names (`wallpaper_url`).
+    v: Option<String>,
+    /// `small`: the 360p image.
+    size: Option<String>,
+}
+
+/// `GET /api/v2/devices/{id}/wallpaper[?v=…][&size=small]` (own and shared
+/// devices). A URL naming the current version never changes: it is cached.
 pub async fn get_wallpaper(
     State(app): State<App>,
     auth: AccountAuth,
     Path(id): Path<String>,
+    Query(query): Query<WallpaperQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let row = visible_device(&app, &auth, &id).await?.row;
     let (Some(etag), Some(ct)) = (row.wallpaper_etag.clone(), row.wallpaper_type.clone()) else {
         return Err(ApiError::not_found());
     };
-    let quoted = format!("\"{etag}\"");
+    let small = query.size.as_deref() == Some("small");
+    let quoted = if small {
+        format!("\"{etag}-small\"")
+    } else {
+        format!("\"{etag}\"")
+    };
     let etag_header = HeaderValue::from_str(&quoted).map_err(|_| ApiError::internal())?;
+    let current = query
+        .v
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && etag.starts_with(v));
+    let cache = HeaderValue::from_static(if current {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, no-cache"
+    });
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(',').any(|t| t.trim() == quoted || t.trim() == "*"))
     {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response());
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, etag_header), (header::CACHE_CONTROL, cache)],
+        )
+            .into_response());
     }
-    let data = match tokio::fs::read(wallpaper_path(&app, &row.id)).await {
+    let (full_path, small_path) = wallpaper_files(&app, &row.id, &etag);
+    let data = match tokio::fs::read(if small { small_path } else { full_path }).await {
         Ok(d) => d,
         Err(_) => return Err(ApiError::not_found()),
     };
@@ -622,10 +674,7 @@ pub async fn get_wallpaper(
                 HeaderValue::from_str(&ct).map_err(|_| ApiError::internal())?,
             ),
             (header::ETAG, etag_header),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-cache"),
-            ),
+            (header::CACHE_CONTROL, cache),
         ],
         Body::from(data),
     )

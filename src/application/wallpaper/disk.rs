@@ -1,4 +1,6 @@
-//! Disposable image cache. URLs and account credentials are never persisted.
+//! Disposable image cache: the WebP files as downloaded, by device and URL.
+//! URLs and account credentials are never persisted. A URL names one version
+//! of a wallpaper, so a cached file stays valid until it ages out.
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,11 +12,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) const FRESH_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const MAX_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_FILES: usize = 256;
-const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FILES: usize = 512;
+const MAX_IMAGE_BYTES: u64 = farwing_protocol::limits::MAX_WALLPAPER_BYTES as u64;
 static IO: Mutex<()> = Mutex::new(());
 
 pub(super) fn path(device: &str, url: &str) -> Option<PathBuf> {
@@ -24,12 +25,12 @@ pub(super) fn path(device: &str, url: &str) -> Option<PathBuf> {
     hash.update(device.as_bytes());
     hash.update(url.as_bytes());
     Some(
-        root.join("cache/wallpapers/v1")
-            .join(format!("{:x}.png", hash.finalize())),
+        root.join("cache/wallpapers/v2")
+            .join(format!("{:x}.webp", hash.finalize())),
     )
 }
 
-pub(super) fn read(path: &Path) -> Result<(Vec<u8>, bool)> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let _guard = IO.lock().unwrap_or_else(|e| e.into_inner());
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
@@ -46,7 +47,7 @@ pub(super) fn read(path: &Path) -> Result<(Vec<u8>, bool)> {
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         bail!("cached image too large");
     }
-    Ok((bytes, age < FRESH_FOR))
+    Ok(bytes)
 }
 
 pub(super) fn write(path: &Path, bytes: &[u8], cancel: &CancellationToken) -> Result<()> {
@@ -88,7 +89,7 @@ fn prune(root: &Path, max_files: usize, max_bytes: u64) {
             continue;
         };
         let image = name
-            .strip_suffix(".png")
+            .strip_suffix(".webp")
             .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
         let temporary = name
             .strip_suffix(".tmp")

@@ -1411,11 +1411,8 @@ impl ServerApi {
         .map(|_| ())
     }
 
-    pub(crate) async fn upload_wallpaper(
-        &self,
-        image: Bytes,
-        content_type: &'static str,
-    ) -> Result<String> {
+    /// Uploads both WebP sizes (`farwing_protocol::wallpaper`).
+    pub(crate) async fn upload_wallpaper(&self, image: Bytes) -> Result<String> {
         anyhow::ensure!(
             !image.is_empty() && image.len() <= farwing_protocol::limits::MAX_WALLPAPER_BYTES,
             "{}",
@@ -1425,7 +1422,7 @@ impl ServerApi {
             .call(
                 Method::PUT,
                 path::SELF_WALLPAPER,
-                Body::Raw(image, content_type),
+                Body::Raw(image, "image/webp"),
                 REQUEST_TIMEOUT,
                 Auth::Session,
             )
