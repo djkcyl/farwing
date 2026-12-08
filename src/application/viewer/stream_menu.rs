@@ -558,6 +558,11 @@ pub(super) fn show_stream_control_window(
             .then_some(t().viewer.reading_output_devices),
     );
     let audio_error = audio.snapshot().error;
+    // The output came back (another device, or the same one again): its
+    // failure no longer stands.
+    if audio_error.is_none() {
+        crate::ui::controls::clear_notice(ctx, "audio-output-error");
+    }
     if crate::ui::controls::observe_notice_action(
         ctx,
         "audio-output-error",
