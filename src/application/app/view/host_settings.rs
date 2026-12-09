@@ -539,6 +539,13 @@ impl DeviceCenterApp {
                 self.participant_action(ui.ctx(), action);
             }
         }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Failures of the host (a connection it could not take, settings it
+    /// could not apply), shown as they happen on any page.
+    pub(in crate::application::app) fn host_notices(&mut self, ctx: &egui::Context) {
+        let status = self.host.as_ref().map(|host| host.status()).unwrap_or_default();
         for (source, error) in [
             ("host-settings-error", status.settings_error),
             ("host-session-error", status.error),
@@ -546,17 +553,16 @@ impl DeviceCenterApp {
             // Service maintenance intentionally stops the resident endpoint;
             // its temporary polling failure is not a settings failure.
             if self.center_ui.components.busy() {
-                crate::ui::controls::clear_notice(ui.ctx(), (source, self.login_generation));
+                crate::ui::controls::clear_notice(ctx, (source, self.login_generation));
                 continue;
             }
             crate::ui::controls::observe_notice(
-                ui.ctx(),
+                ctx,
                 (source, self.login_generation),
-                text.tab_host,
+                t().settings.tab_host,
                 crate::ui::controls::DialogIcon::Error,
                 error.as_deref(),
             );
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 }

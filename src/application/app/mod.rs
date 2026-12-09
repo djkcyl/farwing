@@ -1252,6 +1252,9 @@ impl crate::ui::App for DeviceCenterApp {
         self.tick_notices(signed_in);
         self.tick_power();
         self.draw_center(ui);
+        if !self.exit_requested {
+            self.host_notices(&ctx);
+        }
         self.draw_dialogs(&ctx);
         self.chat_overlays(&ctx);
         self.component_dialogs(&ctx);
