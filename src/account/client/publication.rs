@@ -29,6 +29,18 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// How often a published wallpaper is checked against the server (one that
+/// lost it, or holds another, gets it again).
+const VERIFY_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// When a failed publication is tried again: 1, 2, 5, 10, then every 30
+/// minutes (a server that refused it may have been updated meanwhile).
+fn retry_after(failures: u32) -> std::time::Duration {
+    const MINUTES: [u64; 5] = [1, 2, 5, 10, 30];
+    let index = (failures.max(1) as usize - 1).min(MINUTES.len() - 1);
+    std::time::Duration::from_secs(MINUTES[index] * 60)
+}
+
 impl AuthenticatedClient {
     pub(super) fn schedule_publication(&self) {
         if resident::managed() {
@@ -68,7 +80,12 @@ impl AuthenticatedClient {
             let job = async {
                 let mut source_seen = None;
                 let mut source_error = None;
-                let mut attempted_digest = String::new();
+                // The image made of the current source, and when it is next
+                // checked against the server (at once, after a failure, or
+                // `VERIFY_EVERY`).
+                let mut prepared: Option<bytes::Bytes> = None;
+                let mut due = std::time::Instant::now();
+                let mut failures = 0u32;
                 let mut explicit = false;
                 let mut readback_needed = true;
                 loop {
@@ -114,57 +131,89 @@ impl AuthenticatedClient {
                         source_error = None;
                     }
                     match source {
-                        Ok(source) if explicit || source_seen.as_ref() != Some(&source) => {
-                            tracing::info!(
-                                cached = source.cached(),
-                                "device wallpaper source resolved"
-                            );
-                            let capture = source.clone();
-                            let result = async {
+                        Ok(source) => {
+                            // A new source (or a refresh): its image, made once.
+                            if explicit || source_seen.as_ref() != Some(&source) {
+                                tracing::info!(
+                                    cached = source.cached(),
+                                    "device wallpaper source resolved"
+                                );
                                 reporting::update(|s| {
                                     s.wallpaper_file = source.path.display().to_string()
                                 });
-                                let image = tokio::task::spawn_blocking(move || {
+                                let capture = source.clone();
+                                source_seen = Some(source);
+                                match tokio::task::spawn_blocking(move || {
                                     device_profile::wallpaper_image(&capture)
                                 })
-                                .await??;
-                                let hash = digest(&image);
-                                if !explicit && attempted_digest == hash {
-                                    return Ok(());
+                                .await?
+                                {
+                                    Ok(image) => {
+                                        prepared = Some(bytes::Bytes::from(image));
+                                        due = std::time::Instant::now();
+                                        failures = 0;
+                                    }
+                                    Err(error) => {
+                                        prepared = None;
+                                        reporting::update(|s| {
+                                            s.wallpaper = (crate::i18n::t().session.wallpaper_unconfirmed)(&format!("{error:#}"))
+                                        });
+                                        tracing::warn!(error = %format!("{error:#}"), "device wallpaper image not made");
+                                    }
                                 }
-                                attempted_digest = hash;
+                            }
+                            // Published, checked again, or tried again after a
+                            // failure: the server's copy is compared with this
+                            // image (`synchronize` uploads only what differs).
+                            if let Some(image) = prepared.clone()
+                                && (explicit || std::time::Instant::now() >= due)
+                            {
                                 reporting::update(|s| {
                                     s.wallpaper = crate::i18n::t().session.wallpaper_checking.into();
                                 });
-                                let current = api.list_devices().await?;
-                                anyhow::ensure!(
-                                    current.current_device.device_id == identity.device_id,
-                                    "{}",
-                crate::i18n::t().session.report_device_mismatch
-                                );
-                                synchronize(
-                                    api.clone(),
-                                    device.clone(),
-                                    identity.clone(),
-                                    session.clone(),
-                                    key.clone(),
-                                    current.current_device.wallpaper_url,
-                                    bytes::Bytes::from(image),
-                                )
-                                .await?;
-                                anyhow::Ok(())
-                            }
-                            .await;
-                            source_seen = Some(source);
-                            if let Err(error) = result {
-                                reporting::update(|s| {
-                                    s.wallpaper = (crate::i18n::t().session.wallpaper_unconfirmed)(&format!("{error:#}"))
-                                });
-                                tracing::warn!(%error,"device wallpaper publication not confirmed");
+                                let result = async {
+                                    let current = api.list_devices().await?;
+                                    anyhow::ensure!(
+                                        current.current_device.device_id == identity.device_id,
+                                        "{}",
+                                        crate::i18n::t().session.report_device_mismatch
+                                    );
+                                    synchronize(
+                                        api.clone(),
+                                        device.clone(),
+                                        identity.clone(),
+                                        session.clone(),
+                                        key.clone(),
+                                        current.current_device.wallpaper_url,
+                                        image,
+                                    )
+                                    .await
+                                }
+                                .await;
+                                match result {
+                                    Ok(_) => {
+                                        failures = 0;
+                                        due = std::time::Instant::now() + VERIFY_EVERY;
+                                    }
+                                    Err(error) => {
+                                        failures = failures.saturating_add(1);
+                                        let wait = retry_after(failures);
+                                        due = std::time::Instant::now() + wait;
+                                        reporting::update(|s| {
+                                            s.wallpaper = (crate::i18n::t().session.wallpaper_unconfirmed)(&format!("{error:#}"))
+                                        });
+                                        tracing::warn!(
+                                            error = %format!("{error:#}"),
+                                            retry_seconds = wait.as_secs(),
+                                            "device wallpaper publication not confirmed"
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(error) => {
                             source_seen = None;
+                            prepared = None;
                             let error = format!("{error:#}");
                             if source_error.as_ref() != Some(&error) {
                                 tracing::warn!(%error, "device wallpaper source unavailable");
@@ -172,7 +221,6 @@ impl AuthenticatedClient {
                             }
                             reporting::update(|s| s.wallpaper = (crate::i18n::t().session.wallpaper_unavailable)(&error.to_string()));
                         }
-                        _ => {}
                     }
                     explicit = tokio::select! {
                         _=reporting::REFRESH.notified()=>true,
@@ -286,7 +334,7 @@ async fn synchronize(
     let list = api
         .list_devices()
         .await
-        .map_err(|_| anyhow::anyhow!("wallpaper readback failed; upload not replayed"))?;
+        .map_err(|_| anyhow::anyhow!("wallpaper readback failed"))?;
     if list.current_device.device_id == identity.device_id
         && !uploaded_url.is_empty()
         && list.current_device.wallpaper_url == uploaded_url
@@ -299,8 +347,17 @@ async fn synchronize(
         return Ok(true);
     }
     if let Err(error) = binding {
-        return Err(error.context("wallpaper upload failed or unconfirmed; upload not replayed"));
+        return Err(error.context("wallpaper upload failed or unconfirmed"));
     }
-    bail!("wallpaper upload accepted but readback differs; upload not replayed")
+    bail!("wallpaper upload accepted but readback differs")
 }
 
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_failed_publication_is_tried_again_later_and_later() {
+        let minutes: Vec<u64> = (1..=7).map(|n| super::retry_after(n).as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 5, 10, 30, 30, 30]);
+    }
+}
