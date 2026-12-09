@@ -1,4 +1,4 @@
-# Farwing Server 0.1.3（Linux）
+# Farwing Server 0.1.4（Linux）
 
 构建自 main 分支提交 `{commit}`。程序静态链接，不依赖发行版的系统库。
 
