@@ -66,6 +66,14 @@ fn software_adapter(path: &str) -> bool {
     instance.starts_with("root#") || instance.starts_with("swd#")
 }
 
+/// Whether the adapter at `path` is Remote Desktop's own display: the
+/// screen the remote user sees, never another product's virtual display.
+fn remote_desktop_adapter(path: &str) -> bool {
+    path.trim_start_matches(r"\\?\")
+        .trim_start_matches(r"\??\")
+        .starts_with("swd#remotedisplayenum#")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     pub identity: String,
@@ -391,6 +399,8 @@ impl Topology {
         let started = std::time::Instant::now();
         let mut targets: Vec<Target> = Vec::new();
         let virtual_sources = virtual_sources();
+        // In a Remote Desktop session every screen is one the remote user sees.
+        let remote = crate::platform::windows::host_service::process::remote_session();
         // All paths list every target once per source it could show: ask the
         // driver once per target (hundreds of paths, a few targets).
         let mut names = std::collections::HashMap::new();
@@ -476,7 +486,12 @@ impl Topology {
                         .contains(FARWING_MONITOR)
                         .then_some(VirtualProvider::Farwing)
                 })
-                .or_else(|| software_adapter(&adapter_path).then_some(VirtualProvider::Foreign));
+                .or_else(|| {
+                    (!remote
+                        && software_adapter(&adapter_path)
+                        && !remote_desktop_adapter(&adapter_path))
+                    .then_some(VirtualProvider::Foreign)
+                });
             targets.push(Target {
                 identity,
                 name: text(&target.monitorFriendlyDeviceName),
@@ -936,6 +951,8 @@ mod tests {
         assert!(!super::software_adapter(r"\\?\usb#vid_17e9&pid_6006#0#{5b45201d}"));
         assert!(super::software_adapter(r"\??\root#display#0001#{5b45201d}"));
         assert!(!super::software_adapter(""));
+        assert!(super::remote_desktop_adapter(r"\\?\swd#remotedisplayenum#rdpidd_indirectdisplay#{5b45201d}"));
+        assert!(!super::remote_desktop_adapter(r"\\?\root#display#0000#{5b45201d}"));
     }
     #[test]
     fn inventory_is_reused_while_the_configuration_is_unchanged() {

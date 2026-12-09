@@ -206,15 +206,42 @@ pub(crate) fn trust_certificate(kind: Kind) -> Result<()> {
             "{}",
             t().system.component_certificate_mismatch
         );
+        // Already trusted (an earlier install): nothing is written, so
+        // software that blocks adding root certificates does not matter.
+        let blob = CRYPT_INTEGER_BLOB {
+            cbData: hash.len() as u32,
+            pbData: hash.as_mut_ptr(),
+        };
         for name in [w!("ROOT"), w!("TrustedPublisher")] {
-            let store = CertOpenStore(
-                CERT_STORE_PROV_SYSTEM_W,
-                CERT_QUERY_ENCODING_TYPE(0),
-                None,
-                CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_LOCAL_MACHINE)
-                    | CERT_STORE_OPEN_EXISTING_FLAG,
-                Some(name.as_ptr().cast()),
-            )?;
+            let open = |flags: CERT_OPEN_STORE_FLAGS| {
+                CertOpenStore(
+                    CERT_STORE_PROV_SYSTEM_W,
+                    CERT_QUERY_ENCODING_TYPE(0),
+                    None,
+                    CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_LOCAL_MACHINE)
+                        | CERT_STORE_OPEN_EXISTING_FLAG
+                        | flags,
+                    Some(name.as_ptr().cast()),
+                )
+            };
+            if let Ok(store) = open(CERT_STORE_READONLY_FLAG) {
+                let found = CertFindCertificateInStore(
+                    store,
+                    X509_ASN_ENCODING,
+                    0,
+                    CERT_FIND_SHA1_HASH,
+                    Some((&raw const blob).cast()),
+                    None,
+                );
+                if !found.is_null() {
+                    let _ = CertFreeCertificateContext(Some(found));
+                }
+                let _ = CertCloseStore(Some(store), 0);
+                if !found.is_null() {
+                    continue;
+                }
+            }
+            let store = open(CERT_OPEN_STORE_FLAGS(0)).map_err(certificate_store_error)?;
             let result = CertAddEncodedCertificateToStore(
                 Some(store),
                 X509_ASN_ENCODING,
@@ -223,11 +250,21 @@ pub(crate) fn trust_certificate(kind: Kind) -> Result<()> {
                 None,
             );
             let close = CertCloseStore(Some(store), 0);
-            result?;
+            result.map_err(certificate_store_error)?;
             close?;
         }
     }
     Ok(())
+}
+
+/// Access denied while the installer runs as administrator: something else
+/// (usually security software) blocks adding root certificates.
+fn certificate_store_error(error: windows::core::Error) -> anyhow::Error {
+    if error.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+        anyhow::anyhow!("{}", t().system.driver_certificate_store_denied)
+    } else {
+        error.into()
+    }
 }
 
 pub(crate) fn status(kind: Kind) -> Result<Status> {

@@ -285,6 +285,12 @@ impl Driver {
         height: u32,
         hz: u32,
     ) -> Result<Output> {
+        // Windows would add it to the console session, out of this one.
+        ensure!(
+            !crate::platform::windows::host_service::process::remote_session(),
+            "{}",
+            t().features.screen_virtual_remote_session
+        );
         ensure!(
             (2..=16384).contains(&width)
                 && (2..=16384).contains(&height)

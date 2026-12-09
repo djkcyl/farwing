@@ -42,6 +42,30 @@ pub(crate) fn logged_on(session: u32) -> bool {
     }
 }
 
+/// Whether this process runs in a Remote Desktop session. Its screens are
+/// the ones the remote user sees; Windows shows virtual (indirect) displays
+/// only in the console session, never in a remote one.
+pub(crate) fn remote_session() -> bool {
+    let Ok(session) = session(std::process::id()) else {
+        return false;
+    };
+    unsafe {
+        let mut data = PWSTR::null();
+        let mut bytes = 0;
+        if WTSQuerySessionInformationW(None, session, WTSClientProtocolType, &mut data, &mut bytes)
+            .is_err()
+        {
+            return false;
+        }
+        // USHORT: 0 console, 1 legacy, 2 Remote Desktop.
+        let remote = !data.is_null() && bytes >= 2 && data.0.cast::<u16>().read_unaligned() != 0;
+        if !data.is_null() {
+            WTSFreeMemory(data.0.cast());
+        }
+        remote
+    }
+}
+
 pub(crate) fn active_session() -> u32 {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, u32)>>> =
         std::sync::OnceLock::new();

@@ -189,6 +189,7 @@ pub(crate) struct Features {
     pub screen_driver_in_use: &'static str,
     pub screen_not_owned: &'static str,
     pub screen_virtual_not_appeared: &'static str,
+    pub screen_virtual_remote_session: &'static str,
     pub screen_virtual_not_in_layout: &'static str,
     /// reason
     pub screen_virtual_not_enabled: fn(&str) -> String,
@@ -1541,6 +1542,7 @@ pub(crate) const ZH_CN: Features = Features {
     screen_driver_in_use: "虚拟显示驱动已有其他程序创建的显示器",
     screen_not_owned: "此虚拟显示器不是本次会话创建的",
     screen_virtual_not_appeared: "虚拟显示器创建后未出现",
+    screen_virtual_remote_session: "远程桌面会话中无法使用虚拟显示器",
     screen_virtual_not_in_layout: "新虚拟屏未加入显示布局",
     screen_virtual_not_enabled: |reason| format!("新虚拟屏已加入布局但未启用（{reason}）"),
     screen_not_active: "未激活",
@@ -2817,6 +2819,7 @@ pub(crate) const EN: Features = Features {
     screen_driver_in_use: "The virtual display driver already has displays created by another program",
     screen_not_owned: "This virtual display wasn't created by this session",
     screen_virtual_not_appeared: "The virtual display didn't appear after it was created",
+    screen_virtual_remote_session: "Virtual displays aren't available in a Remote Desktop session",
     screen_virtual_not_in_layout: "The new virtual screen didn't join the display layout",
     screen_virtual_not_enabled: |reason| format!("The new virtual screen joined the layout but isn't enabled ({reason})"),
     screen_not_active: "not active",
