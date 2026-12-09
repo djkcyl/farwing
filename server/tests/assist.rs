@@ -608,6 +608,45 @@ async fn cancel_timeouts_and_request_ownership() {
         .await
         .err(409, "assist_unavailable");
     s.host_ws.expect_silence(Duration::from_millis(200)).await;
+    // Asking the host's user needs no access code: that host is asked even
+    // so, and its user decides. A code is still refused.
+    {
+        let srv = &s.srv;
+        let host = s.host.clone();
+        let ws = &mut s.host_ws;
+        let cid = s.connect_id.clone();
+        let (resp, push) = tokio::join!(
+            srv.post(
+                "/api/v2/assist/join",
+                &ctrl,
+                json!({"connect_id": cid, "pake": [], "ask": true})
+            ),
+            async move {
+                let push = ws.recv_type("assist.join").await;
+                let rid = push["data"]["request_id"].as_str().unwrap().to_owned();
+                srv.post(
+                    &format!("/api/v2/assist/requests/{rid}/pake"),
+                    &host,
+                    json!({"allowed": true, "mode": "confirmation"}),
+                )
+                .await
+                .ok();
+                push
+            }
+        );
+        assert_eq!(push["data"]["ask"], true);
+        assert_eq!(resp.ok()["mode"], "confirmation");
+    }
+    let (_, msgs): (Vec<PakeState>, Vec<String>) =
+        (0..ASSIST_PAKE_SLOTS).map(|_| pake_start(CODE)).unzip();
+    s.srv
+        .post(
+            "/api/v2/assist/join",
+            &ctrl,
+            json!({"connect_id": s.connect_id, "pake": msgs, "ask": true}),
+        )
+        .await
+        .err(409, "assist_unavailable");
     s.srv.shutdown().await;
 }
 

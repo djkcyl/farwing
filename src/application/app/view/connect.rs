@@ -230,9 +230,10 @@ impl DeviceCenterApp {
             }
         });
         if connect {
+            // Asking the other side's user: a code typed before is not sent.
             let (target, code, ask) = (
                 self.direct.target.clone(),
-                self.direct.code.clone(),
+                if self.direct.ask { String::new() } else { self.direct.code.clone() },
                 self.direct.ask,
             );
             self.direct.code.clear();
@@ -260,7 +261,7 @@ impl DeviceCenterApp {
                     self.direct.error = Some(t().center.short_number_needs_server.into());
                 } else {
                     self.direct.error = None;
-                    self.request_assist_connect(number, code.to_owned());
+                    self.request_assist_connect(number, code.to_owned(), ask);
                 }
             }
             Ok(Target::DeviceId(id)) => self.connect_device_id(&id, code, ask),
@@ -291,7 +292,7 @@ impl DeviceCenterApp {
             return;
         }
         if self.access() != Access::NoServer {
-            self.request_assist_connect(id.to_owned(), code.to_owned());
+            self.request_assist_connect(id.to_owned(), code.to_owned(), ask);
             return;
         }
         match store::known_host(id).filter(|h| !h.address.is_empty()) {
@@ -555,6 +556,8 @@ impl DeviceCenterApp {
             Key(String, String, String),
             Server(String),
             Code(String, String),
+            /// Address, name, device ID: asking its user (no access code).
+            Ask(String, String, String),
             Pair(String, String, String),
         }
         let mut picked = None;
@@ -657,8 +660,16 @@ impl DeviceCenterApp {
                                         Pick::Server(device.device_id.clone())
                                     });
                                 }
-                            } else if ui.add_enabled(accepts_code, primary(t().common.connect)).clicked() {
-                                picked = Some(Pick::Code(target.clone(), announce.name.clone()));
+                            } else if ui.add(primary(t().common.connect)).clicked() {
+                                picked = Some(if accepts_code {
+                                    Pick::Code(target.clone(), announce.name.clone())
+                                } else {
+                                    Pick::Ask(
+                                        target.clone(),
+                                        announce.name.clone(),
+                                        announce.device_id.clone(),
+                                    )
+                                });
                             }
                             if !own_device
                                 && friend.is_none()
@@ -691,6 +702,9 @@ impl DeviceCenterApp {
                 self.start_viewer();
             }
             Some(Pick::Code(target, name)) => self.ask_for_code(target, &name),
+            Some(Pick::Ask(target, name, device_id)) => {
+                self.connect_address(&target, "", true, Some(&name), Some(&device_id))
+            }
             Some(Pick::Pair(target, device_id, name)) => match crate::transport::direct::Target::parse(&target) {
                 Ok(target) => {
                     self.direct.error = None;
@@ -1069,12 +1083,12 @@ impl DeviceCenterApp {
                     }
                     _ => {
                         if let Some(number) = row.short_number {
-                            self.request_assist_connect(number, String::new());
+                            self.request_assist_connect(number, String::new(), false);
                         }
                     }
                 }
             }
-            Some(Pick::ConnectFavorite(number)) => self.request_assist_connect(number, String::new()),
+            Some(Pick::ConnectFavorite(number)) => self.request_assist_connect(number, String::new(), false),
             Some(Pick::EditFavorite(item)) => {
                 self.assist.favorite_editor = Some(FavoriteEditor {
                     id: item.connect_id.clone(),

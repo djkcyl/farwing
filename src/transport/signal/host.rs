@@ -737,7 +737,7 @@ impl Session {
             "未登录时只接受访客与受信任设备"
         );
         let authorization = if incoming.relation == Relation::Assist {
-            authorization.for_assistance()?
+            authorization.for_assistance()
         } else {
             authorization
         };

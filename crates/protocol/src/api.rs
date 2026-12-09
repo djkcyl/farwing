@@ -730,12 +730,15 @@ impl AssistMode {
 /// (`device_id`). `pake` holds [`crate::crypto::ASSIST_PAKE_SLOTS`] SPAKE2
 /// messages derived from the typed access code, or is empty without a code
 /// (a host that trusts this device, or one that only asks its user).
+/// `ask` (without a code): the host's user is asked, whatever its access
+/// code settings.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AssistJoinRequest {
     pub connect_id: String,
     pub device_id: String,
     pub pake: Vec<String>,
+    pub ask: bool,
 }
 
 impl std::fmt::Debug for AssistJoinRequest {
@@ -744,6 +747,7 @@ impl std::fmt::Debug for AssistJoinRequest {
             .field("connect_id", &self.connect_id)
             .field("device_id", &self.device_id)
             .field("pake", &self.pake.len())
+            .field("ask", &self.ask)
             .finish()
     }
 }

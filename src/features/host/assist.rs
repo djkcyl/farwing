@@ -316,6 +316,8 @@ enum Push {
         device_id: String,
         public_key: String,
         pake: Vec<String>,
+        /// No code: the controller asks this device's user.
+        ask: bool,
         /// The server's limit on the controller (browsers).
         caps_limit: Option<Vec<String>>,
     },
@@ -623,13 +625,11 @@ impl Handle {
         state.snapshot.attempt = None;
         state.attempt_deadline = None;
     }
-    pub fn admission(&self) -> Result<CancellationToken> {
-        let state = self.lock();
-        ensure!(
-            state.snapshot.settings.enabled && state.snapshot.ready,
-            "{}", t().features.assist_code_off
-        );
-        Ok(state.admission.clone())
+    /// Ends a visitor's session once the access code is turned off or its
+    /// mode changes. A visitor this device's user let in without a code
+    /// also gets in while the access code is off.
+    pub fn admission(&self) -> CancellationToken {
+        self.lock().admission.clone()
     }
     pub fn touch_ui(&self) {
         self.lock().ui_seen = Some(Instant::now());
@@ -735,6 +735,7 @@ impl Handle {
                     caps_limit: push.controller.effective_caps_limit(),
                     device_id: push.controller.device_id,
                     public_key: push.controller.public_key,
+                    ask: push.ask && push.pake.is_empty(),
                     pake: push.pake,
                 }
             }
@@ -828,6 +829,9 @@ struct Request {
     public_key: String,
     /// A device this host trusts: admitted by its key.
     trusted: bool,
+    /// The controller asked this device's user (no code): confirmed
+    /// whatever the access code settings.
+    ask: bool,
     mode: Mode,
     /// Shared keys per PAKE slot; `None` for slots without a configured code.
     keys: Vec<Option<[u8; 32]>>,
@@ -1108,6 +1112,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Push>, stop: Cancellatio
                     device_id,
                     public_key,
                     pake,
+                    ask,
                     caps_limit,
                 } => {
                     if answered.iter().any(|(known, _)| known == &id) || requests.contains_key(&id)
@@ -1129,6 +1134,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Push>, stop: Cancellatio
                                 device_id,
                                 public_key,
                                 trusted: true,
+                                ask: false,
                                 mode: settings.mode,
                                 keys: Vec::new(),
                                 granted_key: None,
@@ -1144,6 +1150,33 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Push>, stop: Cancellatio
                                 pake: Vec::new(),
                                 key_confirm: Vec::new(),
                                 trusted: true,
+                            },
+                        ));
+                    } else if ask && allowed && requests.len() < 16 {
+                        // Only this device's user decides (on `assist.accept`).
+                        requests.insert(
+                            id.clone(),
+                            Request {
+                                name,
+                                device_id,
+                                public_key,
+                                trusted: false,
+                                ask: true,
+                                mode: Mode::Confirmation,
+                                keys: Vec::new(),
+                                granted_key: None,
+                                created: Instant::now(),
+                                caps_limit,
+                            },
+                        );
+                        outgoing = Some(Reply::Pake(
+                            id,
+                            AssistPakeReply {
+                                allowed: true,
+                                mode: Mode::Confirmation.wire(),
+                                pake: Vec::new(),
+                                key_confirm: Vec::new(),
+                                trusted: false,
                             },
                         ));
                     } else if !accept || !usable || requests.len() >= 16 {
@@ -1183,6 +1216,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Push>, stop: Cancellatio
                                 device_id,
                                 public_key,
                                 trusted: false,
+                                ask: false,
                                 mode: settings.mode,
                                 keys,
                                 granted_key: None,
@@ -1239,7 +1273,9 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Push>, stop: Cancellatio
                         }
                         // The mode is the one this request was answered under; a
                         // settings change in between rejects it (Push::Reject).
-                        let refusal = if !accept || request.mode != settings.mode {
+                        let refusal = if request.ask {
+                            (!allowed).then_some(AssistRefusal::Unavailable)
+                        } else if !accept || request.mode != settings.mode {
                             Some(AssistRefusal::Unavailable)
                         } else if request.mode.needs_password() {
                             request.granted_key =
@@ -1326,8 +1362,13 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Push>, stop: Cancellatio
                         pending.responding = true;
                     }
                     let request = requests.remove(&id);
+                    let open = if request.as_ref().is_some_and(|r| r.ask) {
+                        allowed
+                    } else {
+                        accept
+                    };
                     let allowed = allow
-                        && accept
+                        && open
                         && live
                         && ui_present
                         && request.is_some()

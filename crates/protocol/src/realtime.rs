@@ -559,6 +559,10 @@ pub struct AssistJoinPush {
     /// Controller SPAKE2 messages; empty when no code was entered.
     #[serde(default)]
     pub pake: Vec<String>,
+    /// No code: the controller asks this device's user, whatever the
+    /// access code settings.
+    #[serde(default)]
+    pub ask: bool,
 }
 
 impl std::fmt::Debug for AssistJoinPush {
@@ -566,6 +570,7 @@ impl std::fmt::Debug for AssistJoinPush {
         f.debug_struct("AssistJoinPush")
             .field("request_id", &self.request_id)
             .field("pake", &self.pake.len())
+            .field("ask", &self.ask)
             .finish_non_exhaustive()
     }
 }

@@ -355,11 +355,12 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 
 本账号设备与好友用 `POST /sessions`（§3.10）；其他设备经下面的流程请求被控放行，由被控判定（v2-design §2）：被控信任的设备按设备密钥放行（`relation = trusted`），访客须知道访问码或由被控用户确认（`relation = assist`）。访问码从不经过服务端；服务端只中转 SPAKE2 消息与密钥确认（§2.2、§2.3）。主控有无账号均可（认证级别“任一”）。
 
-`AssistJoinRequest = {connect_id, device_id, pake}`：`connect_id`（9 位短号）与 `device_id` 恰好给一个，另一个为空串；`pake` 为 0 或 2 条 SPAKE2 消息（用户未输入访问码时为空）。
+`AssistJoinRequest = {connect_id, device_id, pake, ask}`：`connect_id`（9 位短号）与 `device_id` 恰好给一个，另一个为空串；`pake` 为 0 或 2 条 SPAKE2 消息（用户未输入访问码时为空）；`ask`（不带 `pake` 时有效）：主控选了“不使用访问码，由对方确认”，被控无论是否开启访问码、处于哪种模式，都交给被控用户确认。
 
-1. **主控** `POST /assist/join`：服务端按短号或设备 ID 找到被控（两者都给、都不给或格式无效 `400`，目标是自己 `400`，不存在 `404 device_not_found`，不在线 `409 device_offline`，`policy.assist` 为假 `409 assist_unavailable`），推送 `assist.join{request_id, controller, pake}`（无账号主控的 `controller` 账号字段为空），最多等待 10 秒。
+1. **主控** `POST /assist/join`：服务端按短号或设备 ID 找到被控（两者都给、都不给或格式无效 `400`，目标是自己 `400`，不存在 `404 device_not_found`，不在线 `409 device_offline`，`policy.assist` 为假且不是 `ask` 请求 `409 assist_unavailable`），推送 `assist.join{request_id, controller, pake, ask}`（无账号主控的 `controller` 账号字段为空），最多等待 10 秒。
 2. **被控** `POST /assist/requests/{id}/pake`，主体 `AssistPakeReply{allowed, mode, trusted, pake, key_confirm}`，`mode` 为 `password | confirmation | password_confirmation`：
    - 请求未带 `pake`、主控公钥在被控的受信任设备中且被控允许连接：`allowed: true, trusted: true`，`pake`、`key_confirm` 为空。
+   - `ask` 请求（不是受信任设备）：`allowed: true, mode: confirmation`，`pake`、`key_confirm` 为空，第 5 步由被控用户确认（不看访问码开关、模式与错误次数锁定）。
    - 否则 `pake: [msgB_0, msgB_1]`，`key_confirm: [HMAC(K_i, "FWAK2\nhost\n"+request_id)]`；仅确认模式 `pake` 为空。
 3. **服务端**返回主控 `AssistPending{request_id, mode, trusted, pake, key_confirm}`：被控放行之前不透露它的任何信息（设备 ID、名称、系统、版本、公钥都在第 6 步的 `AssistJoin.host` 中）。同样，第 1 步推给被控的 `assist.join.controller` 不含访客的账号（`user_id`、`username` 为空），只有设备与昵称。每个主控与每个地址每小时最多 60 / 300 次 `join`（无论结果），被控按解析出的设备计数。被控 `allowed: false` → `409 assist_unavailable`；非 `trusted` 且需要访问码而请求未带 `pake` → `409 assist_code_required`（`details.mode`）并推送 `assist.cancelled`；被控未应答 → `408 timeout`。
 4. **主控**：`trusted` 时直接 `accept`（`key_confirm` 为空串）。否则逐槽计算 K 并核对 `key_confirm`；都不匹配即访问码错误：本地报错并 `POST …/cancel`。匹配（或仅确认模式）则 `POST /assist/requests/{id}/accept {key_confirm: HMAC(K, "FWAK2\ncontroller\n"+request_id)}`（长轮询，最多 65 秒；确认模式为空串）。
@@ -878,7 +879,7 @@ ICE 代理在默认路由上发布私网 UDP/IPv4 主机候选后，为该端口
      - 主控不在本账号设备缓存中时，已登录且连着服务端的被控先刷新这两份缓存（最多每 10 秒一次）再判定，因此服务端可达时好友授权的撤销立即生效；不可达时按缓存。
      - `trusted` —— 被控受信任设备（`trusted_devices.json`）中有该公钥：关系 `trusted`，能力为为该设备记录的能力（总含 `view`）。
      - 都不是时 `error{forbidden}`。
-   - **访问码**（`direct.pake{kind: "assist"}`）：身份串 `farwing-assist-v2`，两个槽位同 §2.3；被控回 `{messages, confirm: [HMAC(K_i, "FWPAIR2\nhost\n"+hex(ekm))], confirmation}`，主控核对后发 `direct.confirm{HMAC(K, "FWPAIR2\ncontroller\n"+hex(ekm))}`。被控为仅确认模式时 `messages` 为空、`confirmation: true`，需要时由被控界面确认（被控用户可选“允许并信任”，把该设备加入受信任设备）。关系 `assist`，能力为访客默认权限。错误码：`assist_unavailable`（未开启访问码）、`assist_code_required`、`assist_code_invalid`、`assist_rejected`。
+   - **访问码**（`direct.pake{kind: "assist"}`）：身份串 `farwing-assist-v2`，两个槽位同 §2.3；被控回 `{messages, confirm: [HMAC(K_i, "FWPAIR2\nhost\n"+hex(ekm))], confirmation}`，主控核对后发 `direct.confirm{HMAC(K, "FWPAIR2\ncontroller\n"+hex(ekm))}`。被控为仅确认模式时 `messages` 为空、`confirmation: true`，需要时由被控界面确认（被控用户可选“允许并信任”，把该设备加入受信任设备）。主控不带访问码（`messages` 为空，即“不使用访问码，由对方确认”）时，被控无论是否开启访问码、处于哪种模式，都回 `confirmation: true` 并交给被控用户确认。关系 `assist`，能力为访客默认权限。错误码：`assist_unavailable`（带访问码但未开启访问码）、`assist_code_invalid`、`assist_rejected`。
 3. 被控回 `direct.authorized`；主控把被控记入 `known_hosts.json`，关系不是 `assist` 时记为“对方信任本机”，以后按设备密钥连接。
 4. 失败计数与经服务端的访问码共用（每分钟 10 次失败后 5 分钟内拒绝，`error{rate_limited}`）；发出 PAKE 消息后 10 秒内未给出正确确认值计为失败。
 

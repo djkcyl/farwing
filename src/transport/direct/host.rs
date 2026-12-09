@@ -688,6 +688,23 @@ impl Shared {
     {
         let assistance = &self.client.host.assistance;
         let settings = assistance.settings();
+        // Without a code the controller asks this device's user, whatever
+        // the access code settings: only the user here lets it in.
+        if pake.messages.is_empty() {
+            write_frame(
+                writer,
+                &Envelope::new(
+                    dtypes::PAKE,
+                    DirectPake {
+                        kind: pake_kind::ASSIST.into(),
+                        confirmation: true,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await?;
+            return self.confirmed(reader, hello, &settings, None).await;
+        }
         if !settings.enabled || settings.validate().is_err() {
             return Err(refuse_with(
                 ErrorCode::AssistUnavailable,
@@ -704,9 +721,6 @@ impl Shared {
         }
         let mut key = None;
         if settings.mode.needs_password() {
-            if pake.messages.is_empty() {
-                return Err(refuse(ErrorCode::AssistCodeRequired, "access code required"));
-            }
             let (messages, confirm, keys) = assistance.direct_pake(ekm, &pake.messages);
             write_frame(
                 writer,
@@ -755,41 +769,61 @@ impl Shared {
             .await?;
         }
         if settings.mode.needs_confirmation() {
-            let asked = timeout(
-                CONFIRMATION_TIMEOUT,
-                assistance.confirm_direct(hello.name.clone(), hello.device_id.clone(), hello.public_key.clone()),
-            );
-            // Anything from the controller while it waits, or a closed
-            // connection, means it gave up: the request ends here too.
-            let decision = tokio::select! {
-                _ = self.cancel.cancelled() => Decision::Reject,
-                decision = asked => decision.unwrap_or(Decision::Reject),
-                _ = read_frame(reader) => Decision::Reject,
-            };
-            match decision {
-                Decision::Allow => {}
-                // Trusted from now on: so is this session, and the
-                // controller learns it needs no code next time.
-                Decision::Trust => {
-                    return Ok(Authorized {
-                        relation: Relation::Trusted,
-                        grants: store::find_trusted(&hello.public_key)
-                            .map_or_else(|| store::with_view(&settings.grants()), |d| store::with_view(&d.grants)),
-                        key,
-                    });
-                }
-                Decision::Unavailable(reason) => {
-                    tracing::info!(reason, "direct confirmation not shown");
-                    return Err(refuse(ErrorCode::AssistRejected, "connection declined"));
-                }
-                Decision::Reject => return Err(refuse(ErrorCode::AssistRejected, "connection declined")),
-            }
+            return self.confirmed(reader, hello, &settings, key).await;
         }
         Ok(Authorized {
             relation: Relation::Assist,
             grants: settings.grants(),
             key,
         })
+    }
+
+    /// Asks this device's user to let the controller in.
+    async fn confirmed<R>(
+        &self,
+        reader: &mut R,
+        hello: &DirectHello,
+        settings: &crate::features::host::assist::Settings,
+        key: Option<[u8; 32]>,
+    ) -> Result<Authorized>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let asked = timeout(
+            CONFIRMATION_TIMEOUT,
+            self.client.host.assistance.confirm_direct(
+                hello.name.clone(),
+                hello.device_id.clone(),
+                hello.public_key.clone(),
+            ),
+        );
+        // Anything from the controller while it waits, or a closed
+        // connection, means it gave up: the request ends here too.
+        let decision = tokio::select! {
+            _ = self.cancel.cancelled() => Decision::Reject,
+            decision = asked => decision.unwrap_or(Decision::Reject),
+            _ = read_frame(reader) => Decision::Reject,
+        };
+        match decision {
+            Decision::Allow => Ok(Authorized {
+                relation: Relation::Assist,
+                grants: settings.grants(),
+                key,
+            }),
+            // Trusted from now on: so is this session, and the
+            // controller learns it needs no code next time.
+            Decision::Trust => Ok(Authorized {
+                relation: Relation::Trusted,
+                grants: store::find_trusted(&hello.public_key)
+                    .map_or_else(|| store::with_view(&settings.grants()), |d| store::with_view(&d.grants)),
+                key,
+            }),
+            Decision::Unavailable(reason) => {
+                tracing::info!(reason, "direct confirmation not shown");
+                Err(refuse(ErrorCode::AssistRejected, "connection declined"))
+            }
+            Decision::Reject => Err(refuse(ErrorCode::AssistRejected, "connection declined")),
+        }
     }
 
     /// Present the authorised session to the host and relay its messages

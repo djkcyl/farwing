@@ -6,8 +6,8 @@ use farwing_protocol::api::{AssistPending, FavoriteItem};
 
 impl AuthenticatedClient {
     /// Ask a host for assistance with the controller half of the PAKE.
-    pub(crate) async fn assist_join(&self, id: &str, pake: Vec<String>) -> Result<AssistPending> {
-        self.request(|api| async move { api.assist_join(id, pake).await })
+    pub(crate) async fn assist_join(&self, id: &str, pake: Vec<String>, ask: bool) -> Result<AssistPending> {
+        self.request(|api| async move { api.assist_join(id, pake, ask).await })
             .await
     }
     /// Prove the code (or nothing, in confirmation mode) and wait for the

@@ -46,6 +46,8 @@ pub(super) enum AssistOperation {
     QueryMode {
         id: String,
         code: String,
+        /// No code: the host's user decides.
+        ask: bool,
         publisher_id: Option<String>,
     },
     Save {
@@ -113,7 +115,28 @@ pub(super) async fn execute(
         AssistOperation::QueryMode {
             id,
             code,
+            ask: true,
             publisher_id,
+        } if code.is_empty() => match client.assist_join(&id, Vec::new(), true).await {
+            Ok(request) => AssistResult::Ready {
+                id,
+                code,
+                request: Some(request),
+                publisher_id,
+            },
+            Err(error)
+                if crate::account::api::failure_code(&error)
+                    == Some(crate::account::api::ErrorCode::AssistUnavailable) =>
+            {
+                anyhow::bail!(t().app.assist_unavailable)
+            }
+            Err(error) => return Err(error),
+        },
+        AssistOperation::QueryMode {
+            id,
+            code,
+            publisher_id,
+            ..
         } => {
             // Saved codes belong to an account.
             let (code, publisher_id) = if client.is_guest() {
@@ -135,7 +158,7 @@ pub(super) async fn execute(
                 // this device or only confirms answers with an open
                 // request; one that requires a code refuses with
                 // `assist_code_required`.
-                match client.assist_join(&id, Vec::new()).await {
+                match client.assist_join(&id, Vec::new(), false).await {
                     Ok(request) if request.trusted || !request.mode.needs_password() => AssistResult::Ready {
                         id,
                         code,
@@ -186,7 +209,8 @@ impl DeviceCenterApp {
             self.assist.loading = true;
         }
     }
-    pub(super) fn request_assist_connect(&mut self, value: String, code: String) {
+    /// `ask` (without a code): the host's user decides.
+    pub(super) fn request_assist_connect(&mut self, value: String, code: String, ask: bool) {
         if self.assist.password_prompt.is_some() {
             return;
         }
@@ -220,6 +244,7 @@ impl DeviceCenterApp {
                     return;
                 }
                 self.request_assist_operation(AssistOperation::QueryMode {
+                    ask: ask && code.is_empty(),
                     id,
                     code,
                     publisher_id,

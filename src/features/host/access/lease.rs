@@ -130,10 +130,10 @@ impl Lease {
             }
         });
     }
-    pub(crate) fn for_assistance(&self) -> anyhow::Result<Self> {
+    pub(crate) fn for_assistance(&self) -> Self {
         let mut lease = self.clone();
-        lease.assistance = Some(self.handle.assistance.admission()?);
-        Ok(lease)
+        lease.assistance = Some(self.handle.assistance.admission());
+        lease
     }
     pub(crate) fn is_assistance(&self) -> bool {
         self.assistance.is_some()

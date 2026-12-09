@@ -178,7 +178,7 @@ async fn authorize(
                 };
                 dispatched = true;
                 let pending =
-                    cancellable(cancel, client.assist_join(&request.target, messages)).await?;
+                    cancellable(cancel, client.assist_join(&request.target, messages, false)).await?;
                 (pending, states)
             }
         };

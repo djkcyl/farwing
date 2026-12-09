@@ -207,7 +207,9 @@ pub async fn join(
         app.limiter.refund(&key);
         app.limiter.refund(&target);
     };
-    if !host.policy.assist {
+    // Asking the host's user needs no code, so not the access code either.
+    let ask = req.ask && req.pake.is_empty();
+    if !host.policy.assist && !ask {
         refund();
         return Err(unavailable());
     }
@@ -239,6 +241,7 @@ pub async fn join(
                     c
                 },
                 pake: req.pake.clone(),
+                ask,
             },
         ),
     );
