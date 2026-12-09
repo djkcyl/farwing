@@ -17,7 +17,11 @@ float3 pq2020(float3 rgb) {
     return pow((3424.0/4096.0+(2413.0/128.0)*p)/(1.0+(2392.0/128.0)*p),2523.0/32.0);
 }
 float3 yuv(float3 rgb) {
-#if HDR
+#if GBR
+    // Lossless: the pixels as they are, G, B and R in the Y, U and V planes
+    // (matrix_coefficients 0, full range).
+    return rgb.gbr;
+#elif HDR
     rgb = pq2020(rgb);
     return float3(dot(rgb,float3(.2627,.678,.0593)),
                   dot(rgb,float3(-.139630,-.360370,.5))+512.0/1023.0,

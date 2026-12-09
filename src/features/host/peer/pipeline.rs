@@ -297,7 +297,13 @@ fn run(group: &Group, start: Start) -> Result<Option<End>> {
             continue;
         }
         let size = output_size(frame.width, frame.height, tier);
-        let color = if hdr { Color::Hdr } else { Color::Sdr };
+        let color = if key.target == crate::features::host::parameters::Target::Lossless {
+            Color::Rgb
+        } else if hdr {
+            Color::Hdr
+        } else {
+            Color::Sdr
+        };
         let source_device = frames
             .as_ref()
             .context(t().features.peer_capture_source_missing)?

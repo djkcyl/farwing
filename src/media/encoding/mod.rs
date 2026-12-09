@@ -81,13 +81,29 @@ pub(crate) enum Color {
     #[default]
     Sdr,
     Hdr,
+    /// The desktop's pixels as they are: G, B and R in the Y, U and V planes
+    /// of a 4:4:4 picture (matrix_coefficients 0, full range). Only the
+    /// lossless stream uses it, and it encodes losslessly.
+    Rgb,
 }
 impl Color {
     pub fn is_hdr(self) -> bool {
         self == Self::Hdr
     }
+    /// The lossless stream (`Rgb`).
+    pub fn is_lossless(self) -> bool {
+        self == Self::Rgb
+    }
     pub fn space(self, metadata: Option<HdrMetadata>) -> VideoColorSpace {
-        if self == Self::Hdr {
+        if self == Self::Rgb {
+            VideoColorSpace {
+                primaries: 1,
+                transfer: 13,
+                matrix: 0,
+                range: 2,
+                hdr_metadata: None,
+            }
+        } else if self == Self::Hdr {
             VideoColorSpace {
                 primaries: 9,
                 transfer: 16,

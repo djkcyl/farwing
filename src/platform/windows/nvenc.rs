@@ -78,16 +78,21 @@ impl Api {
             })
         }
     }
-    fn preset(&self, codec: Codec) -> (nv::GUID, nv::NV_ENC_TUNING_INFO) {
+    fn preset(&self, codec: Codec, lossless: bool) -> (nv::GUID, nv::NV_ENC_TUNING_INFO) {
         // AV1 benefits from P3; AVC/HEVC retain P1's lower encode cost.
         // Quality tiers change rate/size, never switch to latency-tolerant HQ.
+        // The lossless stream is P1 with lossless tuning (constant QP 0).
         (
             if codec == Codec::Av1 {
                 nv::NV_ENC_PRESET_P3_GUID
             } else {
                 nv::NV_ENC_PRESET_P1_GUID
             },
-            nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            if lossless {
+                nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOSSLESS
+            } else {
+                nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
+            },
         )
     }
     fn check(&self, session: *mut c_void, status: nv::NVENCSTATUS, operation: &str) -> Result<()> {
@@ -315,10 +320,16 @@ impl Encoder {
             "{}",
             t().system.nvenc_invalid_parameters
         );
+        let lossless = conversion.color.is_lossless();
+        ensure!(
+            !lossless || (format.codec == Codec::H265 && format.chroma == 3 && format.depth == 8),
+            "{}",
+            t().system.nvenc_format_unsupported
+        );
         let api = Api::load()?;
         // Query the actual codec-specific preset; changing only its GUID on
         // reconfigure would leave the old preset configuration in place.
-        let (preset_guid, tuning) = api.preset(format.codec);
+        let (preset_guid, tuning) = api.preset(format.codec, lossless);
         let cuda = if format.chroma == 3 && format.depth == 10 {
             Some(cuda_input::Input::new(
                 device,
@@ -458,16 +469,30 @@ impl Encoder {
             config.frameFieldMode =
                 nv::NV_ENC_PARAMS_FRAME_FIELD_MODE::NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
             config.mvPrecision = nv::NV_ENC_MV_PRECISION::NV_ENC_MV_PRECISION_QUARTER_PEL;
-            config.rcParams.rateControlMode = nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_VBR;
-            config.rcParams.set_enableAQ(1);
-            config.rcParams.set_enableTemporalAQ(0);
-            config.rcParams.set_enableLookahead(0);
-            config.rcParams.set_disableIadapt(1);
-            config.rcParams.set_zeroReorderDelay(1);
-            config.rcParams.lookaheadDepth = 0;
-            config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
-            config.rcParams.lowDelayKeyFrameScale = 1;
-            set_rate(&mut config, format.codec, rate, fps, (width, height));
+            if lossless {
+                // The preset's lossless rate control: constant QP 0, every
+                // picture exact. Its size follows the content, not a rate.
+                config.rcParams.rateControlMode = nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CONSTQP;
+                config.rcParams.constQP = nv::NV_ENC_QP {
+                    qpInterP: 0,
+                    qpInterB: 0,
+                    qpIntra: 0,
+                };
+                config.rcParams.set_enableAQ(0);
+                config.rcParams.set_zeroReorderDelay(1);
+                config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+            } else {
+                config.rcParams.rateControlMode = nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_VBR;
+                config.rcParams.set_enableAQ(1);
+                config.rcParams.set_enableTemporalAQ(0);
+                config.rcParams.set_enableLookahead(0);
+                config.rcParams.set_disableIadapt(1);
+                config.rcParams.set_zeroReorderDelay(1);
+                config.rcParams.lookaheadDepth = 0;
+                config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+                config.rcParams.lowDelayKeyFrameScale = 1;
+                set_rate(&mut config, format.codec, rate, fps, (width, height));
+            }
             if format.codec == Codec::Av1 {
                 config.profileGUID = nv::NV_ENC_AV1_PROFILE_MAIN_GUID;
                 // Screen content: spatial AQ moves bits from text edges to
@@ -724,6 +749,11 @@ impl Encoder {
             "{}",
             t().system.nvenc_invalid_reconfigure
         );
+        // The lossless stream has no rate to change: its pictures stay exact
+        // and congestion drops whole frames instead.
+        if self.conversion.color.is_lossless() {
+            return Ok(false);
+        }
         let Some(update) = self.frame_rate.decide(rate) else {
             return Ok(false);
         };

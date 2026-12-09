@@ -91,6 +91,7 @@ impl Conversion {
         ensure!(
             format.valid()
                 && (!color.is_hdr() || format.depth == 10)
+                && (!color.is_lossless() || (format.chroma == 3 && format.depth == 8))
                 && size.0 > 0
                 && size.1 > 0
                 && size.0 % 2 == 0
@@ -116,7 +117,11 @@ impl Conversion {
             (3, 8) => (
                 DXGI_FORMAT_AYUV,
                 vec![DXGI_FORMAT_R8G8B8A8_UNORM],
-                include_bytes!("encode_ayuv.cso"),
+                if color.is_lossless() {
+                    include_bytes!("encode_gbr.cso")
+                } else {
+                    include_bytes!("encode_ayuv.cso")
+                },
             ),
             (3, 10) => (
                 DXGI_FORMAT_Y410,
@@ -212,7 +217,11 @@ impl Conversion {
                                 include_bytes!("encode_p010_sdr_uv_ps.cso")
                             },
                         ],
-                        (3, 8) => vec![include_bytes!("encode_ayuv_ps.cso")],
+                        (3, 8) => vec![if color.is_lossless() {
+                            include_bytes!("encode_gbr_ps.cso")
+                        } else {
+                            include_bytes!("encode_ayuv_ps.cso")
+                        }],
                         (3, 10) => vec![if color.is_hdr() {
                             include_bytes!("encode_y410_ps.cso")
                         } else {

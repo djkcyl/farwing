@@ -38,6 +38,7 @@ impl Wanted {
                 StreamQuality::High => session::Quality::High,
                 StreamQuality::Original => session::Quality::Ultra,
                 StreamQuality::Custom => session::Quality::Custom,
+                StreamQuality::Lossless => session::Quality::Lossless,
             },
             bitrate_kbps: if settings.quality == StreamQuality::Custom {
                 settings.custom_bitrate_mbps * 1_000
@@ -486,6 +487,7 @@ pub(super) fn refusal_text(reason: &str) -> String {
 
 pub(super) fn quality_name(quality: wire::Quality) -> &'static str {
     match quality {
+        wire::Quality::Lossless => t().features.stream_quality_lossless,
         wire::Quality::Ultra => t().features.stream_quality_original,
         wire::Quality::High => t().features.stream_quality_ultra,
         wire::Quality::Low => t().features.stream_quality_low_bitrate,
@@ -510,8 +512,23 @@ pub(super) fn viewing_quality_label(state: &StreamControlState) -> String {
             automatic_tier(state).unwrap_or(wire::Quality::Standard),
         )),
         StreamQuality::Custom => format!("{} Mbps", state.settings.custom_bitrate_mbps),
+        // Off a direct LAN path the host sends the original picture.
+        StreamQuality::Lossless => quality_name(
+            viewed_track_quality(state).unwrap_or(wire::Quality::Lossless),
+        )
+        .to_owned(),
         quality => quality.label().to_owned(),
     }
+}
+
+/// What the viewed track is sent at.
+fn viewed_track_quality(state: &StreamControlState) -> Option<wire::Quality> {
+    let tracks = &state.stream_state.as_ref()?.tracks;
+    tracks
+        .iter()
+        .find(|t| t.track as i32 == state.active_video_track_index)
+        .or(tracks.first())
+        .map(|t| t.quality())
 }
 
 pub(super) fn frame_rate_choice(fps: u32) -> FrameRateChoice {

@@ -877,6 +877,7 @@ pub fn dev_quality(quality: &str) -> Result<()> {
         "high" => StreamQuality::High,
         "clear" => StreamQuality::Clear,
         "fast" => StreamQuality::Fast,
+        "lossless" => StreamQuality::Lossless,
         other => anyhow::bail!("unknown quality {other}"),
     };
     crate::features::stream_control::set_dev_quality(quality);

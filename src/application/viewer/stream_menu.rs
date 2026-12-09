@@ -807,8 +807,17 @@ pub(super) fn show_stream_control_window(
                                 let rows = if locked {
                                     vec![auto, clear, smooth]
                                 } else {
-                                    vec![
-                                        auto,
+                                    let mut rows = vec![auto];
+                                    // The lossless picture where the host and this
+                                    // viewer can make it; usable on a LAN only.
+                                    if snapshot.lossless_supported {
+                                        rows.push((
+                                            StreamQuality::Lossless,
+                                            t().viewer.quality_lossless,
+                                            t().viewer.lan_only.to_owned(),
+                                        ));
+                                    }
+                                    rows.extend([
                                         (StreamQuality::Original, t().viewer.quality_original, ceiling(StreamQuality::Original)),
                                         (StreamQuality::High, t().viewer.quality_very_high, ceiling(StreamQuality::High)),
                                         clear,
@@ -818,7 +827,8 @@ pub(super) fn show_stream_control_window(
                                             t().viewer.custom_bitrate,
                                             format!("{} Mbps", settings.custom_bitrate_mbps),
                                         ),
-                                    ]
+                                    ]);
+                                    rows
                                 };
                                 let shown = match settings.quality {
                                     StreamQuality::Auto | StreamQuality::Clear | StreamQuality::Fast => settings.quality,
@@ -827,8 +837,10 @@ pub(super) fn show_stream_control_window(
                                 };
                                 for (quality, label, detail) in rows {
                                     let more = matches!(quality, StreamQuality::Custom);
+                                    let off_lan = quality == StreamQuality::Lossless && !snapshot.lan;
                                     let enabled = snapshot.ready
-                                        && (!more || snapshot.custom_bitrate_supported);
+                                        && (!more || snapshot.custom_bitrate_supported)
+                                        && !off_lan;
                                     let response = menu_row(
                                         ui,
                                         label,
@@ -854,6 +866,8 @@ pub(super) fn show_stream_control_window(
                                     }
                                     if more && !snapshot.custom_bitrate_supported {
                                         response.on_hover_text(t().viewer.not_supported_by_remote);
+                                    } else if off_lan {
+                                        response.on_hover_text(t().viewer.lossless_lan_only);
                                     }
                                 }
                                 ui.add_space(crate::ui::theme::MENU_GROUP_GAP);

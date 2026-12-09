@@ -61,6 +61,9 @@ pub enum StreamQuality {
     Clear,
     Custom,
     Fast,
+    /// Every picture exactly the desktop's pixels, over a direct LAN path
+    /// only (elsewhere the host sends 原画).
+    Lossless,
 }
 
 impl StreamQuality {
@@ -73,7 +76,7 @@ impl StreamQuality {
             Self::Clear => Tier::P1080,
             Self::High => Tier::P1440,
             Self::Original => Tier::P2160,
-            Self::Auto | Self::Custom => return None,
+            Self::Auto | Self::Custom | Self::Lossless => return None,
         };
         if screen.width == 0 || screen.height == 0 {
             return None;
@@ -95,6 +98,7 @@ impl StreamQuality {
             Self::Clear => t().features.stream_quality_high,
             Self::Custom => t().features.stream_quality_custom,
             Self::Fast => t().features.stream_quality_low_bitrate,
+            Self::Lossless => t().features.stream_quality_lossless,
         }
     }
 }
@@ -227,6 +231,10 @@ pub struct StreamControlSnapshot {
     pub display_changes: std::collections::BTreeMap<i32, DisplayChangeStatus>,
 
     pub custom_bitrate_supported: bool,
+    /// The host and this viewer can do the lossless picture.
+    pub lossless_supported: bool,
+    /// The media path is a direct LAN one.
+    pub lan: bool,
     pub mouse_modes_supported: bool,
     pub control_channel_open: bool,
     pub text_channel_open: bool,
@@ -379,6 +387,8 @@ struct StreamControlState {
     /// Dropped frames already reported in `ReceiverStats`.
     reported_drops: u64,
     cameras: cameras::Cameras,
+    /// The media path is a direct LAN one (`set_lan`).
+    lan: bool,
 }
 
 impl StreamControlState {
@@ -438,6 +448,7 @@ impl StreamControlHandle {
             displays_revision: 0,
             local_display: profile.local_display,
             active_video_track_index: 0,
+            lan: false,
             current_screen_id: 0,
             screens: Vec::new(),
             screens_generation: 0,
@@ -568,6 +579,12 @@ impl StreamControlHandle {
     }
     /// The picture comes through the server's forwarder: whether it is
     /// end-to-end encrypted.
+    /// The media path is a direct LAN one (`statistics::connection_route`,
+    /// not through the forwarder): the lossless picture may be asked for.
+    pub(crate) fn set_lan(&self, lan: bool) {
+        let mut s = lock(&self.shared);
+        s.lan = lan && self.forwarded_e2ee().is_none();
+    }
     pub(crate) fn forwarded_e2ee(&self) -> Option<bool> {
         self.forward
             .borrow()
@@ -642,6 +659,12 @@ impl StreamControlHandle {
                 settings::automatic_tier(&state).unwrap_or(wire::Quality::Standard),
             )),
             true_color_supported: color_supported(&state),
+            lossless_supported: state
+                .stream_state
+                .as_ref()
+                .and_then(|s| s.limits.as_ref())
+                .is_some_and(|limits| limits.lossless),
+            lan: state.lan,
             mouse_preference: state.device_preferences.mouse_mode,
             mouse_mode: state.mouse.mode(),
             mouse_pending: state.mouse.waiting_for_neutral() || state.mouse.transport_recovering(),

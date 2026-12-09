@@ -222,6 +222,7 @@ impl Negotiated {
             hdr: usable.iter().any(|c| c.capability.format.depth == 10),
             max_quality: [Quality::Low, Quality::Standard, Quality::High, Quality::Ultra]
                 [tier as usize] as i32,
+            lossless: usable.iter().any(|c| lossless_choice(c)),
         }
     }
     /// Pick the format for `config`: `codec` if set, 4:4:4 (`chroma` 3) and
@@ -235,20 +236,32 @@ impl Negotiated {
         hdr: bool,
         source: (u32, u32),
     ) -> anyhow::Result<()> {
-        let colors: &[Color] = if hdr {
+        // Lossless where possible, else the original picture in 4:4:4.
+        let lossless = config.quality == super::parameters::Quality::Lossless;
+        let colors: &[Color] = if lossless {
+            &[Color::Rgb, Color::Sdr]
+        } else if hdr {
             &[Color::Hdr, Color::Sdr]
         } else {
             &[Color::Sdr]
         };
-        let samplings: &[u8] = if chroma == 3 { &[3, 1] } else { &[1] };
         let desired = match config.quality {
             super::parameters::Quality::Tier(tier) => {
                 crate::media::geometry::output_size(source.0, source.1, tier)
             }
-            super::parameters::Quality::Auto | super::parameters::Quality::Custom => source,
+            super::parameters::Quality::Auto
+            | super::parameters::Quality::Custom
+            | super::parameters::Quality::Lossless => source,
         };
         let mut selected = None;
         'color: for &color in colors {
+            let samplings: &[u8] = if color.is_lossless() {
+                &[3]
+            } else if chroma == 3 || lossless {
+                &[3, 1]
+            } else {
+                &[1]
+            };
             for &chroma in samplings {
                 let mut fps = config.requested_fps;
                 while fps >= 30 {
@@ -260,6 +273,7 @@ impl Negotiated {
                             c.fps >= fps
                                 && format.chroma == chroma
                                 && (!color.is_hdr() || format.depth == 10)
+                                && (!color.is_lossless() || lossless_choice(c))
                                 && codec.is_none_or(|wanted| wanted == format.codec)
                                 && self.permits_format(format)
                         })
@@ -378,6 +392,19 @@ impl Negotiated {
         }
         Ok(())
     }
+}
+
+/// The lossless picture: HEVC 4:4:4 8-bit from NVENC (its lossless mode),
+/// for a viewer that decodes it in hardware.
+pub(crate) const LOSSLESS: Format = Format {
+    codec: Codec::H265,
+    chroma: 3,
+    depth: 8,
+};
+fn lossless_choice(choice: &Choice) -> bool {
+    choice.capability.format == LOSSLESS
+        && choice.capability.backend == Backend::Nvidia
+        && choice.hardware_decode
 }
 
 pub(crate) fn color_extension(color: VideoColorSpace) -> Vec<u8> {

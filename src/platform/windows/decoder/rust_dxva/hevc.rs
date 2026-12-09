@@ -735,3 +735,200 @@ mod replay {
         }
     }
 }
+
+#[cfg(test)]
+mod lossless {
+    use super::Hevc;
+    use crate::media::encoding::{Codec, Color, Format, FrameControl, QualityTarget, Rate};
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// The lossless stream end to end on this machine's GPUs: a BGRA
+    /// picture through the GBR conversion and NVENC's lossless mode, decoded
+    /// by every hardware decoder here, comes back pixel for pixel. Needs an
+    /// NVIDIA GPU: `cargo test --lib lossless_round_trip -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn lossless_round_trip() {
+        let (width, height) = (1920u32, 1080u32);
+        let adapters = crate::platform::windows::capture::encoding_adapters().unwrap();
+        let nvidia = adapters.iter().find(|a| a.vendor == 0x10de).expect("an NVIDIA GPU");
+        let (device, _context) = crate::platform::windows::capture::create_device(nvidia.luid).unwrap();
+        // Desktop-like: flat areas, sharp edges, gradients and noise.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let i = ((y * width + x) * 4) as usize;
+                let (b, g, r) = if y < 270 {
+                    (250, 250, 250)
+                } else if y < 540 {
+                    if (x / 3 + y / 5) % 7 == 0 { (20, 20, 20) } else { (255, 255, 255) }
+                } else if y < 810 {
+                    ((x * 255 / width) as u8, (y % 256) as u8, (255 - x * 255 / width) as u8)
+                } else {
+                    (seed as u8, (seed >> 8) as u8, (seed >> 16) as u8)
+                };
+                pixels[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let texture = unsafe {
+            let mut texture = None;
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: pixels.as_ptr().cast(),
+                        SysMemPitch: width * 4,
+                        SysMemSlicePitch: 0,
+                    }),
+                    Some(&mut texture),
+                )
+                .unwrap();
+            texture.unwrap()
+        };
+        let rate = Rate {
+            target: 50_000_000,
+            peak: 50_000_000,
+            fps: 60,
+            tier: crate::media::geometry::Tier::P2160,
+            quality_target: QualityTarget {
+                bitrate: 50_000_000,
+                fps: 60,
+            },
+            smooth: false,
+        };
+        let format = Format {
+            codec: Codec::H265,
+            chroma: 3,
+            depth: 8,
+        };
+        let mut encoder = crate::platform::windows::nvenc::Encoder::new_within(
+            &device,
+            (width, height),
+            None,
+            rate,
+            format,
+            Color::Rgb,
+        )
+        .unwrap();
+        let mut units = Vec::new();
+        for frame in 0..3i64 {
+            for encoded in encoder
+                .encode(
+                    &texture,
+                    frame * 166_667,
+                    FrameControl {
+                        keyframe: frame == 0,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            {
+                assert_eq!(encoded.color.matrix, 0);
+                assert_eq!(encoded.color.range, 2);
+                println!("frame {frame}: {} KiB", encoded.data.len() / 1024);
+                units.push(encoded.data);
+            }
+        }
+        drop(encoder);
+        let cancel = AtomicBool::new(false);
+        let mut checked = 0;
+        for adapter in adapters
+            .iter()
+            .filter(|a| matches!(a.vendor, 0x10de | 0x8086 | 0x1002))
+        {
+            let (device, context) = crate::platform::windows::capture::create_device(adapter.luid).unwrap();
+            let mut decoder = Hevc::new(device.clone());
+            let mut pictures = 0;
+            for unit in &units {
+                let picture = match decoder.decode(unit, &cancel) {
+                    Ok(Some(picture)) => picture,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        println!("{}: {error:#}", adapter.name);
+                        break;
+                    }
+                };
+                let source = picture.surface.texture();
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { source.GetDesc(&mut desc) };
+                assert_eq!(desc.Format, DXGI_FORMAT_AYUV, "{}", adapter.name);
+                let mut staging = None;
+                unsafe {
+                    device
+                        .CreateTexture2D(
+                            &D3D11_TEXTURE2D_DESC {
+                                ArraySize: 1,
+                                Usage: D3D11_USAGE_STAGING,
+                                BindFlags: 0,
+                                MiscFlags: 0,
+                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                ..desc
+                            },
+                            None,
+                            Some(&mut staging),
+                        )
+                        .unwrap();
+                }
+                let staging = staging.unwrap();
+                let mut differing = 0usize;
+                unsafe {
+                    use windows::core::Interface;
+                    let sync = source
+                        .cast::<windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex>()
+                        .ok();
+                    if let Some(sync) = &sync {
+                        sync.AcquireSync(0, u32::MAX).unwrap();
+                    }
+                    context.CopySubresourceRegion(&staging, 0, 0, 0, 0, source, picture.surface.subresource(), None);
+                    if let Some(sync) = &sync {
+                        sync.ReleaseSync(0).unwrap();
+                    }
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                    for y in 0..height {
+                        let row = std::slice::from_raw_parts(
+                            mapped
+                                .pData
+                                .cast::<u8>()
+                                .add((picture.top + y) as usize * mapped.RowPitch as usize),
+                            desc.Width as usize * 4,
+                        );
+                        for x in 0..width {
+                            // AYUV bytes: V, U, Y, A = R, B, G.
+                            let at = ((picture.left + x) * 4) as usize;
+                            let i = ((y * width + x) * 4) as usize;
+                            let (b, g, r) = (pixels[i], pixels[i + 1], pixels[i + 2]);
+                            if row[at] != r || row[at + 1] != b || row[at + 2] != g {
+                                differing += 1;
+                            }
+                        }
+                    }
+                    context.Unmap(&staging, 0);
+                }
+                println!("{}: picture {pictures} differing pixels {differing}", adapter.name);
+                assert_eq!(differing, 0, "{}", adapter.name);
+                pictures += 1;
+            }
+            if pictures > 0 {
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no hardware decoder took the stream");
+    }
+}

@@ -81,6 +81,7 @@ impl SendControl {
             // quality budget and QoS label, not only the GPU texture size.
             return match config.quality {
                 Quality::Custom => Target::Custom { bps: config.bitrate },
+                Quality::Lossless => Target::Lossless,
                 quality => Target::Tier(quality.tier(config.auto_tier).min(maximum)),
             };
         };

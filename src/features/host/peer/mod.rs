@@ -160,6 +160,11 @@ impl Peer {
             super::parameters::Quality::Custom => {
                 super::parameters::Target::Custom { bps: initial.bitrate }
             }
+            // The first picture is the original one until the capture
+            // worker sees a direct LAN path.
+            super::parameters::Quality::Lossless => {
+                super::parameters::Target::Tier(super::parameters::Tier::P2160)
+            }
         };
         let initial_fps = initial
             .fps

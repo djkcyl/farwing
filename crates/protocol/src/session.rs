@@ -30,6 +30,9 @@ pub enum Quality {
     Ultra,
     /// Native size at [`StreamSettings::bitrate_kbps`].
     Custom,
+    /// Native size, every picture exactly the desktop's pixels. Only on a
+    /// direct LAN path; elsewhere the host sends [`Self::Ultra`].
+    Lossless,
 }
 
 /// What gives way on a weak network.

@@ -608,12 +608,16 @@ impl Registry {
         let groups = self.groups();
         let group = &membership.group;
         let current = group.key();
+        // A lossless encoder is configured as one: never retuned into or out
+        // of it.
+        let lossless = |key: &Key| key.target == crate::features::host::parameters::Target::Lossless;
         let same_encoder = current.source == key.source
             && current.adapter == key.adapter
             && current.backend == key.backend
             && current.format == key.format
             && current.isolated == key.isolated
-            && current.low == key.low;
+            && current.low == key.low
+            && lossless(&current) == lossless(key);
         let alone = {
             let inner = group.lock();
             inner.end.is_none()

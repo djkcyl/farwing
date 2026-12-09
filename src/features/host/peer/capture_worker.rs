@@ -125,6 +125,18 @@ pub(super) fn capture_loop(
         // Gate HDR on the screen's reported state, so the keys of members
         // agree; the pipeline checks its source again.
         negotiated.apply_source(&mut wanted, source_size, source.hdr())?;
+        // Lossless only over a direct LAN path, a screen of its own and never
+        // through the forwarder or a relay; elsewhere the original picture.
+        let lossless_path = transport.route_class() == Some("LAN")
+            && !forwarded.in_room.load(Ordering::Acquire)
+            && !shared
+            && source.screen().is_some();
+        if wanted.quality == Quality::Lossless && !(lossless_path && wanted.color.is_lossless()) {
+            wanted.quality = Quality::Tier(crate::features::host::parameters::Tier::P2160);
+        }
+        if wanted.color.is_lossless() && wanted.quality != Quality::Lossless {
+            wanted.color = crate::features::host::format::Color::Sdr;
+        }
         control.settings(&wanted);
         let source_gpu = source.render_adapter();
         let candidate = shared
@@ -137,7 +149,15 @@ pub(super) fn capture_loop(
             })
             .context(t().features.peer_no_negotiated_encoder)?;
         wanted.format = candidate.capability.format;
-        if wanted.format.depth < 10 {
+        if wanted.color.is_lossless()
+            && (candidate.capability.format != crate::features::host::format::LOSSLESS
+                || candidate.capability.backend != crate::features::host::format::Backend::Nvidia)
+        {
+            // Not the lossless encoder after all: the original picture.
+            wanted.quality = Quality::Tier(crate::features::host::parameters::Tier::P2160);
+            control.settings(&wanted);
+        }
+        if wanted.format.depth < 10 && !(wanted.color.is_lossless() && wanted.quality == Quality::Lossless) {
             wanted.color = crate::features::host::format::Color::Sdr;
         }
         wanted.maximum = wanted.requested_maximum.map_or(candidate.maximum, |cap| {

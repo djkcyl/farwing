@@ -16,6 +16,8 @@ pub(crate) enum Quality {
     Tier(Tier),
     /// The full-size picture at the participant's own bitrate.
     Custom,
+    /// The full-size picture, losslessly (a direct LAN path only).
+    Lossless,
 }
 
 impl Quality {
@@ -24,7 +26,7 @@ impl Quality {
         match self {
             Self::Auto => auto,
             Self::Tier(tier) => tier,
-            Self::Custom => Tier::P2160,
+            Self::Custom | Self::Lossless => Tier::P2160,
         }
     }
 }
@@ -35,6 +37,9 @@ impl Quality {
 pub(crate) enum Target {
     Tier(Tier),
     Custom { bps: u32 },
+    /// Every picture exact (`Color::Rgb`): no bitrate, congestion drops
+    /// whole frames.
+    Lossless,
 }
 
 impl Target {
@@ -42,7 +47,7 @@ impl Target {
     pub fn tier(self) -> Tier {
         match self {
             Self::Tier(tier) => tier,
-            Self::Custom { .. } => Tier::P2160,
+            Self::Custom { .. } | Self::Lossless => Tier::P2160,
         }
     }
 }
@@ -82,6 +87,12 @@ impl Bounds {
 }
 
 pub(crate) const NETWORK_FLOOR: u32 = 300_000;
+/// What a lossless stream may take of a LAN (its size follows the content:
+/// a still desktop a few Mbit/s, moving pictures hundreds).
+pub(crate) const LOSSLESS_MAXIMUM: u32 = 1_000_000_000;
+/// Where a lossless stream's estimate starts: a LAN carries a first picture
+/// of about a megabyte at once.
+const LOSSLESS_START: u32 = 50_000_000;
 pub(crate) const STARTUP_CEILING: u32 = 3_000_000;
 pub(crate) const MIN_ENCODER_RATE: u32 = 30_000;
 
@@ -135,6 +146,12 @@ pub(crate) fn fixed(format: Format, target: Target, size: (u32, u32), fps: u32) 
     match target {
         Target::Tier(tier) => standard(format, tier, size, fps),
         Target::Custom { bps } => Bounds::video(bps.clamp(1_000_000, 500_000_000)),
+        Target::Lossless => Bounds {
+            reservation: NETWORK_FLOOR,
+            maximum: LOSSLESS_MAXIMUM,
+            initial: LOSSLESS_START,
+            probe: 0,
+        },
     }
 }
 

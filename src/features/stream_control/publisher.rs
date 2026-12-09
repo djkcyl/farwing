@@ -177,6 +177,7 @@ pub(crate) fn quality_of(
         Q::Ultra => Quality::Tier(Tier::P2160),
         Q::Auto => Quality::Auto,
         Q::Custom => Quality::Custom,
+        Q::Lossless => Quality::Lossless,
     }
 }
 

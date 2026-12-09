@@ -448,6 +448,7 @@ impl Screens {
                     Target::Tier(Tier::P1440) => Quality::High,
                     Target::Tier(Tier::P2160) => Quality::Ultra,
                     Target::Custom { .. } => Quality::Custom,
+                    Target::Lossless => Quality::Lossless,
                 } as i32,
                 fps: state.fps,
                 hardware: state

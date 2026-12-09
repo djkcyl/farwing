@@ -506,7 +506,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 - `ConnectOptions`（`crates/protocol/src/session.rs`）：`{decoders: [Decoder], display: LocalDisplay?, stream: StreamSettings?}`，服务端原样转发，只有被控解读。
   - `Decoder`：`{codec: "h264"|"hevc"|"av1", chroma444, bit10, width, height, hardware, av1_visible_size}`：主控能解码的格式与最大尺寸。被控只选两端都支持的格式；10 位格式只在有对应解码器时使用（SDR 10 位与 HDR 都需要）。`av1_visible_size`（缺省 false）：主控按 AV1 序列头后声明的可见尺寸显示。AV1 没有裁剪语法，只能编码对齐尺寸的编码器（AMD VCN4，64×16）会在右边和下边补边，序列头写的是补边后的尺寸，紧跟一个私有元数据 OBU（类型 31，`FWVS` 加大端的宽、高各 16 位）声明真实尺寸；不认识的解码器忽略它，显示补边。有成员没有这一项时（网页端），被控遇到补边的 AV1 就换别的编码器。
   - `LocalDisplay`：`{width, height, scale}`：被控为它新建的显示器（兜底屏、超级屏）取这个尺寸与缩放（`scale` 0 由被控决定）。
-  - `StreamSettings`：`{quality: "auto"|"low"|"standard"|"high"|"ultra"|"custom", bitrate_kbps（custom 的码率上限）, fps（不超过主控刷新率）, chroma444, hdr, codec?（空由被控选择）, cursor（光标画进画面）, weak_network: "bitrate"|"frame_rate", cinema}`：会话从这些设置开始；会话中用 SESSION `StreamRequest` 修改（§6、peer-messages.md）。自动画质的起始档位由被控按主控设备记住，不由主控提供。
+  - `StreamSettings`：`{quality: "auto"|"low"|"standard"|"high"|"ultra"|"custom"|"lossless", bitrate_kbps（custom 的码率上限）, fps（不超过主控刷新率）, chroma444, hdr, codec?（空由被控选择）, cursor（光标画进画面）, weak_network: "bitrate"|"frame_rate", cinema}`：会话从这些设置开始；会话中用 SESSION `StreamRequest` 修改（§6、peer-messages.md）。自动画质的起始档位由被控按主控设备记住，不由主控提供。`lossless`（无损）：被控用 NVENC 的无损模式编码 HEVC 4:4:4 8-bit，把桌面的 R、G、B 原样放进 V、Y、U 三个平面（`matrix_coefficients` 0、全范围，RTP 颜色扩展同样标明），观看端解码后逐像素与被控画面一致；只在媒体路径是局域网直连（两端都是内网地址、不经中转或转发器、不是多人共享流）时才发，其他路径、换到其他路径后或被控没有 NVIDIA 显卡、观看端没有 HEVC 4:4:4 硬件解码时按 `ultra`（原画）发。无损没有码率上限，拥塞时整帧丢弃（降帧率），每帧仍是原样；`StreamLimits.lossless` 告诉观看端这一档是否可用，`TrackState.quality` 为实际发送的档位。
 
 ### 4.6 会话流程与服务端校验
 

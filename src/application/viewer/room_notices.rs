@@ -171,6 +171,7 @@ impl RoomNotices {
             other => other,
         };
         let (current, lower) = match quality {
+            StreamQuality::Lossless => ("lossless", viewer.quality_original),
             StreamQuality::Original => ("original", viewer.quality_very_high),
             StreamQuality::High => ("high", viewer.quality_high),
             StreamQuality::Clear => ("clear", viewer.quality_smooth),

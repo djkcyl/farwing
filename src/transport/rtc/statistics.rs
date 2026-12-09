@@ -142,6 +142,7 @@ pub(super) async fn sample_network_performance(
                 _ => {}
             }
         }
+        stream_control.set_lan(selected_route == Some("LAN"));
         // The picture through the server's forwarder.
         if let Some(e2ee) = stream_control.forwarded_e2ee() {
             performance.set_connection(if e2ee { "SFU · E2EE" } else { "SFU" });

@@ -70,6 +70,7 @@ impl VideoColorSpace {
     pub(crate) fn rendering(self) -> RenderColor {
         RenderColor {
             matrix: match self.matrix {
+                0 => ColorMatrix::Identity,
                 1 => ColorMatrix::Bt709,
                 9 => ColorMatrix::Bt2020,
                 // Use BT.601 for unspecified/other matrices.
@@ -88,6 +89,9 @@ pub(crate) enum ColorMatrix {
     Bt601,
     Bt709,
     Bt2020,
+    /// matrix_coefficients 0: the planes are G, B and R (the lossless
+    /// stream), shown as they are.
+    Identity,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +118,16 @@ impl RenderColor {
             ColorMatrix::Bt601 => (0.299, 0.114),
             ColorMatrix::Bt709 => (0.2126, 0.0722),
             ColorMatrix::Bt2020 => (0.2627, 0.0593),
+            ColorMatrix::Identity => {
+                // R from the V plane, G from Y, B from U, each at the luma scale.
+                let scale = sample_scale / luma_span;
+                let offset = -black / luma_span;
+                return [
+                    [0.0, 0.0, scale, offset],
+                    [scale, 0.0, 0.0, offset],
+                    [0.0, scale, 0.0, offset],
+                ];
+            }
         };
         let kg = 1.0 - kr - kb;
         let red_cr = 2.0 * (1.0 - kr);
@@ -162,5 +176,31 @@ impl VideoColorHistory {
             self.last = parsed;
         }
         self.last
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_lossless_planes_are_shown_as_they_are() {
+        let color = VideoColorSpace {
+            primaries: 1,
+            transfer: 13,
+            matrix: 0,
+            range: 2,
+            hdr_metadata: None,
+        }
+        .rendering();
+        assert_eq!(color.matrix, ColorMatrix::Identity);
+        let rows = color.transform(8);
+        // An AYUV sample (Y, U, V) = (G, B, R) of an 8-bit pixel.
+        let (r, g, b) = (200.0 / 255.0, 30.0 / 255.0, 117.0 / 255.0);
+        let sample = [g, b, r, 1.0];
+        let apply = |row: [f32; 4]| row.iter().zip(sample).map(|(a, b)| a * b).sum::<f32>();
+        for (out, want) in rows.into_iter().map(apply).zip([r, g, b]) {
+            assert!((out - want).abs() < 1e-6, "{out} {want}");
+        }
     }
 }
