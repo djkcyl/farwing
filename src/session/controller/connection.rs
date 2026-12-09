@@ -34,6 +34,19 @@ pub(super) struct ResolvedConnection {
     pub(super) background: Option<crate::application::wallpaper::Source>,
 }
 
+/// The device being updated, among the account's own devices and those
+/// friends share with it (a friend's device updates too).
+fn updated_target<'a>(
+    list: &'a crate::account::api::DeviceList,
+    id: &str,
+) -> Result<&'a crate::account::api::DeviceInfo> {
+    list.devices
+        .iter()
+        .chain(&list.shared)
+        .find(|device| device.device_id == id)
+        .context(t().session.error_updated_device_missing)
+}
+
 impl ResolvedConnection {
     async fn wait_for_updated_target(
         &self,
@@ -48,11 +61,7 @@ impl ResolvedConnection {
             let mut readiness = crate::features::remote_upgrade::UpdateReadiness::default();
             loop {
                 let devices = self.client.list_devices().await?;
-                let device = devices
-                    .devices
-                    .iter()
-                    .find(|d| d.device_id == self.target_device_id)
-                    .context(t().session.error_updated_device_missing)?;
+                let device = updated_target(&devices, &self.target_device_id)?;
                 device.validated_device_id()?;
                 anyhow::ensure!(device.platform == farwing_protocol::Platform::Windows, "{}", t().session.error_updated_platform_changed);
                 if readiness.observe(
@@ -215,11 +224,7 @@ impl ResolvedConnection {
             // Rejoining the room establishes that the target is back online.
             // Refresh its real version before rebuilding feature policy.
             let devices = cancellable(cancel, self.client.list_devices()).await?;
-            let device = devices
-                .devices
-                .iter()
-                .find(|device| device.device_id == self.target_device_id)
-                .context(t().session.error_updated_device_missing)?;
+            let device = updated_target(&devices, &self.target_device_id)?;
             anyhow::ensure!(device.platform == farwing_protocol::Platform::Windows, "{}", t().session.error_updated_platform_changed);
             self.refresh_after_upgrade = false;
         }
@@ -491,4 +496,26 @@ pub(super) async fn resolve_connection_with_client(
         refresh_after_upgrade: false,
         background: Some(background),
     })
+}
+
+#[cfg(test)]
+mod updated_target_tests {
+    #[test]
+    fn a_friends_device_is_found_after_its_update() {
+        let device = |id: &str| {
+            format!(
+                r#"{{"device_id":"{id}","status":"online","platform":"windows","capabilities":["host"],"policy":{{"control":true}},"version":"0.1.3"}}"#
+            )
+        };
+        let list: crate::account::api::DeviceList = serde_json::from_str(&format!(
+            r#"{{"current_device":{},"own":[{}],"shared":[{}]}}"#,
+            device("aaaaaaaaaaaaaaaa"),
+            device("bbbbbbbbbbbbbbbb"),
+            device("cccccccccccccccc")
+        ))
+        .unwrap();
+        assert!(super::updated_target(&list, "bbbbbbbbbbbbbbbb").is_ok());
+        assert!(super::updated_target(&list, "cccccccccccccccc").is_ok());
+        assert!(super::updated_target(&list, "dddddddddddddddd").is_err());
+    }
 }
