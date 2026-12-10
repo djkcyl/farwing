@@ -361,6 +361,16 @@ impl Handle {
     pub(crate) fn remote_actions(&self) -> Arc<tokio::sync::Notify> {
         self.remote_actions.clone()
     }
+    /// Why this host's sessions end now: the host leaving (its process
+    /// stopping, a Windows session change) comes back by itself; access
+    /// turned off doesn't.
+    pub(crate) fn end_reason(&self) -> &'static str {
+        if lock(&self.ownership).active {
+            farwing_protocol::realtime::reason::REVOKED
+        } else {
+            farwing_protocol::realtime::reason::HOST_CLOSED
+        }
+    }
     pub(crate) fn requested(&self) -> bool {
         let state = lock(&self.ownership);
         state.active && state.allowed && !state.power_executing

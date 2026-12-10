@@ -255,7 +255,7 @@ impl Session {
                 let started = std::time::Instant::now();
                 let request = self.desired.borrow_and_update().clone();
                 self.authorization = None;
-                self.end_all(signal, reason::REVOKED).await;
+                self.end_all(signal, self.client.host.end_reason()).await;
                 if let Some(request) = request {
                     let lease = self.client.host.lease(&request);
                     if !lease.requested() {
@@ -420,7 +420,7 @@ impl Session {
     async fn poll(&mut self, signal: &mut SignalSession) -> Result<()> {
         self.sync_policy();
         if !self.client.host.requested() {
-            self.end_all(signal, reason::REVOKED).await;
+            self.end_all(signal, self.client.host.end_reason()).await;
             return Ok(());
         }
         let status = self.client.host.status();
