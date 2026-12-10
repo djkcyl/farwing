@@ -640,6 +640,7 @@ v1 的 `MOUSE_POLICY`、`AUDIO_QUALITY`、`FILE_BLOCK`、`DRAG_DATA`（0x0502）
 | 数据 | `clipboard`、`clipboard.files`、`files` | |
 | 丢包恢复 | `video.recovery`（§6.6） | 浏览器不声明 |
 | 输入 | `touch`、`pen` | 被控只在运行时具备合成指针（Windows 10 1809 起）时声明，主控只向声明了的被控发送 TOUCH / PEN，否则用鼠标模拟 |
+| 输入 | `input.sas` | 被控能发送 Ctrl+Alt+Del 时声明：后台服务在运行，并且系统策略允许服务发送（`SoftwareSASGeneration` 为 1 或 3）或 Farwing Input 虚拟键盘可用；主控只在声明了的被控上提供“发送 Ctrl+Alt+Del” |
 | 批注 | `annotation` | 被控声明；主控只向声明了的被控发 ANNOTATION 请求 |
 
 其余功能（音频、拖放、端口、诊断、权限、参与者、被控事件、FCT）两端总是具备，或由各自的推送、SDP 属性表明可用，不再作为特性声明。

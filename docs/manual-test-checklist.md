@@ -361,6 +361,8 @@
 | 18.5 | 本机·打断 | 查看服务日志里后台主机的 `background host identity`；在安装目录放一个 `resident-system` 文件后重启服务再看 | 平时为 S-1-5-19（LocalService）；有该文件时为 S-1-5-18（SYSTEM）；两种身份下 18.1–18.3 与剪贴板、文件、输入都正常 |  |  |
 | 18.6 | 本机·界面 | 已安装后台服务时右键托盘图标，先点“退出设备中心”，再从开始菜单打开设备中心后点“完全退出”；未安装服务的 profile 再看一次托盘菜单 | “退出设备中心”：窗口与托盘图标消失，H 仍在线可连接；“完全退出”：后台被控也停止，约 1 秒内退出；未安装服务时只有“退出” |  |  |
 | 18.7 | 双机 | 重启 H，在登录界面等 H 上线后先连一次；再登录 Windows，登录后立即连接，过一会儿再连 | 三次都能连上；H 的服务日志在登录后几秒内有 `background host admitted to the session again after a logon` |  |  |
+| 18.8 | 双机 | H 装了后台服务和输入驱动，但安装时没勾“允许服务发送 Ctrl+Alt+Del”（或 `reg query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v SoftwareSASGeneration` 不是 1 或 3）。H 锁屏或停在“按 Ctrl+Alt+Delete 解锁”界面（如关掉远程桌面之后），C 在菜单里点“发送 Ctrl+Alt+Del” | H 出现密码输入界面，可以输入密码解锁；再在 H 已登录的桌面上发一次，出现“锁定 / 切换用户 / 注销 / 任务管理器”界面 |  |  |
+| 18.9 | 双机 | 连接一台没装后台服务的 H（便携运行），打开菜单 | “发送 Ctrl+Alt+Del”为灰色，悬停提示“被控未安装后台服务或输入驱动”；网页端同样为灰色 |  |  |
 
 ## 19. 电源与网络唤醒
 

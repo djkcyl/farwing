@@ -132,6 +132,33 @@ impl Drop for Device {
     }
 }
 
+/// Whether the Farwing Input device is there, without opening it (it has
+/// one owner at a time).
+pub(crate) fn present() -> bool {
+    let mut target = [0u16; 512];
+    unsafe { QueryDosDeviceW(w!("FarwingInput"), Some(&mut target)) != 0 }
+}
+
+/// Ctrl+Alt+Del on the virtual keyboard, then every key up. Windows takes
+/// it as the secure attention sequence, like a real keyboard's.
+pub(crate) fn ctrl_alt_del(device: &mut Device) -> Result<()> {
+    let mut report = [0u8; 33];
+    report[0] = 1;
+    // Left Ctrl, Left Alt, Delete (keyboard page).
+    let pressed = (|| -> Result<()> {
+        for usage in [0xe0u8, 0xe2, 0x4c] {
+            report[1 + usize::from(usage) / 8] |= 1 << (usage % 8);
+            device.report(&report)?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
+    })();
+    let mut released = [0u8; 33];
+    released[0] = 1;
+    let release = device.report(&released);
+    pressed.and(release)
+}
+
 /// Bit of the driver's consumer report for a consumer-page usage.
 pub(crate) fn consumer(usage: u32) -> Option<u8> {
     if usage >> 16 != 0x0c {

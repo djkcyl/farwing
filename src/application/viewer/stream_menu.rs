@@ -1259,7 +1259,17 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                     (t().viewer.show_desktop, SystemCommand::ShowDesktop),
                                     (t().viewer.task_view, SystemCommand::TaskView),
                                 ] {
-                                    if menu_row(ui, label, "", None, can_send, false).clicked() {
+                                    // Ctrl+Alt+Del only where the host can send it.
+                                    let unavailable = command == SystemCommand::Sas
+                                        && !handle.peer_supports(crate::protocol::peer::feature::INPUT_SAS);
+                                    if menu_row(ui, label, "", None, can_send && !unavailable, false)
+                                        .on_disabled_hover_text(if unavailable {
+                                            t().viewer.ctrl_alt_del_unavailable
+                                        } else {
+                                            ""
+                                        })
+                                        .clicked()
+                                    {
                                         view.system_command = Some(command);
                                     }
                                 }

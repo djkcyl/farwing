@@ -1031,7 +1031,13 @@ export function ViewerScreen({
                 </>
               )}
               <div className="menu-label">{t.viewer.screen.shortcuts}</div>
-              <MenuItem onClick={() => special((v) => v.input.command(SystemCommand.SAS))}>Ctrl+Alt+Del</MenuItem>
+              <MenuItem
+                disabled={!hostFeatures['input.sas']}
+                title={hostFeatures['input.sas'] ? undefined : t.viewer.screen.ctrlAltDelUnavailable}
+                onClick={() => special((v) => v.input.command(SystemCommand.SAS))}
+              >
+                Ctrl+Alt+Del
+              </MenuItem>
               <MenuItem onClick={() => special((v) => v.input.chord([Usage.WIN]))}>Win</MenuItem>
               <MenuItem hint={t.viewer.screen.run} onClick={() => special((v) => v.input.chord([Usage.WIN, Usage.R]))}>
                 Win+R

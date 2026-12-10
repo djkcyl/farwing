@@ -649,8 +649,18 @@ impl Engine {
                 self.release()?;
                 ensure!(permitted(), "{}", t().features.input_permission_revoked);
                 match command {
-                    // The service performs the sequence after this request.
-                    Command::SecureAttention => self.sas = true,
+                    // The virtual keyboard this engine holds (ordinary
+                    // desktops) sends it when Windows doesn't let the
+                    // service; otherwise the service does, after this request.
+                    Command::SecureAttention => match &mut self.device {
+                        Some(device)
+                            if self.keys.is_empty()
+                                && !crate::platform::windows::host_service::service::sas_policy() =>
+                        {
+                            hid::ctrl_alt_del(device)?
+                        }
+                        _ => self.sas = true,
+                    },
                     Command::Lock => unsafe {
                         windows::Win32::System::Shutdown::LockWorkStation()?;
                     },

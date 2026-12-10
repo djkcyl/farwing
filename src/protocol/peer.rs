@@ -278,6 +278,9 @@ pub(crate) fn host_features() -> BTreeMap<String, u32> {
         features.insert(feature::TOUCH.to_owned(), 1);
         features.insert(feature::PEN.to_owned(), 1);
     }
+    if crate::platform::windows::host_service::service::secure_attention_available() {
+        features.insert(feature::INPUT_SAS.to_owned(), 1);
+    }
     features
 }
 
