@@ -87,6 +87,16 @@ impl State {
             t().features.screen_saved_layout_too_many
         );
         self.restoring = true;
+        // On a lock or sign-in screen they come back with the next
+        // connection after sign-in; this one starts on what is there.
+        let saved = if saved.is_empty()
+            || crate::features::host::clipboard::agent::desktop_available()
+        {
+            saved
+        } else {
+            tracing::info!(count = saved.len(), "saved virtual screens wait for the desktop");
+            Vec::new()
+        };
         let restore = (|| -> Result<()> {
             for mut spec in saved {
                 validate_modes(&[(spec.width, spec.height)])?;
