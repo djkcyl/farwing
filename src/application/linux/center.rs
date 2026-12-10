@@ -845,9 +845,12 @@ impl DeviceCenter {
         local: bool,
     ) {
         ui.push_id(&device.device_id, |ui| {
-            let texture =
-                self.wallpapers
-                    .texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
+            let texture = self.wallpapers.texture(
+                ui.ctx(),
+                &device.device_id,
+                &device.wallpaper_url,
+                super::wallpaper::Size::Small,
+            );
             let detail = format!(
                 "{} · {}",
                 platform_label(device.platform),

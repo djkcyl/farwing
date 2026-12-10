@@ -1,5 +1,4 @@
-//! DRM display discovery and VLD surfaces, adapted from linux-port
-//! 32b412c8dd90e4b47a7286cad8c4438431ad6753, src/platform/linux/decoder/vaapi/display.rs.
+//! DRM display discovery and VLD surfaces.
 use std::ffi::CStr;
 use std::fs::File;
 use std::os::fd::AsRawFd;
