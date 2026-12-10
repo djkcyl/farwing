@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 // Derived from oxideav-h264 0.1.8, Copyright (c) 2026 Karpelès Lab Inc.
-// Adapted from linux-port 32b412c8dd90e4b47a7286cad8c4438431ad6753,
-// src/platform/linux/decoder/vaapi/ref_list.rs.
 // See crates/codec/kernels/h264/COPYING.OxideAV.
 //! §8.2.4.2 / §8.2.4.3 reference picture lists for progressive frames.
 use std::cmp::Reverse;

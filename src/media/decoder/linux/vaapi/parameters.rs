@@ -1,5 +1,4 @@
-//! Stateless VA-API picture and slice parameters, adapted from linux-port
-//! 32b412c8dd90e4b47a7286cad8c4438431ad6753, src/platform/linux/decoder/vaapi/avc.rs.
+//! Stateless VA-API picture and slice parameters.
 use farwing_codec::syntax::h264::{
     poc::PocResult,
     pps::Pps,
