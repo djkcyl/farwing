@@ -36,6 +36,8 @@ pub struct RemoteDisplayInfo {
     pub recommended_dpi: u32,
     pub dpis: Vec<u32>,
     pub hdr: bool,
+    /// HDR on, or the host turns it on when asked (its virtual screens).
+    pub hdr_available: bool,
     /// How the viewer turns the picture (a camera's mirror and rotation).
     pub orientation: crate::media::geometry::Orientation,
 }
@@ -69,6 +71,7 @@ impl RemoteDisplayInfo {
             recommended_dpi: display.recommended_scale,
             dpis,
             hdr: display.hdr,
+            hdr_available: display.hdr || display.hdr_available,
             orientation: crate::media::geometry::Orientation {
                 mirror: display.mirror,
                 quarter_turns: (display.quarter_turns % 4) as u8,

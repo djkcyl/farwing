@@ -314,7 +314,7 @@ Hello {
 ### 6.3 StreamRequest
 
 - 会话从 `session.start` 的 `StreamSettings` 开始；之后主控只发变化的字段（`StreamRequest` 的字段都是 optional），被控合并后应用到本参与者的全部视频轨，回复 `StreamState`。
-- 画质、帧率、4:4:4、HDR 对本会话所有屏幕生效；HDR 只在 HDR 显示器上生效，其他屏幕照常 SDR。
+- 画质、帧率、4:4:4、HDR 对本会话所有屏幕生效；HDR 只在 HDR 显示器上生效，其他屏幕照常 SDR。被控自己的虚拟屏（超级屏、添加的虚拟屏）的 HDR 跟随主控：持有画面的参与者要求 HDR 时，被控在该虚拟屏上打开 Windows HDR（Windows 11 24H2 起用 `DISPLAYCONFIG_SET_HDR_STATE`，之前用高级颜色开关），不再要求、换到别的屏幕或结束时关回去；只看能否开 HDR（`Display.hdr_available`），不要求被控事先开着。实体显示器的 HDR 仍由被控本地决定，被控从不改动。
 - 被控单方决定实际格式：所要编码不可用时换用其他编码，做不到 4:4:4 或 HDR 时退回，帧率受屏幕刷新率与编码器限制；`StreamState.tracks` 报告实际值，主控据此提示。
 - 自动画质的起始档位由被控按主控设备记住（会话 ≥ 15 s、7 天内有效）。
 - 拒绝：`updating`、`invalid`（`PeerError.reason`）。

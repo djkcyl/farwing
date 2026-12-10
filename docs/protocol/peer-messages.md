@@ -178,6 +178,9 @@ Display {
   recommended_scale: uint32 = 13
   scales: repeated uint32 = 14
   track: int32 = 15           // 本参与者显示该屏的视频轨（answer 中的 msid video_N），-1 无
+  mirror: bool = 16           // 摄像头：左右镜像
+  quarter_turns: uint32 = 17  // 摄像头：再顺时针转几个 90°
+  hdr_available: bool = 18    // 可用 HDR：正在输出 HDR10，或是被控自己的虚拟屏（超级屏、添加的虚拟屏）且 Windows 能在上面开 HDR，主控要求 HDR 时被控替它打开
 }
 Size { width: uint32 = 1, height: uint32 = 2 }
 

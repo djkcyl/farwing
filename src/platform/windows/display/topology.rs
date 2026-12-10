@@ -94,6 +94,9 @@ pub(crate) struct Target {
     /// Independent of the current source mode and supported-mode maximum.
     pub preferred_mode: Option<(u32, u32)>,
     pub dpi: Option<Dpi>,
+    /// Windows can show HDR on it (read for this client's own virtual
+    /// screens, the only ones the host switches).
+    pub hdr_supported: bool,
 }
 impl Target {
     /// Another product's virtual display: shows nothing anyone sees, so it
@@ -511,6 +514,9 @@ impl Topology {
                 source_id: path.sourceInfo.id,
                 active,
                 available,
+                hdr_supported: active
+                    && virtual_provider == Some(VirtualProvider::Farwing)
+                    && hdr_supported(path.targetInfo.adapterId, path.targetInfo.id),
                 virtual_provider,
             });
         }
@@ -834,6 +840,90 @@ fn dpi(adapter: LUID, id: u32) -> Result<Dpi> {
         recommended,
         supported: DPI_VALUES[..=(last as usize).min(DPI_VALUES.len() - 1)].to_vec(),
     })
+}
+
+// Display configuration requests for HDR. Windows 11 24H2 tells HDR apart
+// from wide colour (types 15 and 16, not in the bindings yet); before it,
+// advanced colour (types 9 and 10) is HDR.
+const GET_ADVANCED_COLOR_INFO: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(9);
+const SET_ADVANCED_COLOR_STATE: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(10);
+const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const SET_HDR_STATE: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(16);
+
+/// `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO(_2)`: flags, encoding, bits and
+/// (type 15) the active colour mode.
+#[repr(C)]
+struct ColorInfo {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    encoding: i32,
+    bits: u32,
+    mode: i32,
+}
+/// `DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE` / `DISPLAYCONFIG_SET_HDR_STATE`.
+#[repr(C)]
+struct ColorState {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    enable: u32,
+}
+
+fn color_header<T>(kind: DISPLAYCONFIG_DEVICE_INFO_TYPE, adapter: LUID, id: u32) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: std::mem::size_of::<T>() as u32,
+        adapterId: adapter,
+        id,
+    }
+}
+
+fn hdr_supported(adapter: LUID, id: u32) -> bool {
+    let mut info = ColorInfo {
+        header: color_header::<ColorInfo>(GET_ADVANCED_COLOR_INFO_2, adapter, id),
+        flags: 0,
+        encoding: 0,
+        bits: 0,
+        mode: 0,
+    };
+    // highDynamicRangeSupported (bit 4).
+    if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } == 0 {
+        return info.flags & (1 << 4) != 0;
+    }
+    info.header = color_header::<ColorInfo>(GET_ADVANCED_COLOR_INFO, adapter, id);
+    info.header.size -= std::mem::size_of::<i32>() as u32;
+    // advancedColorSupported (bit 0).
+    unsafe { DisplayConfigGetDeviceInfo(&mut info.header) == 0 && info.flags & 1 != 0 }
+}
+
+/// Turns HDR on or off on this client's own virtual screen `identity`.
+/// `false` when it isn't one, or Windows can't show HDR on it.
+pub(crate) fn set_virtual_hdr(identity: &str, enable: bool) -> Result<bool> {
+    let Some(target) = Topology::query(false)?
+        .metadata()?
+        .into_iter()
+        .find(|t| t.identity == identity && t.available && t.active)
+    else {
+        return Ok(false);
+    };
+    if target.virtual_provider != Some(VirtualProvider::Farwing) || (enable && !target.hdr_supported) {
+        return Ok(false);
+    }
+    let adapter = native_luid(target.adapter);
+    let mut state = ColorState {
+        header: color_header::<ColorState>(SET_HDR_STATE, adapter, target.target),
+        enable: u32::from(enable),
+    };
+    let mut status = unsafe { DisplayConfigSetDeviceInfo(&state.header) };
+    if status != 0 {
+        state.header.r#type = SET_ADVANCED_COLOR_STATE;
+        status = unsafe { DisplayConfigSetDeviceInfo(&state.header) };
+    }
+    ensure!(
+        status != windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32,
+        "{}",
+        t().system.display_desktop_unavailable
+    );
+    ensure!(status == 0, "{}", (t().system.display_hdr_failed)(&status.to_string()));
+    Ok(true)
 }
 
 impl Target {

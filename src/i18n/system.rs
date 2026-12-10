@@ -72,6 +72,7 @@ pub(crate) struct System {
     /// error code
     pub display_layout_rejected: fn(&str) -> String,
     pub display_desktop_unavailable: &'static str,
+    pub display_hdr_failed: fn(&str) -> String,
     /// error code
     pub display_layout_apply_failed: fn(&str) -> String,
     pub display_mode_list_too_large: &'static str,
@@ -768,6 +769,7 @@ pub(crate) const ZH_CN: System = System {
     display_targets_unavailable: "原显示目标均不可用，已保留当前布局",
     display_layout_rejected: |code| format!("显示驱动拒绝目标布局：{code}"),
     display_desktop_unavailable: "锁屏或登录界面上无法调整显示器，登录后再试",
+    display_hdr_failed: |code| format!("无法切换虚拟屏的 HDR：{code}"),
     display_layout_apply_failed: |code| format!("应用显示布局失败：{code}"),
     display_mode_list_too_large: "显示模式列表过大",
     display_dpi_range_failed: |code| format!("读取 DPI 范围失败：{code}"),
@@ -1414,6 +1416,7 @@ pub(crate) const EN: System = System {
     display_targets_unavailable: "None of the original displays are available; the current layout is kept",
     display_layout_rejected: |code| format!("Display driver rejected the target layout: {code}"),
     display_desktop_unavailable: "Displays can't be changed on the lock or sign-in screen; sign in and try again",
+    display_hdr_failed: |code| format!("Couldn't switch HDR on the virtual screen: {code}"),
     display_layout_apply_failed: |code| format!("Couldn't apply the display layout: {code}"),
     display_mode_list_too_large: "Display mode list is too large",
     display_dpi_range_failed: |code| format!("Couldn't read the DPI range: {code}"),

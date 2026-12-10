@@ -409,7 +409,7 @@ pub(super) fn ensure_hdr(state: &StreamControlState) -> Result<()> {
             .screens
             .iter()
             .filter(|s| viewed.is_none_or(|id| s.id == id))
-            .any(|s| s.display.hdr),
+            .any(|s| s.display.hdr_available),
         "{}",
         t().features.stream_host_hdr_off
     );

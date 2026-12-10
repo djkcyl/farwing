@@ -46,6 +46,8 @@ pub(crate) fn display_list(
                 height: screen.height,
                 refresh_hz: screen.fps,
                 hdr: screen.hdr,
+                hdr_available: screen.hdr
+                    || info.target.as_ref().is_some_and(|t| t.hdr_supported),
                 modes: modes.into_iter().map(size).collect(),
                 preferred: info.target.as_ref().and_then(|t| t.preferred_mode).map(size),
                 initial: info
