@@ -212,19 +212,19 @@ pub(crate) fn trust_certificate(kind: Kind) -> Result<()> {
             cbData: hash.len() as u32,
             pbData: hash.as_mut_ptr(),
         };
-        for name in [w!("ROOT"), w!("TrustedPublisher")] {
+        for (name, label) in [(w!("ROOT"), "ROOT"), (w!("TrustedPublisher"), "TrustedPublisher")] {
             let open = |flags: CERT_OPEN_STORE_FLAGS| {
                 CertOpenStore(
                     CERT_STORE_PROV_SYSTEM_W,
                     CERT_QUERY_ENCODING_TYPE(0),
                     None,
-                    CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_LOCAL_MACHINE)
-                        | CERT_STORE_OPEN_EXISTING_FLAG
-                        | flags,
+                    CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_LOCAL_MACHINE) | flags,
                     Some(name.as_ptr().cast()),
                 )
             };
-            if let Ok(store) = open(CERT_STORE_READONLY_FLAG) {
+            // A store this system never had (TrustedPublisher on a fresh
+            // install) is not read; opening it to write creates it.
+            if let Ok(store) = open(CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG) {
                 let found = CertFindCertificateInStore(
                     store,
                     X509_ASN_ENCODING,
@@ -241,7 +241,8 @@ pub(crate) fn trust_certificate(kind: Kind) -> Result<()> {
                     continue;
                 }
             }
-            let store = open(CERT_OPEN_STORE_FLAGS(0)).map_err(certificate_store_error)?;
+            let store = open(CERT_OPEN_STORE_FLAGS(0))
+                .map_err(|error| certificate_store_error(label, false, error))?;
             let result = CertAddEncodedCertificateToStore(
                 Some(store),
                 X509_ASN_ENCODING,
@@ -250,21 +251,27 @@ pub(crate) fn trust_certificate(kind: Kind) -> Result<()> {
                 None,
             );
             let close = CertCloseStore(Some(store), 0);
-            result.map_err(certificate_store_error)?;
+            result.map_err(|error| certificate_store_error(label, true, error))?;
             close?;
         }
     }
     Ok(())
 }
 
-/// Access denied while the installer runs as administrator: something else
-/// (usually security software) blocks adding root certificates.
-fn certificate_store_error(error: windows::core::Error) -> anyhow::Error {
-    if error.code() == windows::Win32::Foundation::E_ACCESSDENIED {
-        anyhow::anyhow!("{}", t().system.driver_certificate_store_denied)
+/// What failed, on which store, and Windows's own error. Access denied
+/// while the installer runs as administrator usually means software that
+/// blocks adding root certificates.
+fn certificate_store_error(store: &str, adding: bool, error: windows::core::Error) -> anyhow::Error {
+    let text = &t().system;
+    let mut message = if adding {
+        (text.driver_certificate_add_failed)(store, &error.to_string())
     } else {
-        error.into()
+        (text.driver_certificate_store_open_failed)(store, &error.to_string())
+    };
+    if error.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+        message.push_str(text.driver_certificate_maybe_blocked);
     }
+    anyhow::anyhow!(message)
 }
 
 pub(crate) fn status(kind: Kind) -> Result<Status> {

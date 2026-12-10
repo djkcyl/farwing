@@ -315,6 +315,7 @@ impl Topology {
             if status == ERROR_INSUFFICIENT_BUFFER {
                 continue;
             }
+            ensure!(status != windows::Win32::Foundation::ERROR_ACCESS_DENIED, "{}", t().system.display_desktop_unavailable);
             ensure!(
                 status == ERROR_SUCCESS,
                 "{}",
@@ -707,6 +708,12 @@ impl SavedTopology {
         ensure!(!paths.is_empty(), "{}", t().system.display_targets_unavailable);
         let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
         let status = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags | SDC_VALIDATE) };
+        // Windows refuses display changes from a desktop that isn't shown.
+        ensure!(
+            status != windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32,
+            "{}",
+            t().system.display_desktop_unavailable
+        );
         ensure!(
             status == 0,
             "{}",

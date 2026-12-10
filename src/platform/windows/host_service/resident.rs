@@ -38,6 +38,26 @@ pub(crate) fn service_pid() -> Option<u32> {
 }
 /// The background service hosts this profile. Machine-wide components
 /// belong to the default profile; other profiles always run portable.
+/// Puts back the displays of host processes that ended without doing it.
+/// `None` when done; else when to try again (`previous`: an earlier try,
+/// whose failure was already logged).
+fn recover_displays(previous: Option<std::time::Instant>) -> Option<std::time::Instant> {
+    match crate::features::host::displays::recovery::recover_abandoned() {
+        Ok(()) => {
+            if previous.is_some() {
+                tracing::info!("displays of an earlier host restored");
+            }
+            None
+        }
+        Err(error) => {
+            if previous.is_none() {
+                tracing::warn!(error = %format!("{error:#}"), "displays of an earlier host not restored yet");
+            }
+            Some(std::time::Instant::now() + Duration::from_secs(10))
+        }
+    }
+}
+
 pub(crate) fn managed() -> bool {
     crate::product::is_default_profile() && !is_owner() && vault::applies().unwrap_or(false)
 }
@@ -692,16 +712,22 @@ pub(crate) fn run(parent: u32) -> Result<()> {
     SERVICE.store(parent, Ordering::Release);
     OWNER.store(true, Ordering::Release);
     tracing::info!(identity = %vault::sid(std::process::id())?, "background host identity");
-    crate::features::host::displays::recovery::recover_abandoned()?;
+    // Displays a previous host left behind are put back when Windows lets
+    // this session change them (not on a lock or sign-in screen): until
+    // then the host still starts, and tries again every 10 seconds.
+    let mut recovery_due = recover_displays(None);
     let runtime = tokio::runtime::Runtime::new()?;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let stop = tokio_util::sync::CancellationToken::new();
     let alive = || running() && !stop.is_cancelled();
     std::thread::scope(|scope| -> Result<()> {
-        let displays = scope.spawn(|| {
+        let displays = scope.spawn(move || {
             let mut owner = crate::features::host::displays::fallback::Maintainer::default();
             let mut last = String::new();
             while alive() {
+                if recovery_due.is_some_and(|at| std::time::Instant::now() >= at) {
+                    recovery_due = recover_displays(recovery_due);
+                }
                 if let Err(error) = owner.tick() {
                     let error = format!("{error:#}");
                     if error != last {
