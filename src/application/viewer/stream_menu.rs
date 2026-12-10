@@ -1245,11 +1245,20 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                 } else if pulling {
                                     ctx.request_repaint_after(std::time::Duration::from_millis(200));
                                 }
-                                let can_send = snapshot.ready
-                                    && !snapshot.mouse_pending
-                                    && snapshot.mouse_mode != MouseMode::View
-                                    && handle.mouse().supports_system_commands()
-                                    && !handle.mouse().waiting_for_neutral();
+                                // Why the commands can't be sent now, shown on them.
+                                let blocked = if !snapshot.ready {
+                                    Some(t().features.remote_input_control_not_ready)
+                                } else if !handle.mouse().supports_system_commands() {
+                                    Some(t().features.remote_input_system_command_windows_only)
+                                } else if snapshot.mouse_pending
+                                    || snapshot.mouse_mode == MouseMode::View
+                                    || handle.mouse().waiting_for_neutral()
+                                {
+                                    Some(t().features.remote_input_control_off_or_keys_held)
+                                } else {
+                                    None
+                                };
+                                let can_send = blocked.is_none();
                                 section_separator(ui);
                                 use crate::features::remote_input::SystemCommand;
                                 for (label, command) in [
@@ -1266,7 +1275,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                         .on_disabled_hover_text(if unavailable {
                                             t().viewer.ctrl_alt_del_unavailable
                                         } else {
-                                            ""
+                                            blocked.unwrap_or_default()
                                         })
                                         .clicked()
                                     {
