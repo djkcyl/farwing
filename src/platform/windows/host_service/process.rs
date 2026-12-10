@@ -83,28 +83,12 @@ pub(crate) fn active_session() -> u32 {
     session
 }
 fn query_active_session() -> u32 {
-    unsafe {
-        let console = WTSGetActiveConsoleSessionId();
-        let mut sessions = std::ptr::null_mut();
-        let mut count = 0;
-        if WTSEnumerateSessionsW(None, 0, 1, &mut sessions, &mut count).is_err() {
-            return console;
-        }
-        let selected = if !sessions.is_null() && count <= 4096 {
-            let rows = std::slice::from_raw_parts(sessions, count as usize);
-            rows.iter()
-                .find(|s| s.State == WTSActive && s.SessionId == console)
-                .or_else(|| rows.iter().find(|s| s.State == WTSActive))
-                .map(|s| s.SessionId)
-                .unwrap_or(console)
-        } else {
-            console
-        };
-        if !sessions.is_null() {
-            WTSFreeMemory(sessions.cast());
-        }
-        selected
-    }
+    // The session on this computer's own screens, also while it shows the
+    // lock or sign-in screen because its user works over Remote Desktop:
+    // that user's remote session gets no picture while its window is in the
+    // background, and signing in here brings the session back.
+    // `u32::MAX` while Windows attaches the console to another session.
+    unsafe { WTSGetActiveConsoleSessionId() }
 }
 pub(crate) fn image(pid: u32) -> Result<std::path::PathBuf> {
     let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
