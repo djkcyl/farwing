@@ -29,11 +29,7 @@ wrapper and NVIDIA header notices are retained alongside them. No NVDEC or
 CUDA implementation is included in this component.
 Source: https://github.com/ViliamVadocz/nvidia-video-codec-sdk
 
-Linux H.264 VA-API decoder:
-src/media/decoder/linux/vaapi.rs and vaapi/ adapt the earlier Linux decoder
-at https://github.com/DoyoDia/openuuyc-linux/tree/32b412c8dd90e4b47a7286cad8c4438431ad6753/src/platform/linux/decoder/vaapi.
-The MIT-derived reference-list code retains its oxideav-h264 0.1.8
-copyright and license (crates/codec/kernels/h264/COPYING.OxideAV).
+Linux VA-API bindings:
 vendor/libva-sys/ contains allowlisted Rust ABI declarations generated from
 Intel libva 2.24.1 va.h and va_drm.h. Their MIT notices are retained in
 vendor/libva-sys/LICENSE; see generate.sh there for regeneration.
@@ -76,6 +72,8 @@ no longer runtime Cargo dependencies; unused codec/extension implementations
 were not imported. Original MIT texts are retained as COPYING.OxideAV in
 both crates. Their license does not replace the LGPL applicable to
 FFmpeg-derived decoding implementations.
+The reference-list implementation in src/media/decoder/linux/vaapi/ref_list.rs
+also retains the oxideav-h264 0.1.8 copyright and MIT license.
 
 2. Audio
 

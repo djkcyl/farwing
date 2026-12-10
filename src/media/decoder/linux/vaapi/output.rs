@@ -1,5 +1,4 @@
-//! Cropped, pitched VA surface readback, adapted from linux-port
-//! 32b412c8dd90e4b47a7286cad8c4438431ad6753, src/platform/linux/decoder/vaapi/output.rs.
+//! Cropped, pitched VA surface readback.
 use farwing_libva_sys::{VA_FOURCC_NV12, VAImage};
 
 use super::DecodeError;

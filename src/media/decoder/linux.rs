@@ -51,12 +51,29 @@ impl CpuVideoFrame {
         } else {
             yuv::YuvRange::Limited
         };
+        let mut pixels = vec![0; width as usize * height as usize * 4];
         let matrix = match color.matrix {
             ColorMatrix::Bt601 => yuv::YuvStandardMatrix::Bt601,
             ColorMatrix::Bt709 => yuv::YuvStandardMatrix::Bt709,
             ColorMatrix::Bt2020 => yuv::YuvStandardMatrix::Bt2020,
+            ColorMatrix::Identity => {
+                let CpuPixels::Vuya(data) = &self.pixels else {
+                    bail!("identity color matrix requires 4:4:4 output");
+                };
+                // Identity stores R, B, G in V, U, Y at the luma scale.
+                let [red, ..] = color.transform(8);
+                let expand = |sample: u8| (f32::from(sample) * red[2] + red[3] * 255.0).round() as u8;
+                for (src, dst) in data
+                    .chunks_exact(self.coded_width as usize * 4)
+                    .zip(pixels.chunks_exact_mut(width as usize * 4))
+                {
+                    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&[expand(src[0]), expand(src[2]), expand(src[1]), src[3]]);
+                    }
+                }
+                return Ok(pixels);
+            }
         };
-        let mut pixels = vec![0; width as usize * height as usize * 4];
         match &self.pixels {
             CpuPixels::Nv12(data) => {
                 let (y, uv) = self.nv12_planes(data);
@@ -591,6 +608,13 @@ mod tests {
         let rgba = frame.surface.rgba(RenderColor::default()).unwrap();
         assert_rgba_pixel(&rgba, 1280, 0, 0, [107, 42, 0, 255]);
         assert_rgba_pixel(&rgba, 1280, 639, 359, [255, 191, 140, 255]);
+        let identity = RenderColor {
+            matrix: ColorMatrix::Identity,
+            full_range: true,
+            hdr_peak_nits: None,
+        };
+        let rgba = frame.surface.rgba(identity).unwrap();
+        assert_eq!(&rgba[..4], &[160, 64, 96, 255]);
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

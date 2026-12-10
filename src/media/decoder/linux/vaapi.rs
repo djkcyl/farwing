@@ -1,6 +1,4 @@
 //! Progressive 8-bit 4:2:0 H.264 decoding and owned NV12 readback.
-//! Adapted from linux-port 32b412c8dd90e4b47a7286cad8c4438431ad6753,
-//! src/platform/linux/decoder/vaapi/{mod,avc}.rs.
 mod display;
 mod output;
 mod parameters;

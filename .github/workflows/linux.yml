@@ -1,0 +1,25 @@
+name: Linux client
+
+on:
+  push:
+    branches: [next]
+  pull_request:
+    branches: [next]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libasound2-dev nasm pkg-config
+          rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked --bin Farwing
+      - run: cargo +stable test --locked --lib
