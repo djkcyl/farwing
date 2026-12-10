@@ -4,8 +4,7 @@ use super::settings::{apply_stream_state, refresh_active_screen};
 use super::wire::{SessionBody, encode_pb_echo_response};
 use super::{HelloStatus, StreamControlHandle, lock, negotiated};
 use crate::i18n::t;
-use crate::protocol::peer::{self, FrameType};
-use crate::protocol::peer::feature;
+use crate::protocol::peer::{self, FrameType, feature};
 use crate::media::VideoCodec;
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
@@ -129,6 +128,8 @@ impl StreamControlHandle {
             self.clipboard.suspend();
         }
         if enabled {
+            #[cfg(target_os = "linux")]
+            self.refresh_mouse_policy(&mut state);
             self.sync_stream_locked(&mut state);
         }
     }
@@ -176,6 +177,8 @@ impl StreamControlHandle {
                     self.turn_lost_locked(&mut state);
                 }
                 self.apply_playout_locked(&state);
+                #[cfg(target_os = "linux")]
+                self.refresh_mouse_policy(&mut state);
                 return Ok(());
             }
             Some(FrameType::Session) => {}
@@ -208,9 +211,7 @@ impl StreamControlHandle {
             // The answer carries the display list or the stream state the
             // request left, or nothing.
             match received.body {
-                Some(SessionBody::Displays(list)) => {
-                    super::display_settings::apply_displays(&mut state, list)
-                }
+                Some(SessionBody::Displays(list)) => self.apply_displays(&mut state, list),
                 Some(SessionBody::Stream(stream)) => apply_stream_state(&mut state, stream),
                 Some(SessionBody::Cameras(list)) => state.cameras.list = list.cameras,
                 _ => {}
@@ -233,7 +234,7 @@ impl StreamControlHandle {
                 state.clipboard_files_allowed = permission.enabled;
             }
             SessionBody::Stream(stream) => apply_stream_state(&mut state, stream),
-            SessionBody::Displays(list) => super::display_settings::apply_displays(&mut state, list),
+            SessionBody::Displays(list) => self.apply_displays(&mut state, list),
             SessionBody::Cameras(list) => state.cameras.list = list.cameras,
             other if response => {
                 tracing::debug!(message = other.name(), "unmatched session response")
@@ -280,9 +281,12 @@ impl StreamControlHandle {
         match event.kind {
             kind::UPDATING => {
                 // The host installs a locally confirmed update and comes back.
+                #[cfg(windows)]
                 if let Some(upgrade) = &state.remote_upgrade {
                     upgrade.host_updating();
                 }
+                #[cfg(target_os = "linux")]
+                state.remote_upgrade.host_updating();
                 state.mouse.disable();
                 state.annotation.disconnect();
             }
@@ -321,7 +325,7 @@ impl StreamControlHandle {
             if !(control_only && state.mouse.mode() != crate::features::remote_input::MouseMode::View) {
                 let labels = |list: &[&String]| {
                     list.iter()
-                        .map(|c| crate::application::app::friends::cap_label(c))
+                        .map(|c| crate::i18n::cap_label(c))
                         .collect::<Vec<_>>()
                         .join("、")
                 };
@@ -386,4 +390,94 @@ impl StreamControlHandle {
         Ok(())
     }
 
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::StreamControlHandle;
+    use crate::diagnostics::performance::PerformanceMonitor;
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use crate::protocol::host_event::{self, kind};
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn host_update_frame_wakes_linux_viewer() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (control, _outgoing, _echo) =
+            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+        let upgrade = control.remote_upgrade();
+        let mut announced = std::pin::pin!(upgrade.wait_for_announcement());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        control
+            .handle_protocol_message(&host_event::encode(kind::RESTARTING, ""))
+            .unwrap();
+        assert_eq!(announced.as_mut().poll(&mut cx), Poll::Pending);
+
+        control
+            .handle_protocol_message(&host_event::encode(kind::UPDATING, ""))
+            .unwrap();
+        let Poll::Ready(started) = announced.as_mut().poll(&mut cx) else {
+            panic!("the Linux viewer did not observe the host update");
+        };
+        assert_eq!(upgrade.started_at(), Some(started));
+    }
+
+    #[test]
+    fn clipboard_pull_is_independent_of_the_control_turn() {
+        use crate::features::remote_input::MouseMode;
+        use crate::features::stream_control::wire::{self, Display, Displays, SessionBody};
+        use crate::protocol::{participants as members, peer};
+        use farwing_protocol::caps::{CLIPBOARD, CONTROL};
+
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (handle, _outgoing, _echo) =
+            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+        let receive = |frame: Vec<u8>| handle.handle_protocol_message(&frame).unwrap();
+        handle.set_data_channel_open(peer::channel::CONTROL, true);
+        handle.set_data_channel_open(peer::channel::SESSION, true);
+        handle.set_mouse_transport_ready(true);
+        handle.mouse().set_host_input_allowed(true);
+        receive(peer::hello_response(peer::Role::Controller, 1));
+        receive(wire::push(SessionBody::Displays(Displays {
+            revision: 1,
+            active: 1,
+            displays: vec![Display { id: 1, width: 1920, height: 1080, primary: true, ..Default::default() }],
+        })));
+        handle.set_clipboard_enabled(true).unwrap();
+        assert!(!handle.clipboard().snapshot().active);
+
+        receive(host_event::encode_permissions(vec![CLIPBOARD.into()]));
+        assert!(handle.clipboard().snapshot().active);
+        assert!(!handle.clipboard().snapshot().auto);
+
+        receive(host_event::encode_permissions(vec![CLIPBOARD.into(), CONTROL.into()]));
+        handle.set_mouse_mode(MouseMode::Local).unwrap();
+        assert!(handle.clipboard().snapshot().auto);
+
+        let mut participants = members::Participants {
+            participants: vec![
+                members::Participant { id: 1, you: true, control: true, ..Default::default() },
+                members::Participant { id: 2, listening: true, ..Default::default() },
+            ],
+            controlling: 0,
+        };
+        receive(members::encode_participants(&participants));
+        assert!(handle.clipboard().snapshot().active);
+        assert!(!handle.clipboard().snapshot().auto);
+        participants.controlling = 1;
+        receive(members::encode_participants(&participants));
+        assert!(handle.clipboard().snapshot().auto);
+        participants.controlling = 0;
+        receive(members::encode_participants(&participants));
+        assert!(handle.clipboard().snapshot().active);
+        assert!(!handle.clipboard().snapshot().auto);
+
+        receive(host_event::encode_permissions(vec![CONTROL.into()]));
+        assert!(!handle.clipboard().snapshot().active);
+    }
 }

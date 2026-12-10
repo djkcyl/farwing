@@ -186,12 +186,14 @@ pub(super) fn show(
                         [row.left_bottom(), row.right_bottom()],
                         egui::Stroke::new(1., theme::LINE),
                     );
-                    let name = r
-                        .source
-                        .trim_end_matches(['\\', '/'])
-                        .rsplit(['\\', '/'])
+                    let source = r.source.as_str();
+                    let posix = cfg!(target_os = "linux") && source.starts_with('/');
+                    let is_separator = |c| c == '/' || (c == '\\' && !posix);
+                    let name = source
+                        .trim_end_matches(is_separator)
+                        .rsplit(is_separator)
                         .next()
-                        .unwrap_or(&r.source);
+                        .unwrap_or(source);
                     let icon = Rect::from_center_size(
                         cols[0].left_center() + vec2(18., 0.),
                         vec2(18., 18.),

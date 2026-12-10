@@ -1,10 +1,12 @@
-//! Persistent defaults for this Windows user's controller; no account secrets.
+//! Persistent defaults for this profile's controller; no account secrets.
 use super::ConnectionMediaOptions;
 use anyhow::{Context, Result};
+
 fn path() -> Result<std::path::PathBuf> {
-    Ok(crate::product::local_data_dir()
-        .context("LOCALAPPDATA unavailable")?
-        .join("media-preferences.json"))
+    let directory = crate::product::local_data_dir();
+    #[cfg(windows)]
+    let directory = directory.context("LOCALAPPDATA unavailable");
+    Ok(directory?.join("media-preferences.json"))
 }
 /// When the settings file last changed (`None`: no file).
 pub(crate) fn modified() -> Option<std::time::SystemTime> {
@@ -17,7 +19,15 @@ pub fn load() -> Result<ConnectionMediaOptions> {
 pub(super) fn load_from(path: &std::path::Path) -> Result<ConnectionMediaOptions> {
     Ok(crate::storage::read(path)
         .context(crate::i18n::t().session.media_settings_read_failed)?
-        .unwrap_or_default())
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "linux")]
+            return ConnectionMediaOptions {
+                frame_rate: super::FrameRateChoice::Fps30,
+                ..Default::default()
+            };
+            #[cfg(windows)]
+            ConnectionMediaOptions::default()
+        }))
 }
 pub(crate) fn save(options: ConnectionMediaOptions) -> Result<()> {
     save_to(&path()?, options)

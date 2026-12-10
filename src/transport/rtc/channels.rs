@@ -46,6 +46,7 @@ impl DataChannels {
                 workers.spawn(async move { mapping.bind(&channel).await });
             }
             stream_control.file_transfer().bind(channel);
+            #[cfg(windows)]
             stream_control.drag_drop().bind(channel);
             stream_control.diagnostics().bind(channel);
             Self::install_handlers(
@@ -66,16 +67,20 @@ impl DataChannels {
             .find(|channel| channel.label() == label::SESSION)
             .expect("the Farwing data-channel set always includes the session channel")
             .clone();
-        let bulk_channel = local_channels
-            .iter()
-            .find(|channel| channel.label() == label::BULK)
-            .expect("the Farwing data-channel set always includes the bulk channel")
-            .clone();
-        let clipboard = clipboard_of(&stream_control);
-        let clipboard_channel = text_channel.clone();
-        workers.spawn(async move {
-            clipboard.run_sender(clipboard_channel, bulk_channel).await;
-        });
+        {
+            let bulk_channel = local_channels
+                .iter()
+                .find(|channel| channel.label() == label::BULK)
+                .expect("the Farwing data-channel set always includes the bulk channel")
+                .clone();
+            let clipboard = clipboard_of(&stream_control);
+            #[cfg(target_os = "linux")]
+            workers.spawn(clipboard.clone().run_desktop());
+            let clipboard_channel = text_channel.clone();
+            workers.spawn(async move {
+                clipboard.run_sender(clipboard_channel, bulk_channel).await;
+            });
+        }
         workers.spawn(send_remote_input(
             control_channel.clone(),
             fct.clone(),
@@ -144,6 +149,7 @@ impl DataChannels {
         channel.on_close(Box::new(move || {
             if matches!(label.as_str(), label::SESSION | label::BULK) {
                 close_stream_control.file_transfer().close();
+                #[cfg(windows)]
                 if let Some(channel) = closed_channel.upgrade() {
                     close_stream_control.drag_drop().close(&channel);
                 }
@@ -208,6 +214,8 @@ async fn route_message(
     mapping: &Arc<crate::features::port_mapping::Transport>,
     channel: Option<Arc<RTCDataChannel>>,
 ) {
+    #[cfg(target_os = "linux")]
+    let _ = channel;
     let header = match peer::decode(data) {
         Ok((header, _)) => header,
         Err(error) => {
@@ -216,6 +224,7 @@ async fn route_message(
         }
     };
     let result = match header.frame_type() {
+        #[cfg(windows)]
         Some(FrameType::Drag) => match channel {
             Some(channel) => stream_control
                 .drag_drop()
@@ -235,6 +244,11 @@ async fn route_message(
         Some(FrameType::File | FrameType::Transfer | FrameType::Flow) => {
             use crate::transport::transfer::kind;
             match crate::transport::transfer::kind_of(data) {
+                Some(kind::DIAGNOSTICS) => stream_control
+                    .diagnostics()
+                    .receive(data)
+                    .map(drop)
+                    .map_err(|error| ("diagnostics", error)),
                 Some(kind::FILE) | None => stream_control
                     .file_transfer()
                     .receive(data)
@@ -242,6 +256,7 @@ async fn route_message(
                     .map(|_| ())
                     .map_err(|error| ("file transfer", error)),
                 Some(kind::CLIPBOARD) => receive_clipboard(stream_control, data),
+                #[cfg(windows)]
                 Some(kind::DRAG) => match channel {
                     Some(channel) => stream_control
                         .drag_drop()
@@ -249,11 +264,6 @@ async fn route_message(
                         .map_err(|error| ("native drag", error)),
                     None => Ok(()),
                 },
-                Some(kind::DIAGNOSTICS) => stream_control
-                    .diagnostics()
-                    .receive(data)
-                    .map(drop)
-                    .map_err(|error| ("diagnostics", error)),
                 Some(other) => {
                     tracing::debug!(kind = other, "ignored bulk stream without a controller owner");
                     Ok(())
@@ -300,7 +310,11 @@ async fn route_message(
 /// The clipboard exchange of this connection: the viewer's, or the one
 /// `dev clipboard` installed.
 fn clipboard_of(stream_control: &StreamControlHandle) -> crate::features::clipboard::Clipboard {
-    crate::features::clipboard::dev_exchange().unwrap_or_else(|| stream_control.clipboard().clone())
+    #[cfg(windows)]
+    if let Some(clipboard) = crate::features::clipboard::dev_exchange() {
+        return clipboard;
+    }
+    stream_control.clipboard().clone()
 }
 
 fn receive_clipboard(
@@ -593,5 +607,70 @@ pub(super) fn data_channel_init(label: &str) -> RTCDataChannelInit {
     RTCDataChannelInit {
         ordered: Some(true),
         ..Default::default()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::features::file_transfer::{Inbound, wire};
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use crate::protocol::host_event;
+    use crate::transport::transfer::{Chunk, kind};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn linux_routes_file_frames_and_stops_the_stream_on_revocation() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (control, _outgoing, _echo) =
+            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+        let mapping = Arc::new(crate::features::port_mapping::Transport::default());
+        use farwing_protocol::caps::{FILES, VIEW};
+        control
+            .handle_protocol_message(&peer::hello_response(peer::Role::Controller, 1))
+            .unwrap();
+        control
+            .handle_protocol_message(&host_event::encode_permissions(vec![VIEW.into(), FILES.into()]))
+            .unwrap();
+        let mut transfer = control
+            .file_transfer()
+            .register(CancellationToken::new())
+            .unwrap();
+
+        let done = wire::ItemDone::new(transfer.id, 2, wire::code::OK);
+        route_message(
+            label::SESSION,
+            &wire::item_done(done.clone()).into(),
+            &control,
+            &mapping,
+            None,
+        )
+        .await;
+        assert!(matches!(transfer.inbound.try_recv().unwrap(), Inbound::ItemDone(value) if value == done));
+
+        let chunk = Chunk {
+            stream: transfer.id,
+            kind: kind::FILE,
+            offset: 0,
+            data: Bytes::from_static(b"file"),
+            last: true,
+            entry: 2,
+        };
+        route_message(
+            label::BULK,
+            &wire::chunk(&chunk).into(),
+            &control,
+            &mapping,
+            None,
+        )
+        .await;
+        assert!(matches!(transfer.inbound.try_recv().unwrap(), Inbound::Chunk(value) if value == chunk));
+
+        control
+            .handle_protocol_message(&host_event::encode_permissions(vec![VIEW.into()]))
+            .unwrap();
+        assert!(transfer.stopped());
     }
 }

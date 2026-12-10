@@ -703,7 +703,7 @@ impl NativePeer {
                     };
                     let kind = track.kind();
                     let id = track.id();
-                    if kind == RTPCodecType::Audio && id == crate::features::host::listen::TRACK {
+                    if kind == RTPCodecType::Audio && id == crate::media::audio::HOST_MICROPHONE_TRACK {
                         // Mixed into the playback with the host's sound.
                         match audio.add_voice() {
                             Ok(voice) => {

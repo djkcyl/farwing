@@ -87,7 +87,7 @@ fn connect_options(
     }
     .stream();
     // HDR needs a 10-bit decoder and an HDR display here.
-    stream.hdr &= decoders.iter().any(|d| d.bit10) && crate::platform::display_hdr::any_hdr();
+    stream.hdr &= decoders.iter().any(|d| d.bit10) && crate::platform::display_supports_hdr();
     ConnectOptions {
         decoders: decoders.to_vec(),
         display: Some(LocalDisplay {
@@ -97,5 +97,50 @@ fn connect_options(
         }),
         stream: Some(stream),
         e2ee_only: crate::transport::nat::settings::current().e2ee_only,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::features::stream_control::{StreamControlPreferences, StreamQuality, default_settings};
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    #[cfg(target_os = "linux")]
+    use farwing_protocol::session::Quality;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_connection_asks_for_profile_quality_or_the_saved_device_override() {
+        let profile = ConnectionMediaOptions {
+            quality: StreamQuality::Clear,
+            ..Default::default()
+        }
+        .resolve(LocalDisplayInfo::FALLBACK)
+        .unwrap();
+        let request = connect_options(&[], profile, None);
+        assert_eq!(request.stream.unwrap().quality, Quality::Standard);
+
+        let mut saved = default_settings(profile);
+        saved.quality = StreamQuality::Original;
+        let preferences = StreamControlPreferences::from_saved(saved, profile);
+        let request = connect_options(&[], profile, Some(preferences));
+        assert_eq!(request.stream.unwrap().quality, Quality::Ultra);
+    }
+
+    #[test]
+    fn new_connection_sends_display_pixels_and_uses_the_detected_refresh_rate() {
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo {
+                width: 2240,
+                height: 1400,
+                refresh_hz: 120,
+            })
+            .unwrap();
+        let request = connect_options(&[], profile, None);
+
+        let display = request.display.unwrap();
+        assert_eq!((display.width, display.height), (2240, 1400));
+        assert_eq!(request.stream.unwrap().fps, 120);
     }
 }

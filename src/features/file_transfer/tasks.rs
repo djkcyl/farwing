@@ -520,7 +520,19 @@ async fn download(
             .next()
             .context(t().features.transfer_remote_source_invalid)?;
         let relative = storage::safe_relative(name)?;
-        if r.policy == conflict::SKIP && PathBuf::from(&r.destination).join(relative).exists() {
+        #[cfg(windows)]
+        let skip = r.policy == conflict::SKIP && PathBuf::from(&r.destination).join(relative).exists();
+        #[cfg(target_os = "linux")]
+        let skip = if r.policy == conflict::SKIP {
+            let destination = PathBuf::from(&r.destination);
+            tokio::task::spawn_blocking(move || {
+                storage::ReceiveRoot::open(&destination)?.contains(&relative)
+            })
+            .await??
+        } else {
+            false
+        };
+        if skip {
             r.state = TaskState::Skipped;
             return Ok(());
         }
@@ -565,6 +577,25 @@ async fn receive_items(
         r.total = total;
         r.initialized = true;
     }
+    #[cfg(target_os = "linux")]
+    let root = {
+        let destination = PathBuf::from(&r.destination);
+        let previous = r.local_root.clone();
+        let folder = r.folder.clone();
+        let policy = r.policy;
+        let root = tokio::task::spawn_blocking(move || {
+            if let Some(previous) = previous {
+                storage::linux::resume_target(&destination, &previous)?
+                    .context(t().features.transfer_download_folder_invalid)
+            } else {
+                storage::linux::download_target(&destination, &folder, policy)
+            }
+        })
+        .await??;
+        r.local_root = Some(root.path().to_owned());
+        root
+    };
+    #[cfg(windows)]
     if r.local_root.is_none() {
         let dest = PathBuf::from(&r.destination);
         let folder = r.folder.clone();
@@ -595,6 +626,7 @@ async fn receive_items(
             .await??,
         );
     }
+    #[cfg(windows)]
     let root = r.local_root.clone().context(t().features.transfer_download_folder_invalid)?;
     r.started = true;
     repo.save(r)?;
@@ -727,7 +759,7 @@ async fn receive_items(
 async fn receiving_done(
     r: &mut Record,
     repo: &Repository,
-    root: &std::path::Path,
+    root: &storage::ReceiveRoot,
     mut receiving: storage::Receiving,
     saver: &mut Saver,
 ) -> Result<()> {

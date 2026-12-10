@@ -29,6 +29,13 @@ wrapper and NVIDIA header notices are retained alongside them. No NVDEC or
 CUDA implementation is included in this component.
 Source: https://github.com/ViliamVadocz/nvidia-video-codec-sdk
 
+Linux VA-API bindings:
+vendor/libva-sys/ contains allowlisted Rust ABI declarations generated from
+Intel libva 2.24.1 va.h and va_drm.h. Their MIT notices are retained in
+vendor/libva-sys/LICENSE; see generate.sh there for regeneration.
+Source: https://github.com/intel/libva/tree/2.24.1
+libva, libva-drm and GPU drivers are loaded from the system, not bundled.
+
 Sender-side Google Congestion Control algorithm core:
 vendor/goog_cc/ is based on goog_cc 0.1.4, a Rust port of WebRTC algorithms.
 The original BSD-style LICENSE, PATENTS, AUTHORS and library tests are retained.
@@ -65,6 +72,8 @@ no longer runtime Cargo dependencies; unused codec/extension implementations
 were not imported. Original MIT texts are retained as COPYING.OxideAV in
 both crates. Their license does not replace the LGPL applicable to
 FFmpeg-derived decoding implementations.
+The reference-list implementation in src/media/decoder/linux/vaapi/ref_list.rs
+also retains the oxideav-h264 0.1.8 copyright and MIT license.
 
 2. Audio
 
@@ -104,6 +113,10 @@ vendor/kcp/LICENSE. egui-directx11 retains LICENSE-MIT, LICENSE-APACHE,
 and source-level provenance notices in its directory. Project adaptations
 to protocol behavior, lifecycle, and presentation do not remove original
 license obligations.
+
+vendor/egui-winit/ retains egui-winit 0.36.1 (MIT OR Apache-2.0) and its
+original licenses. Farwing adds region-based clipboard shortcut passthrough.
+Source: https://github.com/emilk/egui/tree/4c1f2fae95475a40e524884ebb298bcb1714b08e/crates/egui-winit
 
 The package licenses of egui and image are MIT OR Apache-2.0; winit is
 Apache-2.0. The object crate (0.37.3, Apache-2.0 OR MIT) is used to read
