@@ -216,6 +216,28 @@ impl Agent {
     pub fn start_capture(session: u32, pipe: &str) -> Result<Self> {
         Self::start_role(session, pipe, "capture-agent")
     }
+    /// One display change on the shown desktop (`display::secure`).
+    pub fn start_display(session: u32, job: &str) -> Result<Self> {
+        ensure!(
+            job.len() < 24_000 && job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "{}",
+            t().system.service_invalid_arguments
+        );
+        Self::start_role(session, job, "display-agent")
+    }
+    /// The exit code; the agent is ended after `timeout`.
+    pub fn wait(&self, timeout: Duration) -> Result<u32> {
+        unsafe {
+            ensure!(
+                WaitForSingleObject(self.process.0, timeout.as_millis() as u32) == WAIT_OBJECT_0,
+                "{}",
+                t().system.display_secure_timeout
+            );
+            let mut code = 0;
+            GetExitCodeProcess(self.process.0, &mut code)?;
+            Ok(code)
+        }
+    }
     /// The background host: LocalService with the service's own SID
     /// (`as_service`), or SYSTEM.
     pub fn start_resident(session: u32, as_service: bool) -> Result<Self> {
@@ -332,10 +354,10 @@ impl Agent {
         } else {
             None
         };
-        let arguments = if matches!(role, "host-resident" | "display-agent" | "desktop-access") {
-            String::new()
-        } else {
-            format!(" --pipe \"{pipe}\"")
+        let arguments = match role {
+            "host-resident" | "desktop-access" => String::new(),
+            "display-agent" => format!(" --job \"{pipe}\""),
+            _ => format!(" --pipe \"{pipe}\""),
         };
         let mut command: Vec<u16> = if role == "user-background" {
             format!("\"{exe}\" gui --background")

@@ -714,7 +714,13 @@ impl SavedTopology {
         ensure!(!paths.is_empty(), "{}", t().system.display_targets_unavailable);
         let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
         let status = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags | SDC_VALIDATE) };
-        // Windows refuses display changes from a desktop that isn't shown.
+        // Windows refuses display changes from a desktop that isn't shown:
+        // the background host has its service make them there.
+        if status == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32
+            && super::secure::delegate(super::secure::Job::Layout(self.clone()))?
+        {
+            return Ok(missing);
+        }
         ensure!(
             status != windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32,
             "{}",
@@ -917,6 +923,14 @@ pub(crate) fn set_virtual_hdr(identity: &str, enable: bool) -> Result<bool> {
         state.header.r#type = SET_ADVANCED_COLOR_STATE;
         status = unsafe { DisplayConfigSetDeviceInfo(&state.header) };
     }
+    if status == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32
+        && super::secure::delegate(super::secure::Job::Hdr {
+            identity: identity.to_owned(),
+            enable,
+        })?
+    {
+        return Ok(true);
+    }
     ensure!(
         status != windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32,
         "{}",
@@ -965,6 +979,17 @@ impl Target {
         };
         ensure!(active(), "{}", t().system.display_operation_cancelled);
         let status = unsafe { DisplayConfigSetDeviceInfo(&value.header) };
+        if status == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 as i32 {
+            ensure!(
+                super::secure::delegate(super::secure::Job::Dpi {
+                    identity: self.identity.clone(),
+                    dpi: requested,
+                })?,
+                "{}",
+                t().system.display_desktop_unavailable
+            );
+            return Ok(());
+        }
         ensure!(
             status == 0,
             "{}",

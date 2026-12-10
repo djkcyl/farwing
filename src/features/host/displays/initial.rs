@@ -91,6 +91,7 @@ impl State {
         // connection after sign-in; this one starts on what is there.
         let saved = if saved.is_empty()
             || crate::features::host::clipboard::agent::desktop_available()
+            || crate::platform::windows::host_service::resident::is_owner()
         {
             saved
         } else {

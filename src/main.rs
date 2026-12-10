@@ -86,6 +86,13 @@ enum Commands {
         parent: u32,
     },
     #[command(hide = true)]
+    DisplayAgent {
+        #[arg(long)]
+        job: String,
+        #[arg(long)]
+        parent: u32,
+    },
+    #[command(hide = true)]
     Component {
         #[arg(value_enum)]
         component: farwing::application::ComponentKind,
@@ -590,6 +597,7 @@ fn main() -> Result<()> {
                     | Commands::HostResident { .. }
                     | Commands::InputAgent { .. }
                     | Commands::CaptureAgent { .. }
+                    | Commands::DisplayAgent { .. }
             )
         )
     }) {
@@ -720,6 +728,13 @@ fn main() -> Result<()> {
         Commands::InputAgent { pipe, parent } => farwing::application::input_agent(&pipe, parent),
         Commands::CaptureAgent { pipe, parent } => {
             farwing::application::capture_agent(&pipe, parent)
+        }
+        Commands::DisplayAgent { job, parent: _ } => {
+            let code = farwing::application::display_agent(&job);
+            if code != 0 {
+                std::process::exit(code as i32);
+            }
+            Ok(())
         }
         Commands::DisplayRecovery { token } => farwing::application::display_recovery(&token),
         Commands::PluginVideoHost => farwing::plugins::video::host(),

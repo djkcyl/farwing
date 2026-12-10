@@ -65,6 +65,10 @@ pub fn input_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
 pub fn capture_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
     crate::platform::windows::capture_service::agent(pipe, parent)
 }
+/// One display change on the shown desktop; the exit code.
+pub fn display_agent(job: &str) -> u32 {
+    crate::platform::windows::display::secure::run(job)
+}
 pub use crate::platform::windows::components::{
     Kind as ComponentKind, Operation as ComponentOperation, RemovalOptions,
 };

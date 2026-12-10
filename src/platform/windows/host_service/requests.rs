@@ -34,6 +34,9 @@ pub(crate) enum Request {
     /// (`None`: give the user's own back); kept until changed or the
     /// resident leaves.
     AudioRouting(Option<(bool, bool)>),
+    /// A display change Windows refused this process on a lock or sign-in
+    /// screen (`display::secure::Job`, encoded): made there by an agent.
+    SecureDisplay(String),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -139,6 +142,16 @@ fn handle(request: Request, pid: u32) -> Result<Reply> {
             ))
         }
         Request::AudioRouting(_) => unreachable!("handled with the connection's routing"),
+        Request::SecureDisplay(job) => {
+            let agent = super::process::Agent::start_display(super::process::session(pid)?, &job)?;
+            match agent.wait(std::time::Duration::from_secs(20))? {
+                crate::platform::windows::display::secure::DONE => Reply::Done,
+                crate::platform::windows::display::secure::REFUSED => {
+                    anyhow::bail!("{}", t().system.display_desktop_unavailable)
+                }
+                code => anyhow::bail!("{}", (t().system.display_secure_failed)(&code.to_string())),
+            }
+        }
     })
 }
 
@@ -241,6 +254,10 @@ pub(crate) fn audio_routing(wanted: Option<(bool, bool)>) -> Result<()> {
 }
 
 /// `device`, opened by the service for this process.
+/// Has the service make a refused display change on the shown desktop.
+pub(crate) fn secure_display(job: String) -> Result<()> {
+    ask(Request::SecureDisplay(job)).map(|_| ())
+}
 pub(crate) fn device(device: Device) -> Result<Handle> {
     match ask(Request::Device(device))? {
         Reply::Handle(value) => Ok(Handle(windows::Win32::Foundation::HANDLE(value as *mut _))),

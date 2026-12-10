@@ -848,11 +848,13 @@ impl State {
         lease: &Lease,
         super_screen: bool,
     ) -> Result<capture::Screen> {
-        // Windows refuses layout changes on a lock or sign-in screen: the
-        // monitor would be added but never arranged (a black screen beside
-        // the lock screen), so nothing is added there.
+        // Windows refuses layout changes on a lock or sign-in screen to this
+        // process; the background host has its service make them there.
+        // Elsewhere the monitor would be added but never arranged (a black
+        // screen beside the lock screen), so nothing is added.
         ensure!(
-            crate::features::host::clipboard::agent::desktop_available(),
+            crate::features::host::clipboard::agent::desktop_available()
+                || crate::platform::windows::host_service::resident::is_owner(),
             "{}",
             t().system.display_desktop_unavailable
         );
