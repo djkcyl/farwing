@@ -88,7 +88,10 @@ async fn cancellable<T>(
 }
 
 fn retry_session_failure(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<SignalFailure>(), Some(failure) if !matches!(failure, SignalFailure::Kicked))
+    matches!(
+        error.downcast_ref::<SignalFailure>(),
+        Some(failure) if !matches!(failure, SignalFailure::Kicked | SignalFailure::Refused(_))
+    )
 }
 
 fn room_released(error: &anyhow::Error) -> bool {
@@ -637,6 +640,13 @@ impl ControllerConnection {
         {
             let _ = peer.close().await;
             let _ = signal.close().await;
+            // The host's own reason is the whole message the user sees.
+            if matches!(
+                error.downcast_ref::<SignalFailure>(),
+                Some(SignalFailure::Refused(_))
+            ) {
+                return Err(error);
+            }
             return Err(error).context("negotiate native WebRTC session");
         }
         let route = peer
@@ -918,3 +928,17 @@ fn flatten_signal_task(
 
 mod connection;
 mod viewing;
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_connection_is_not_retried() {
+        let refused = anyhow::Error::new(SignalFailure::Refused("本机未允许终端".into()));
+        assert!(!retry_session_failure(&refused));
+        assert_eq!(format!("{refused:#}"), "本机未允许终端");
+        let lost = anyhow::Error::new(SignalFailure::NamespaceClosed);
+        assert!(retry_session_failure(&lost));
+    }
+}

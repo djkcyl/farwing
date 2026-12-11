@@ -530,6 +530,10 @@ impl SignalSession {
                     EnginePacket::Message(SocketPacket::Event { namespace, id, event, args, binary })
                         if event == "forward_setting" =>
                     {
+                        if let Some(reason) = negotiation::refusal(&args, info) {
+                            tracing::info!(%reason, "host refused the connection");
+                            return Err(SignalFailure::Refused(reason).into());
+                        }
                         if !handle_signal_app_data(&args, &binary, peer)
                             && !handle_device_capability(&args, info, peer) {
                             pending_events.push_back(EnginePacket::Message(SocketPacket::Event {

@@ -436,35 +436,30 @@ impl Session {
                         ..Default::default()
                     })
                     .collect();
-                anyhow::ensure!(
-                    !self.client.is_guest() || options.connect_type == 2,
-                    "游客身份仅接受远程协助"
-                );
+                if self.client.is_guest() && options.connect_type != 2 {
+                    return Self::refuse(signal, &client_id, &ice_id, "游客身份仅接受远程协助")
+                        .await;
+                }
                 let authorization = if options.connect_type == 2 {
                     authorization.for_assistance()?
                 } else {
                     authorization
                 };
-                anyhow::ensure!(
-                    !file_only || authorization.file_access(),
-                    "本机未允许文件传输"
-                );
-                anyhow::ensure!(
-                    !ports_only || authorization.port_policy().0,
-                    "本机未允许端口转发"
-                );
                 // A host that cannot serve a terminal refuses with its own
                 // reason before the permission is considered.
-                if let Some(reason) = terminal_only
-                    .then(crate::features::host::terminal::unavailable)
-                    .flatten()
-                {
-                    anyhow::bail!(reason);
+                let refusal = if file_only && !authorization.file_access() {
+                    Some("本机未允许文件传输")
+                } else if ports_only && !authorization.port_policy().0 {
+                    Some("本机未允许端口转发")
+                } else if terminal_only {
+                    crate::features::host::terminal::unavailable()
+                        .or_else(|| (!authorization.terminal_allowed()).then_some("本机未允许终端"))
+                } else {
+                    None
+                };
+                if let Some(reason) = refusal {
+                    return Self::refuse(signal, &client_id, &ice_id, reason).await;
                 }
-                anyhow::ensure!(
-                    !terminal_only || authorization.terminal_allowed(),
-                    "本机未允许终端"
-                );
                 self.cancel_preparation().await;
                 if let Some(peer) = self.peer.take() {
                     peer.close().await;
@@ -752,6 +747,33 @@ impl Session {
         };
         Self::notify_termination(signal).await;
         peer.close().await;
+    }
+
+    /// Turn down a connection this host will not serve, telling the
+    /// controller why first. UU's signalling has no refusal message, so an
+    /// official controller only sees the connection never come up; an
+    /// OpenUUYC controller reads the `openuuyc_refusal` notice and shows the
+    /// reason at once. The refusal is still the returned error, logged by the
+    /// caller.
+    async fn refuse(
+        signal: &mut SignalSession,
+        client_id: &str,
+        ice_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let notice = super::negotiation::REFUSAL;
+        let payload = serde_json::json!({"client_id":client_id,"data":{"type":notice,notice:{
+            "ice_id":ice_id,"reason":reason}}});
+        let sent = async {
+            signal
+                .send_text(encode_event("forward_setting", &[payload], None)?)
+                .await
+        }
+        .await;
+        if let Err(error) = sent {
+            tracing::warn!(%error, "host refusal notice not sent");
+        }
+        anyhow::bail!("{reason}")
     }
 
     async fn notify_termination(signal: &mut SignalSession) {

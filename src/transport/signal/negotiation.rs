@@ -23,6 +23,43 @@ pub(super) enum ForwardSettingEvent {
     },
 }
 
+/// The `forward_setting` type an OpenUUYC host sends before turning down a
+/// connection it will not serve, so the controller can show why instead of
+/// waiting out the WebRTC deadline. Official clients ignore the unknown type.
+pub(super) const REFUSAL: &str = "openuuyc_refusal";
+/// Longest refusal reason shown; the host's reasons are one short sentence.
+const REFUSAL_MAX_CHARS: usize = 200;
+
+/// The host's reason for refusing this connection, if `args` is its
+/// [`REFUSAL`] notice for this controller and this ICE session.
+pub(super) fn refusal(args: &[Value], expected: &ControlSessionInfo) -> Option<String> {
+    let envelope = args.first()?;
+    if envelope.get("client_id").and_then(Value::as_str) != Some(expected.client_id.as_str()) {
+        return None;
+    }
+    let data = envelope.get("data")?;
+    if data.get("type").and_then(Value::as_str) != Some(REFUSAL) {
+        return None;
+    }
+    let notice = data.get(REFUSAL)?;
+    if notice.get("ice_id").and_then(Value::as_str) != Some(expected.ice_id.as_str()) {
+        return None;
+    }
+    let reason: String = notice
+        .get("reason")
+        .and_then(Value::as_str)?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(REFUSAL_MAX_CHARS)
+        .collect();
+    let reason = reason.trim();
+    Some(if reason.is_empty() {
+        "被控端拒绝了这次连接".to_owned()
+    } else {
+        reason.to_owned()
+    })
+}
+
 pub(super) fn parse_forward_setting(
     args: &[Value],
     expected: &ControlSessionInfo,
@@ -299,4 +336,52 @@ pub(super) fn signaling_request(
         HeaderValue::from_static(STREAMER_FLAG),
     );
     Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info() -> ControlSessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "code": 0, "client_id": "controller", "ice_id": "ice-1"
+        }))
+        .unwrap()
+    }
+
+    fn notice(client_id: &str, ice_id: &str, reason: &str) -> Vec<Value> {
+        vec![
+            serde_json::json!({"client_id": client_id, "data": {"type": REFUSAL, REFUSAL: {
+            "ice_id": ice_id, "reason": reason}}}),
+        ]
+    }
+
+    #[test]
+    fn a_refusal_for_this_connection_carries_the_hosts_reason() {
+        assert_eq!(
+            refusal(&notice("controller", "ice-1", "本机未允许终端"), &info()).as_deref(),
+            Some("本机未允许终端")
+        );
+    }
+
+    #[test]
+    fn a_refusal_for_another_controller_or_attempt_is_ignored() {
+        assert_eq!(refusal(&notice("other", "ice-1", "x"), &info()), None);
+        assert_eq!(refusal(&notice("controller", "ice-0", "x"), &info()), None);
+        let capability = vec![serde_json::json!({"client_id": "controller",
+            "data": {"type": "device_capability", "device_capability": {}}})];
+        assert_eq!(refusal(&capability, &info()), None);
+    }
+
+    #[test]
+    fn a_refusal_reason_is_cleaned_and_bounded() {
+        let long = format!("本机\u{1b}[31m未允许{}", "终".repeat(500));
+        let reason = refusal(&notice("controller", "ice-1", &long), &info()).unwrap();
+        assert!(!reason.chars().any(char::is_control));
+        assert_eq!(reason.chars().count(), REFUSAL_MAX_CHARS);
+        assert_eq!(
+            refusal(&notice("controller", "ice-1", "  "), &info()).as_deref(),
+            Some("被控端拒绝了这次连接")
+        );
+    }
 }
