@@ -164,6 +164,7 @@
 | 6.16 | 双机 | 观看中让 C 睡眠约 1 分钟后唤醒 | 唤醒后自动恢复画面（C 日志 `system resumed; checking the connection`） |  |  |
 | 6.14 | 本机·界面 | C 已安装服务（界面进程没有自己的在线连接）时打开 H | 自动使用单独实时连接（`via_presence=false`），功能正常 |  |  |
 | 6.17 | 双机 | 观看中拔掉 C 的网线（或关闭 Wi-Fi）约 1 分钟，不关窗口，然后恢复 | 连接超时后 H 的“正在被远程访问”与参与者列表不再有 C（不会停留约 5 分钟）；恢复网络后 C 自动重新连接 |  |  |
+| 6.18 | 双机 | C 观看中在 C 上运行吃显卡的游戏，或在 C 上用 `dxcap -forcetdr`（Windows 可选功能“图形工具”）制造一次显卡重置 | 屏幕闪一下后，观看窗口的画面和菜单在几秒内恢复，不用关窗重连；C 日志有 `UI layer rebuilt after the GPU device was lost`，没有不断重复的 `screen window presentation failed` |  |  |
 
 ## 7. 键盘、鼠标与输入法
 

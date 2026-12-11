@@ -160,6 +160,15 @@ impl Renderer {
         })
     }
 
+    /// The same renderer on `device`, after the previous device was lost:
+    /// egui's textures are made again from their kept pixels.
+    pub fn rebuilt(&self, device: &ID3D11Device) -> Result<Self> {
+        let mut renderer = Self::new(device)?;
+        renderer.texture_pool = self.texture_pool.rebuilt(device)?;
+        renderer.pending_texture_frees = self.pending_texture_frees.clone();
+        Ok(renderer)
+    }
+
     /// Register a user-provided `ID3D11ShaderResourceView` and get a [`egui::TextureId`] for it.
     ///
     /// This allows you to use your own DirectX11 textures within egui. The returned

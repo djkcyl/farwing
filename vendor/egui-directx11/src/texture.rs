@@ -25,6 +25,7 @@ struct ManagedTexture {
     pixels: Vec<Color32>,
     width: usize,
     sampler: ID3D11SamplerState,
+    options: TextureOptions,
 }
 
 enum Texture {
@@ -111,13 +112,18 @@ impl TexturePool {
                 if delta.is_whole() && delta.image.width() > 0 && delta.image.height() > 0 {
                     self.pool.insert(
                         tid,
-                        Self::create_managed_texture(&self.device, delta.image, sampler)?,
+                        Self::create_managed_texture(
+                            &self.device,
+                            delta.image,
+                            sampler,
+                            delta.options,
+                        )?,
                     );
                     // the old texture is returned and dropped here, freeing
                     // all its gpu resource.
                 } else if let Some(tex) = self.pool.get_mut(&tid).filter(|t| t.is_managed()) {
                     if let Some(pos) = delta.pos {
-                        Self::update_partial(ctx, tex, delta.image, pos, sampler)?;
+                        Self::update_partial(ctx, tex, delta.image, pos, sampler, delta.options)?;
                     }
                 } else {
                     log::warn!(
@@ -140,6 +146,7 @@ impl TexturePool {
         image: ImageData,
         [nx, ny]: [usize; 2],
         sampler: ID3D11SamplerState,
+        options: TextureOptions,
     ) -> Result<()> {
         let Texture::Managed(old) = old else {
             log::warn!("attempted to partially update a user texture, which is not supported");
@@ -189,23 +196,68 @@ impl TexturePool {
         }
         unsafe { ctx.Unmap(&old.tex, 0) };
         old.sampler = sampler;
+        old.options = options;
         Ok(())
+    }
+
+    /// The same egui textures on `device` (the old one was lost), made from
+    /// the pixels kept here. User textures belong to their owners' devices
+    /// and are not carried over.
+    pub fn rebuilt(&self, device: &ID3D11Device) -> Result<Self> {
+        let mut pool = Self::new(device)?;
+        pool.next_user_texture_id = self.next_user_texture_id;
+        for (tid, texture) in &self.pool {
+            if let Texture::Managed(old) = texture {
+                let sampler = pool.sampler(old.options)?;
+                let height = old.pixels.len() / old.width.max(1);
+                let (tex, srv) = Self::create_texture(device, &old.pixels, old.width, height)?;
+                pool.pool.insert(
+                    *tid,
+                    Texture::Managed(ManagedTexture {
+                        tex,
+                        srv,
+                        pixels: old.pixels.clone(),
+                        width: old.width,
+                        sampler,
+                        options: old.options,
+                    }),
+                );
+            }
+        }
+        Ok(pool)
     }
 
     fn create_managed_texture(
         device: &ID3D11Device,
         data: ImageData,
         sampler: ID3D11SamplerState,
+        options: TextureOptions,
     ) -> Result<Texture> {
         let width = data.width();
 
         let pixels = match &data {
             ImageData::Color(c) => c.pixels.clone(),
         };
+        let (tex, srv) = Self::create_texture(device, &pixels, width, data.height())?;
+        Ok(Texture::Managed(ManagedTexture {
+            tex,
+            srv,
+            width,
+            pixels,
+            sampler,
+            options,
+        }))
+    }
 
+    fn create_texture(
+        device: &ID3D11Device,
+        pixels: &[Color32],
+        width: usize,
+        height: usize,
+    ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: data.width() as _,
-            Height: data.height() as _,
+            Width: width as _,
+            Height: height as _,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -232,14 +284,7 @@ impl TexturePool {
         let mut srv = None;
         unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }?;
         let srv = srv.unwrap();
-
-        Ok(Texture::Managed(ManagedTexture {
-            tex,
-            srv,
-            width,
-            pixels,
-            sampler,
-        }))
+        Ok((tex, srv))
     }
 }
 

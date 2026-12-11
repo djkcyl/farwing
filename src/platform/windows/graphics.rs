@@ -44,7 +44,7 @@ pub(crate) struct UiPresenter {
     deferred: bool,
     // Keep the entire composition tree alive until its swap chain is released.
     composition: IDCompositionDevice,
-    composition_target: IDCompositionTarget,
+    composition_target: Option<IDCompositionTarget>,
     visual: IDCompositionVisual,
     pending_output: Option<egui_directx11::RendererOutput>,
     pending_present: bool,
@@ -60,6 +60,88 @@ impl UiPresenter {
         context: ID3D11DeviceContext,
     ) -> Result<Self> {
         let size = nonzero_size(window.inner_size());
+        let hwnd = window_hwnd(window)?;
+        let surface = Surface::new(&device, hwnd, size)?;
+        let renderer = egui_directx11::Renderer::new(&device)?;
+        Ok(Self {
+            device,
+            context,
+            swap_chain: surface.swap_chain,
+            target: Some(surface.target),
+            backbuffer: Some(surface.backbuffer),
+            renderer,
+            size,
+            requested_size: size,
+            window: hwnd,
+            deferred: false,
+            composition: surface.composition,
+            composition_target: Some(surface.composition_target),
+            visual: surface.visual,
+            pending_output: None,
+            pending_present: false,
+            attached: false,
+            content: None,
+            readiness: surface.readiness,
+        })
+    }
+
+    /// After the GPU device was lost (a driver reset): a new device on the
+    /// same adapter, a new swap chain and composition tree, and egui's
+    /// textures made again. The window keeps drawing instead of failing on
+    /// every frame.
+    fn rebuild(&mut self) -> Result<()> {
+        let luid = self
+            .device
+            .cast::<IDXGIDevice>()
+            .ok()
+            .and_then(|device| unsafe { device.GetAdapter() }.ok())
+            .and_then(|adapter| unsafe { adapter.GetDesc() }.ok())
+            .map(|desc| desc.AdapterLuid);
+        let (device, context) = replacement_device(luid)?;
+        let renderer = self.renderer.rebuilt(&device)?;
+        // A window takes one composition target at a time: the old tree goes first.
+        unsafe {
+            let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
+            if let Some(target) = self.composition_target.take() {
+                let _ = target.SetRoot(None::<&IDCompositionVisual>);
+            }
+            let _ = self.composition.Commit();
+        }
+        self.target.take();
+        self.backbuffer.take();
+        let surface = Surface::new(&device, self.window, self.requested_size)?;
+        self.device = device;
+        self.context = context;
+        self.renderer = renderer;
+        self.swap_chain = surface.swap_chain;
+        self.target = Some(surface.target);
+        self.backbuffer = Some(surface.backbuffer);
+        self.composition = surface.composition;
+        self.composition_target = Some(surface.composition_target);
+        self.visual = surface.visual;
+        self.readiness = surface.readiness;
+        self.size = self.requested_size;
+        self.pending_present = false;
+        self.attached = false;
+        self.content = None;
+        tracing::info!("UI layer rebuilt after the GPU device was lost");
+        Ok(())
+    }
+}
+
+/// A composition swap chain for `hwnd` and its visual tree.
+struct Surface {
+    swap_chain: IDXGISwapChain1,
+    readiness: readiness::Readiness,
+    composition: IDCompositionDevice,
+    composition_target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+    backbuffer: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+}
+
+impl Surface {
+    fn new(device: &ID3D11Device, hwnd: HWND, size: PhysicalSize<u32>) -> Result<Self> {
         let dxgi: IDXGIDevice = device.cast()?;
         let adapter = unsafe { dxgi.GetAdapter() }?;
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }?;
@@ -80,40 +162,78 @@ impl UiPresenter {
             ..Default::default()
         };
         let swap_chain =
-            unsafe { factory.CreateSwapChainForComposition(&device, &desc, None::<&IDXGIOutput>) }
+            unsafe { factory.CreateSwapChainForComposition(device, &desc, None::<&IDXGIOutput>) }
                 .context("create independent UI composition swap chain")?;
         let readiness = readiness::Readiness::new(&swap_chain)?;
         let composition: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi) }?;
-        let composition_target =
-            unsafe { composition.CreateTargetForHwnd(window_hwnd(window)?, true) }?;
+        let composition_target = unsafe { composition.CreateTargetForHwnd(hwnd, true) }?;
         let visual = unsafe { composition.CreateVisual() }?;
         unsafe {
             visual.SetContent(&swap_chain)?;
         }
-        let (backbuffer, target) = create_backbuffer(&device, &swap_chain)?;
-        let renderer = egui_directx11::Renderer::new(&device)?;
+        let (backbuffer, target) = create_backbuffer(device, &swap_chain)?;
         Ok(Self {
-            device,
-            context,
             swap_chain,
-            target: Some(target),
-            backbuffer: Some(backbuffer),
-            renderer,
-            size,
-            requested_size: size,
-            window: window_hwnd(window)?,
-            deferred: false,
+            readiness,
             composition,
             composition_target,
             visual,
-            pending_output: None,
-            pending_present: false,
-            attached: false,
-            content: None,
-            readiness,
+            backbuffer,
+            target,
         })
     }
+}
 
+/// A device for the UI after a driver reset: on the adapter `luid` when it
+/// is still there, else the default one.
+fn replacement_device(
+    luid: Option<windows::Win32::Foundation::LUID>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    use windows::Win32::Graphics::Direct3D::*;
+    let adapter = luid.and_then(|luid| unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        (0..64)
+            .map_while(|index| factory.EnumAdapters1(index).ok())
+            .find(|adapter| {
+                adapter.GetDesc1().is_ok_and(|desc| {
+                    desc.AdapterLuid.LowPart == luid.LowPart
+                        && desc.AdapterLuid.HighPart == luid.HighPart
+                })
+            })
+    });
+    let (mut device, mut context) = (None, None);
+    unsafe {
+        D3D11CreateDevice(
+            adapter
+                .as_ref()
+                .map(|a| a.cast::<IDXGIAdapter>())
+                .transpose()?
+                .as_ref(),
+            if adapter.is_some() {
+                D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            },
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            ]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    Ok((
+        device.context("D3D11 did not return a UI device")?,
+        context.context("D3D11 did not return a UI context")?,
+    ))
+}
+
+impl UiPresenter {
     /// The device the window draws with.
     pub(crate) fn device(&self) -> &ID3D11Device {
         &self.device
@@ -163,6 +283,26 @@ impl UiPresenter {
     }
 
     pub(crate) fn render(
+        &mut self,
+        context: &egui::Context,
+        output: egui_directx11::RendererOutput,
+        transparent: bool,
+    ) -> Result<UiFrame> {
+        match self.render_frame(context, output, transparent) {
+            Err(error)
+                if crate::platform::windows::swapchain::is_device_lost(&error)
+                    || unsafe { self.device.GetDeviceRemovedReason() }.is_err() =>
+            {
+                tracing::warn!(error = %format!("{error:#}"), "UI device lost; rebuilding the UI layer");
+                self.rebuild()?;
+                context.request_repaint();
+                Ok(UiFrame::Pending)
+            }
+            result => result,
+        }
+    }
+
+    fn render_frame(
         &mut self,
         context: &egui::Context,
         output: egui_directx11::RendererOutput,
@@ -271,7 +411,9 @@ impl UiPresenter {
         if !self.attached {
             // Do not expose an uninitialized swap chain during startup or replacement.
             unsafe {
-                self.composition_target.SetRoot(&self.visual)?;
+                if let Some(target) = &self.composition_target {
+                    target.SetRoot(&self.visual)?;
+                }
                 self.composition.Commit()?;
             }
             self.attached = true;
@@ -289,9 +431,9 @@ impl Drop for UiPresenter {
         }
         unsafe {
             let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
-            let _ = self
-                .composition_target
-                .SetRoot(None::<&IDCompositionVisual>);
+            if let Some(target) = &self.composition_target {
+                let _ = target.SetRoot(None::<&IDCompositionVisual>);
+            }
             let _ = self.composition.Commit();
             self.context.ClearState();
             self.context.Flush();
