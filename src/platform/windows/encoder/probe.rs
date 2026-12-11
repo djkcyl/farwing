@@ -38,8 +38,11 @@ fn formats(backend: Backend) -> impl Iterator<Item = Format> {
 }
 
 impl ProbeCache {
+    /// `_screen` is for Linux, which probes on a frame of the selected desktop;
+    /// Windows probes every adapter with a synthetic texture.
     pub(crate) fn prepare(
         &mut self,
+        _screen: &crate::platform::windows::capture::Screen,
         source_adapter: u64,
         render_adapter: u64,
         adapters: &[EncodingAdapter],
@@ -214,6 +217,7 @@ fn verify(
         } else {
             Encoder::hardware_format(
                 device,
+                backend,
                 SAMPLE_SIZE,
                 format,
                 rate,

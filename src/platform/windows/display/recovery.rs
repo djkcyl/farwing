@@ -110,3 +110,8 @@ pub(crate) fn ready(token: &str) -> Result<()> {
     unsafe { SetEvent(event.0) }?;
     Ok(())
 }
+
+/// Milliseconds since boot, the clock persisted recovery backoff is kept in.
+pub(crate) fn ticks() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}

@@ -32,7 +32,7 @@ impl Progress {
     }
 }
 fn ticks() -> u64 {
-    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+    native::ticks()
 }
 
 pub(super) fn close_owned(owner: &Arc<Mutex<State>>) -> Result<()> {
@@ -60,7 +60,7 @@ pub(super) fn close_owned(owner: &Arc<Mutex<State>>) -> Result<()> {
     };
     // Portable sessions have a guard. The resident has no guard process, so
     // its tracked cleanup work owns the same persisted retry budget here.
-    let result = if crate::platform::windows::host_service::resident::is_owner()
+    let result = if crate::platform::host_service::resident::is_owner()
         && result.as_ref().is_err_and(|e| e.is::<Incomplete>())
     {
         retry(&path, generation)
@@ -474,10 +474,17 @@ fn recover(path: &std::path::Path, generation: u64) -> Result<bool> {
         has_saved_preferences: false,
         preference_path: None,
         driver: None,
+        #[cfg(windows)]
         fallback_pin: fallback::pin()?,
+        #[cfg(not(windows))]
+        fallback_pin: None,
         render_adapter: None,
         dirty: true,
         restoring: true,
+        // 恢复是另一个进程在做 X11 拓扑的回滚，和本进程的虚拟屏租约无关；
+        // Linux 上也不会写这份日志，所以这里没有东西要还。
+        #[cfg(not(windows))]
+        virtual_display: None,
     };
     state.save()?;
     match state.cleanup() {

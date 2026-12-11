@@ -322,6 +322,7 @@ impl StreamControlHandle {
                 // Upgrade notifications are attached only to a normal owned
                 // computer viewing session; they never execute an inbound updater.
                 if report.error_code == -9 {
+                    state.session_changed_at = Some(Instant::now());
                     state.remote_notice = Some((
                         Instant::now(),
                         "被控端系统会话发生变化，画面会有短暂卡顿，请稍候",

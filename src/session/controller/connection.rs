@@ -29,6 +29,9 @@ pub(super) struct ResolvedConnection {
     pub(super) target_platform: i32,
     pub(super) target_version: String,
     pub(super) refresh_after_upgrade: bool,
+    /// The wait before rejoining is for a host that changed system session
+    /// (see `StreamControlHandle::session_changed_recently`), not an update.
+    pub(super) waiting_for_session: bool,
     pub(super) background: Option<crate::application::wallpaper::Source>,
     pub(super) takeover: Option<takeover::Approval>,
 }
@@ -66,19 +69,34 @@ impl ResolvedConnection {
                     );
                     return Ok(());
                 }
-                report_progress(
-                    reporter,
-                    1,
-                    "等待被控端更新完成",
-                    "更新尚未完成或被控端正在恢复上线，可关闭窗口取消等待",
-                );
+                if self.waiting_for_session {
+                    report_progress(
+                        reporter,
+                        1,
+                        "等待被控端重新上线",
+                        "被控端切换了系统会话（例如有人登录），重新上线后自动连接，可关闭窗口取消等待",
+                    );
+                } else {
+                    report_progress(
+                        reporter,
+                        1,
+                        "等待被控端更新完成",
+                        "更新尚未完成或被控端正在恢复上线，可关闭窗口取消等待",
+                    );
+                }
                 tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;
             }
         };
         cancellable(cancel, async {
             tokio::time::timeout_at(deadline, operation)
                 .await
-                .context("等待被控端更新完成超时，请稍后重新连接")?
+                .with_context(|| {
+                    if self.waiting_for_session {
+                        "等待被控端重新上线超时，请稍后重新连接"
+                    } else {
+                        "等待被控端更新完成超时，请稍后重新连接"
+                    }
+                })?
         })
         .await
     }
@@ -253,6 +271,7 @@ impl ResolvedConnection {
             );
             self.target_version = device.version_name.clone();
             self.refresh_after_upgrade = false;
+            self.waiting_for_session = false;
         }
         let bitrate_limit = if room.international_connect {
             match cancellable(cancel, self.client.international_bitrate_limit()).await {
@@ -430,9 +449,16 @@ pub(super) async fn resolve_saved_connection(
     reporter: Option<&ConnectionProgressReporter>,
 ) -> Result<ResolvedConnection> {
     let client = Arc::new(AuthenticatedClient::from_saved_session()?);
-    let result =
-        resolve_connection_with_client(Arc::clone(&client), alias, options, reporter, None, None)
-            .await;
+    let result = resolve_connection_with_client(
+        Arc::clone(&client),
+        alias,
+        options,
+        reporter,
+        None,
+        None,
+        false,
+    )
+    .await;
     if result.is_err() {
         client.close().await;
     }
@@ -446,6 +472,7 @@ pub(super) async fn resolve_connection_with_client(
     reporter: Option<&ConnectionProgressReporter>,
     target_id: Option<&str>,
     takeover: Option<takeover::Approval>,
+    force_takeover: bool,
 ) -> Result<ResolvedConnection> {
     let power = crate::platform::suspend::Bound::new()?;
     report_progress(
@@ -497,6 +524,10 @@ pub(super) async fn resolve_connection_with_client(
     let _gate = shared::connection_gate(&shared::key(&client.device_id(), &device.device_id))
         .lock_owned()
         .await;
+    // CLI --force-takeover：与 GUI 的“强制接管”确认同一条路径（Approval
+    // 会在 connect 时重新验证设备状态），只是不交互。
+    let takeover =
+        takeover.or_else(|| force_takeover.then(|| takeover::Approval::confirmed(device)));
     if device.participant_count() != 0
         && shared::get(&shared::key(&client.device_id(), &device.device_id)).is_none()
         && !takeover
@@ -552,6 +583,7 @@ pub(super) async fn resolve_connection_with_client(
         target_platform: device.platform,
         target_version: device.version_name.clone(),
         refresh_after_upgrade: false,
+        waiting_for_session: false,
         background: Some(background),
         takeover,
     })

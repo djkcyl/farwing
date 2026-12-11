@@ -1,0 +1,47 @@
+# 登录界面被控服务：开机后停在登录界面时设备照样在线可控。
+# 装包不会启用它；在控制中心「设置 → 启动 → 登录界面被控」里安装（管理员授权）后，
+# 由 `OpenUUYC service install` 登记属主并启用。
+# 它以专用系统用户 openuuyc 运行，不是 root；账号副本在 StateDirectory（0700）里。
+[Unit]
+Description=OpenUUYC 登录界面被控服务
+Documentation=https://github.com/djkcyl/farwing
+After=network-online.target systemd-logind.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openuuyc
+Group=openuuyc
+ExecStart=/usr/bin/OpenUUYC service run
+Restart=on-failure
+RestartSec=3
+StateDirectory=openuuyc
+StateDirectoryMode=0700
+RuntimeDirectory=openuuyc
+RuntimeDirectoryMode=0755
+# 硬件编码：VA-API 的 render 节点；NVENC/CUDA 的 /dev/nvidia* 默认人人可用。
+SupplementaryGroups=video render
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# 登录界面的 X 套接字在 /tmp/.X11-unix，不能给它私有的 /tmp。
+PrivateTmp=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+# 不设 ProtectClock：它隐式加上 DeviceAllow=char-rtc，设备 cgroup 随之只放行
+# 列出的设备，/dev/nvidia* 与 /dev/dri 就打不开了（NVENC、VA-API 编码都要）。
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

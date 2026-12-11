@@ -8,6 +8,8 @@ use egui::{Align, Color32, FontId, RichText, Sense, Stroke, vec2};
 mod about;
 mod assist;
 mod assist_components;
+// Installing the service and drivers is part of the Windows setup.
+#[cfg(windows)]
 mod components;
 mod device_details;
 mod device_visuals;
@@ -21,6 +23,10 @@ mod port_mapping;
 mod power;
 mod remote_diagnostics;
 mod startup;
+mod terminal_control;
+mod terminal_sessions;
+#[cfg(target_os = "linux")]
+mod unattended_linux;
 mod update_dialog;
 mod wol_setup;
 
@@ -41,6 +47,7 @@ enum Page {
     Shortcuts,
     Logs,
     Plugins,
+    TerminalSessions,
     About,
 }
 impl Page {
@@ -56,6 +63,7 @@ impl Page {
             Self::Shortcuts => "快捷键设置",
             Self::Logs => "日志设置",
             Self::Plugins => "插件管理",
+            Self::TerminalSessions => "终端会话",
             Self::About => "关于",
         }
     }
@@ -63,6 +71,7 @@ impl Page {
 
 #[derive(Default)]
 pub(super) struct CenterUi {
+    #[cfg(windows)]
     pub(super) components: components::Manager,
     page: Page,
     device_lists: [devices::ListUi; 2],
@@ -77,10 +86,18 @@ pub(super) struct CenterUi {
     diagnostics: diagnostics_panel::ViewState,
     wol_setup: wol_setup::ViewState,
     startup: startup::ViewState,
+    #[cfg(target_os = "linux")]
+    login_screen: unattended_linux::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
     host_assist_settings_open: bool,
     host_assist_show_code: bool,
     guest_assist_open: bool,
+    /// 远端终端面板本次打开后是否已经自动新建过，避免空列表时反复开窗。
+    pub(super) terminal_auto_target: Option<String>,
+    /// 当前打开着终端面板的设备，用来告诉服务观察者还在。
+    pub(super) terminal_popup_target: Option<String>,
+    /// 上一次给终端服务续期的时刻；面板开着时每两秒一次。
+    pub(super) terminal_last_touch: Option<Instant>,
     pub(super) shortcuts: crate::application::viewer_shortcuts::Editor,
 
     plugins: crate::plugins::Manager,
@@ -116,6 +133,9 @@ impl CenterUi {
         self.detail_id = None;
         self.edit = None;
         self.power = None;
+        self.terminal_auto_target = None;
+        self.terminal_popup_target = None;
+        self.terminal_last_touch = None;
     }
     pub(super) fn finish_device_operation(&mut self) {
         self.edit = None;
@@ -141,6 +161,7 @@ enum Icon {
     Plugins,
     Keyboard,
     Diagnostics,
+    Terminal,
 }
 
 pub(super) fn configure_visuals(ctx: &egui::Context) {
@@ -166,6 +187,19 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
             ));
         }
         Icon::Keyboard => crate::ui::controls::paint_keyboard(p, rect, color),
+        Icon::Terminal => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, vec2(18.0, 14.0)),
+                2.0,
+                s,
+                egui::StrokeKind::Inside,
+            );
+            p.add(egui::Shape::line(
+                vec![q(-5.0, -3.0), q(-1.0, 0.0), q(-5.0, 3.0)],
+                s,
+            ));
+            p.line_segment([q(1.0, 3.0), q(5.0, 3.0)], s);
+        }
         Icon::Plugins => {
             crate::plugins::paint_plugin_icon(p, rect, color);
         }
@@ -654,6 +688,8 @@ impl DeviceCenterApp {
                     self.about_page(ui);
                 } else if self.center_ui.page == Page::Management {
                     self.management_page(ui);
+                } else if self.center_ui.page == Page::TerminalSessions {
+                    self.terminal_sessions_page(ui);
                 } else if matches!(self.center_ui.page, Page::Assist | Page::Favorites) {
                     self.assist_page(ui, self.center_ui.page == Page::Favorites);
                 } else {
@@ -739,6 +775,18 @@ impl DeviceCenterApp {
                 ) {
                     self.center_ui.page = Page::Management;
                 }
+                let terminals = crate::features::host::terminal::running();
+                ui.add_space(14.0);
+                ui.label(RichText::new("本机被控").small().color(MUTED));
+                if nav_item(
+                    ui,
+                    Icon::Terminal,
+                    "终端会话",
+                    (terminals > 0).then_some(terminals),
+                    self.center_ui.page == Page::TerminalSessions,
+                ) {
+                    self.center_ui.page = Page::TerminalSessions;
+                }
                 ui.add_space(14.0);
                 ui.label(RichText::new("远程协助").small().color(MUTED));
                 if nav_item(
@@ -822,11 +870,14 @@ impl DeviceCenterApp {
                 ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
                     self.draw_account_footer(ui);
                     ui.add_space(8.0);
-                    let active = self
-                        .host
-                        .as_ref()
-                        .is_some_and(|h| h.status().session_active);
-                    self.center_ui.components.button(ui, active);
+                    #[cfg(windows)]
+                    {
+                        let active = self
+                            .host
+                            .as_ref()
+                            .is_some_and(|h| h.status().session_active);
+                        self.center_ui.components.button(ui, active);
+                    }
                 });
             });
     }
@@ -1226,26 +1277,38 @@ impl DeviceCenterApp {
             self.host_settings(ui);
             self.notification_settings(ui);
             section(ui, "本机作为主控");
+            // Linux opens each device in its own window, so there is nothing
+            // to choose there (see `ViewerWindowMode::SHARED_AVAILABLE`).
+            if crate::application::viewer::ViewerWindowMode::SHARED_AVAILABLE {
+                form_row(
+                    ui,
+                    "设备窗口模式",
+                    "仅影响新连接；现有观看窗口保持不变",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("viewer-window-mode")
+                            .width(238.0)
+                            .selected_text(self.viewer_window_mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    crate::application::viewer::ViewerWindowMode::Shared,
+                                    crate::application::viewer::ViewerWindowMode::Separate,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.viewer_window_mode,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            });
+                    },
+                );
+            }
             form_row(
                 ui,
-                "设备窗口模式",
-                "仅影响新连接；现有观看窗口保持不变",
+                "全屏悬浮球",
+                "触屏全屏时点右侧圆球展开操作栏",
                 |ui| {
-                    egui::ComboBox::from_id_salt("viewer-window-mode")
-                        .width(238.0)
-                        .selected_text(self.viewer_window_mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                crate::application::viewer::ViewerWindowMode::Shared,
-                                crate::application::viewer::ViewerWindowMode::Separate,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.viewer_window_mode,
-                                    mode,
-                                    mode.label(),
-                                );
-                            }
-                        });
+                    crate::ui::controls::switch(ui, &mut self.media.fullscreen_floating_ball);
                 },
             );
             form_row(ui, "串流帧率", "以远端实际刷新率为准", |ui| {
@@ -1374,11 +1437,14 @@ impl DeviceCenterApp {
                         });
                 },
             );
-            let active = self
-                .host
-                .as_ref()
-                .is_some_and(|h| h.status().session_active);
-            self.center_ui.components.management(ui, active);
+            #[cfg(windows)]
+            {
+                let active = self
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.status().session_active);
+                self.center_ui.components.management(ui, active);
+            }
         });
         if self.viewer_window_mode != original_window_mode
             && let Err(error) = self.viewer_window_mode.save()
@@ -1389,7 +1455,7 @@ impl DeviceCenterApp {
         if self.media != original_media {
             if let Err(error) = crate::media::preferences::save(self.media) {
                 self.media = original_media;
-                self.status = StatusMessage::error(format!("保存编解码设置失败：{error:#}"));
+                self.status = StatusMessage::error(format!("保存连接设置失败：{error:#}"));
             }
         }
     }

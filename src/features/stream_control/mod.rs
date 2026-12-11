@@ -79,6 +79,10 @@ const DEFAULT_CUSTOM_BITRATE_MBPS: u32 = 30;
 pub const MAX_CUSTOM_BITRATE_MBPS: u32 = 500;
 const CAPTURE_RESULT_FPS_ADJUSTED: i32 = -3;
 
+/// How long after a session change notice the end of the room is read as the
+/// host coming back elsewhere, not as an ordinary disconnect.
+const SESSION_CHANGE_RECONNECT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamQuality {
@@ -432,18 +436,27 @@ struct StreamControlState {
     entitlement_sync: Option<(i64, tokio::sync::oneshot::Sender<i32>)>,
     peer_clipboard: i32,
     clipboard_files_allowed: bool,
+    /// Last reported value of the clipboard gate, so the diagnostic only fires
+    /// when it changes.
+    clipboard_ready_reported: bool,
     remote_upgrade: Option<crate::features::remote_upgrade::RemoteUpgrade>,
     annotation: annotation::Annotation,
     annotation_extension: Option<u64>,
     custom_bitrate_limit: u32,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, &'static str)>,
+    /// When the host last reported a system session change (ReportError -9).
+    session_changed_at: Option<Instant>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
     device_preferences_loaded: bool,
     device_preference_updates:
         tokio::sync::watch::Sender<Option<crate::features::viewing_settings::DevicePreferences>>,
     device_persistence_error: Option<String>,
     restore_input_pending: bool,
+    #[allow(
+        dead_code,
+        reason = "Smart mouse waits for special_game_mouse instead of inferring from a hidden cursor."
+    )]
     remote_cursor: crate::features::remote_cursor::RemoteCursorState,
     peer_mouse_relative: Option<bool>,
     cursor_sync_needed: bool,
@@ -515,6 +528,7 @@ impl StreamControlHandle {
         let state = StreamControlState {
             peer_clipboard: 0,
             clipboard_files_allowed: true,
+            clipboard_ready_reported: false,
             remote_upgrade: None,
             annotation: Default::default(),
             annotation_extension: None,
@@ -526,6 +540,7 @@ impl StreamControlHandle {
             device_persistence_error: None,
             restore_input_pending: false,
             remote_notice: None,
+            session_changed_at: None,
             remote_cursor: cursor.clone(),
             peer_mouse_relative: None,
             cursor_sync_needed: false,
@@ -660,12 +675,15 @@ impl StreamControlHandle {
     pub(crate) fn clipboard(&self) -> &crate::features::clipboard::Clipboard {
         &self.clipboard
     }
+    // Dropping files onto the remote screen is offered by the Windows viewer only.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn official_file_drop_available(&self) -> bool {
         feature_supported(
             &lock(&self.shared),
             crate::account::feature_ability::Feature::FileDrop,
         ) && self.clipboard.drop_available()
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn drop_files(
         &self,
         paths: Vec<std::path::PathBuf>,
@@ -860,6 +878,16 @@ impl StreamControlHandle {
         lock(&self.shared).remote_upgrade.clone()
     }
 
+    /// The host reported a system session change shortly before now. An
+    /// official Windows host keeps the connection through one; a host that
+    /// ends the room right after it (the Linux login-screen service handing
+    /// over to the desktop at login) comes back as a new process.
+    pub(crate) fn session_changed_recently(&self) -> bool {
+        lock(&self.shared)
+            .session_changed_at
+            .is_some_and(|at| at.elapsed() < SESSION_CHANGE_RECONNECT)
+    }
+
     pub(crate) fn preference_updates(
         &self,
     ) -> tokio::sync::watch::Receiver<Option<ViewingPreferenceUpdate>> {
@@ -992,3 +1020,4 @@ mod input;
 mod settings;
 mod tracks;
 mod wire;
+pub(crate) use wire::encode_touch_input;

@@ -74,6 +74,9 @@ impl Controller {
     }
     /// AMF properties can succeed independently. A later withdrawal must be
     /// compared with those actual values, not a stale whole-request snapshot.
+    /// AMF applies some rate properties and refuses others; no Linux backend
+    /// reports a partial update.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn record_partial(&mut self, applied: Rate) {
         if self.applied != applied {
             self.applied = applied;

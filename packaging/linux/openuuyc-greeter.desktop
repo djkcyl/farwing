@@ -1,0 +1,10 @@
+# GDM 在登录界面里以 gdm 身份启动它。没有安装或没有开启登录界面被控时，它问过
+# 服务就退出，什么也不改；开启时把 localuser:openuuyc 加进这个登录界面 X 服务器的
+# 访问控制列表，让服务能截屏和输入。
+[Desktop Entry]
+Type=Application
+Name=OpenUUYC login-screen access
+Exec=/usr/bin/OpenUUYC greeter-grant
+NoDisplay=true
+X-GNOME-AutoRestart=false
+X-GNOME-Autostart-Phase=Application
