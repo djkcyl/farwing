@@ -4,8 +4,8 @@ Two packages for Arch and Omarchy users:
 
 | Package | Source | Build time |
 |---|---|---|
-| `openuuyc-bin` | Release archive of a `v*-linux.*` tag on DoyoDia/openuuyc-linux | seconds |
-| `openuuyc-git` | `linux-port` branch of DoyoDia/openuuyc-linux | 20–40 min |
+| `openuuyc-bin` | Release archive of a `v*-linux.*` tag on djkcyl/farwing | seconds |
+| `openuuyc-git` | `main` branch of djkcyl/farwing | 20–40 min |
 
 Both install the same files: `/usr/bin/OpenUUYC`, the desktop entry, the
 icon, the uinput udev rule, `app-openuuyc.service`, its `openuuyc.service`
@@ -18,7 +18,7 @@ autostart entry `~/.config/autostart/openuuyc.desktop` on those that do not
 
 ## Releases
 
-A release is a tag `v<Cargo version>-linux.<n>` on DoyoDia/openuuyc-linux, for
+A release is a tag `v<Cargo version>-linux.<n>` on djkcyl/farwing, for
 example `v1.0.1-linux.1`. When `linux-port` reaches a Cargo version that has
 no release yet, `linux-auto-release.yml` tags that commit `v<version>-linux.1`
 by itself; later rebuilds of the same version are tagged by hand

@@ -10,22 +10,12 @@ use version::ReleaseVersion;
 
 // Repository identity survives the OpenUUYC -> Farwing rename. Name-based API
 // URLs return 301, while this client deliberately does not follow redirects.
-#[cfg(not(target_os = "linux"))]
+// Windows and Linux publish to the same repository; their tags tell them apart
+// (v<version> and v<version>-linux.<n>, see `version::ReleaseVersion`).
 const LATEST_RELEASE: &str = "https://api.github.com/repositories/1364197594/releases/latest";
-#[cfg(not(target_os = "linux"))]
 const RELEASE_LIST: &str = "https://api.github.com/repositories/1364197594/releases";
-#[cfg(not(target_os = "linux"))]
 pub(super) const PROJECT: &str = "https://github.com/djkcyl/farwing";
-#[cfg(not(target_os = "linux"))]
 pub(super) const RELEASES: &str = "https://github.com/djkcyl/farwing/releases";
-#[cfg(target_os = "linux")]
-const LATEST_RELEASE: &str = "https://api.github.com/repositories/1374243181/releases/latest";
-#[cfg(target_os = "linux")]
-const RELEASE_LIST: &str = "https://api.github.com/repositories/1374243181/releases";
-#[cfg(target_os = "linux")]
-pub(super) const PROJECT: &str = "https://github.com/DoyoDia/openuuyc-linux";
-#[cfg(target_os = "linux")]
-pub(super) const RELEASES: &str = "https://github.com/DoyoDia/openuuyc-linux/releases";
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) fn version_label() -> &'static str {
@@ -222,7 +212,9 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         .user_agent(concat!("OpenUUYC/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("无法创建更新检查连接")?;
-    if !allow_prerelease {
+    // The repository's latest release is the Windows one (Linux releases are
+    // published with make_latest off), so Linux always reads the list.
+    if !allow_prerelease && !cfg!(target_os = "linux") {
         return match fetch(&client, LATEST_RELEASE, 512 * 1024).await? {
             Some(body) => release_state(&body, version_label()),
             None => Ok(State::NoRelease),
@@ -245,7 +237,7 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         let complete = batch.len() < 100;
         releases.extend(batch);
         if complete {
-            return select_release(releases, version_label(), true);
+            return select_release(releases, version_label(), allow_prerelease);
         }
     }
     bail!("GitHub 版本列表过长，未完成检查")
@@ -408,7 +400,7 @@ mod tests {
         assert_eq!(version, "1.0.2-beta.5-linux.10");
         assert_eq!(
             url,
-            "https://github.com/DoyoDia/openuuyc-linux/releases/tag/v1.0.2-beta.5-linux.10"
+            "https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.5-linux.10"
         );
         assert!(prerelease);
     }

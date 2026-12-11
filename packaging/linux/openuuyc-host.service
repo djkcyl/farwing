@@ -4,7 +4,7 @@
 # 它以专用系统用户 openuuyc 运行，不是 root；账号副本在 StateDirectory（0700）里。
 [Unit]
 Description=OpenUUYC 登录界面被控服务
-Documentation=https://github.com/DoyoDia/openuuyc-linux
+Documentation=https://github.com/djkcyl/farwing
 After=network-online.target systemd-logind.service
 Wants=network-online.target
 

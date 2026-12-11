@@ -1,7 +1,7 @@
 # Maintainer: risent <shengqi542@gmail.com>
 #
 # Binary package built from a GitHub release of the Linux port
-# (DoyoDia/openuuyc-linux), which linux-release.yml publishes for every v* tag.
+# (djkcyl/farwing), which linux-release.yml publishes for every v*-linux.* tag.
 # Prefer this over openuuyc-git unless you want to track the branch.
 #
 # AUR submission: copy this directory to an AUR git checkout and run
@@ -19,7 +19,7 @@ _tag=v${pkgver%.*}-linux.${pkgver##*.}
 _tag=${_tag//_/-}
 pkgdesc="Third-party UU Remote client (Linux port, X11 and Wayland)"
 arch=('x86_64')
-url="https://github.com/DoyoDia/openuuyc-linux"
+url="https://github.com/djkcyl/farwing"
 license=('custom')
 depends=('gcc-libs' 'fuse3' 'libx11' 'libxcb' 'libxrandr' 'libxi' 'libxcursor'
          'libxfixes' 'libxkbcommon' 'libxkbcommon-x11' 'wayland'

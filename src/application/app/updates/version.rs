@@ -17,6 +17,9 @@ impl ReleaseVersion {
                 .context("缺少 Linux 发布构建号")?;
             (base, build.parse().context("Linux 发布构建号无效")?)
         } else {
+            // Linux packages share the repository; to Windows their tags would
+            // read as prereleases newer than the Windows one they follow.
+            anyhow::ensure!(!tag.contains("-linux."), "Linux 发布不适用于本平台");
             (tag, 0)
         };
         Ok(Self {
@@ -83,6 +86,11 @@ mod tests {
         let current = ReleaseVersion::current("1.0.2-beta.5", true).unwrap();
         let published = ReleaseVersion::parse("v1.0.2-beta.5-linux.1", true).unwrap();
         assert_eq!(published.cmp_precedence(&current), Ordering::Greater);
+    }
+
+    #[test]
+    fn windows_skips_linux_releases() {
+        assert!(ReleaseVersion::parse("v1.0.2-beta.12-linux.2", false).is_err());
     }
 
     #[test]

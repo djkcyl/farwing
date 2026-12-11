@@ -3,7 +3,9 @@ name: Linux deb
 on:
   push:
     branches: [main, linux-port]
-    tags: ["v*"]
+    # Only the Linux tags: upstream's own v* tags carry its Windows release,
+    # whose name and notes these jobs would otherwise overwrite.
+    tags: ["v*-linux.*"]
   pull_request:
   workflow_dispatch:
 
@@ -49,7 +51,7 @@ jobs:
 
       - name: Build
         env:
-          OPENUUYC_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          OPENUUYC_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-linux.') && github.ref_name || '' }}
         run: |
           cargo build --release --locked --bin OpenUUYC
           # 虚拟显示器辅助程序是独立的 crate（自己的 workspace 与 Cargo.lock），
@@ -105,7 +107,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-linux.')
     needs: deb
     runs-on: ubuntu-latest
     permissions:
@@ -127,6 +129,9 @@ jobs:
           # alpha, beta or rc version is published as a pre-release like upstream.
           name: OpenUUYC ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+          # The repository's latest release stays the Windows one: Windows reads
+          # releases/latest for updates, Linux filters the list by its tags.
+          make_latest: false
       - uses: actions/checkout@v7
         with:
           path: source
