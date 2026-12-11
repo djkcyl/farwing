@@ -1,7 +1,7 @@
 name: Linux auto release
 
-# Cuts a release whenever linux-port reaches a Cargo version that has no
-# release yet: tags the commit v<version>-linux.1 and starts the two
+# Cuts a release whenever main (upstream) or linux-port (the port's fork)
+# reaches a Cargo version that has no Linux release yet: tags the commit v<version>-linux.1 and starts the two
 # workflows that build and attach the packages (linux-deb.yml and
 # linux-release.yml). Later rebuilds of the same version stay manual tags
 # (v<version>-linux.2, ...).
@@ -12,7 +12,7 @@ name: Linux auto release
 
 on:
   push:
-    branches: [linux-port]
+    branches: [main, linux-port]
     paths: [Cargo.toml]
   workflow_dispatch:
 

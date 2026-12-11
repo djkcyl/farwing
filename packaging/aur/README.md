@@ -19,7 +19,7 @@ autostart entry `~/.config/autostart/openuuyc.desktop` on those that do not
 ## Releases
 
 A release is a tag `v<Cargo version>-linux.<n>` on djkcyl/farwing, for
-example `v1.0.1-linux.1`. When `linux-port` reaches a Cargo version that has
+example `v1.0.1-linux.1`. When `main` reaches a Cargo version that has
 no release yet, `linux-auto-release.yml` tags that commit `v<version>-linux.1`
 by itself; later rebuilds of the same version are tagged by hand
 (`-linux.2`, ...). A tag starts two workflows that attach to the same GitHub
