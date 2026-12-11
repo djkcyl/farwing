@@ -321,7 +321,7 @@ impl DeviceCenter {
     }
 
     fn signed_out(&mut self, client: Arc<AuthenticatedClient>) {
-        self.viewers.close_all();
+        self.viewers.close_all("sign_out");
         self.busy = true;
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
@@ -410,7 +410,7 @@ impl eframe::App for DeviceCenter {
                 .as_ref()
                 .is_some_and(|(client, _)| !client.is_active())
         {
-            self.viewers.close_all();
+            self.viewers.close_all("account_session_ended");
             self.account = None;
             self.center = center::State::default();
             self.wallpapers.clear();

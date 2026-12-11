@@ -328,6 +328,12 @@ impl Windows {
             }
             if destination.is_presenting() {
                 if let Some(source) = self.windows.get(from) {
+                    tracing::info!(
+                        viewport = ?from,
+                        replacement = ?to,
+                        reason = "device_switch",
+                        "Linux viewer close requested"
+                    );
                     window(source).cancel.cancel();
                 }
                 ctx.send_viewport_cmd_to(*to, ViewportCommand::Focus);
@@ -355,6 +361,11 @@ impl Windows {
                 {
                     let ctx = ui.ctx();
                     if progress_prompt(ctx, started) {
+                        tracing::info!(
+                            viewport = ?id,
+                            reason = "update_prompt",
+                            "Linux viewer close requested"
+                        );
                         state.cancel.cancel();
                         ctx.request_repaint_of(parent);
                     } else {
@@ -365,9 +376,10 @@ impl Windows {
         }
     }
 
-    pub(super) fn close_all(&mut self) {
+    pub(super) fn close_all(&mut self, reason: &'static str) {
         self.switches.clear();
-        for state in self.windows.drain().map(|(_, state)| state) {
+        for (viewport, state) in self.windows.drain() {
+            tracing::info!(?viewport, reason, "Linux viewer close requested");
             window(&state).cancel.cancel();
         }
     }
@@ -375,6 +387,6 @@ impl Windows {
 
 impl Drop for Windows {
     fn drop(&mut self) {
-        self.close_all();
+        self.close_all("device_center_dropped");
     }
 }

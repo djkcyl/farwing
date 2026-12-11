@@ -77,6 +77,11 @@ impl ViewerWindow {
         switcher: impl FnOnce(&mut egui::Ui),
     ) {
         if root.input(|i| i.viewport().close_requested()) {
+            tracing::info!(
+                viewport = ?root.ctx().viewport_id(),
+                reason = "os_close_request",
+                "Linux viewer close requested"
+            );
             self.cancel.cancel();
         }
         if self.cancel.is_cancelled() {
@@ -90,6 +95,13 @@ impl ViewerWindow {
             Some(Playback::Audio(audio)) => {
                 let close = caption(root, &self.alias, switcher);
                 let disconnect = audio.show(root);
+                if disconnect {
+                    tracing::info!(
+                        viewport = ?root.ctx().viewport_id(),
+                        reason = "audio_disconnect_button",
+                        "Linux viewer close requested"
+                    );
+                }
                 if let Some(compact) = audio.take_layout_change() {
                     let min = if compact {
                         vec2(365.0, 135.0)
@@ -388,6 +400,13 @@ fn caption(root: &mut egui::Ui, title: &str, toolbar: impl FnOnce(&mut egui::Ui)
                 });
             });
         });
+    if close {
+        tracing::info!(
+            viewport = ?ctx.viewport_id(),
+            reason = "title_bar_disconnect_button",
+            "Linux viewer close requested"
+        );
+    }
     close
 }
 
@@ -542,7 +561,14 @@ impl Pane {
                     self.menu.open = false;
                     ctx.send_viewport_cmd(WindowCommand::Fullscreen(!fullscreen));
                 }
-                Action::Close => return true,
+                Action::Close => {
+                    tracing::info!(
+                        viewport = ?ctx.viewport_id(),
+                        reason = "disconnect_shortcut",
+                        "Linux viewer close requested"
+                    );
+                    return true;
+                }
                 Action::Performance => toggle_performance = !toggle_performance,
             }
         }
