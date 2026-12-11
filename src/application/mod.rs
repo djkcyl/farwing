@@ -55,6 +55,9 @@ pub fn component_error_code(error: &anyhow::Error) -> Option<i32> {
     } else if error.is::<crate::platform::windows::virtual_audio::install::TestSigningRequired>() {
         // ERROR_INVALID_IMAGE_HASH
         Some(577)
+    } else if error.is::<crate::platform::windows::components::UpdateCancelled>() {
+        // ERROR_CANCELLED
+        Some(1223)
     } else {
         None
     }
@@ -78,7 +81,15 @@ pub fn component_operation(
     allow_sas: bool,
     owner: Option<&str>,
     removal: RemovalOptions,
+    wait: Option<(&str, u32)>,
 ) -> anyhow::Result<bool> {
+    if let Some((name, parent)) = wait {
+        anyhow::ensure!(
+            kind == ComponentKind::Suite && operation == ComponentOperation::Install,
+            "--wait applies only to the suite install"
+        );
+        crate::platform::windows::components::await_update(name, parent)?;
+    }
     crate::platform::windows::components::execute(kind, operation, allow_sas, owner, removal)
 }
 pub fn purge_machine_data() -> anyhow::Result<()> {

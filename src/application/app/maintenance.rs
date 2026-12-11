@@ -432,6 +432,13 @@ fn maintain_running(
         code: 170,
         message: error.to_string(),
     })?;
+    // Administrator rights first, while everything still runs: a remote
+    // viewer can still see and answer the consent prompt, and a refusal
+    // stops nothing.
+    let mut elevation = match removal {
+        None => Some(components::prepare_update()?),
+        Some(_) => None,
+    };
     let running = super::instance::running_installed()?;
     let mut had_window = running.is_some();
     let background = host_service::resident::managed() && host_service::install::running()?;
@@ -469,9 +476,13 @@ fn maintain_running(
             Some(removal) => {
                 components::request(Kind::Application, Operation::Uninstall, false, removal)
             }
-            None => components::request_update(!preserve_pause || !background || resume),
+            None => elevation
+                .take()
+                .context(t().app.operation_interrupted)?
+                .proceed(!preserve_pause || !background || resume),
         }
     })();
+    drop(elevation);
     drop(gate);
     if let Err(error) = result {
         if preparing_update {

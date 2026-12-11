@@ -197,14 +197,19 @@ pub(crate) fn request(
         super::elevate(&args, Kind::Suite)?
     };
     if operation == Operation::Install {
-        crate::account::auth::enroll_resident()?;
-        host_service::startup::set(true)?;
-        super::application::integrate_user()?;
-        if resume {
-            let _ = host_service::resident::call(host_service::resident::Request::Resume)?;
-        }
+        installed(resume)?;
     } else {
         host_service::startup::set(false)?;
     }
     Ok(reboot)
+}
+/// The installing user's side after the elevated install.
+pub(super) fn installed(resume: bool) -> Result<()> {
+    crate::account::auth::enroll_resident()?;
+    host_service::startup::set(true)?;
+    super::application::integrate_user()?;
+    if resume {
+        let _ = host_service::resident::call(host_service::resident::Request::Resume)?;
+    }
+    Ok(())
 }

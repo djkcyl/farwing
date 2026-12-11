@@ -104,6 +104,11 @@ enum Commands {
         owner: Option<String>,
         #[command(flatten)]
         removal: farwing::application::RemovalOptions,
+        /// Wait for the updating process's signal before installing.
+        #[arg(long, requires = "parent")]
+        wait: Option<String>,
+        #[arg(long, requires = "wait")]
+        parent: Option<u32>,
     },
     #[command(hide = true)]
     DisplayRecovery { token: String },
@@ -688,6 +693,8 @@ fn main() -> Result<()> {
         allow_sas,
         owner,
         removal,
+        wait,
+        parent,
     } = command
     {
         let result = farwing::application::component_operation(
@@ -696,6 +703,7 @@ fn main() -> Result<()> {
             allow_sas,
             owner.as_deref(),
             removal,
+            wait.as_deref().zip(parent),
         );
         let reboot = match result {
             Ok(reboot) => reboot,

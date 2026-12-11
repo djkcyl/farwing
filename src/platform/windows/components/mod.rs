@@ -4,7 +4,7 @@ pub(crate) mod driver;
 pub(crate) mod files;
 pub(crate) mod suite;
 use crate::i18n::t;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     Win32::{
@@ -359,14 +359,154 @@ pub(crate) fn request(
 ) -> Result<bool> {
     request_with_resume(kind, operation, allow_sas, removal, true)
 }
-pub(crate) fn request_update(resume: bool) -> Result<bool> {
-    request_with_resume(
-        Kind::Suite,
-        Operation::Install,
-        false,
-        Default::default(),
-        resume,
-    )
+/// Administrator rights for an update, asked for before anything stops: a
+/// remote viewer still sees the consent prompt and can answer it, and a
+/// refusal leaves everything running. The elevated helper waits until
+/// [`ElevatedUpdate::proceed`]; dropped without it, the helper exits
+/// without changing anything.
+pub(crate) struct ElevatedUpdate {
+    owner: String,
+    helper: Option<UpdateHelper>,
+}
+struct UpdateHelper {
+    process: super::host_service::pipe::Handle,
+    go: super::host_service::pipe::Handle,
+    cancel: super::host_service::pipe::Handle,
+}
+const UPDATE_SIGNAL: &str = "Update.";
+pub(crate) fn prepare_update() -> Result<ElevatedUpdate> {
+    let owner = super::host_service::vault::sid(std::process::id())?;
+    if elevated()? {
+        return Ok(ElevatedUpdate {
+            owner,
+            helper: None,
+        });
+    }
+    let name = format!(
+        "Local\\{}",
+        crate::product::machine_object_name(&format!(
+            "{UPDATE_SIGNAL}{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    );
+    let go = update_event(&name, "go", &owner)?;
+    let cancel = update_event(&name, "cancel", &owner)?;
+    let process = start_elevated(&format!(
+        "component suite install --owner {owner} --wait {name} --parent {}",
+        std::process::id()
+    ))?;
+    Ok(ElevatedUpdate {
+        owner,
+        helper: Some(UpdateHelper {
+            process,
+            go,
+            cancel,
+        }),
+    })
+}
+impl ElevatedUpdate {
+    /// The install, once the old program has stopped, and the installing
+    /// user's steps after it.
+    pub(crate) fn proceed(mut self, resume: bool) -> Result<bool> {
+        ensure!(
+            MAINTENANCE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "{}",
+            t().system.component_operation_in_progress
+        );
+        let _maintenance = Maintenance;
+        let reboot = match self.helper.take() {
+            None => execute(
+                Kind::Suite,
+                Operation::Install,
+                false,
+                Some(&self.owner),
+                Default::default(),
+            )?,
+            Some(helper) => {
+                unsafe { SetEvent(helper.go.0) }?;
+                wait_elevated(&helper.process, Kind::Suite)?
+            }
+        };
+        suite::installed(resume)?;
+        Ok(reboot)
+    }
+}
+impl Drop for ElevatedUpdate {
+    fn drop(&mut self) {
+        if let Some(helper) = &self.helper {
+            let _ = unsafe { SetEvent(helper.cancel.0) };
+        }
+    }
+}
+fn update_event(
+    name: &str,
+    signal: &str,
+    owner: &str,
+) -> Result<super::host_service::pipe::Handle> {
+    use windows::Win32::Security::{Authorization::*, *};
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let name = windows::core::HSTRING::from(format!("{name}.{signal}"));
+    unsafe {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let event = CreateEventW(Some(&attributes), true, false, &name);
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        Ok(super::host_service::pipe::Handle(event?))
+    }
+}
+/// The update helper was told to stop before installing.
+#[derive(Debug)]
+pub(crate) struct UpdateCancelled;
+impl std::fmt::Display for UpdateCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(t().system.component_update_cancelled)
+    }
+}
+impl std::error::Error for UpdateCancelled {}
+/// In the elevated update helper: returns once the old program has stopped;
+/// a cancel, or the requesting process gone, ends it with nothing changed.
+pub(crate) fn await_update(name: &str, parent: u32) -> Result<()> {
+    let prefix = format!(
+        "Local\\{}",
+        crate::product::machine_object_name(UPDATE_SIGNAL)
+    );
+    ensure!(
+        name.strip_prefix(&prefix)
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{}",
+        t().system.component_update_cancelled
+    );
+    let open = |signal: &str| -> Result<super::host_service::pipe::Handle> {
+        let name = windows::core::HSTRING::from(format!("{name}.{signal}"));
+        Ok(super::host_service::pipe::Handle(unsafe {
+            OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &name)
+        }?))
+    };
+    let go = open("go")?;
+    let cancel = open("cancel")?;
+    let parent = super::host_service::pipe::Handle(unsafe {
+        OpenProcess(PROCESS_SYNCHRONIZE, false, parent)
+    }?);
+    let result = unsafe { WaitForMultipleObjects(&[go.0, cancel.0, parent.0], false, INFINITE) };
+    if result != WAIT_OBJECT_0 {
+        return Err(UpdateCancelled.into());
+    }
+    Ok(())
 }
 fn request_with_resume(
     kind: Kind,
@@ -411,6 +551,12 @@ fn request_with_resume(
     anyhow::bail!("{}", t().system.component_unsupported_operation)
 }
 pub(super) fn elevate(args: &str, kind: Kind) -> Result<bool> {
+    let process = start_elevated(args)?;
+    wait_elevated(&process, kind)
+}
+/// This program again with administrator rights; returns once the user
+/// answered the consent prompt.
+fn start_elevated(args: &str) -> Result<super::host_service::pipe::Handle> {
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
     let exe: Vec<u16> = exe
         .as_os_str()
@@ -428,13 +574,21 @@ pub(super) fn elevate(args: &str, kind: Kind) -> Result<bool> {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }.context(t().system.component_operation_not_started)?;
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        if error.code() == ERROR_CANCELLED.to_hresult() {
+            anyhow::bail!("{}", t().system.component_elevation_declined);
+        }
+        return Err(anyhow::Error::from(error).context(t().system.component_operation_not_started));
+    }
     let process = super::host_service::pipe::Handle(info.hProcess);
     ensure!(
         !process.0.is_invalid(),
         "{}",
         t().system.component_operation_process_unavailable
     );
+    Ok(process)
+}
+fn wait_elevated(process: &super::host_service::pipe::Handle, kind: Kind) -> Result<bool> {
     ensure!(
         unsafe { WaitForSingleObject(process.0, INFINITE) } == WAIT_OBJECT_0,
         "{}",
