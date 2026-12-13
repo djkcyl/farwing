@@ -393,11 +393,22 @@ pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
     let watcher = std::thread::Builder::new()
         .name("log-settings".into())
         .spawn(move || {
+            let mut reported_drops = 0;
             while matches!(
                 rx.recv_timeout(Duration::from_secs(1)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
                 files::sync_pending(&runtime.files);
+                // The queue is lossy: when the writer falls behind, new lines
+                // are dropped and only this counter knows.
+                let dropped = runtime.dropped.dropped_lines();
+                if dropped > reported_drops {
+                    tracing::warn!(
+                        dropped = dropped - reported_drops,
+                        "日志写入跟不上，队列已满，丢弃了部分日志"
+                    );
+                    reported_drops = dropped;
+                }
                 // Serialize read/apply so polling cannot install stale settings after a GUI save.
                 let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
                 match read_settings(&runtime.config) {

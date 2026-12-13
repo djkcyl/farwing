@@ -17,6 +17,7 @@ pub(crate) mod file_locations;
 pub(crate) mod gamepad;
 pub(crate) mod gamescope;
 mod gpu_convert;
+pub(crate) mod gpu_report;
 pub(crate) mod graphics;
 pub(crate) mod host_service;
 pub(crate) mod input;

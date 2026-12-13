@@ -300,15 +300,12 @@ impl Shell {
             let upload = Instant::now();
             if drawing {
                 let uploaded = match &frame.surface {
-                    RenderSurface::CpuNv12 { data, color } => {
-                        self.presenter.upload_video_nv12(
-                            frame.width,
-                            frame.height,
-                            data,
-                            color.transform(8),
-                        )?;
-                        true
-                    }
+                    RenderSurface::CpuNv12 { data, color } => self.presenter.upload_video_nv12(
+                        frame.width,
+                        frame.height,
+                        data,
+                        color.transform(8),
+                    )?,
                     RenderSurface::Dmabuf {
                         frame: dmabuf,
                         color,
@@ -317,15 +314,12 @@ impl Shell {
                         frame.height,
                         dmabuf,
                         color.transform(8),
-                    ),
-                    RenderSurface::CpuRgba8(pixels) => {
-                        self.presenter.upload_video(
-                            frame.width,
-                            frame.height,
-                            bytemuck::cast_slice(pixels),
-                        )?;
-                        true
-                    }
+                    )?,
+                    RenderSurface::CpuRgba8(pixels) => self.presenter.upload_video(
+                        frame.width,
+                        frame.height,
+                        bytemuck::cast_slice(pixels),
+                    )?,
                     // The D3D11 surface type is uninhabited off Windows.
                     RenderSurface::D3D11(surface) => match *surface {},
                 };
