@@ -73,6 +73,12 @@ impl AnnotationUi {
             self.error = None;
         }
     }
+    /// Closes the panel; strokes already on the screen stay.
+    pub fn close(&mut self) {
+        if self.open {
+            self.toggle();
+        }
+    }
     pub fn toggle(&mut self) {
         self.finish();
         self.clear_confirm = false;

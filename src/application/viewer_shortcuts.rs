@@ -28,13 +28,15 @@ pub(crate) enum Action {
     Fullscreen,
     Close,
     Performance,
+    MiniWindow,
 }
 impl Action {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ReleaseMouse,
         Self::Fullscreen,
         Self::Close,
         Self::Performance,
+        Self::MiniWindow,
     ];
     pub fn label(self) -> &'static str {
         let t = &t().viewer;
@@ -43,6 +45,7 @@ impl Action {
             Self::Fullscreen => t.shortcut_fullscreen,
             Self::Close => t.shortcut_close,
             Self::Performance => t.shortcut_performance,
+            Self::MiniWindow => t.shortcut_mini_window,
         }
     }
     fn index(self) -> usize {
@@ -83,13 +86,13 @@ impl Binding {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     schema: u8,
-    pub bindings: [Option<Binding>; 4],
+    pub bindings: [Option<Binding>; 5],
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             schema: 1,
-            bindings: [90, 70, 81, 83].map(|key| Some(Binding { key, modifiers: 7 })),
+            bindings: [90, 70, 81, 83, 77].map(|key| Some(Binding { key, modifiers: 7 })),
         }
     }
 }
@@ -120,16 +123,17 @@ impl Settings {
         }
         Ok(())
     }
+    /// 12 bits a binding: the key (below 255) and four modifier bits.
     fn packed(&self) -> u64 {
         self.bindings.iter().enumerate().fold(0, |value, (i, b)| {
-            value | (b.map_or(0, |b| u64::from(b.key) | (u64::from(b.modifiers) << 8)) << (i * 16))
+            value | (b.map_or(0, |b| u64::from(b.key) | (u64::from(b.modifiers) << 8)) << (i * 12))
         })
     }
     fn unpack(packed: u64) -> Self {
         Self {
             schema: 1,
             bindings: std::array::from_fn(|i| {
-                let word = (packed >> (i * 16)) as u16;
+                let word = ((packed >> (i * 12)) & 0xFFF) as u16;
                 (word != 0).then_some(Binding {
                     key: word & 255,
                     modifiers: (word >> 8) as u8,

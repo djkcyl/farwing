@@ -374,6 +374,8 @@ impl ScreenWindows {
         }
         slot.app.take();
         slot.pending.take();
+        // The window goes on as the connection window, at its normal size.
+        super::mini::leave(&slot.window);
         Some(slot.window)
     }
 
@@ -478,6 +480,10 @@ impl ScreenWindows {
             .get_mut(&window)
             .context(t().viewer.window_closed)?;
         slot.failed_screen = None;
+        // Another screen opens with its connection view: not in a mini window.
+        if slot.selected != Some(screen_id) {
+            super::mini::leave(&slot.window);
+        }
         if slot.selected == Some(screen_id) && slot.app.is_some() {
             slot.pending.take();
             if let Some(app) = slot.app.as_mut() {
@@ -559,6 +565,7 @@ impl ScreenWindows {
         let Some(mut slot) = self.windows.remove(&id) else {
             return;
         };
+        super::mini::forget(&slot.window);
         slot.window.set_visible(false);
         slot.pending.take();
         if let Some(app) = slot.app.as_mut() {
@@ -1093,6 +1100,7 @@ impl ScreenWindows {
 impl Drop for ScreenWindows {
     fn drop(&mut self) {
         for slot in self.windows.values_mut() {
+            super::mini::forget(&slot.window);
             slot.window.set_visible(false);
             if let Some(app) = slot.app.as_mut() {
                 app.mouse.release(&slot.window);

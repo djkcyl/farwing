@@ -635,8 +635,23 @@ pub(crate) fn update_nonmodal_window_move(
     }
 }
 
+/// Windows drawn without their title bar (a viewer's mini window).
+fn compact_windows() -> std::sync::MutexGuard<'static, Vec<winit::window::WindowId>> {
+    static COMPACT: std::sync::Mutex<Vec<winit::window::WindowId>> =
+        std::sync::Mutex::new(Vec::new());
+    COMPACT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn set_compact(window: &Window, compact: bool) {
+    let mut windows = compact_windows();
+    windows.retain(|id| *id != window.id());
+    if compact {
+        windows.push(window.id());
+    }
+}
+
 pub(crate) fn title_bar_height_pixels(window: &Window) -> u32 {
-    if window.fullscreen().is_some() {
+    if window.fullscreen().is_some() || compact_windows().contains(&window.id()) {
         0
     } else {
         // Include the egui frame's padding and stroke. Round outward so a

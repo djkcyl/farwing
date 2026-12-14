@@ -34,6 +34,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 mod chrome;
 mod connection;
 mod fullscreen;
+pub(in crate::application::viewer) mod mini;
 mod player;
 mod renderer;
 mod worker;

@@ -277,6 +277,9 @@ pub(in crate::application::viewer) fn player_title_bar(
             crate::application::viewer::stream_menu::missing(farwing_protocol::caps::ANNOTATION)
         })
         .clicked();
+    action.mini_window =
+        title_icon_button(&mut actions, TitleIcon::MiniWindow, false, t().viewer.mini_window)
+            .clicked();
     action.one_to_one = actions
         .add_enabled_ui(
             !bar.window.is_maximized() && bar.window.fullscreen().is_none(),
@@ -429,6 +432,7 @@ pub(in crate::application::viewer) struct PlayerChromeAction {
     pub(in crate::application::viewer) exit_fullscreen: bool,
     pub(in crate::application::viewer) close: bool,
     pub(in crate::application::viewer) one_to_one: bool,
+    pub(in crate::application::viewer) mini_window: bool,
     pub(in crate::application::viewer) toggle_mouse: bool,
     pub(in crate::application::viewer) toggle_annotation: bool,
     pub(in crate::application::viewer) drag_window: bool,

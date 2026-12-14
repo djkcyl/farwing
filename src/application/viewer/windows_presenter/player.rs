@@ -310,7 +310,9 @@ impl ThreadedWindowsApp {
                     self.stream_control.mouse().fail(error.to_string());
                 }
             }
+            ViewerShortcut::MiniWindow => self.toggle_mini_window(window)?,
             ViewerShortcut::Fullscreen => {
+                super::mini::leave(window);
                 self.mouse.release(window);
                 self.pending_aspect_size = None;
                 self.window_move = WindowMoveState::default();
@@ -343,6 +345,34 @@ impl ThreadedWindowsApp {
         }
         window.request_redraw();
         Ok(())
+    }
+
+    /// Into or out of the mini window. Going in releases control and closes
+    /// what covers the picture: the mini window only shows it.
+    fn toggle_mini_window(&mut self, window: &Window) -> Result<()> {
+        self.mouse.release(window);
+        self.pending_aspect_size = None;
+        self.window_move = WindowMoveState::default();
+        self.window_resize = WindowResizeState::default();
+        self.stream_control_ui.open = false;
+        self.plugin_menu_open = false;
+        if super::mini::active(window) {
+            super::mini::leave(window);
+        } else {
+            self.annotation.close();
+            let state = self.stream_control.snapshot();
+            if (state.mouse_mode != crate::features::remote_input::MouseMode::View
+                || state.mouse_pending)
+                && let Err(error) = self
+                    .stream_control
+                    .set_mouse_mode(crate::features::remote_input::MouseMode::View)
+            {
+                self.stream_control.mouse().fail(error.to_string());
+            }
+            super::mini::enter(window, self.current_presentation_size());
+        }
+        self.fullscreen_chrome.sync(window.fullscreen().is_some());
+        self.resize_targets(window, window.inner_size())
     }
 
     fn sync_device_view_preferences(&mut self, window: &Window) {
@@ -425,7 +455,7 @@ impl ThreadedWindowsApp {
                 .stream_control
                 .pending_display_resolution(self._session.screen_id())
                 .is_some();
-        let display_transition = display_transition || camera;
+        let display_transition = display_transition || camera || super::mini::active(window);
         // Nothing covers the picture: no menu, pending tab or display change.
         let unobstructed = !display_transition
             && !self.stream_control_ui.open
@@ -499,6 +529,9 @@ impl ThreadedWindowsApp {
         let mut chrome_action = PlayerChromeAction::default();
         let fullscreen = window.fullscreen().is_some();
         self.fullscreen_chrome.sync(fullscreen);
+        let mini = super::mini::active(window);
+        self.window_resize.min_size = mini.then(|| super::mini::minimum_size(window));
+        let mut leave_mini = false;
         let mut resize = None;
         let resize_aspect = self.current_presentation_size();
         let plugin_video_size = self.current_presentation_size();
@@ -520,6 +553,13 @@ impl ThreadedWindowsApp {
                         camera,
                     },
                 );
+            } else if mini {
+                let action = super::mini::show(ui);
+                resize =
+                    borderless_resize(ui, window, Some((&mut self.window_resize, resize_aspect)));
+                leave_mini = action.restore;
+                chrome_action.close = action.close;
+                chrome_action.drag_window = action.drag;
             } else {
                 resize =
                     borderless_resize(ui, window, Some((&mut self.window_resize, resize_aspect)));
@@ -621,6 +661,7 @@ impl ThreadedWindowsApp {
                 self._session.screen_id(),
                 annotation_rect,
                 window.has_focus()
+                    && !mini
                     && !window.is_minimized().unwrap_or(false)
                     && !self.display_transition_visible
                     && !self.screen_tabs.is_pending()
@@ -640,15 +681,17 @@ impl ThreadedWindowsApp {
                     picture,
                 );
             }
-            crate::application::viewer::show_performance_overlay(
-                &ctx,
-                &self.performance,
-                &self.stream_control.audio(),
-                view.performance_mode,
-                view.performance_always_visible,
-                annotation_rect.unwrap_or_else(|| ui.available_rect_before_wrap()),
-                "performance-grid-d3d11",
-            );
+            if !mini {
+                crate::application::viewer::show_performance_overlay(
+                    &ctx,
+                    &self.performance,
+                    &self.stream_control.audio(),
+                    view.performance_mode,
+                    view.performance_always_visible,
+                    annotation_rect.unwrap_or_else(|| ui.available_rect_before_wrap()),
+                    "performance-grid-d3d11",
+                );
+            }
             if let Some(upgrade) = self.stream_control.remote_upgrade() {
                 upgrade.show(&ctx);
             }
@@ -656,7 +699,8 @@ impl ThreadedWindowsApp {
                 drag.show(&ctx);
             }
             crate::ui::controls::show_notices(&ctx);
-            if window.has_focus() && !self.stream_control_ui.open && !self.plugin_menu_open {
+            if window.has_focus() && !mini && !self.stream_control_ui.open && !self.plugin_menu_open
+            {
                 crate::application::viewer::polling_warning::show(
                     &ctx,
                     self.stream_control.mouse(),
@@ -775,6 +819,9 @@ impl ThreadedWindowsApp {
         }
         if chrome_action.one_to_one {
             self.resize_window_one_to_one(window);
+        }
+        if chrome_action.mini_window || leave_mini {
+            self.toggle_mini_window(window)?;
         }
         if chrome_action.drag_window {
             let _ = window.drag_window();
