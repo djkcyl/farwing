@@ -12,7 +12,7 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方 Windows 客户端，支持主�
 
 最新稳定版为 [v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)。
 
-最新测试版为 [v1.0.2-beta.13](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.13)。修复虚拟网卡被排除，以及只有回环网卡或地址类型不匹配时缺少连接回退的问题。
+最新测试版为 [v1.0.2-beta.14](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.14)。对齐官方 4.51 编码与带宽策略、增强广域网与长会话韧性、新增 RS-FEC SIMD 等热路径优化，并修复高刷降采锯齿、开局帧率解析与单槽呈现丢帧问题。
 
 接收测试版更新提醒：在“关于”中开启“允许测试版”（默认关闭）。
 
