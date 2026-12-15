@@ -1,4 +1,5 @@
 //! Settings: one page, categories on its left.
+use crate::account::server::ProfileServer as _;
 use super::*;
 use crate::i18n::t;
 
@@ -11,6 +12,7 @@ pub(super) enum SettingsTab {
     Controller,
     Network,
     Shortcuts,
+    #[cfg(feature = "plugins")]
     Plugins,
     Service,
     Diagnostics,
@@ -28,7 +30,14 @@ impl SettingsTab {
                 text.group_remote,
                 &[Self::Host, Self::Controller, Self::Network],
             ),
-            (text.group_extensions, &[Self::Shortcuts, Self::Plugins]),
+            (
+                text.group_extensions,
+                &[
+                    Self::Shortcuts,
+                    #[cfg(feature = "plugins")]
+                    Self::Plugins,
+                ],
+            ),
             (
                 text.group_system,
                 &[Self::Service, Self::Diagnostics, Self::Logs, Self::About],
@@ -45,6 +54,7 @@ impl SettingsTab {
             Self::Controller => text.tab_controller,
             Self::Network => text.tab_network,
             Self::Shortcuts => text.tab_shortcuts,
+            #[cfg(feature = "plugins")]
             Self::Plugins => text.tab_plugins,
             Self::Service => text.tab_service,
             Self::Diagnostics => text.tab_diagnostics,
@@ -61,6 +71,7 @@ impl SettingsTab {
             Self::Controller => Icon::Assist,
             Self::Network => Icon::Refresh,
             Self::Shortcuts => Icon::Keyboard,
+            #[cfg(feature = "plugins")]
             Self::Plugins => Icon::Plugins,
             Self::Service => Icon::Settings,
             Self::Diagnostics => Icon::Diagnostics,
@@ -118,6 +129,7 @@ impl DeviceCenterApp {
                     ui.set_min_height(theme::CONTROL_HEIGHT);
                     ui.label(RichText::new(tab.label()).size(theme::TITLE).strong());
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| match tab {
+                        #[cfg(feature = "plugins")]
                         SettingsTab::Plugins => self.center_ui.plugins.header_actions(ui),
                         SettingsTab::Diagnostics => self.diagnostic_export_button(ui),
                         SettingsTab::Logs => {
@@ -150,6 +162,7 @@ impl DeviceCenterApp {
                         crate::ui::controls::page_scroll("settings-shortcuts")
                             .show(ui, |ui| self.center_ui.shortcuts.draw(ui));
                     }
+                    #[cfg(feature = "plugins")]
                     SettingsTab::Plugins => self.center_ui.plugins.show(ui),
                     SettingsTab::Service => {
                         let active = self
@@ -633,5 +646,21 @@ impl DeviceCenterApp {
                     StatusMessage::error((t().settings.language_failed)(&format!("{error:#}")));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SettingsTab, t};
+
+    #[test]
+    fn shortcuts_remain_available_without_the_plugin_manager() {
+        let labels = SettingsTab::groups()
+            .into_iter()
+            .flat_map(|(_, tabs)| tabs)
+            .map(|tab| tab.label())
+            .collect::<Vec<_>>();
+        assert!(labels.contains(&t().settings.tab_shortcuts));
+        assert_eq!(labels.contains(&t().settings.tab_plugins), cfg!(feature = "plugins"));
     }
 }

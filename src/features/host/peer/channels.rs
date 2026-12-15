@@ -4,11 +4,11 @@ use anyhow::Result;
 use bytes::Bytes;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
+use farwing_net::channel::{Channel, WeakChannel};
 
 /// Port forwarding channels carry only `PORT`, `PORT_DGRAM` and `FLOW`.
 async fn bind_tunnel(
-    channel: Arc<RTCDataChannel>,
+    channel: Channel,
     ports: crate::features::port_mapping::host::Receiver,
     cancel: CancellationToken,
 ) {
@@ -19,14 +19,14 @@ async fn bind_tunnel(
         "host port forwarding channel bound"
     );
     let closing = ports.clone();
-    let close_channel = Arc::downgrade(&channel);
+    let close_channel = channel.downgrade();
     channel.on_close(Box::new(move || {
         if let Some(channel) = close_channel.upgrade() {
             closing.close(&channel);
         }
         Box::pin(async {})
     }));
-    let weak = Arc::downgrade(&channel);
+    let weak = channel.downgrade();
     channel.on_message(Box::new(move |message| {
         let weak = weak.clone();
         let ports = ports.clone();
@@ -35,10 +35,10 @@ async fn bind_tunnel(
             let Some(channel) = weak.upgrade().filter(|_| !cancel.is_cancelled()) else {
                 return;
             };
-            match ports.receive(&channel, &message.data).await {
+            match ports.receive(&channel, &message).await {
                 Ok(true) => {}
                 Ok(false) => tracing::debug!(
-                    bytes = message.data.len(),
+                    bytes = message.len(),
                     "ignored frame on a port forwarding channel"
                 ),
                 Err(error) => tracing::warn!(%error, "host port message rejected"),
@@ -48,10 +48,10 @@ async fn bind_tunnel(
 }
 
 pub(super) async fn bind_channel(
-    channel: Arc<RTCDataChannel>,
+    channel: Channel,
     screens: Arc<tokio::sync::Mutex<super::screens::Screens>>,
     cancel: CancellationToken,
-    kcp: crate::transport::fct::FctControl,
+    kcp: farwing_net::fct::FctControl,
     report_target: ReportTarget,
     input: crate::features::host::input::Receiver,
     microphone: crate::features::host::microphone::Receiver,
@@ -60,7 +60,7 @@ pub(super) async fn bind_channel(
     files: crate::features::host::files::Receiver,
     ports: crate::features::port_mapping::host::Receiver,
     annotation: crate::features::host::annotation::Receiver,
-    control_ingress: crate::transport::fct::ControlReceiver,
+    control_ingress: farwing_net::fct::ControlReceiver,
     diagnostics: crate::diagnostics::remote::Host,
 ) {
     if cancel.is_cancelled() {
@@ -96,10 +96,10 @@ pub(super) async fn bind_channel(
         None
     };
     let input_generation = if control {
+        files.capabilities(Default::default());
         report_target.send_modify(|routes| {
             routes.control = None;
-            routes.handshake_complete = false;
-            routes.handshake_answered = false;
+            routes.reset_hello();
             routes.revision = routes.revision.wrapping_add(1);
         });
         Some(input.bind(channel.id()))
@@ -111,11 +111,11 @@ pub(super) async fn bind_channel(
         stream_id = channel.id(),
         "host business channel bound"
     );
-    let weak = Arc::downgrade(&channel);
+    let weak = channel.downgrade();
     let opening = cancel.clone();
     let opening_kcp = kcp.clone();
     let close_kcp = kcp.clone();
-    let close_channel = Arc::downgrade(&channel);
+    let close_channel = channel.downgrade();
     let closing_target = report_target.clone();
     let closing_input = input.clone();
     let closing_microphone = microphone.clone();
@@ -154,9 +154,11 @@ pub(super) async fn bind_channel(
                 }
                 *current = None;
                 if control {
-                    routes.handshake_complete = false;
-                    routes.handshake_answered = false;
+                    routes.reset_hello();
+                } else {
+                    routes.clipboard = 0;
                 }
+                closing_files.capabilities(Default::default());
                 routes.revision = routes.revision.wrapping_add(1);
                 true
             } else {
@@ -183,9 +185,9 @@ pub(super) async fn bind_channel(
             }
             opening_target.send_modify(|routes| {
                 if control {
-                    routes.control = Some(Arc::downgrade(&channel));
+                    routes.control = Some(channel.downgrade());
                 } else {
-                    routes.text = Some(Arc::downgrade(&channel));
+                    routes.text = Some(channel.downgrade());
                 }
                 routes.revision = routes.revision.wrapping_add(1);
             });
@@ -217,7 +219,7 @@ pub(super) async fn bind_channel(
         tokio::spawn(serve_business(
             requests,
             Business {
-                channel: Arc::downgrade(&channel),
+                channel: channel.downgrade(),
                 screens: screens.clone(),
                 cancel: cancel.clone(),
                 report_target: report_target.clone(),
@@ -235,12 +237,12 @@ pub(super) async fn bind_channel(
         tokio::spawn(serve_annotation(
             requests,
             annotation.clone(),
-            Arc::downgrade(&channel),
+            channel.downgrade(),
             cancel.clone(),
         ));
         sender
     });
-    let weak = Arc::downgrade(&channel);
+    let weak = channel.downgrade();
     channel.on_message(Box::new(move |message| {
         let weak = weak.clone();
         let control_ingress = control_ingress.clone();
@@ -262,61 +264,41 @@ pub(super) async fn bind_channel(
             };
             if control {
                 if input.generation(channel.id()) == input_generation {
-                    if let Err(error) = control_ingress(channel.id(), &message.data) {
+                    if let Err(error) = control_ingress(channel.id(), &message) {
                         tracing::warn!(%error, "host CONTROL message rejected");
                     }
                 }
                 return;
             }
-            // One decode, one owner per frame type.
-            use crate::protocol::peer::FrameType;
-            let Ok((header, _)) = farwing_protocol::peer::decode(&message.data) else {
+            use crate::protocol::dispatch::{self, Host};
+            let Ok(route) = dispatch::host(channel.label(), &message) else {
                 return;
             };
-            let kind = header.frame_type();
-            match kind {
-                Some(FrameType::Transfer | FrameType::Flow) => {
-                    // Streams by kind: clipboard and drag data go to the
-                    // clipboard backend, diagnostics to its sender, files below.
-                    if file {
-                        match clipboard.receive_bulk(&channel, &message.data) {
-                            Ok(true) => return,
-                            Ok(false) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, "clipboard stream data rejected");
-                                return;
-                            }
-                        }
-                    }
-                    if crate::diagnostics::remote::claims(&message.data) {
-                        if let Err(error) = diagnostics.receive(&message.data) {
-                            tracing::warn!(%error, "diagnostics message rejected");
-                        }
-                        return;
-                    }
-                    if let Err(error) = files.receive(&channel, &message.data).await {
-                        tracing::warn!(%error, "host file message rejected");
+            match route {
+                Host::Ignore => {}
+                Host::ClipboardBulk => {
+                    if let Err(error) = clipboard.receive_bulk(&channel, &message) {
+                        tracing::warn!(%error, "clipboard stream data rejected");
                     }
                 }
-                Some(FrameType::Diagnostics) => {
-                    if let Err(error) = diagnostics.receive(&message.data) {
+                Host::Diagnostics => {
+                    if let Err(error) = diagnostics.receive(&message) {
                         tracing::warn!(%error, "diagnostics message rejected");
                     }
                 }
-                Some(FrameType::File) => {
-                    if let Err(error) = files.receive(&channel, &message.data).await {
+                Host::File => {
+                    if let Err(error) = files.receive(&channel, &message).await {
                         tracing::warn!(%error, "host file message rejected");
                     }
                 }
-                _ if !text => {}
-                Some(FrameType::Drag) => {
-                    if let Err(error) = clipboard.receive(clipboard_generation.unwrap(), &message.data) {
+                Host::Drag => {
+                    if let Err(error) = clipboard.receive(clipboard_generation.unwrap(), &message) {
                         tracing::warn!(%error, "native drag packet rejected");
                     }
                 }
-                Some(FrameType::Annotation) => {
+                Host::Annotation => {
                     if let Some(annotations) = &annotations
-                        && let Err(full) = annotations.try_send(message.data)
+                        && let Err(full) = annotations.try_send(message)
                     {
                         // Never silently: the controller waits for an answer.
                         tracing::warn!("annotation requests piled up; one refused");
@@ -331,14 +313,14 @@ pub(super) async fn bind_channel(
                     .text
                     .as_ref()
                     .is_some_and(|current| current.ptr_eq(&weak)) => {}
-                Some(FrameType::Clipboard) => {
-                    if let Err(error) = clipboard.receive(clipboard_generation.unwrap(), &message.data) {
+                Host::Clipboard => {
+                    if let Err(error) = clipboard.receive(clipboard_generation.unwrap(), &message) {
                         tracing::warn!(%error, "rejected host clipboard message");
                     }
                 }
-                _ => {
+                Host::Session => {
                     if let Some(business) = &business
-                        && business.send(message.data).await.is_err()
+                        && business.send(message).await.is_err()
                     {
                         tracing::debug!("host business requests closed");
                     }
@@ -350,7 +332,7 @@ pub(super) async fn bind_channel(
 
 /// What the session channel's business requests need.
 struct Business {
-    channel: std::sync::Weak<RTCDataChannel>,
+    channel: WeakChannel,
     screens: Arc<tokio::sync::Mutex<super::screens::Screens>>,
     cancel: CancellationToken,
     report_target: ReportTarget,
@@ -379,7 +361,7 @@ async fn serve_business(mut requests: tokio::sync::mpsc::Receiver<Bytes>, busine
 async fn serve_annotation(
     mut requests: tokio::sync::mpsc::Receiver<Bytes>,
     annotation: crate::features::host::annotation::Receiver,
-    channel: std::sync::Weak<RTCDataChannel>,
+    channel: WeakChannel,
     cancel: CancellationToken,
 ) {
     while let Some(data) = requests.recv().await {
@@ -396,7 +378,7 @@ async fn serve_annotation(
 }
 
 impl Business {
-    async fn serve(&self, channel: &Arc<RTCDataChannel>, data: &[u8]) {
+    async fn serve(&self, channel: &Channel, data: &[u8]) {
         let Business {
             channel: weak,
             screens,
@@ -572,9 +554,9 @@ impl Business {
 }
 
 pub(super) async fn send_business(
-    channel: &Arc<RTCDataChannel>,
+    channel: &Channel,
     control: bool,
-    kcp: &crate::transport::fct::FctControl,
+    kcp: &farwing_net::fct::FctControl,
     bytes: Vec<u8>,
 ) -> Result<()> {
     if control {
@@ -589,7 +571,7 @@ pub(super) async fn publish_state(
     reports: Arc<super::screens::Reports>,
     mut target: tokio::sync::watch::Receiver<ReportRoutes>,
     cancel: CancellationToken,
-    kcp: crate::transport::fct::FctControl,
+    kcp: farwing_net::fct::FctControl,
     initial: Option<crate::features::host::capture::Screen>,
     audio: super::super::audio::Audio,
     mut microphone: tokio::sync::watch::Receiver<super::super::microphone::Status>,
@@ -643,7 +625,7 @@ pub(super) async fn publish_state(
         }
         if let Some(hello) = audio.quality_state()
             && last_audio_quality.as_ref() != Some(&hello)
-            && let Some(channel) = routes.text.as_ref().and_then(std::sync::Weak::upgrade)
+            && let Some(channel) = routes.text.as_ref().and_then(WeakChannel::upgrade)
         {
             let payload = Bytes::copy_from_slice(&hello);
             let sent = tokio::select! {
@@ -661,7 +643,7 @@ pub(super) async fn publish_state(
                 &routes.text
             }
             .as_ref()
-            .and_then(std::sync::Weak::upgrade);
+            .and_then(WeakChannel::upgrade);
             let cancel = &cancel;
             let kcp = &kcp;
             async move {

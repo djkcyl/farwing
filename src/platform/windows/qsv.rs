@@ -1334,7 +1334,7 @@ mod tests {
     #[ignore]
     fn rejected_settings_keep_the_encoder() {
         let _runtime = super::super::encoder::Runtime::new().unwrap();
-        let Some(adapter) = super::super::capture::encoding_adapters()
+        let Some(adapter) = super::super::graphics::encoding_adapters()
             .unwrap()
             .into_iter()
             .find(|adapter| adapter.vendor == 0x8086)

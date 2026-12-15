@@ -238,7 +238,7 @@ async fn perform(
             );
             active(client, stop)?;
             client
-                .wol_info(info.registration())
+                .wol_info(info.registration().into())
                 .await
                 .context(t().features.wol_registration_failed)?;
             active(client, stop)?;

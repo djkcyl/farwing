@@ -310,7 +310,10 @@ mod tests {
         let text = Format { id: 13, name: String::new() };
         let offer = a.memory_offer(vec![(text.clone(), blob(100 * 1024, 4))], Vec::new()).unwrap();
         b.memory_wait_offer(0, Duration::from_secs(5)).unwrap();
+        let epoch = a.epoch();
+        assert!(a.delivery_allowed(epoch));
         a.suspend();
+        assert!(!a.delivery_allowed(epoch));
         let started = std::time::Instant::now();
         assert!(b.memory_fetch(offer, &text).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));

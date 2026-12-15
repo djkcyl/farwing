@@ -5,11 +5,12 @@
 //! authorized controller asks for.
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use farwing_net::channel::{Channel, WeakChannel};
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -21,24 +22,29 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 
+#[cfg(feature = "host")]
 pub(crate) mod host;
+#[cfg(feature = "controller")]
 pub(crate) mod service;
+#[cfg(feature = "controller")]
 pub(crate) mod store;
+#[cfg(feature = "controller")]
 mod udp;
+#[cfg(feature = "desktop")]
 pub(crate) mod ui;
-pub(crate) mod wire;
+pub(crate) use farwing_client_core::features::port_mapping::{rules::RuleStatus, wire};
+#[cfg(feature = "controller")]
+pub(crate) use farwing_client_core::features::port_mapping::rules::{ProbeStatus, Protocol, Rule};
 
 use crate::transport::transfer::{Credit, INITIAL_WINDOW, Window};
 use crate::i18n::t;
 use wire::Body;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Bytes the dgram channel may have queued before datagrams are dropped.
-const DATAGRAM_QUEUE: usize = 1024 * 1024;
 /// Datagrams waiting for one association before new ones are dropped.
 const DATAGRAM_BACKLOG: usize = 256;
+const UDP_IDLE: Duration = Duration::from_secs(60);
 const MAX_STREAMS: usize = 128;
 
 /// What arrives for one stream.
@@ -88,8 +94,8 @@ impl std::ops::Deref for Registration {
 }
 
 pub(crate) struct Transport {
-    tunnel: Mutex<Weak<RTCDataChannel>>,
-    datagrams: Mutex<Weak<RTCDataChannel>>,
+    tunnel: Mutex<WeakChannel>,
+    datagrams: Mutex<WeakChannel>,
     streams: Mutex<HashMap<u32, Arc<Stream>>>,
     changed: Notify,
     serial: AtomicU32,
@@ -97,8 +103,8 @@ pub(crate) struct Transport {
 impl Default for Transport {
     fn default() -> Self {
         Self {
-            tunnel: Mutex::new(Weak::new()),
-            datagrams: Mutex::new(Weak::new()),
+            tunnel: Mutex::default(),
+            datagrams: Mutex::default(),
             streams: Mutex::default(),
             changed: Notify::new(),
             serial: AtomicU32::new(0),
@@ -111,21 +117,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Transport {
     /// Attach the tunnel or dgram channel, by label.
-    pub(crate) async fn bind(self: &Arc<Self>, channel: &Arc<RTCDataChannel>) {
+    pub(crate) async fn bind(self: &Arc<Self>, channel: &Channel) {
         match channel.label() {
             crate::protocol::peer::channel::TUNNEL => {
-                *lock(&self.tunnel) = Arc::downgrade(channel);
+                *lock(&self.tunnel) = channel.downgrade();
             }
             crate::protocol::peer::channel::DGRAM => {
-                *lock(&self.datagrams) = Arc::downgrade(channel);
+                *lock(&self.datagrams) = channel.downgrade();
             }
             _ => return,
         }
         self.changed.notify_waiters();
     }
     /// Whether `channel` is one this transport uses.
-    pub(crate) fn owns(&self, channel: &Arc<RTCDataChannel>) -> bool {
-        let channel = Arc::downgrade(channel);
+    pub(crate) fn owns(&self, channel: &Channel) -> bool {
+        let channel = channel.downgrade();
         lock(&self.tunnel).ptr_eq(&channel) || lock(&self.datagrams).ptr_eq(&channel)
     }
     pub(crate) fn wake(&self) {
@@ -146,14 +152,12 @@ impl Transport {
         self.wake();
     }
     pub(crate) fn close(&self) {
-        *lock(&self.tunnel) = Weak::new();
-        *lock(&self.datagrams) = Weak::new();
+        *lock(&self.tunnel) = WeakChannel::default();
+        *lock(&self.datagrams) = WeakChannel::default();
         self.reset_all();
     }
     pub(crate) fn ready(&self) -> bool {
-        lock(&self.tunnel)
-            .upgrade()
-            .is_some_and(|c| c.ready_state() == RTCDataChannelState::Open)
+        lock(&self.tunnel).upgrade().is_some_and(|c| c.is_open())
     }
     pub(crate) async fn wait_ready(&self) -> Result<()> {
         tokio::time::timeout(TIMEOUT, async {
@@ -278,7 +282,7 @@ impl Transport {
         stream.datagrams.fetch_sub(1, Ordering::AcqRel);
     }
     /// Send a frame through the tunnel's outbox (at most
-    /// [`crate::transport::outbox::BULK_QUEUE`] bytes queued in SCTP, so
+    /// [`farwing_net::channel::BULK_QUEUE`] bytes queued in SCTP, so
     /// session frames stay ahead of forwarded data).
     async fn send_frame(&self, bytes: Vec<u8>) -> Result<()> {
         let channel = lock(&self.tunnel).upgrade().context(t().features.mapping_connection_closed)?;
@@ -345,19 +349,15 @@ impl Transport {
     /// Send one UDP datagram, or drop it when the dgram channel is backed up.
     pub(crate) async fn send_datagram(&self, stream: u32, data: Bytes) -> Result<bool> {
         let channel = lock(&self.datagrams).upgrade().context(t().features.mapping_udp_not_connected)?;
-        ensure!(
-            channel.ready_state() == RTCDataChannelState::Open,
-            "{}",
-            t().features.mapping_udp_channel_closed
-        );
-        if channel.buffered_amount().await + data.len() > DATAGRAM_QUEUE {
-            return Ok(false);
-        }
+        ensure!(channel.is_open(), "{}", t().features.mapping_udp_channel_closed);
         channel
-            .send(&Bytes::from(wire::encode_datagram(stream, data)))
-            .await?;
-        Ok(true)
+            .try_send_datagram(data.len(), || Bytes::from(wire::encode_datagram(stream, data)))
+            .await
     }
+}
+
+#[cfg(feature = "controller")]
+impl Transport {
     /// Open a stream to `host:port` and wait for the host's answer.
     async fn open(
         self: &Arc<Self>,
@@ -542,79 +542,7 @@ pub(crate) async fn pump(
     sent.and(received)
 }
 
-#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub(crate) enum Protocol {
-    #[default]
-    Tcp,
-    Udp,
-}
-impl Protocol {
-    pub(crate) fn label(self) -> &'static str {
-        if self == Self::Tcp { "TCP" } else { "UDP" }
-    }
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub(crate) struct Rule {
-    pub id: u64,
-    pub name: String,
-    pub local_addr: IpAddr,
-    pub local_port: u16,
-    /// Host name or address, resolved on the host.
-    pub target: String,
-    pub remote_port: u16,
-    pub enabled: bool,
-    #[serde(default)]
-    pub protocol: Protocol,
-}
-impl Rule {
-    pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(self.id != 0, "{}", t().features.mapping_invalid_rule_id);
-        ensure!(
-            !self.name.trim().is_empty() && self.name.encode_utf16().count() <= 32,
-            "{}",
-            t().features.mapping_name_length
-        );
-        ensure!(
-            self.local_port != 0 && self.remote_port != 0,
-            "{}",
-            t().features.mapping_port_range
-        );
-        wire::Open {
-            stream: 1,
-            proto: wire::proto::TCP,
-            host: self.target.clone(),
-            port: u32::from(self.remote_port),
-        }
-        .validate()
-        .context(t().features.mapping_target_format)?;
-        Ok(())
-    }
-}
-#[derive(Clone, Default)]
-pub(crate) enum ProbeStatus {
-    #[default]
-    Unknown,
-    Reachable {
-        millis: f64,
-        http: bool,
-    },
-    Unreachable(String),
-}
-#[derive(Clone, Default)]
-pub(crate) struct RuleStatus {
-    pub listening: bool,
-    pub connections: usize,
-    pub sent: u64,
-    pub received: u64,
-    pub error: Option<String>,
-    pub probing: bool,
-    pub probe: ProbeStatus,
-    pub total_sent: u64,
-    pub total_received: u64,
-    pub send_rate: f64,
-    pub receive_rate: f64,
-}
-
+#[cfg(feature = "controller")]
 pub(crate) async fn run_rule(
     rule: Rule,
     transport: Arc<Transport>,
@@ -661,6 +589,7 @@ pub(crate) async fn run_rule(
 
 /// Periodic probes only test a TCP connection; a requested probe also
 /// checks for an HTTP server.
+#[cfg(feature = "controller")]
 async fn probe_loop(
     rule: Rule,
     transport: Arc<Transport>,
@@ -695,34 +624,6 @@ async fn probe_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rule_targets_may_be_names_or_addresses() {
-        let mut rule = Rule {
-            id: 1,
-            name: "nas".into(),
-            local_addr: IpAddr::from([127, 0, 0, 1]),
-            local_port: 8080,
-            target: "nas.local".into(),
-            remote_port: 80,
-            enabled: true,
-            protocol: Protocol::Tcp,
-        };
-        rule.validate().unwrap();
-        rule.target = "192.168.1.10".into();
-        rule.validate().unwrap();
-        rule.target = "::1".into();
-        rule.validate().unwrap();
-        rule.target = "bad host".into();
-        assert!(rule.validate().is_err());
-    }
-
-    #[test]
-    fn stored_rules_with_ip_targets_still_load() {
-        let json = r#"{"id":1,"name":"a","local_addr":"127.0.0.1","local_port":1,"target":"10.0.0.1","remote_port":2,"enabled":true}"#;
-        let rule: Rule = serde_json::from_str(json).unwrap();
-        assert_eq!(rule.target, "10.0.0.1");
-    }
 
     #[tokio::test]
     async fn frames_route_to_their_stream_and_credit_is_enforced() {

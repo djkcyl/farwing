@@ -2,6 +2,11 @@
 //! Layout is page-specific; palette, typography and control density live here.
 use egui::{Color32, FontId, Stroke};
 
+#[cfg(feature = "desktop")]
+mod device_center;
+#[cfg(feature = "desktop")]
+pub(crate) use device_center::*;
+
 pub const BG: Color32 = Color32::from_rgb(22, 26, 33);
 pub const SIDEBAR: Color32 = Color32::from_rgb(16, 20, 26);
 pub const SURFACE: Color32 = Color32::from_rgb(31, 37, 47);
@@ -31,8 +36,6 @@ pub const CONNECTION_WALLPAPER_DETAIL_DIM: u8 = 212;
 
 pub const BODY: f32 = 14.0;
 pub const COMPACT_TEXT: f32 = 13.0;
-pub const DIAGNOSTIC_POPUP_WIDTH: f32 = 320.0;
-pub const TASK_PROGRESS_HEIGHT: f32 = 3.0;
 pub const SMALL: f32 = 12.0;
 pub const TINY: f32 = 11.0;
 pub const ICON_STROKE: f32 = 1.35;
@@ -42,25 +45,11 @@ pub const VIEWER_FLOATING_WIDTH: f32 = 1100.0;
 pub const VIEWER_FULLSCREEN_HANDLE_HIT_SIZE: egui::Vec2 = egui::vec2(340.0, 14.0);
 pub const VIEWER_FULLSCREEN_HANDLE_SIZE: egui::Vec2 = egui::vec2(280.0, 4.0);
 pub const VIEWER_FULLSCREEN_HANDLE_CENTER_Y: f32 = 10.0;
-pub const SESSION_STATUS_WIDTH: f32 = 280.0;
 pub const INPUT_WARNING_WIDTH: f32 = 360.0;
 pub const INPUT_WARNING_MARGIN: f32 = 12.0;
-pub const NOTIFICATION_WIDTH: f32 = 380.0;
-pub const NOTIFICATION_MARGIN: f32 = 16.0;
-pub const NOTIFICATION_PADDING: egui::Margin = egui::Margin::symmetric(12, 10);
-pub const NOTIFICATION_GAP: f32 = 4.0;
-pub const NOTIFICATION_HEADER_HEIGHT: f32 = 20.0;
-pub const NOTIFICATION_ACTION_HEIGHT: f32 = 26.0;
-pub const NOTIFICATION_ACTION_GAP: f32 = 8.0;
-pub const NOTIFICATION_PROGRESS_HEIGHT: f32 = 4.0;
-pub const NOTIFICATION_MIN_HEIGHT: f32 = 80.0;
-pub const NOTIFICATION_MAX_HEIGHT: f32 = 520.0;
 pub const MICRO: f32 = 10.0;
 pub const SECTION: f32 = 16.0;
 pub const DIALOG_TITLE: f32 = 21.0;
-pub const UPDATE_DIALOG_WIDTH: f32 = 520.0;
-pub const MAINTENANCE_WINDOW_SIZE: [f32; 2] = [580.0, 340.0];
-pub const DEVICE_STATUS_SIZE: [f32; 2] = [106.0, 26.0];
 pub const REMOTE_UPGRADE_WIDTH: f32 = 408.0;
 pub const DIALOG_MARGIN: i8 = 20;
 pub const MESSAGE_DIALOG_WIDTH: f32 = 440.0;
@@ -69,54 +58,16 @@ pub const DIALOG_HEADING: f32 = 18.0;
 pub const DIALOG_HEADER_GAP: f32 = 16.0;
 pub const DIALOG_ACTION_GAP: f32 = 20.0;
 pub const DIALOG_ACTION_WIDTH: f32 = 104.0;
-pub const RELEASE_NOTES_HEIGHT: f32 = 300.0;
 pub const TITLE: f32 = 25.0;
-/// Height of the logo's mark in the sidebar, sign-in card and loading page.
-pub const LOGO_SIDEBAR: f32 = 22.0;
-pub const LOGO_LOGIN: f32 = 32.0;
-pub const LOGO_LOADING: f32 = 44.0;
 pub const CONTROL_HEIGHT: f32 = 34.0;
 pub const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(12, 6);
 pub const INPUT_COMPACT_MARGIN: egui::Margin = egui::Margin::symmetric(8, 4);
-pub const MAPPING_WINDOW_SIZE: [f32; 2] = [920.0, 520.0];
-pub const FILES_WINDOW_SIZE: [f32; 2] = [1280.0, 820.0];
-pub const FILES_WINDOW_MIN: [f32; 2] = [940.0, 640.0];
-pub const FILES_MARGIN: i8 = 12;
-pub const FILES_TASK_HEIGHT: f32 = 210.0;
-pub const FILES_ROW_HEIGHT: f32 = 30.0;
-pub const FILES_DIALOG_WIDTH: f32 = 480.0;
-pub const FILES_PANE_MIN: f32 = 420.0;
-pub const FILES_PANE_MIN_HEIGHT: f32 = 300.0;
-pub const FILES_SPLITTER: f32 = 8.0;
-pub const FILES_QUEUE_ROW: f32 = 50.0;
-pub const FILES_DATE_WIDTH: f32 = 118.0;
-pub const FILES_SIZE_WIDTH: f32 = 78.0;
-pub const FILES_NAV_HEIGHT: f32 = 30.0;
-pub const FILES_NAV_GAP: f32 = 4.0;
-pub const FILES_PATH_INSET: f32 = 4.0;
-pub const FILES_BROWSER_HEADER: f32 = 144.0;
-pub const MAPPING_WINDOW_MIN: [f32; 2] = [880.0, 480.0];
-pub const MAPPING_MARGIN: i8 = 20;
-pub const MAPPING_ROW_HEIGHT: f32 = 72.0;
-pub const MAPPING_LINE_HEIGHT: f32 = 20.0;
-pub const MAPPING_TABLE_HEADER: f32 = 34.0;
-pub const MAPPING_DIALOG_WIDTH: f32 = 560.0;
-pub const MAPPING_EMPTY_HEIGHT: f32 = 202.0;
-pub const MAPPING_ENDPOINT_HEIGHT: f32 = 192.0;
-pub const SERVICE_SWITCH_SIZE: egui::Vec2 = egui::vec2(48.0, 26.0);
 pub const COMPACT_HEIGHT: f32 = 26.0;
-pub const DIAGNOSTICS_BODY_MIN_HEIGHT: f32 = 350.0;
-pub const DIAGNOSTICS_LABEL_WIDTH: f32 = 106.0;
-pub const DIAGNOSTICS_ROW_HEIGHT: f32 = 28.0;
-pub const DIAGNOSTICS_GAP: f32 = 10.0;
-pub const DIAGNOSTICS_ACTION_WIDTH: f32 = 112.0;
 pub const MENU_HEIGHT: f32 = 28.0;
 pub const MENU_GROUP_GAP: f32 = 8.0;
 pub const AUDIO_MENU_WIDTH: f32 = 320.0;
 pub const AUDIO_WINDOW_SIZE: [f32; 2] = [480.0, 464.0];
 pub const AUDIO_COMPACT_SIZE: [f32; 2] = [420.0, 140.0];
-pub const SHORTCUT_ROW_HEIGHT: f32 = 56.0;
-pub const SHORTCUT_LABEL_WIDTH: f32 = 212.0;
 pub const PERFORMANCE_WIDTH: f32 = 540.0;
 pub const PERFORMANCE_LABEL_WIDTH: f32 = 102.0;
 pub const PERFORMANCE_ROW_HEIGHT: f32 = 44.0;
@@ -145,9 +96,6 @@ pub const DEVICE_MENU_ROW_GAP: f32 = 2.0;
 pub const SCREEN_TAB_MIN_WIDTH: f32 = 108.0;
 pub const SCREEN_TAB_MAX_WIDTH: f32 = 184.0;
 pub const CONTEXT_MENU_WIDTH: f32 = 248.0;
-pub const NAV_HEIGHT: f32 = 36.0;
-pub const SIDEBAR_WIDTH: f32 = 188.0;
-pub const ASSIST_SHARE_WIDTH: f32 = 112.0;
 pub const CONTROL_RADIUS: u8 = 5;
 pub const PANEL_RADIUS: u8 = 8;
 
@@ -191,6 +139,7 @@ pub fn configure(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
+#[cfg(all(feature = "desktop", feature = "plugins"))]
 /// Graph colors communicate different node/port meanings within the same theme.
 pub mod graph {
     use egui::Color32;
@@ -219,13 +168,6 @@ pub const ANNOTATION_COLOR_WIDTH: f32 = 100.0;
 pub const ANNOTATION_SIZE_WIDTH: f32 = 96.0;
 pub const ANNOTATION_BOARD_PICKER_WIDTH: f32 = 220.0;
 pub const ANNOTATION_BOARD_SWATCH: egui::Vec2 = egui::vec2(68.0, 54.0);
-pub const ANNOTATION_BRAND_PADDING: f32 = 24.0;
-pub const ANNOTATION_BRAND_LOGO_SIZE: f32 = 56.0;
-pub const ANNOTATION_BRAND_TITLE_SIZE: f32 = 26.0;
-pub const ANNOTATION_BRAND_INFO_SIZE: f32 = 13.0;
-pub const ANNOTATION_BRAND_GAP: f32 = 16.0;
-pub const ANNOTATION_BRAND_ON_LIGHT: [[u8; 3]; 2] = [[45, 58, 76], [104, 119, 137]];
-pub const ANNOTATION_BRAND_ON_DARK: [[u8; 3]; 2] = [[223, 231, 241], [153, 174, 191]];
 pub const ANNOTATION_COLOR_PLANE_HEIGHT: f32 = 148.0;
 pub const ANNOTATION_COLOR_BAR_HEIGHT: f32 = 14.0;
 /// White, dark and green; the names are `i18n::controls` `board_*`.

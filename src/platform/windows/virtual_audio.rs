@@ -1,11 +1,14 @@
 //! Private PCM bridge to the Farwing Audio driver. One privileged session owns the handle.
 mod defaults;
 mod defaults_watch;
+#[cfg(feature = "desktop")]
 pub(crate) mod install;
 use super::host_service::pipe::Handle;
 use anyhow::{Result, ensure};
 use crate::i18n::t;
-pub(crate) use defaults::{Defaults, Routing};
+#[cfg(feature = "desktop")]
+pub(crate) use defaults::Defaults;
+pub(crate) use defaults::Routing;
 use windows::{
     Win32::{
         Foundation::*,
@@ -77,7 +80,7 @@ impl Bridge {
                     None,
                 )
             }
-            .map_err(install::bridge_open_error)?,
+            .map_err(bridge_open_error)?,
         ))
     }
     pub fn open() -> Result<Self> {
@@ -220,3 +223,34 @@ impl Bridge {
 }
 // Closing the file resets the driver lease and clears both PCM queues, including
 // process crashes. No shutdown IO is needed while unwinding an error.
+
+fn bridge_open_error(error: windows::core::Error) -> anyhow::Error {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
+        ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    };
+    let missing = [
+        ERROR_FILE_NOT_FOUND,
+        ERROR_PATH_NOT_FOUND,
+        ERROR_DEV_NOT_EXIST,
+        ERROR_DEVICE_NOT_CONNECTED,
+    ]
+    .iter()
+    .any(|code| error.code() == code.to_hresult());
+    let reason = if missing {
+        match super::components::device::AUDIO.status() {
+            Ok(status) if !status.ready => (t().system.driver_audio_unavailable)(&status.label),
+            Ok(_) => t().system.driver_audio_interface_unavailable.into(),
+            Err(status) => (t().system.driver_audio_status_failed)(&format!("{status:#}")),
+        }
+    } else if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+        t().system.driver_audio_access_denied.into()
+    } else if error.code() == ERROR_SHARING_VIOLATION.to_hresult() {
+        t().system.driver_audio_in_use_elsewhere.into()
+    } else {
+        t().system.driver_audio_open_failed.into()
+    };
+    // Preserve the original Windows error for policy classification and the
+    // installer's occupancy guard; the diagnostic text is not an error code.
+    anyhow::Error::new(error).context(reason)
+}

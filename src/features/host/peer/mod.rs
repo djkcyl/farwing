@@ -1,7 +1,9 @@
 //! Controlled desktop connection: session-scoped peer, capture owner and RTP sender.
 use crate::i18n::t;
+use crate::media::desktop_tracks;
 use super::{VideoConfig, capture, lock};
-use crate::transport::rtc::ConnectionCore;
+use farwing_net::channel::WeakChannel;
+use farwing_net::rtc::ConnectionCore;
 use anyhow::Result;
 use std::{
     sync::{
@@ -13,8 +15,6 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use webrtc::{
-    api::media_engine::MediaEngine,
-    data_channel::RTCDataChannel,
     ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
     peer_connection::{
         configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
@@ -34,9 +34,9 @@ pub(crate) struct Peer {
     screens: Arc<tokio::sync::Mutex<screens::Screens>>,
     reports: Arc<screens::Reports>,
     handle: super::SessionLease,
-    control_receiver: crate::transport::fct::ControlReceiver,
+    control_receiver: farwing_net::fct::ControlReceiver,
     remote_ice: tokio::sync::Mutex<RemoteIce>,
-    transport: super::transport::Transport,
+    transport: farwing_net::send::Transport,
     /// The server's relays (renewed when its relay restarts).
     ice_servers: std::sync::Mutex<Vec<RTCIceServer>>,
     relay_only: AtomicBool,
@@ -75,14 +75,20 @@ struct Published {
 }
 #[derive(Clone, Default)]
 pub(super) struct ReportRoutes {
-    pub(super) text: Option<std::sync::Weak<RTCDataChannel>>,
+    pub(super) text: Option<WeakChannel>,
     pub(super) clipboard: i32,
-    control: Option<std::sync::Weak<RTCDataChannel>>,
+    control: Option<WeakChannel>,
     handshake_complete: bool,
     handshake_answered: bool,
     revision: u64,
 }
 impl ReportRoutes {
+    fn reset_hello(&mut self) {
+        self.handshake_complete = false;
+        self.handshake_answered = false;
+        self.clipboard = 0;
+    }
+
     fn received(
         &mut self,
         received: &crate::features::stream_control::publisher::Received,
@@ -146,10 +152,8 @@ impl Peer {
         stream: farwing_protocol::session::StreamSettings,
         negotiated: Arc<super::format::Negotiated>,
         deferred: Option<screens::Deferred>,
-        clipboard_level: i32,
-        file_capabilities: crate::features::file_transfer::host::Capabilities,
         data_only: bool,
-        forwarding: Option<(String, bool, bool)>,
+        forwarding: Option<super::forwarding::Subscription>,
         camera_only: bool,
     ) -> Result<Self> {
         let audio_only = deferred.is_some() && !data_only;
@@ -163,7 +167,7 @@ impl Peer {
             // The first picture is the original one until the capture
             // worker sees a direct LAN path.
             super::parameters::Quality::Lossless => {
-                super::parameters::Target::Tier(super::parameters::Tier::P2160)
+                super::parameters::Target::Tier(crate::media::geometry::Tier::P2160)
             }
         };
         let initial_fps = initial
@@ -185,7 +189,7 @@ impl Peer {
                 crate::media::geometry::fit_size(size.0, size.1, initial.maximum),
                 initial_fps,
                 true,
-                super::parameters::Tier::P2160,
+                crate::media::geometry::Tier::P2160,
             )
         } else {
             super::parameters::fixed(
@@ -195,46 +199,36 @@ impl Peer {
                 initial_fps,
             )
         };
-        let transport = super::transport::Transport::new(
-            handle.clone(),
+        let lease = handle.clone();
+        let transport = crate::media::publish::transport(
+            Arc::new(move || lease.requested()),
             cancel.clone(),
             initial_bounds,
         );
-        let mut registry = webrtc::interceptor::registry::Registry::new();
-        registry.add(Box::new(transport.clone()));
-        registry.add(Box::new(crate::transport::rtcp_timing::RtcpTiming::new()));
-        let mut media = MediaEngine::default();
         // Only the codecs this host can encode, so the viewer picks one of
         // them; a session without a picture yet takes every one.
         let av1_444 = negotiated.choices.iter().any(|c| {
             c.capability.format.codec == super::format::Codec::Av1
                 && c.capability.format.chroma == 3
         });
-        farwing_rtc_wire::register_codecs_where(&mut media, |codec| {
-            screen.is_none()
-                || match codec.mime_type {
-                    "video/H265" => negotiated.supports_codec(super::format::Codec::H265),
-                    "video/AV1" => {
-                        negotiated.supports_codec(super::format::Codec::Av1)
-                            && (av1_444 || !codec.fmtp.starts_with("profile=1"))
+        let nat_config = crate::transport::nat::config();
+        let (media, registry, mut settings) = farwing_net::rtc::uplink::sender_media(
+            &transport,
+            nat_config.aggressive_punching,
+            |codec| {
+                screen.is_none()
+                    || match codec.mime_type {
+                        "video/H265" => negotiated.supports_codec(super::format::Codec::H265),
+                        "video/AV1" => {
+                            negotiated.supports_codec(super::format::Codec::Av1)
+                                && (av1_444 || !codec.fmtp.starts_with("profile=1"))
+                        }
+                        _ => true,
                     }
-                    _ => true,
-                }
-        })?;
-        // Send time is covered by transport-cc; the viewer decides its own
-        // playout buffer (`docs/protocol/v2-design.md` §6.3.1). The shared
-        // order gives every party the same extension IDs, which the media
-        // forwarder relies on; the dependency descriptor is offered by
-        // browsers only (`server/web/src/lib/sdp.ts`).
-        farwing_rtc_wire::register_header_extensions(
-            &mut media,
-            &[farwing_rtc_wire::DEPENDENCY_DESCRIPTOR_URI],
+            },
         )?;
-        let mut settings = ConnectionCore::settings();
         // Direct sessions bind the direct endpoint's UDP ports (§12.3).
         crate::transport::direct::apply_session_ports(&mut settings);
-        settings.enable_sender_rtx(true);
-        settings.enable_sender_rsfec(true);
         let core = ConnectionCore::new(
             media,
             registry,
@@ -248,26 +242,18 @@ impl Peer {
                 },
                 ..Default::default()
             },
+            nat_config,
         )
         .await?;
         let connection = core.connection.clone();
         // Failed construction cancels role workers; the core owns transport cleanup.
         let construction = cancel.clone().drop_guard();
         let (candidate_tx, candidates) = mpsc::unbounded_channel();
-        // Gateway port mappings publish their srflx candidate on the same path.
-        let nat = core.nat.clone();
-        let mapped_tx = candidate_tx.clone();
-        let publish_mapped: crate::transport::nat::Emit =
-            Arc::new(move |c: RTCIceCandidateInit| {
-                let _ = mapped_tx.send(c);
-            });
-        connection.on_ice_candidate(Box::new(move |c| {
-            if let Some(c) = c.and_then(|c| c.to_json().ok()) {
-                nat.local_candidate(&c, &publish_mapped);
-                let _ = candidate_tx.send(c);
+        core.on_local_candidate(move |candidate| {
+            if let Some(candidate) = candidate {
+                let _ = candidate_tx.send(candidate);
             }
-            Box::pin(async {})
-        }));
+        });
         let connected = Arc::new(AtomicBool::new(false));
         let audio_track = Arc::new(TrackLocalStaticRTP::new(
             RTCRtpCodecCapability {
@@ -277,8 +263,8 @@ impl Peer {
                 sdp_fmtp_line: "minptime=10;stereo=1;useinbandfec=1".into(),
                 ..Default::default()
             },
-            "audio_0".into(),
-            "audio_0".into(),
+            desktop_tracks::AUDIO.into(),
+            desktop_tracks::AUDIO.into(),
         ));
         let audio_sender = connection
             .add_track(audio_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
@@ -292,8 +278,8 @@ impl Peer {
                 sdp_fmtp_line: farwing_rtc_wire::OPUS_FMTP.into(),
                 ..Default::default()
             },
-            super::listen::TRACK.into(),
-            super::listen::TRACK.into(),
+            desktop_tracks::MICROPHONE.into(),
+            desktop_tracks::MICROPHONE.into(),
         ));
         let listen_sender = connection
             .add_track(listen_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
@@ -477,7 +463,7 @@ impl Peer {
             .transport()
             .ice_transport()
             .on_selected_candidate_pair_change(Box::new(move |pair| {
-                let route = crate::transport::rtc::connection_route(
+                let route = farwing_net::rtc::connection_route(
                     pair.local.typ,
                     &pair.local.address,
                     pair.remote.typ,
@@ -520,10 +506,7 @@ impl Peer {
                 })
             }));
         let kcp = core.control.clone();
-        let (report_target, report_receiver) = tokio::sync::watch::channel(ReportRoutes {
-            clipboard: clipboard_level,
-            ..Default::default()
-        });
+        let (report_target, report_receiver) = tokio::sync::watch::channel(ReportRoutes::default());
         handle.set_update_notice(UpdateNotice::new(report_target.clone(), cancel.clone()));
         let cursor = tokio::spawn(cursor::run(
             reports.clone(),
@@ -546,19 +529,16 @@ impl Peer {
         let forwarding = handle
             .participant()
             .zip(forwarding)
-            .map(|(key, (session, allowed, e2ee_only))| {
+            .map(|(key, subscription)| {
                 // The forwarder carries the sound too.
                 audio.follow_forwarding(reports.forwarded.clone());
                 let lease = handle.clone();
                 Arc::new(super::forwarding::register(
                     key,
-                    session,
+                    subscription,
                     reports.forwarded.clone(),
                     !audio_only,
-                    allowed,
-                    e2ee_only,
                     ice_servers.clone(),
-                    handle.host(),
                     Arc::new(move || lease.granted(farwing_protocol::caps::AUDIO)),
                     reports.recovery.clone(),
                 ))
@@ -603,7 +583,6 @@ impl Peer {
             },
         ));
         let files = super::files::Receiver::default();
-        files.capabilities(file_capabilities);
         let file_worker = tokio::spawn(super::files::run(
             files.clone(),
             handle.clone(),
@@ -649,7 +628,7 @@ impl Peer {
             connected.clone(),
             cancel.clone(),
         );
-        connection.on_data_channel(Box::new(move |channel| {
+        core.on_channel(Box::new(move |channel| {
             let screens = channel_screens.clone();
             let stop = channel_cancel.clone();
             let kcp = channel_kcp.clone();
@@ -702,39 +681,12 @@ impl Peer {
         let probe_worker = tokio::spawn(async move {
             probe_transport.probes().await;
         });
-        // Transport-cc may use media_ssrc=0, which is separate from the video
-        // sender's RTCP stream. Consume it through the authenticated SRTCP session.
-        let zero_transport = transport.clone();
-        let zero_cancel = cancel.clone();
-        let zero_dtls = sender.transport();
-        let zero_feedback = tokio::spawn(async move {
-            let stream = loop {
-                if zero_cancel.is_cancelled() {
-                    return;
-                }
-                if let Some(stream) = zero_dtls.rtcp_read_stream(0).await {
-                    break stream;
-                }
-                tokio::select! { _=zero_cancel.cancelled()=>return, _=tokio::time::sleep(Duration::from_millis(20))=>{} }
-            };
-            let mut bytes = vec![0u8; 65536];
-            loop {
-                let reports = tokio::select! { _=zero_cancel.cancelled()=>break, r=stream.read_rtcp(&mut bytes)=>r };
-                let reports = match reports {
-                    Ok(reports) => reports,
-                    Err(webrtc_srtp::Error::Rtcp(error)) => {
-                        tracing::debug!(%error,"discarded malformed host transport feedback");
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                for report in reports {
-                    if let Some(feedback)=report.as_any().downcast_ref::<webrtc::rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc>() {
-                        zero_transport.feedback(feedback);
-                    }
-                }
-            }
-        });
+        let zero_feedback = farwing_net::send::spawn_connection_feedback(
+            &sender,
+            transport.clone(),
+            cancel.clone(),
+            None,
+        );
         let capture_audio = audio.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
         stream_tasks.push(tokio::spawn(async move {
@@ -762,7 +714,7 @@ impl Peer {
         let feedback_audio = audio.clone();
         let feedback_cancel = cancel.clone();
         stream_tasks.push(tokio::spawn(async move {
-            tokio::select! { _=feedback_cancel.cancelled()=>{}, _=feedback_audio.transmitter().feedback(audio_sender)=>{} }
+            tokio::select! { _=feedback_cancel.cancelled()=>{}, _=feedback_audio.transmitter().rtp.feedback(audio_sender)=>{} }
         }));
         let peer_transport = transport.clone();
         if crate::platform::windows::host_service::resident::is_owner() {
@@ -917,7 +869,7 @@ impl Peer {
         network_type: u8,
     ) -> Result<String> {
         tracing::info!(sdp_bytes = sdp.len(), "host received video offer");
-        let mixed_kcp = crate::transport::rtc::negotiated_mixed_kcp_version(&sdp)?;
+        let mixed_kcp = farwing_net::rtc::negotiation::negotiated_mixed_kcp_version(&sdp)?;
         let fragments: std::collections::HashSet<String> = sdp
             .lines()
             .filter_map(|l| l.strip_prefix("a=ice-ufrag:"))
@@ -972,7 +924,7 @@ impl Peer {
         drop(ice);
         let sdp = self
             .core
-            .answer("audio_0 audio_1 video_0 video_1 video_2 video_3 video_4", mixed_kcp)
+            .answer(&desktop_tracks::answer_streams(), mixed_kcp)
             .await?;
         anyhow::ensure!(
             !self.ended() && self.handle.requested(),
@@ -1101,48 +1053,7 @@ fn path_mtu(route: &str, interface: impl FnOnce() -> Option<u32>) -> u64 {
     }
 }
 
-fn maximum_header(
-    extensions: &[webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionParameters],
-    mid: usize,
-    color: usize,
-    two_byte: bool,
-) -> usize {
-    let prefix = if two_byte { 2 } else { 1 };
-    let size: usize = extensions
-        .iter()
-        .filter_map(|e| {
-            let size = match e.uri.as_str() {
-                "urn:ietf:params:rtp-hdrext:sdes:mid" => mid,
-                "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01" => 2,
-                "http://www.webrtc.org/experiments/rtp-hdrext/color-space" => color,
-                "urn:farwing:rtp-hdrext:capture-index" => 2,
-                "urn:farwing:rtp-hdrext:new-frame" => 1,
-                "urn:farwing:rtp-hdrext:frame-meta" => crate::media::frame_meta::SIZE,
-                crate::media::dependency_descriptor::URI => crate::media::dependency_descriptor::MAX_SIZE,
-                "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => 13,
-                "urn:farwing:rtp-hdrext:sending-delay" => 2,
-                _ => return None,
-            };
-            (size > 0).then_some(prefix + size)
-        })
-        .sum();
-    12 + if size == 0 {
-        0
-    } else {
-        4 + size.div_ceil(4) * 4
-    }
-}
-
-// RTP and RTCP SR share one wrapping 90kHz clock. Float-to-u32 casts saturate
-// after about 13h15m instead of wrapping, breaking long-running SR mappings.
-fn video_timestamp(origin: u32, elapsed_100ns: u64) -> u32 {
-    origin.wrapping_add((u128::from(elapsed_100ns) * 9 / 1000) as u32)
-}
-
 mod capture_worker;
-mod encode_group;
-mod pipeline;
-mod send_control;
 mod channels;
 mod cursor;
 mod participants;
@@ -1150,7 +1061,6 @@ mod ingress;
 mod forward;
 mod media;
 pub(crate) mod uplink;
-pub(crate) mod chat_video;
 pub(crate) mod screens;
 use channels::bind_channel;
 use channels::publish_state;
@@ -1158,6 +1068,36 @@ use channels::publish_state;
 #[cfg(test)]
 mod tests {
     use super::path_mtu;
+
+    #[test]
+    fn each_controller_negotiates_its_own_clipboard_and_file_features() {
+        use crate::features::stream_control::publisher;
+        use crate::protocol::peer::{self, feature};
+
+        let mut routes = super::ReportRoutes::default();
+        let mut other = super::ReportRoutes::default();
+        let receive = |routes: &mut super::ReportRoutes, names: &[&str]| {
+            let frame = peer::hello_response(&peer::hello(names), 7);
+            let received = publisher::receive(&frame).unwrap();
+            routes.received(&received);
+            received.files.unwrap().files
+        };
+        assert_eq!(routes.clipboard, 0);
+        assert!(receive(&mut routes, &[feature::CLIPBOARD, feature::FILES]));
+        assert_eq!(routes.clipboard, 1);
+        assert!(receive(
+            &mut other,
+            &[feature::CLIPBOARD, feature::CLIPBOARD_FILES, feature::FILES]
+        ));
+        assert_eq!(other.clipboard, 2);
+        routes.reset_hello();
+        assert_eq!(routes.clipboard, 0);
+        assert!(!routes.handshake_complete);
+        assert!(!receive(&mut routes, &[]));
+        assert!(routes.handshake_complete);
+        assert_eq!(routes.clipboard, 0);
+        assert_eq!(other.clipboard, 2);
+    }
 
     #[test]
     fn routes_beyond_the_local_network_get_the_ipv6_minimum() {

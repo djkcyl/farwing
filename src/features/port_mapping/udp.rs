@@ -5,9 +5,6 @@ use super::*;
 use crate::i18n::t;
 use tokio::net::UdpSocket;
 
-/// An association ends after this long without traffic.
-pub(super) const IDLE: Duration = Duration::from_secs(60);
-
 pub(super) async fn run_rule(
     rule: Rule,
     transport: Arc<Transport>,
@@ -77,7 +74,7 @@ async fn association(
             lock(&stats).error=None;
             loop {
                 tokio::select! {
-                    _=tokio::time::sleep(IDLE)=>return Ok(()),
+                    _=tokio::time::sleep(UDP_IDLE)=>return Ok(()),
                     packet=packets.recv()=>{
                         let packet=packet.context(t().features.mapping_udp_listener_closed)?;
                         let size=packet.len();

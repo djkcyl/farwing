@@ -7,6 +7,8 @@ use bytes::Bytes;
 use std::collections::VecDeque;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 mod diagnostics;
+pub(crate) mod playback;
+pub(crate) mod software_slot;
 mod rust_dxva;
 
 /// Decoded pictures not shown because every display surface was in use
@@ -60,25 +62,9 @@ impl std::fmt::Debug for WindowsGpuVideoFrame {
             .finish_non_exhaustive()
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowsCpuFormat {
-    Nv12,
-    P010,
-    Ayuv,
-    Y410,
-}
-pub struct WindowsCpuVideoFrame {
-    pub pts: i64,
-    pub width: u32,
-    pub height: u32,
-    pub coded_width: u32,
-    pub coded_height: u32,
-    pub format: WindowsCpuFormat,
-    pub data: Bytes,
-}
 pub enum WindowsDecodedFrame {
     Gpu(WindowsGpuVideoFrame),
-    Cpu(WindowsCpuVideoFrame),
+    Cpu(farwing_codec::decoder::Frame),
 }
 pub struct WindowsVideoDecoder {
     backend: Backend,
@@ -100,26 +86,6 @@ fn software_error(error: farwing_codec::decoder::Error) -> DecodeError {
         Error::NeedKeyframe => DecodeError::NeedKeyframe,
     }
 }
-fn software_frame(
-    frame: farwing_codec::decoder::Frame,
-) -> Result<WindowsDecodedFrame, DecodeError> {
-    use farwing_codec::PixelFormat as F;
-    Ok(WindowsDecodedFrame::Cpu(WindowsCpuVideoFrame {
-        pts: frame.pts,
-        width: frame.width,
-        height: frame.height,
-        coded_width: frame.coded_width,
-        coded_height: frame.coded_height,
-        data: frame.data,
-        format: match frame.format {
-            F::Nv12 => WindowsCpuFormat::Nv12,
-            F::P010 => WindowsCpuFormat::P010,
-            F::Ayuv => WindowsCpuFormat::Ayuv,
-            F::Y410 => WindowsCpuFormat::Y410,
-            F::Bgra => return Err(DecodeError::Unsupported),
-        },
-    }))
-}
 
 impl WindowsVideoDecoder {
     pub(crate) fn check_format(
@@ -132,7 +98,7 @@ impl WindowsVideoDecoder {
     ) -> anyhow::Result<()> {
         rust_dxva::Session::check_format(device, codec, width, height, depth, chroma)
     }
-    pub fn open(config: &VideoDecoderConfig) -> Result<Self, DecodeError> {
+    pub fn open(config: &VideoDecoderConfig, device: Option<ID3D11Device>) -> Result<Self, DecodeError> {
         let backend = match config.mode {
             DecoderMode::Software => {
                 if config.width == 0
@@ -148,7 +114,10 @@ impl WindowsVideoDecoder {
                 ))
             }
 
-            DecoderMode::Hardware => Backend::Hardware(Box::new(rust_dxva::Session::open(config)?)),
+            DecoderMode::Hardware => Backend::Hardware(Box::new(rust_dxva::Session::open(
+                config,
+                device.ok_or(DecodeError::InvalidInput)?,
+            )?)),
         };
         let mut decoder = Self {
             backend,
@@ -216,18 +185,15 @@ impl WindowsVideoDecoder {
                     self.dropped.push_back(token);
                 }
                 for frame in frames {
-                    self.pending.push_back(software_frame(frame)?);
+                    self.pending.push_back(WindowsDecodedFrame::Cpu(frame));
                 }
                 Ok(())
             }
         }
     }
 }
-/// Decode one tiny H.264 picture on `device`. The first hardware decode on
-/// a device costs about 30 ms of driver setup (later ones a few
-/// milliseconds); a viewer pays it while it connects, not on its first
-/// picture.
-pub(crate) fn warm_up(device: ID3D11Device) -> anyhow::Result<()> {
+#[cfg(feature = "publish")]
+fn warmup_picture() -> anyhow::Result<Vec<u8>> {
     use anyhow::Context;
     const SIZE: u32 = 64;
     let mut encoder = farwing_codec::encoder::Encoder::new(farwing_codec::encoder::Config {
@@ -247,20 +213,31 @@ pub(crate) fn warm_up(device: ID3D11Device) -> anyhow::Result<()> {
         (SIZE * 4) as usize,
         &running,
     )?;
-    let picture = encoder
-        .encode(0, true, &running)?
-        .context("warm-up picture not encoded")?;
+    Ok(encoder.encode(0, true, &running)?.context("warm-up picture not encoded")?.data)
+}
+
+/// Decode one H.264 picture on `device`. The first hardware decode on
+/// a device costs about 30 ms of driver setup (later ones a few
+/// milliseconds); a viewer pays it while it connects, not on its first
+/// picture.
+pub(crate) fn warm_up(device: ID3D11Device) -> anyhow::Result<()> {
+    #[cfg(feature = "publish")]
+    let (width, height, picture) = (64, 64, warmup_picture()?);
+    #[cfg(not(feature = "publish"))]
+    let (width, height, picture) = (
+        1280, 720,
+        include_bytes!("../../../media/decoder/fixtures/matrix/h264_1280x720.annexb"),
+    );
     let mut decoder = WindowsVideoDecoder::open(&VideoDecoderConfig {
         codec: VideoCodec::H264,
-        width: SIZE,
-        height: SIZE,
+        width,
+        height,
         mode: DecoderMode::Hardware,
-        gpu_device: Some(device),
         extra_data: Bytes::new(),
-    })
+    }, Some(device))
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     decoder
-        .push_packet(&picture.data, 0)
+        .push_packet(picture.as_slice(), 0)
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     decoder
         .poll_owned_frame()

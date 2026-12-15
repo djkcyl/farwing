@@ -262,6 +262,7 @@ impl ThreadedWindowsApp {
             WindowEvent::Focused(false) | WindowEvent::Occluded(true)
         ) {
             self.annotation.finish();
+            #[cfg(feature = "plugins")]
             self.renderer.plugins.disarm();
             self.mouse.release(window);
         }
@@ -299,6 +300,7 @@ impl ThreadedWindowsApp {
         window: &Window,
         shortcut: ViewerShortcut,
     ) -> Result<()> {
+        #[cfg(feature = "plugins")]
         self.renderer.plugins.disarm();
         match shortcut {
             ViewerShortcut::ReleaseMouse => {
@@ -414,6 +416,7 @@ impl ThreadedWindowsApp {
             self.stream_control.mouse().fail(error.to_string());
         }
         if self.close_requested {
+            #[cfg(feature = "plugins")]
             self.renderer.plugins.disarm();
             self.mouse.release(window);
             return;
@@ -488,6 +491,7 @@ impl ThreadedWindowsApp {
         {
             self.stream_control.mouse().fail(error.to_string());
         }
+        #[cfg(feature = "plugins")]
         self.renderer.plugins.input_context(
             self.stream_control.mouse().clone(),
             window_hwnd(window).map_or(0, |h| h.0 as u64),
@@ -534,7 +538,6 @@ impl ThreadedWindowsApp {
         let mut leave_mini = false;
         let mut resize = None;
         let resize_aspect = self.current_presentation_size();
-        let plugin_video_size = self.current_presentation_size();
         let camera = self.stream_control.shows_camera(self._session.track_index);
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
@@ -610,6 +613,7 @@ impl ThreadedWindowsApp {
                     .map(|m| (m.size().width, m.size().height)),
                 egui::vec2(-114.0 - menu_inset, 52.0),
             );
+            #[cfg(feature = "plugins")]
             self.renderer.plugins.window(
                 &ctx,
                 &mut self.plugin_menu_open,
@@ -620,7 +624,7 @@ impl ThreadedWindowsApp {
             let top = title_bar_height_pixels(window);
             // The picture's rectangle in points, for overlays.
             let scale = ctx.pixels_per_point();
-            let picture = plugin_video_size.map(|presentation| {
+            let picture = resize_aspect.map(|presentation| {
                 let r = video_rect(presentation, (size.width, size.height), top);
                 [
                     r.left as f32 / scale,
@@ -629,6 +633,7 @@ impl ThreadedWindowsApp {
                     r.bottom as f32 / scale,
                 ]
             });
+            #[cfg(feature = "plugins")]
             if let Some(rect) = picture {
                 self.renderer.plugins.paint(
                     &ctx,
@@ -738,11 +743,10 @@ impl ThreadedWindowsApp {
             window.request_redraw();
         }
         if let Ok(hwnd) = window_hwnd(window) {
-            crate::application::viewer_shortcuts::set_text_owner(
-                hwnd.0 as u64,
-                self.egui_context.text_edit_focused()
-                    || crate::plugins::capturing_shortcut(&self.egui_context),
-            );
+            let editing = self.egui_context.text_edit_focused();
+            #[cfg(all(feature = "desktop", feature = "plugins"))]
+            let editing = editing || crate::plugins::capturing_shortcut(&self.egui_context);
+            crate::application::viewer_shortcuts::set_text_owner(hwnd.0 as u64, editing);
         }
         let (renderer_output, platform_output, viewports) = egui_directx11::split_output(output);
         let immediate = viewports
@@ -794,6 +798,7 @@ impl ThreadedWindowsApp {
         }
         if chrome_action.toggle_annotation {
             self.mouse.release(window);
+            #[cfg(feature = "plugins")]
             self.renderer.plugins.disarm();
             self.stream_control_ui.open = false;
             self.plugin_menu_open = false;

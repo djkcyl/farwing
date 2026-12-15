@@ -5,12 +5,14 @@
 //! RS-FEC as a participant's track; the forwarder passes the packets to the
 //! participants unchanged.
 
-use super::encode_group::{self, REGISTRY};
-use super::media::{self, Owner, Sending, Timeline};
-use crate::features::host::format::{Codec, Negotiated};
-use crate::features::host::parameters::{self, Bounds};
-use crate::features::host::track::VideoTrack;
-use crate::features::host::transport::Transport;
+use crate::media::publish::{
+    encode_group::{self, REGISTRY},
+    format::{Codec, Negotiated},
+    parameters,
+    recovery::TrackFeedback,
+    sending::{self as media, Owner, Sending, Timeline},
+};
+use farwing_net::send::{Bounds, ForwarderFeedback, SendError, Transport, VideoTrack};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,12 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use webrtc::api::APIBuilder;
-use webrtc::api::media_engine::MediaEngine;
 use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
@@ -116,7 +114,7 @@ impl Owner for UplinkOwner {
     fn requested(&self) -> bool {
         !self.0.is_cancelled()
     }
-    fn fail(&self, message: String) {
+    fn fail(&self, message: SendError) {
         tracing::warn!(%message, "forwarder uplink stream failed");
         self.0.cancel();
     }
@@ -161,7 +159,7 @@ struct Slot {
 }
 
 /// The uplink's frame cipher in end-to-end mode.
-pub(crate) type Cipher = Arc<Mutex<crate::media::frame_crypto::Encryptor>>;
+pub(crate) use crate::media::publish::sending::Cipher;
 
 pub(crate) struct Uplink {
     pc: Arc<RTCPeerConnection>,
@@ -174,18 +172,6 @@ pub(crate) struct Uplink {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// The host's media engine for the forwarder: every codec and extension of
-/// the shared tables (the forwarder accepts them all).
-fn media_engine() -> Result<MediaEngine> {
-    let mut media = MediaEngine::default();
-    farwing_rtc_wire::register_codecs(&mut media)?;
-    farwing_rtc_wire::register_header_extensions(
-        &mut media,
-        &[farwing_rtc_wire::DEPENDENCY_DESCRIPTOR_URI],
-    )?;
-    Ok(media)
-}
-
 impl Uplink {
     /// A connection with [`TRACKS`] send-only video tracks; returns it and
     /// its offer (candidates gathered).
@@ -196,30 +182,20 @@ impl Uplink {
     ) -> Result<(Self, String)> {
         let cancel = CancellationToken::new();
         let owner = cancel.clone();
-        let transport = Transport::for_owner(
+        let transport = crate::media::publish::transport(
             Arc::new(move || !owner.is_cancelled()),
             cancel.clone(),
             START,
         );
-        let mut registry = Registry::new();
-        registry.add(Box::new(transport.clone()));
-        registry.add(Box::new(crate::transport::rtcp_timing::RtcpTiming::new()));
-        let mut settings = crate::transport::rtc::ConnectionCore::settings();
-        settings.enable_sender_rtx(true);
-        settings.enable_sender_rsfec(true);
-        let api = APIBuilder::new()
-            .with_media_engine(media_engine()?)
-            .with_interceptor_registry(registry)
-            .with_setting_engine(settings)
-            .build();
-        let pc = Arc::new(
-            api.new_peer_connection(RTCConfiguration {
-                ice_servers,
-                ..Default::default()
-            })
-            .await
-            .context("create forwarder uplink connection")?,
-        );
+        let pc = farwing_net::rtc::uplink::open(
+            &transport,
+            ice_servers,
+            crate::transport::nat::settings::load().aggressive_punching,
+            false,
+            |_| true,
+        )
+        .await
+        .context("create forwarder uplink connection")?;
         let mut slots = Vec::new();
         for index in 0..TRACKS {
             let track = Arc::new(VideoTrack::new(
@@ -308,62 +284,27 @@ impl Uplink {
                 }));
                 let feedback = audio.clone();
                 tasks.push(tokio::spawn(async move {
-                    feedback.transmitter().feedback(sender).await;
+                    feedback.transmitter().rtp.feedback(sender).await;
                 }));
                 Some(audio)
             }
             None => None,
         };
         let (state_tx, state) = watch::channel(RTCPeerConnectionState::New);
-        let state_connected = connected.clone();
-        let state_transport = transport.clone();
-        let dtls = Arc::downgrade(&slots[0].sender.transport());
-        pc.on_peer_connection_state_change(Box::new(move |connection_state| {
-            tracing::info!(state = ?connection_state, "forwarder uplink state changed");
-            state_transport.network(connection_state == RTCPeerConnectionState::Connected);
-            state_connected.store(
-                connection_state == RTCPeerConnectionState::Connected,
-                Ordering::Release,
-            );
-            let _ = state_tx.send(connection_state);
-            let transport = state_transport.clone();
-            let dtls = dtls.clone();
-            Box::pin(async move {
-                if connection_state == RTCPeerConnectionState::Connected
-                    && let Some(dtls) = dtls.upgrade()
-                {
-                    transport.srtp_overhead(dtls.rtp_authentication_overhead().await);
-                }
-            })
-        }));
-        let route_transport = transport.clone();
-        slots[0]
-            .sender
-            .transport()
-            .ice_transport()
-            .on_selected_candidate_pair_change(Box::new(move |pair| {
-                let route = crate::transport::rtc::connection_route(
-                    pair.local.typ,
-                    &pair.local.address,
-                    pair.remote.typ,
-                    &pair.remote.address,
-                );
-                tracing::info!(local_type = ?pair.local.typ, remote_type = ?pair.remote.typ, route,
-                    "forwarder uplink path");
-                route_transport.route_changed();
-                route_transport.selected_route(route);
-                let transport = route_transport.clone();
-                let tcp = pair.local.protocol == webrtc::ice_transport::ice_protocol::RTCIceProtocol::Tcp;
-                let ipv6 = pair
-                    .local
-                    .address
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_ipv6());
-                Box::pin(async move {
-                    let network = if ipv6 { 40 } else { 20 } + if tcp { 20 } else { 8 };
-                    transport.route(network, 1280);
-                })
-            }));
+        farwing_net::rtc::uplink::bind(
+            &pc,
+            &slots[0].sender,
+            &transport,
+            move |state| {
+                tracing::info!(?state, "forwarder uplink state changed");
+                connected.store(state == RTCPeerConnectionState::Connected, Ordering::Release);
+                let _ = state_tx.send(state);
+            },
+            |transport, route| {
+                tracing::info!(route, "forwarder uplink path");
+                transport.selected_route(route);
+            },
+        );
         for slot in &slots {
             let repairs = slot.transport.clone();
             tasks.push(tokio::spawn(async move { repairs.repairs().await }));
@@ -374,42 +315,17 @@ impl Uplink {
         tasks.push(tokio::spawn(async move { control.control().await }));
         let probes = transport.clone();
         tasks.push(tokio::spawn(async move { probes.probes().await }));
-        // Transport-wide feedback may name SSRC 0; so does the forwarder's
-        // limit.
         let limit = Arc::new(Limit::default());
         let zero_limit = limit.clone();
-        let zero_transport = transport.clone();
-        let zero_cancel = cancel.clone();
-        let zero_dtls = slots[0].sender.transport();
-        tasks.push(tokio::spawn(async move {
-            let stream = loop {
-                if zero_cancel.is_cancelled() {
-                    return;
-                }
-                if let Some(stream) = zero_dtls.rtcp_read_stream(0).await {
-                    break stream;
-                }
-                tokio::select! { _ = zero_cancel.cancelled() => return, _ = tokio::time::sleep(Duration::from_millis(20)) => {} }
-            };
-            let mut bytes = vec![0u8; 65536];
-            loop {
-                let reports = tokio::select! { _ = zero_cancel.cancelled() => break, r = stream.read_rtcp(&mut bytes) => r };
-                let Ok(reports) = reports else { break };
-                for report in reports {
-                    if let Some(feedback) = report.as_any().downcast_ref::<webrtc::rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc>() {
-                        zero_transport.feedback(feedback);
-                    } else if let Some(remb) = report.as_any().downcast_ref::<webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate>() {
-                        zero_limit.set(remb.bitrate.clamp(0.0, u32::MAX as f32) as u32);
-                    } else if let Some(sessions) = report
-                        .as_any()
-                        .downcast_ref::<webrtc::rtcp::raw_packet::RawPacket>()
-                        .and_then(farwing_rtc_wire::layers::parse)
-                    {
-                        zero_limit.set_low(sessions);
-                    }
-                }
-            }
-        }));
+        tasks.push(farwing_net::send::spawn_connection_feedback(
+            &slots[0].sender,
+            transport.clone(),
+            cancel.clone(),
+            Some(Box::new(move |feedback| match feedback {
+                ForwarderFeedback::Limit(bps) => zero_limit.set(bps),
+                ForwarderFeedback::LowLayer(sessions) => zero_limit.set_low(sessions),
+            })),
+        ));
         let offer = pc.create_offer(None).await?;
         let mut gathered = pc.gathering_complete_promise().await;
         pc.set_local_description(offer).await?;
@@ -587,7 +503,7 @@ fn start(
         owner.clone(),
         Arc::new(AtomicBool::new(true)),
     );
-    let track_feedback = Arc::new(crate::features::host::recovery::TrackFeedback::default());
+    let track_feedback = Arc::new(TrackFeedback::default());
     let feedback = media::spawn_feedback(
         index,
         slot.sender.clone(),
@@ -612,7 +528,7 @@ fn start(
             send_cancel: cancel.clone(),
             sent_first_frame: Arc::new(AtomicBool::new(false)),
             worker_started: Instant::now(),
-            encrypt: cipher,
+            encrypt: cipher.map(media::seal_frame),
         },
         frames,
     );

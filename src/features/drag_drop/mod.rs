@@ -1,5 +1,6 @@
 //! A negotiated drag owns an isolated file provider and one native operation.
 //! Clipboard observation, input ownership and network binding remain separate.
+#[cfg(feature = "controller")]
 pub(crate) mod controller;
 mod returning;
 use crate::{
@@ -570,7 +571,7 @@ impl Actor {
                 && state.peer_enabled.load(Ordering::Acquire)
                 && state.token.load(Ordering::Acquire) == token
                 && !state.stop.is_cancelled()
-                && crate::features::host::clipboard::agent::desktop_available()
+                && crate::platform::windows::desktop_state::desktop_available()
         });
         let (clipboard, mut offers) = Clipboard::isolated_files(guard);
         clipboard.set_enabled(true)?;
@@ -1083,7 +1084,7 @@ impl Actor {
                     .as_ref()
                     .is_none_or(|target| target_current(&state, target))
                 && !state.stop.is_cancelled()
-                && crate::features::host::clipboard::agent::desktop_available()
+                && crate::platform::windows::desktop_state::desktop_available()
         });
         let alive = self.entries[&id].ticket.alive.clone();
         let notify: Arc<dyn Fn(native::Event) + Send + Sync> = Arc::new(move |event| {
@@ -1376,7 +1377,7 @@ impl Actor {
                         && binding.token.load(Ordering::Acquire) == token
                         && target_current(&binding, &target)
                         && !binding.stop.is_cancelled()
-                        && crate::features::host::clipboard::agent::desktop_available()
+                        && crate::platform::windows::desktop_state::desktop_available()
                 });
                 let commands = self.input.clone();
                 let alive = entry.ticket.alive.clone();

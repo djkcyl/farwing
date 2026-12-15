@@ -35,7 +35,7 @@ impl Guest {
         }
         self.shown = None;
     }
-    pub async fn poll(&mut self, device: DeviceHandle, generation: u64, events: &Sender<GuiEvent>) {
+    pub async fn poll(&mut self, device: DeviceHandle, generation: u64, events: &Sender<GuiEvent>, mode: PresenceMode) {
         if self.presence.as_ref().is_some_and(|p| p.task.is_finished()) {
             let result = self.presence.take().unwrap().task.await;
             self.blocked = result
@@ -68,7 +68,7 @@ impl Guest {
                     // its short number is on the login page, and a visitor
                     // reads the access code from the screen before connecting.
                     self.probe = Some(crate::session::startup::Probe::start(&client.host));
-                    self.presence = Some(ActivePresence::start(client.clone()));
+                    self.presence = Some(ActivePresence::start_host(client.clone(), mode));
                     self.client = Some(client);
                 }
                 Err(error) => {

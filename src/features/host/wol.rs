@@ -1,9 +1,9 @@
 //! Optional account-owned LAN registration and WoL relay, independent of media threads.
-pub(crate) mod packet;
 pub(crate) mod setup;
-use crate::{platform::windows::wol as network, session::host_client::HostClient};
+use crate::features::wol::{LanInfo, Target, inventory};
+use crate::platform::network::{Changes, Watcher};
+use crate::{platform::wol as network, session::host_client::HostClient};
 use anyhow::{Result, ensure};
-use packet::{LanInfo, Target};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -37,7 +37,7 @@ struct Control {
     changed: Notify,
     binding: Mutex<Option<(u64, mpsc::Sender<Queued>)>>,
     next: AtomicU64,
-    network: Arc<network::Changes>,
+    network: Arc<Changes>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Handle(Arc<Control>);
@@ -148,29 +148,6 @@ fn allowed(client: &HostClient, revision: u64, stop: &CancellationToken) -> bool
         && client.host.wol.revision() == revision
         && client.host.wol.0.online.load(Ordering::Acquire)
 }
-/// Broadcast a magic packet from this device to a target on one of its own
-/// networks (the server found the requester on the target's LAN).
-pub(crate) async fn wake_locally(target: &farwing_protocol::api::WolTarget) -> Result<u32> {
-    let target = Target::from_wire(target)?;
-    let interface = inventory()
-        .await?
-        .into_iter()
-        .find(|i| target.matches(i.ip, i.prefix))
-        .ok_or_else(|| anyhow::anyhow!("目标网段与本机网络不匹配"))?;
-    let packet = target.packet();
-    let destinations = target.destinations();
-    let sent = tokio::task::spawn_blocking(move || {
-        network::send(&interface, &packet, &destinations, || true)
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!(t().features.wol_send_interrupted))??;
-    Ok(sent.sent)
-}
-async fn inventory() -> Result<Vec<network::Interface>> {
-    tokio::task::spawn_blocking(network::inventory)
-        .await
-        .map_err(|_| anyhow::anyhow!(t().features.wol_network_read_interrupted))?
-}
 struct ReportTask {
     revision: u64,
     network_revision: u64,
@@ -186,7 +163,7 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
     let handle = client.host.wol.clone();
     let ended = client.ended();
     let changes = handle.0.network.clone();
-    let mut watcher: Option<network::Watcher> = None;
+    let mut watcher: Option<Watcher> = None;
     let mut dirty = true;
     let mut last_attempt: Option<LanInfo> = None;
     let mut report: Option<ReportTask> = None;
@@ -221,7 +198,7 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
             } else {
                 let result = async {
                     if watcher.is_none() {
-                        watcher = Some(network::Watcher::new(changes.clone())?);
+                        watcher = Some(Watcher::new(changes.clone())?);
                     }
                     let network_revision = changes.revision.load(Ordering::Acquire);
                     let list = inventory().await?;
@@ -257,7 +234,7 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
                     status.error = None;
                     client.host.wol_status(revision, status.clone());
                     let reporting_client = client.clone();
-                    let payload = info.clone();
+                    let payload = info.clone().into();
                     report = Some(ReportTask {
                         revision,
                         network_revision,

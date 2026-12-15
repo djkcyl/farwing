@@ -1,9 +1,11 @@
 //! Chat in the device center (`docs/protocol/chat-design.md` §12.1).
 pub(crate) mod cache;
-pub(crate) mod emoji;
+pub(crate) use farwing_client_core::features::chat::{emoji, state};
+#[cfg(feature = "desktop")]
+pub(crate) use farwing_client_core::features::chat::markdown;
 pub(crate) mod list;
-pub(crate) mod markdown;
 pub(crate) mod service;
-pub(crate) mod state;
 
-pub(crate) use service::{ChatService, ImageKey, MicTest, ShareTarget};
+pub(crate) use service::{ChatService, ShareTarget};
+#[cfg(feature = "desktop")]
+pub(crate) use service::{ImageKey, MicTest};

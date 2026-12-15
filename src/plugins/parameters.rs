@@ -3,13 +3,16 @@ use super::*;
 use crate::i18n::t;
 use std::collections::BTreeMap;
 
+#[cfg(feature = "desktop")]
 pub fn capturing(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(egui::Id::new("plugin-key-recording")))
         .unwrap_or(false)
 }
+#[cfg(feature = "desktop")]
 pub fn clear_capture_frame(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("plugin-key-recording"), false));
 }
+#[cfg(feature = "desktop")]
 pub const ROW_HEIGHT: f32 = 34.0;
 pub(crate) use sdk::{ParameterChoice as Choice, ParameterField as Field};
 #[derive(Clone, Default)]
@@ -59,6 +62,7 @@ impl Fields {
             defaults: manifest.config.clone(),
         }
     }
+    #[cfg(feature = "desktop")]
     pub fn keys(&self, config: &serde_json::Value) -> Vec<String> {
         let mut keys = std::collections::BTreeSet::new();
         for value in [config, &self.defaults] {
@@ -133,6 +137,7 @@ impl Fields {
         );
         Ok(conditions)
     }
+    #[cfg(feature = "desktop")]
     fn choices(&self, field: &Field, config: &serde_json::Value) -> Vec<Choice> {
         if field.kind != "multi" {
             return field.options.clone();
@@ -162,6 +167,7 @@ impl Fields {
             })
             .collect()
     }
+    #[cfg(feature = "desktop")]
     pub fn row(
         &self,
         ui: &mut egui::Ui,
@@ -268,7 +274,7 @@ impl Fields {
                     for event in events {
                         let recorded=match event {
                             egui::Event::Key{key:egui::Key::Escape,pressed:true,..}=>{waiting=false;break;}
-                            egui::Event::Key{key,physical_key,pressed:true,repeat:false,modifiers}=>super::hotkeys::key_code(physical_key.unwrap_or(key)).map(|key|(key,modifiers)),
+                            egui::Event::Key{key,physical_key,pressed:true,repeat:false,modifiers}=>crate::ui::shortcuts::key_code(physical_key.unwrap_or(key)).map(|key|(key,modifiers)),
                             egui::Event::PointerButton{button,pressed:true,modifiers,..} if was_waiting=>Some((match button{egui::PointerButton::Primary=>1,egui::PointerButton::Secondary=>2,egui::PointerButton::Middle=>4,egui::PointerButton::Extra1=>5,egui::PointerButton::Extra2=>6},modifiers)),
                             _=>None,
                         };

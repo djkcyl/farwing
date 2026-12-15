@@ -1,12 +1,11 @@
 //! Distribution context is ordinary-user resource location, never host authority.
 use anyhow::Result;
 use farwing_bootstrap::{Ready, Runtime};
-use std::{
-    path::PathBuf,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+#[cfg(feature = "plugins")]
+use std::path::PathBuf;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
@@ -26,9 +25,11 @@ pub fn initialize() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "plugins")]
 pub(crate) fn resource_origin() -> Option<PathBuf> {
     RUNTIME.get().and_then(|r| r.origin.clone())
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn cached() -> bool {
     RUNTIME.get().is_some()
 }

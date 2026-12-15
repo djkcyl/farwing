@@ -1,15 +1,19 @@
 //! Command-line operations that do not need the device center window:
 //! server configuration, account login/logout and headless hosting.
 
+use crate::account::server::ProfileServer as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::account::auth::CredentialStores;
 use crate::account::client::AuthenticatedClient;
+use crate::account::session_restore::RestoreTrigger;
 use crate::account::server::ServerConfig;
 use crate::session::device_session::DeviceRuntime;
-use crate::session::presence::{ActivePresence, PresenceEvent, PresenceState};
+#[cfg(feature = "host")]
+use crate::session::presence::{ActivePresence, PresenceEvent, PresenceMode, PresenceState};
 
 /// `server set`: save the Farwing Server of this profile.
 pub fn server_set(address: &str, pin: Option<&str>, ca_file: Option<&std::path::Path>) -> Result<()> {
@@ -79,6 +83,7 @@ pub async fn logout() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 /// `host`: keep this device online and controllable without a window until
 /// Ctrl+C. Uses the saved login of the current profile.
 pub async fn host(
@@ -89,7 +94,7 @@ pub async fn host(
     encoder: Option<&str>,
     serverless: bool,
 ) -> Result<()> {
-    use crate::features::host::EncoderMode;
+    use crate::media::publish::EncoderMode;
     use crate::session::host_client::HostClient;
     let encoder = encoder
         .map(|value| match value.to_ascii_lowercase().as_str() {
@@ -101,13 +106,17 @@ pub async fn host(
         .transpose()?;
     // `--serverless`: no login and no server; only LAN and address direct
     // connections (trusted devices, access code).
-    let runtime = if serverless { None } else { Some(DeviceRuntime::start()?) };
+    let runtime = if serverless { None } else { Some(DeviceRuntime::start(CredentialStores::for_profile())?) };
     let account = runtime
         .as_ref()
-        .map(|runtime| AuthenticatedClient::from_saved_session_with_device(runtime.handle()).map(Arc::new))
+        .map(|runtime| {
+            AuthenticatedClient::from_saved_session_with_device(
+                runtime.handle(), RestoreTrigger::ExplicitLogin,
+            ).map(Arc::new)
+        })
         .transpose()?;
     let client = match &account {
-        Some(account) => HostClient::from(Arc::clone(account)),
+        Some(account) => HostClient::signed_in(Arc::clone(account)),
         None => HostClient::local()?,
     };
     let result = async {
@@ -163,7 +172,7 @@ pub async fn host(
             settings.mode = mode;
             if mode == EncoderMode::Software {
                 // The software encoder only makes H.264.
-                settings.codec = crate::features::host::EncoderCodec::Automatic;
+                settings.codec = crate::media::publish::EncoderCodec::Automatic;
                 settings.preferred_codec = Default::default();
             }
             client.host.set_encoding_settings(settings)?;
@@ -194,7 +203,7 @@ pub async fn host(
                 println!("警告：采集与编码能力预检失败：{error:#}");
             }
             if presence.is_none() && probe.online() {
-                presence = Some(ActivePresence::start(client.clone()));
+                presence = Some(ActivePresence::start_host(client.clone(), PresenceMode::current()));
             }
             let assistance = client.host.assistance.snapshot();
             if assistance.connect_id != assist_id {
@@ -262,9 +271,9 @@ where
     F: FnOnce(Arc<AuthenticatedClient>) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    let runtime = DeviceRuntime::start()?;
+    let runtime = DeviceRuntime::start(CredentialStores::for_profile())?;
     let client = Arc::new(AuthenticatedClient::from_saved_session_with_device(
-        runtime.handle(),
+        runtime.handle(), RestoreTrigger::ExplicitLogin,
     )?);
     let result = body(Arc::clone(&client)).await;
     client.close().await;
@@ -272,6 +281,7 @@ where
     result
 }
 
+#[cfg(feature = "controller")]
 async fn account_device(
     client: &AuthenticatedClient,
     device_id: &str,
@@ -454,6 +464,7 @@ pub async fn auth_sessions(revoke: Option<String>) -> Result<()> {
 }
 
 
+#[cfg(feature = "controller")]
 /// Sleep for `duration`, returning `false` if Ctrl+C arrived first.
 async fn pause(duration: Duration) -> bool {
     tokio::select! {
@@ -462,6 +473,7 @@ async fn pause(duration: Duration) -> bool {
     }
 }
 
+#[cfg(feature = "controller")]
 /// `host:port` of a forwarding target; the host may be a name resolved on
 /// the controlled device.
 fn forward_target(value: &str) -> Result<(String, u16)> {
@@ -475,6 +487,7 @@ fn forward_target(value: &str) -> Result<(String, u16)> {
     Ok((host.to_owned(), port.parse().context("目标端口无效")?))
 }
 
+#[cfg(feature = "controller")]
 /// `dev ports`: run one port-forwarding rule through the real controller
 /// service (the same one the device center uses) and print its status.
 pub async fn dev_ports(
@@ -543,6 +556,7 @@ pub async fn dev_ports(
     result
 }
 
+#[cfg(feature = "controller")]
 async fn wait_files(
     handle: &crate::features::file_transfer::service::Handle,
     deadline: std::time::Instant,
@@ -562,6 +576,7 @@ async fn wait_files(
     }
 }
 
+#[cfg(feature = "controller")]
 /// `dev files`: browse a remote folder and optionally download/upload one
 /// entry through the real file-transfer service, reporting the throughput.
 pub async fn dev_files(
@@ -706,6 +721,7 @@ pub async fn dev_files(
     .await
 }
 
+#[cfg(feature = "controller")]
 /// `assist`: connect through the server to a host by its short number or
 /// device ID, with the same preflight as the device center. Works without
 /// an account: the host admits this device if it trusts it, or as a
@@ -756,7 +772,7 @@ pub async fn assist(
             },
         }
     }
-    crate::session::controller::run_assist_viewer_window(
+    crate::application::viewer::run_assist_viewer_window(
         crate::session::controller::assist_target_label(&request.target),
         options,
         request,
@@ -764,6 +780,7 @@ pub async fn assist(
     .await
 }
 
+#[cfg(feature = "controller")]
 /// `dev power`: send one power request to an account device through the
 /// same checks as the device center, and print the server receipt. The
 /// target host decides; it refuses unless remote power is allowed there.
@@ -779,6 +796,7 @@ pub async fn dev_power(device_id: &str, shutdown: bool) -> Result<()> {
     .await
 }
 
+#[cfg(feature = "controller")]
 /// `dev diagnostics`: fetch the redacted diagnostic bundle of an account
 /// device over the DIAG channel, as the device center does.
 pub async fn dev_diagnostics(
@@ -835,6 +853,7 @@ pub async fn dev_diagnostics(
     result
 }
 
+#[cfg(feature = "controller")]
 /// `dev video`: decode the host's first screen for `seconds` without a
 /// window, optionally under injected loss and delay (`--loss`, see
 /// `transport::rtc::impair`), and print the recovery report as JSON
@@ -848,16 +867,19 @@ pub fn dev_impair(spec: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "controller")]
 /// `connect --dev-cinema`: start in or out of cinema mode (not saved).
 pub fn dev_cinema(cinema: bool) {
     crate::features::stream_control::set_dev_cinema(cinema);
 }
 
+#[cfg(feature = "controller")]
 /// `connect --dev-virtual-screen`: add a virtual screen once connected.
 pub fn dev_virtual_screen() {
     crate::features::stream_control::set_dev_virtual_screen();
 }
 
+#[cfg(feature = "controller")]
 /// `connect --dev-audio-only A,B`: audio only at A seconds, the picture
 /// again at B seconds.
 pub fn dev_audio_only(spec: &str) -> Result<()> {
@@ -868,6 +890,7 @@ pub fn dev_audio_only(spec: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "controller")]
 /// `connect --dev-quality`: start at this tier (not saved).
 pub fn dev_quality(quality: &str) -> Result<()> {
     use crate::features::stream_control::StreamQuality;
@@ -884,19 +907,23 @@ pub fn dev_quality(quality: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "controller")]
 pub fn dev_video_without_recovery() {
-    crate::protocol::peer::disable_controller_recovery();
+    crate::features::stream_control::disable_controller_recovery();
 }
 
+#[cfg(feature = "plugins")]
 /// `dev plugins`: load the installed plugins and check the bundled effects.
 pub fn dev_plugins() -> Result<()> {
     crate::application::dev_plugins::run()
 }
 
+#[cfg(all(feature = "controller", feature = "publish"))]
 pub fn dev_camera_list() -> Result<()> {
     crate::application::dev_camera::list()
 }
 
+#[cfg(all(feature = "controller", feature = "publish"))]
 pub fn dev_camera_probe(
     camera: Option<&str>,
     mode: Option<&str>,
@@ -906,15 +933,18 @@ pub fn dev_camera_probe(
     crate::application::dev_camera::probe(camera, mode, seconds, snapshot)
 }
 
+#[cfg(all(feature = "controller", feature = "publish"))]
 pub fn dev_camera_adjust(camera: Option<&str>, control: &str, value: i32, auto: bool) -> Result<()> {
     crate::application::dev_camera::adjust(camera, control, value, auto)
 }
 
+#[cfg(feature = "controller")]
 /// `dev video --recovery-late`: no early judgment, for A/B runs.
 pub fn dev_video_late_recovery() {
     crate::transport::rtc::recovery::disable_early();
 }
 
+#[cfg(feature = "controller")]
 pub async fn dev_video(
     device_id: &str,
     seconds: u64,
@@ -946,7 +976,20 @@ pub async fn dev_video(
         let (observer, observations) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
         let result = async {
-            let (decoder, codec, performance) = connection.start_headless_video(observer).await?;
+            use crate::application::viewer::dev_video::{HeadlessDecoder, HeadlessDecoderConfig};
+            let input = connection.prepare_video().await?;
+            let codec = input.codec;
+            let performance = input.performance;
+            let display = input.profile.local_display;
+            let decoder = HeadlessDecoder::start(HeadlessDecoderConfig {
+                codec,
+                decoder: input.profile.decoder,
+                size: (display.width, display.height),
+                frame_rate: input.profile.stream_fps,
+                performance: performance.clone(),
+                observer,
+            });
+            connection.start_video(input.track.ssrc, decoder.sink(), None).await?;
             if listen {
                 connection.stream_control_handle().set_listening(true)?;
             }
@@ -971,7 +1014,7 @@ pub async fn dev_video(
                     crate::media::VideoCodec::Av1 => "AV1",
                 },
                 loss,
-                recovery_declared: crate::protocol::peer::controller_recovery(),
+                recovery_declared: crate::features::stream_control::controller_recovery(),
                 started,
                 elapsed,
                 events: &events,
@@ -993,6 +1036,7 @@ pub async fn dev_video(
     .await
 }
 
+#[cfg(feature = "controller")]
 /// `dev clipboard`: check CLIPBOARD v2 end to end against a real host on
 /// this machine. The controller side runs an in-memory exchange (it never
 /// touches the Windows clipboard); this process reads and writes the shared
@@ -1039,6 +1083,7 @@ pub async fn dev_clipboard(
     .await
 }
 
+#[cfg(feature = "controller")]
 fn clipboard_pull_checks(exchange: &crate::features::clipboard::Clipboard) -> Result<()> {
     use crate::features::clipboard::{system, wire::Format};
     let utf16 = |text: &str| -> Vec<u8> {
@@ -1075,6 +1120,7 @@ fn clipboard_pull_checks(exchange: &crate::features::clipboard::Clipboard) -> Re
     Ok(())
 }
 
+#[cfg(feature = "controller")]
 fn clipboard_checks(
     exchange: &crate::features::clipboard::Clipboard,
     scratch: &std::path::Path,
@@ -1280,6 +1326,7 @@ pub fn id() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "controller")]
 /// `lan`: hosts that answer on the local network.
 pub async fn lan(seconds: u64) -> Result<()> {
     use crate::transport::direct::store;
@@ -1323,6 +1370,7 @@ pub async fn lan(seconds: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 /// The host side of this device: the background service's (which hosts in
 /// service mode, reached over its pipe) or this profile's.
 fn direct_host() -> Result<(Option<String>, crate::transport::direct::managed::HostDirect)> {
@@ -1335,6 +1383,7 @@ fn direct_host() -> Result<(Option<String>, crate::transport::direct::managed::H
     }
 }
 
+#[cfg(feature = "host")]
 /// Apply a host-side change: in the background service when it hosts,
 /// otherwise in this profile.
 fn host_action(action: crate::transport::direct::managed::Action) -> Result<()> {
@@ -1345,6 +1394,7 @@ fn host_action(action: crate::transport::direct::managed::Action) -> Result<()> 
     }
 }
 
+#[cfg(feature = "host")]
 /// `trusted list`
 pub fn trusted_list() -> Result<()> {
     use crate::transport::direct::store;
@@ -1389,6 +1439,7 @@ pub fn trusted_list() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 /// `trusted add`
 pub fn trusted_add(device_id: &str, key: &str, name: &str, grants: Option<&str>) -> Result<()> {
     let device_id = crate::account::api::parse_device_id(device_id).context("设备 ID 无效")?;
@@ -1415,6 +1466,7 @@ pub fn trusted_add(device_id: &str, key: &str, name: &str, grants: Option<&str>)
     Ok(())
 }
 
+#[cfg(feature = "host")]
 /// `trusted remove`: stop trusting a device here, and forget that it
 /// trusted this one.
 pub fn trusted_remove(device_id: &str) -> Result<()> {
@@ -1435,6 +1487,7 @@ pub fn trusted_remove(device_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 /// `trusted grant`
 pub fn trusted_grant(device_id: &str, grants: &str) -> Result<()> {
     let device_id = crate::account::api::parse_device_id(device_id).context("设备 ID 无效")?;
@@ -1455,6 +1508,7 @@ pub fn trusted_grant(device_id: &str, grants: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "controller")]
 /// `dev input`: run a script of keyboard and mouse steps through a real
 /// controller session (the viewer's input path, without a window). The
 /// controller side keeps an in-memory clipboard; it never touches the
@@ -1548,6 +1602,7 @@ pub async fn dev_input(
     .await
 }
 
+#[cfg(all(feature = "controller", feature = "publish"))]
 /// `dev call-sound`: plays speech-like bursts as a call on an output device
 /// (and, at `other`, a second, high-pitched sound that is not the call;
 /// the output must then take 48 kHz float), records that
@@ -1729,6 +1784,7 @@ pub async fn dev_call_sound(device: &str, seconds: u64, other: f32) -> Result<()
     Ok(())
 }
 
+#[cfg(all(feature = "controller", feature = "publish"))]
 /// `dev voice`: joins a voice channel or call without a window, sends a
 /// test tone, and prints what each sender's track brought.
 pub async fn dev_voice(
@@ -1773,7 +1829,7 @@ pub async fn dev_voice(
         let mut connected_at = None;
         let mut input_peak = 0f32;
         // `<id>:<quality>><quality>`: the share changes quality halfway.
-        let mut requality: Option<(crate::features::chat::ShareTarget, crate::features::host::peer::chat_video::Quality, bool)> =
+        let mut requality: Option<(crate::features::chat::ShareTarget, crate::features::voice::uplink::Quality, bool)> =
             None;
         while start.elapsed() < Duration::from_secs(seconds) {
             let view = chat.view();
@@ -1804,7 +1860,7 @@ pub async fn dev_voice(
                     chat.set_camera(true);
                 }
                 if let Some(s) = &screen {
-                    use crate::features::host::peer::chat_video::Quality;
+                    use crate::features::voice::uplink::Quality;
                     let named = |q: &str| Quality::ALL.into_iter().find(|x| x.name() == q);
                     let (id, quality, later) = match s.rsplit_once(':') {
                         Some((id, q)) => {
@@ -1818,13 +1874,13 @@ pub async fn dev_voice(
                     };
                     // `window:<title part>` or `window:#<process ID>`.
                     let target = match id.strip_prefix("window:") {
-                        Some(title) => crate::platform::windows::window_capture::list()
+                        Some(title) => crate::platform::window_capture::list()
                             .into_iter()
                             .find(|w| match title.strip_prefix('#') {
-                                Some(pid) => pid.parse() == Ok(w.pid),
+                                Some(pid) => pid.parse() == Ok(w.process_id()),
                                 None => w.title.contains(title),
                             })
-                            .map(|w| crate::features::chat::ShareTarget::Window { hwnd: w.hwnd, pid: w.pid }),
+                            .map(|w| crate::features::chat::ShareTarget::Window(w.id)),
                         None => Some(crate::features::chat::ShareTarget::Screen(id.parse().ok())),
                     };
                     match target {

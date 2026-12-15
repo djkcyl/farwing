@@ -45,16 +45,11 @@ fn dump_file(codec: VideoCodec) -> Option<std::fs::File> {
     std::fs::File::create(path).ok()
 }
 impl Session {
-    pub(super) fn open(config: &VideoDecoderConfig) -> Result<Self, DecodeError> {
+    pub(super) fn open(config: &VideoDecoderConfig, device: ID3D11Device) -> Result<Self, DecodeError> {
         if config.width == 0 || config.height == 0 || config.width > 16384 || config.height > 16384
         {
             return Err(DecodeError::InvalidInput);
         }
-        let device = config
-            .gpu_device
-            .as_ref()
-            .ok_or(DecodeError::InvalidInput)?
-            .clone();
         if config.codec != VideoCodec::Av1
             && !config.extra_data.is_empty()
             && !config.extra_data.starts_with(&[0, 0, 1])

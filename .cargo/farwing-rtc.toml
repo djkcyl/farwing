@@ -1,0 +1,11 @@
+# Standalone clients pass this file to Cargo with --config. Paths are
+# relative to the repository containing .cargo, even from another workspace.
+[patch.crates-io]
+dtls = { path = "vendor/dtls" }
+interceptor = { path = "vendor/interceptor" }
+rtcp = { path = "vendor/rtcp" }
+turn = { path = "vendor/turn" }
+webrtc-ice = { path = "vendor/webrtc-ice" }
+webrtc-sctp = { path = "vendor/webrtc-sctp" }
+webrtc-srtp = { path = "vendor/webrtc-srtp" }
+webrtc-util = { path = "vendor/webrtc-util" }

@@ -8,6 +8,7 @@ pub mod cabac;
 mod cavlc;
 mod dpb;
 pub mod dsp;
+#[cfg(feature = "encoder")]
 pub mod encoder;
 mod entropy;
 mod fault;

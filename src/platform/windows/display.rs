@@ -126,13 +126,17 @@ pub(crate) fn active_displays() -> Result<Vec<ActiveDisplay>> {
     Ok(displays)
 }
 
+#[cfg(feature = "host")]
 pub(crate) mod recovery;
+#[cfg(feature = "host")]
 pub(crate) mod secure;
 pub(crate) mod topology;
+#[cfg(feature = "host")]
 pub(crate) mod virtual_driver;
 
 /// A protocol source ID stays tied to the monitor interface for this process.
 /// Enumeration order and Windows DISPLAYn names can change after a hotplug.
+#[cfg(feature = "publish")]
 pub(crate) fn source_id(identity: &str) -> Result<i32> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -180,4 +184,5 @@ pub fn detect_local_display() -> Result<LocalDisplayInfo> {
     })
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) mod install;

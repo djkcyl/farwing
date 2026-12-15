@@ -1,34 +1,44 @@
 use crate::media::decode_api::{DecodeError, DecoderMode, VideoDecoderConfig};
-use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-
 use crate::media::{ConnectionMediaProfile, VideoCodec};
+use crate::platform::decoder::WindowsVideoDecoder;
+use crate::platform::decoder::playback::{probe_hardware_decoders, probe_software_av1};
+pub(crate) use crate::platform::decoder::playback::{PROBE_SIZES, PlaybackTarget, RenderSurface};
+pub(crate) use crate::platform::decoder::software_slot;
+use anyhow::{Context, Result, anyhow};
+use farwing_client_core::media::decoder::{DecoderCandidate, advertised};
+use bytes::Bytes;
 use farwing_protocol::session::Decoder;
 
-/// The sizes a hardware decoder is probed at, largest first.
-pub(crate) const PROBE_SIZES: [(u32, u32); 3] = [(3840, 2160), (2560, 1440), (1920, 1080)];
+pub(crate) mod diagnostics;
 
-fn session_codec(codec: VideoCodec) -> farwing_protocol::session::Codec {
-    match codec {
-        VideoCodec::H264 => farwing_protocol::session::Codec::H264,
-        VideoCodec::H265 => farwing_protocol::session::Codec::Hevc,
-        VideoCodec::Av1 => farwing_protocol::session::Codec::Av1,
+pub(crate) enum Picture {
+    Surface(RenderSurface),
+    Cpu(farwing_codec::decoder::Frame),
+}
+
+impl Picture {
+    /// Match the presenter's readback: hash visible rows only, excluding padding and planar chroma.
+    pub(crate) fn luma_hash(&self, width: u32, height: u32) -> Option<u64> {
+        use std::hash::Hasher;
+        let frame = match self {
+            Self::Surface(surface) => return surface.luma_hash(width, height).ok(),
+            Self::Cpu(frame) => frame,
+        };
+        let (stride, _) = frame.format.layout(frame.coded_width as usize, frame.coded_height as usize)?;
+        let visible = width as usize * (stride / frame.coded_width as usize);
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for line in frame.data.chunks_exact(stride).take(height as usize) {
+            hash.write(&line[..visible]);
+        }
+        Some(hash.finish())
     }
 }
-use crate::transport::rtc::EncodedVideoFrame;
 
-pub(crate) mod diagnostics;
-pub(crate) mod software_slot;
-
-use crate::platform::surface as windows_surface;
-
-#[derive(Debug)]
 pub(crate) struct DecodedFrame {
     pub pts: i64,
     pub width: u32,
     pub height: u32,
-    pub surface: windows_surface::D3D11Surface,
+    pub picture: Picture,
     pub ready_at: std::time::Instant,
 }
 
@@ -47,63 +57,30 @@ pub(crate) enum DecoderOutputIssue {
     },
 }
 
-/// What the presenter draws: every decoder's output is a D3D11 texture
-/// (software pictures are uploaded on the decoder thread).
-pub(crate) type RenderSurface = windows_surface::D3D11Surface;
-
 pub(crate) struct NativeVideoDecoder {
     decoder: Box<WindowsVideoDecoder>,
-    /// Wraps hardware output and uploads software pictures.
-    writer: windows_surface::D3D11SurfaceWriter,
+    target: PlaybackTarget,
     candidate: DecoderCandidate,
     label: String,
-
     software_slot: Option<std::rc::Rc<software_slot::SoftwareSlot>>,
 }
 
-/// Local implementation choices, never serialized as invented decoder IDs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DecoderCandidate {
-    WindowsD3d11 { adapter: u64 },
-
-    Software,
-}
-
-impl DecoderCandidate {
-    pub(crate) fn preferred(
-        codec: VideoCodec,
-        preference: crate::media::selection::DecoderPreference,
-        preferred: Option<&windows_surface::D3D11SurfaceWriter>,
-    ) -> Vec<Self> {
-        let mut candidates = Vec::new();
-        if preference.mode.hardware() {
-            if let Some(writer) = preferred {
-                candidates.push(Self::WindowsD3d11 {
-                    adapter: writer.adapter_id(),
-                });
-            }
-            match windows_surface::D3D11SurfaceWriter::adapter_ids() {
-                Ok(adapters) => {
-                    for adapter in adapters {
-                        let candidate = Self::WindowsD3d11 { adapter };
-                        if !candidates.contains(&candidate) {
-                            candidates.push(candidate);
-                        }
-                    }
-                }
-                Err(error) => tracing::warn!(%error, "decoder adapter enumeration failed"),
-            }
+pub(super) fn preferred_candidates(
+    codec: VideoCodec,
+    preference: crate::media::selection::DecoderPreference,
+    target: &PlaybackTarget,
+) -> Vec<DecoderCandidate> {
+    let mut adapters = Vec::new();
+    let mut preferred = None;
+    if preference.mode.hardware() {
+        adapters.extend(target.adapter());
+        match PlaybackTarget::adapters() {
+            Ok(others) => adapters.extend(others),
+            Err(error) => tracing::warn!(%error, "decoder adapter enumeration failed"),
         }
-
-        if let Some(adapter) = crate::media::selection::resolve_gpu(preference.gpu) {
-            candidates.sort_by_key(|candidate| *candidate != Self::WindowsD3d11 { adapter });
-        }
-        if preference.mode.software() && matches!(codec, VideoCodec::H264 | VideoCodec::Av1) {
-            candidates.push(Self::Software);
-        }
-
-        candidates
+        preferred = crate::media::selection::resolve_gpu(preference.gpu);
     }
+    DecoderCandidate::preferred(codec, preference.mode, adapters, preferred)
 }
 
 impl NativeVideoDecoder {
@@ -114,43 +91,10 @@ impl NativeVideoDecoder {
         frame_rate: u32,
         preference: crate::media::selection::DecoderPreference,
         extra_data: Bytes,
-    ) -> Result<Self> {
-        Self::open_inner(
-            codec, width, height, frame_rate, preference, extra_data, None,
-        )
-    }
-
-    pub(crate) fn open_with_surface_writer(
-        codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
-        preference: crate::media::selection::DecoderPreference,
-        extra_data: Bytes,
-        surface_writer: windows_surface::D3D11SurfaceWriter,
-    ) -> Result<Self> {
-        Self::open_inner(
-            codec,
-            width,
-            height,
-            frame_rate,
-            preference,
-            extra_data,
-            Some(surface_writer),
-        )
-    }
-
-    fn open_inner(
-        codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
-        preference: crate::media::selection::DecoderPreference,
-        extra_data: Bytes,
-        surface_writer: Option<windows_surface::D3D11SurfaceWriter>,
+        target: &PlaybackTarget,
     ) -> Result<Self> {
         let mut last_error = None;
-        for candidate in DecoderCandidate::preferred(codec, preference, surface_writer.as_ref()) {
+        for candidate in preferred_candidates(codec, preference, target) {
             match Self::open_candidate(
                 candidate,
                 codec,
@@ -158,7 +102,7 @@ impl NativeVideoDecoder {
                 height,
                 frame_rate,
                 extra_data.clone(),
-                surface_writer.clone(),
+                target.clone(),
                 None,
             ) {
                 Ok(mut decoder) => {
@@ -182,7 +126,7 @@ impl NativeVideoDecoder {
         height: u32,
         frame_rate: u32,
         extra_data: Bytes,
-        surface_writer: Option<windows_surface::D3D11SurfaceWriter>,
+        mut target: PlaybackTarget,
         software_slot: Option<std::rc::Rc<software_slot::SoftwareSlot>>,
     ) -> Result<Self> {
         if width == 0 || height == 0 || frame_rate == 0 {
@@ -191,64 +135,42 @@ impl NativeVideoDecoder {
         let format = crate::media::video_format::parse_stream_format(codec, &extra_data);
         let depth = format.map_or(8, |f| f.bit_depth_luma);
         let chroma = format.map_or(1, |f| f.chroma_format_idc);
-        match candidate {
-            DecoderCandidate::WindowsD3d11 { adapter } => {
-                let supports = |writer: &windows_surface::D3D11SurfaceWriter| {
-                    WindowsVideoDecoder::probe_format(
-                        writer.device_handle(),
-                        codec,
-                        width,
-                        height,
-                        depth,
-                        chroma,
-                    )
-                };
-                let writer = match surface_writer.filter(|writer| {
-                    writer.adapter_id() == adapter
-                        && unsafe { writer.device_handle().GetDeviceRemovedReason().is_ok() }
-                }) {
-                    Some(writer) => writer,
-                    None => windows_surface::D3D11SurfaceWriter::for_adapter(adapter)?,
-                };
-                if !supports(&writer) {
-                    return Err(DecodeError::Unsupported.into());
-                }
-                Self::open_windows_hardware(codec, width, height, writer, extra_data)
+        let config = VideoDecoderConfig {
+            codec,
+            width,
+            height,
+            mode: match candidate {
+                DecoderCandidate::Hardware { .. } => DecoderMode::Hardware,
+                DecoderCandidate::Software => DecoderMode::Software,
+            },
+            extra_data,
+        };
+        let (decoder, label, software_slot) = match candidate {
+            DecoderCandidate::Hardware { adapter } => {
+                let decoder = target.open_hardware(&config, adapter, depth, chroma)?;
+                tracing::info!(adapter, ?codec, width, height, "opened hardware decoder on adapter");
+                let name = crate::platform::graphics::encoding_adapters()
+                    .ok()
+                    .and_then(|items| items.into_iter().find(|a| a.luid == adapter))
+                    .map_or_else(|| "DXVA11".into(), |a| a.name);
+                (decoder, (crate::i18n::t().session.decoder_hardware)(&name), None)
             }
-
             DecoderCandidate::Software => {
-                if !(farwing_codec::Format {
-                    codec,
-                    chroma,
-                    depth,
-                })
-                .can_decode()
-                {
+                if !(farwing_codec::Format { codec, chroma, depth }).can_decode() {
                     return Err(DecodeError::Unsupported.into());
                 }
-                let software_slot =
-                    Some(software_slot.map_or_else(software_slot::SoftwareSlot::acquire, Ok)?);
-                let config = decoder_config(
-                    codec,
-                    width,
-                    height,
-                    DecoderMode::Software,
-                    None,
-                    extra_data,
-                );
-                let decoder = WindowsVideoDecoder::open(&config)?;
-                let writer =
-                    surface_writer.map_or_else(windows_surface::D3D11SurfaceWriter::new, Ok)?;
-                Ok(Self {
-                    decoder: Box::new(decoder),
-                    writer,
-                    candidate,
-                    label: crate::i18n::t().session.decoder_software.to_owned(),
-
-                    software_slot,
-                })
+                let slot = software_slot.map_or_else(software_slot::SoftwareSlot::acquire, Ok)?;
+                let decoder = target.open_software(&config)?;
+                (decoder, crate::i18n::t().session.decoder_software.to_owned(), Some(slot))
             }
-        }
+        };
+        Ok(Self {
+            decoder: Box::new(decoder),
+            target,
+            candidate,
+            label,
+            software_slot,
+        })
     }
 
     pub(crate) const fn candidate(&self) -> DecoderCandidate {
@@ -267,7 +189,7 @@ impl NativeVideoDecoder {
         } else if let Some(id) = preference.gpu {
             match resolve_gpu(Some(id)) {
                 None => Some(crate::i18n::t().session.decoder_note_missing_gpu),
-                Some(adapter) if self.candidate != (DecoderCandidate::WindowsD3d11 { adapter }) => {
+                Some(adapter) if self.candidate != (DecoderCandidate::Hardware { adapter }) => {
                     Some(crate::i18n::t().session.selection_gpu_format)
                 }
                 _ => Some(crate::i18n::t().session.decoder_note_preferred_gpu),
@@ -289,46 +211,8 @@ impl NativeVideoDecoder {
         self.software_slot.clone()
     }
 
-    pub(crate) fn surface_writer(&self) -> Option<windows_surface::D3D11SurfaceWriter> {
-        Some(self.writer.clone())
-    }
-
-    fn open_windows_hardware(
-        codec: VideoCodec,
-        width: u32,
-        height: u32,
-        reader: windows_surface::D3D11SurfaceWriter,
-        extra_data: Bytes,
-    ) -> Result<Self> {
-        let config = decoder_config(
-            codec,
-            width,
-            height,
-            DecoderMode::Hardware,
-            Some(reader.device_handle()),
-            extra_data,
-        );
-        let backend = WindowsVideoDecoder::open(&config)?;
-        let adapter = reader.adapter_id();
-        tracing::info!(
-            adapter,
-            ?codec,
-            width,
-            height,
-            "opened hardware decoder on adapter"
-        );
-        Ok(Self {
-            decoder: Box::new(backend),
-            writer: reader,
-            candidate: DecoderCandidate::WindowsD3d11 { adapter },
-            label: (crate::i18n::t().session.decoder_hardware)(
-                &crate::platform::capture::encoding_adapters()
-                    .ok()
-                    .and_then(|items| items.into_iter().find(|a| a.luid == adapter))
-                    .map_or_else(|| platform_label().into(), |a| a.name)
-            ),
-            software_slot: None,
-        })
+    pub(crate) fn target(&self) -> &PlaybackTarget {
+        &self.target
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -348,73 +232,20 @@ impl NativeVideoDecoder {
             .with_context(|| format!("reset {} decoder for keyframe cutover", self.label))
     }
 
-    pub(crate) fn push(&mut self, frame: EncodedVideoFrame, decode_token: i64) -> DecodedBatch {
+    pub(crate) fn push(&mut self, data: &[u8], decode_token: i64) -> DecodedBatch {
         let input_error = self
             .decoder
-            .push_packet(&frame.data, decode_token)
+            .push_packet(data, decode_token)
             .context("submit encoded video frame to native decoder")
             .err();
-        let mut batch = poll_platform_decoder(&mut self.decoder, &self.writer);
+        let mut batch = self.poll();
         batch.input_error = input_error;
         batch
     }
 
     pub(crate) fn poll(&mut self) -> DecodedBatch {
-        poll_platform_decoder(&mut self.decoder, &self.writer)
+        self.target.poll(&mut self.decoder)
     }
-}
-
-fn poll_platform_decoder(
-    decoder: &mut WindowsVideoDecoder,
-    writer: &windows_surface::D3D11SurfaceWriter,
-) -> DecodedBatch {
-    let mut batch = DecodedBatch::default();
-
-    use crate::platform::decoder::WindowsDecodedFrame;
-    loop {
-        let frame = match decoder
-            .poll_owned_frame()
-            .context("poll owning Windows decoded frame")
-        {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(error) => {
-                batch
-                    .output_issues
-                    .push(DecoderOutputIssue::Failed { token: None, error });
-                break;
-            }
-        };
-        let ready_at = std::time::Instant::now();
-        let (pts, width, height, surface) = match frame {
-            WindowsDecodedFrame::Gpu(frame) => (
-                frame.pts(),
-                frame.width(),
-                frame.height(),
-                writer.wrap_decoded_surface(frame),
-            ),
-            WindowsDecodedFrame::Cpu(frame) => {
-                (frame.pts, frame.width, frame.height, writer.upload_cpu(&frame))
-            }
-        };
-        match surface {
-            Ok(surface) => batch.frames.push(DecodedFrame {
-                pts,
-                width,
-                height,
-                surface,
-                ready_at,
-            }),
-            Err(error) => batch.output_issues.push(DecoderOutputIssue::Failed {
-                token: Some(pts),
-                error,
-            }),
-        }
-    }
-    while let Some(token) = decoder.poll_dropped_token() {
-        batch.output_issues.push(DecoderOutputIssue::Dropped(token));
-    }
-    batch
 }
 
 /// What this machine's GPUs decode, and which software formats their
@@ -464,7 +295,10 @@ fn decoder_inventory<T>(
     software_av1: bool,
     read: impl FnOnce(&DecoderInventory) -> T,
 ) -> T {
-    let adapters = windows_surface::D3D11SurfaceWriter::adapter_ids().unwrap_or_default();
+    if !hardware && !software_av1 {
+        return read(&DecoderInventory::default());
+    }
+    let adapters = PlaybackTarget::adapters().unwrap_or_default();
     // A connection waits here for a probe already running.
     let mut cached = DECODER_INVENTORY
         .lock()
@@ -480,7 +314,7 @@ fn decoder_inventory<T>(
         inventory.hardware = Some(probe_hardware_decoders());
     }
     if software_av1 && inventory.software_av1.is_none() {
-        inventory.software_av1 = Some(probe_software_av1());
+        inventory.software_av1 = Some(probe_software_av1(false));
     }
     let value = read(inventory);
     // Nothing found may be a passing driver state: probe again next time.
@@ -493,68 +327,6 @@ fn decoder_inventory<T>(
     value
 }
 
-fn probe_hardware_decoders() -> Vec<(VideoCodec, Decoder)> {
-    let mut capabilities = Vec::new();
-    let Ok(writers) = windows_surface::D3D11SurfaceWriter::available() else {
-        return capabilities;
-    };
-    for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
-        for chroma in [1, 3] {
-            for depth in [8, 10] {
-                for (width, height) in PROBE_SIZES {
-                    if writers.iter().any(|writer| {
-                        WindowsVideoDecoder::probe_format(
-                            writer.device_handle(),
-                            codec,
-                            width,
-                            height,
-                            depth,
-                            chroma,
-                        )
-                    }) {
-                        capabilities.push((
-                            codec,
-                            Decoder {
-                                codec: session_codec(codec),
-                                chroma444: chroma == 3,
-                                bit10: depth == 10,
-                                width,
-                                height,
-                                hardware: true,
-                                av1_visible_size: true,
-                            },
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    capabilities
-}
-
-fn probe_software_av1() -> Vec<Decoder> {
-    let mut capabilities = Vec::new();
-    if let Ok(writer) = windows_surface::D3D11SurfaceWriter::new() {
-        for chroma in [1, 3] {
-            for depth in [8, 10] {
-                if writer.supports_software_av1(depth, chroma) {
-                    capabilities.push(Decoder {
-                        codec: farwing_protocol::session::Codec::Av1,
-                        chroma444: chroma == 3,
-                        bit10: depth == 10,
-                        width: 1920,
-                        height: 1080,
-                        hardware: false,
-                        av1_visible_size: true,
-                    });
-                }
-            }
-        }
-    }
-    capabilities
-}
-
 /// The formats this controller decodes, as the session offers them.
 pub(crate) fn detect_native_decoder_support(
     profile: ConnectionMediaProfile,
@@ -562,68 +334,43 @@ pub(crate) fn detect_native_decoder_support(
     std::thread::spawn(move || {
         let software_av1 =
             profile.decoder.mode.software() && profile.codec.accepts(VideoCodec::Av1);
-        let mut capabilities = Vec::new();
-        decoder_inventory(profile.decoder.mode.hardware(), software_av1, |inventory| {
-            if profile.decoder.mode.hardware() {
-                capabilities.extend(
-                    inventory
-                        .hardware
-                        .iter()
-                        .flatten()
-                        .filter(|(codec, _)| profile.codec.accepts(*codec))
-                        .map(|(_, capability)| capability.clone()),
-                );
-            }
-            if profile.decoder.mode.software() && profile.codec.accepts(VideoCodec::H264) {
-                // This is the advertised software ceiling, not
-                // an arbitrary decoder rejection of a larger hardware-fallback AU.
-                for chroma444 in [false, true] {
-                    capabilities.push(Decoder {
-                        codec: farwing_protocol::session::Codec::H264,
-                        chroma444,
-                        bit10: false,
-                        width: 1920,
-                        height: 1080,
-                        hardware: false,
-                        av1_visible_size: true,
-                    });
-                }
-            }
-            if software_av1 {
-                capabilities.extend(inventory.software_av1.iter().flatten().cloned());
-            }
-        });
-
-        if capabilities.is_empty() {
-            bail!("no decoder supports the selected codec and decoding mode");
-        }
-        Ok(capabilities)
+        decoder_inventory(profile.decoder.mode.hardware(), software_av1 && !profile.headless, |inventory| {
+            let headless;
+            let av1 = if software_av1 && profile.headless {
+                headless = probe_software_av1(true);
+                headless.as_slice()
+            } else {
+                inventory.software_av1.as_deref().unwrap_or_default()
+            };
+            advertised(profile, inventory.hardware.as_deref().unwrap_or_default(), av1)
+        })
     })
     .join()
     .map_err(|_| anyhow!("native capability probe thread panicked"))?
 }
 
-fn decoder_config(
-    codec: VideoCodec,
-    width: u32,
-    height: u32,
-    mode: DecoderMode,
-    gpu_device: Option<ID3D11Device>,
-    extra_data: Bytes,
-) -> VideoDecoderConfig {
-    VideoDecoderConfig {
-        codec,
-        width,
-        height,
-        mode,
-        gpu_device,
-        extra_data,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_picture_hash_ignores_padding_and_planar_chroma() {
+        let hash = |data: [u8; 12]| {
+            Picture::Cpu(farwing_codec::decoder::Frame {
+                pts: 0,
+                width: 2,
+                height: 2,
+                coded_width: 4,
+                coded_height: 2,
+                format: farwing_codec::PixelFormat::Nv12,
+                data: Bytes::copy_from_slice(&data),
+            })
+            .luma_hash(2, 2)
+            .unwrap()
+        };
+        let first = hash([1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(first, hash([1, 2, 7, 7, 3, 4, 7, 7, 5, 6, 7, 8]));
+        assert_ne!(first, hash([1, 2, 0, 0, 3, 9, 0, 0, 0, 0, 0, 0]));
     }
-}
-
-use crate::platform::decoder::WindowsVideoDecoder;
-
-fn platform_label() -> &'static str {
-    "DXVA11"
 }
 

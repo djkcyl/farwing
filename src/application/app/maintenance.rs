@@ -94,7 +94,7 @@ pub(crate) fn update(silent: bool, no_elevate: bool) -> Result<bool> {
 fn is_downgrade(installed: Option<&str>) -> bool {
     installed
         .and_then(|v| semver::Version::parse(v).ok())
-        .zip(semver::Version::parse(env!("CARGO_PKG_VERSION")).ok())
+        .zip(semver::Version::parse(crate::product::VERSION).ok())
         .is_some_and(|(installed, current)| installed > current)
 }
 pub(crate) fn uninstall(parent: Option<u32>) -> Result<()> {
@@ -295,7 +295,7 @@ impl crate::ui::App for Maintenance {
                         ui.label(egui::RichText::new("→").color(theme::MUTED));
                         ui.label(egui::RichText::new(text.this_version).color(theme::MUTED));
                         ui.label(
-                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            egui::RichText::new(format!("v{}", crate::product::VERSION))
                                 .color(theme::ACCENT),
                         );
                     });

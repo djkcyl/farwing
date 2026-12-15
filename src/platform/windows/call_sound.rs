@@ -4,15 +4,18 @@
 //! the same device's sound (in the device center or in the background host)
 //! reads it in step and takes it out with the echo canceller.
 
-use crate::media::audio::echo::{Canceller, FRAMES};
+use crate::media::audio::BLOCK as FRAMES;
+#[cfg(feature = "publish")]
+use crate::media::audio::echo::Canceller;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "publish")]
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::core::PCWSTR;
@@ -21,9 +24,11 @@ const MAGIC: u32 = 0x4657_4354;
 /// Frames the ring holds (2 s at 48 kHz).
 const CAPACITY: u64 = 96_000;
 /// How long a block waits for its reference to be written.
+#[cfg(feature = "publish")]
 const PATIENCE: Duration = Duration::from_millis(15);
 /// The loopback's time and the reference's may drift this far apart before
 /// they are paired again.
+#[cfg(feature = "publish")]
 const SLACK: u64 = 1_440;
 
 #[repr(C)]
@@ -66,6 +71,7 @@ pub(crate) fn endpoint_key(id: &str) -> u64 {
 }
 
 /// QPC now, in 100 ns units (the clock of WASAPI's timestamps).
+#[cfg(feature = "publish")]
 pub(crate) fn now() -> u64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     let (mut ticks, mut frequency) = (0i64, 0i64);
@@ -78,6 +84,7 @@ pub(crate) fn now() -> u64 {
 }
 
 /// `at` on the QPC clock (100 ns).
+#[cfg(feature = "publish")]
 pub(crate) fn time_of(at: Instant) -> u64 {
     now().saturating_sub((Instant::now().saturating_duration_since(at).as_nanos() / 100) as u64)
 }
@@ -115,13 +122,14 @@ impl Mapping {
 
     /// Creates the ring; the background host may read it.
     fn create() -> anyhow::Result<Self> {
-        let sddl: Vec<u16> = format!(
+        #[cfg(feature = "host")]
+        let sddl = format!(
             "D:P(A;;GA;;;SY)(A;;GA;;;OW)(A;;GR;;;{})",
             super::host_service::vault::host_sid()?
-        )
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+        );
+        #[cfg(not(feature = "host"))]
+        let sddl = "D:P(A;;GA;;;SY)(A;;GA;;;OW)";
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         let name = name();
         // SAFETY: the descriptor is freed below; the name outlives the call.
@@ -157,7 +165,9 @@ impl Mapping {
         Ok(mapping)
     }
 
+    #[cfg(feature = "publish")]
     fn open() -> Option<Self> {
+        use windows::Win32::System::Memory::OpenFileMappingW;
         let name = name();
         // SAFETY: plain calls; the handle is owned by the result.
         unsafe {
@@ -238,6 +248,7 @@ impl Writer {
 }
 
 /// A loopback capture's side: takes the call out of what it records.
+#[cfg(feature = "publish")]
 pub(crate) struct Reader {
     mapping: Option<Mapping>,
     tried: Option<Instant>,
@@ -259,6 +270,7 @@ pub(crate) struct Reader {
     mixer: u64,
 }
 
+#[cfg(feature = "publish")]
 impl Reader {
     /// For the loopback of `endpoint` (its ID).
     pub(crate) fn new(endpoint: &str) -> Self {

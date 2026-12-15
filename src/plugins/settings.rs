@@ -36,6 +36,7 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => Err(e),
     }
 }
+#[cfg(feature = "desktop")]
 pub fn write(path: &Path, expected: &Option<Vec<u8>>, config: &serde_json::Value) -> Result<()> {
     ensure!(
         config.is_object(),

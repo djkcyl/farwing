@@ -2,6 +2,7 @@
 //! COM callbacks may pump the calling thread's messages;
 //! no RefCell borrow or application mutex is held across a call into OLE/network.
 use super::formats::{self, Format};
+use farwing_client_core::features::clipboard::exchange::safe_name;
 use super::*;
 use std::{
     cell::{Cell, RefCell},
@@ -957,48 +958,6 @@ fn file_summary<'a>(items: impl Iterator<Item = &'a FileItem>) -> Result<FileSum
 struct LocalFiles {
     items: Vec<LocalFile>,
     object: Option<IDataObject>,
-}
-pub(super) fn safe_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.encode_utf16().count() < 260
-        && !s.contains(['\0', ':'])
-        && !s.starts_with(['\\', '/'])
-        && s.split(['\\', '/']).all(|p| {
-            !p.is_empty()
-                && p != "."
-                && p != ".."
-                && !p.ends_with(['.', ' '])
-                && !p.chars().any(|c| c < ' ' || "<>\"|?*".contains(c))
-                && !matches!(
-                    p.split('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_uppercase()
-                        .as_str(),
-                    "CON"
-                        | "PRN"
-                        | "AUX"
-                        | "NUL"
-                        | "COM1"
-                        | "COM2"
-                        | "COM3"
-                        | "COM4"
-                        | "COM5"
-                        | "COM6"
-                        | "COM7"
-                        | "COM8"
-                        | "COM9"
-                        | "LPT1"
-                        | "LPT2"
-                        | "LPT3"
-                        | "LPT4"
-                        | "LPT5"
-                        | "LPT6"
-                        | "LPT7"
-                        | "LPT8"
-                        | "LPT9"
-                )
-        })
 }
 fn collect_file(path: &Path, root: &Path, name: &str, items: &mut Vec<LocalFile>) -> Result<()> {
     collect_file_guarded(path, root, name, items, &|| true)

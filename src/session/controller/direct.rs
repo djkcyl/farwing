@@ -3,13 +3,13 @@
 //! negotiate as usual, and recover a lost session by connecting again.
 use super::{
     ConnectionProgressReporter, ControllerConnection, RECOVERY_LIMIT, Recovery, cancellable,
-    recovery, recovery_backoff, report_progress, viewing, windows,
+    recovery, recovery_backoff, report_progress, viewing,
 };
-use crate::application::viewer::{ConnectionProgress, ViewerDisplayHandle, ViewerWindowEvent};
 use crate::i18n::t;
 use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, detect_local_display};
 use crate::transport::direct::{self, Target, client::Auth};
 use anyhow::{Context as _, Result};
+use farwing_client_core::session::controller::progress::{ConnectionProgress, RetryNow};
 use farwing_protocol::api::Relation;
 use farwing_protocol::direct::DirectHello;
 use std::sync::Arc;
@@ -71,30 +71,22 @@ impl DirectRequest {
 /// The settings store of directly reached hosts (not tied to an account).
 const SETTINGS_OWNER: &str = "direct";
 
-/// Standalone viewer for a host reached directly (`connect --direct`).
-pub async fn run_direct_viewer_window(
-    request: DirectRequest,
-    options: ConnectionMediaOptions,
-) -> Result<()> {
-    viewing::run_viewer_window_with(request.label(), options, None, None, Some(request), None).await
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_owner(
+pub(super) async fn run_owner<P: viewing::Presentation>(
     alias: String,
     options: ConnectionMediaOptions,
     request: DirectRequest,
-    sender: std::sync::mpsc::Sender<ViewerWindowEvent>,
-    display: oneshot::Receiver<ViewerDisplayHandle>,
+    mut output: P,
+    display: oneshot::Receiver<P::Display>,
     monitor: watch::Sender<Option<crate::diagnostics::performance::PerformanceMonitor>>,
-    target: watch::Sender<Option<windows::ViewerTarget>>,
+    target: watch::Sender<Option<viewing::ViewerTarget>>,
     cancel: &CancellationToken,
     reporter: &mut ConnectionProgressReporter,
 ) -> Result<()> {
     report_progress(Some(reporter), 1, t().session.progress_preparing_direct, "");
     let local = direct::local_device()?;
     let display_info = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
-    let profile = options.resolve(display_info)?;
+    let mut profile = options.resolve(display_info)?;
     let mut display = cancellable(cancel, async {
         display.await.context("player display was not created")
     })
@@ -140,7 +132,7 @@ pub(super) async fn run_owner(
             }
         };
         alias = host.name.clone();
-        target.send_replace(Some(windows::ViewerTarget {
+        target.send_replace(Some(viewing::ViewerTarget {
             device_id: host.device_id.clone(),
             alias: alias.clone(),
         }));
@@ -158,59 +150,60 @@ pub(super) async fn run_owner(
                 relation,
                 host_name: host.name.clone(),
                 controller_name: local.name.clone(),
-                controller_platform: farwing_protocol::Platform::Windows,
+                controller_platform: crate::product::PLATFORM,
+                purpose: crate::session::negotiation::ControlPurpose::media(profile).wire(),
                 ..farwing_protocol::api::DirectRecord::default()
             }),
         );
-        let close = match viewing::present_video(
-            &mut controller,
-            &alias,
-            display,
-            reporter,
-            cancel,
-            &sender,
-            None,
-        )
-        .await
-        {
-            Ok(close) => close,
-            Err(error) => {
-                let error = controller.close_after_startup_error(error).await;
-                if cancel.is_cancelled() || recovery(&error) == Recovery::Fatal {
-                    return Err(error);
-                }
-                attempt += 1;
-                if recovering.is_none() {
-                    record.reconnecting();
-                }
-                recovering.get_or_insert_with(std::time::Instant::now);
-                display = viewing::replace_room(
-                    &sender,
-                    &alias,
-                    None,
-                    ConnectionProgress::working(4, t().session.progress_reconnecting, format!("{error:#}")),
-                    None,
-                    reporter,
-                    cancel,
-                )
-                .await?;
-                continue;
+        session_control.request_audio_only(profile.audio_only);
+        let mut modes = session_control.audio_mode_requests();
+        let mut playback = viewing::Playback { alias: &alias, output: &mut output, cancel };
+        if let Err(error) = playback.start(&mut controller, display, reporter).await {
+            let error = controller.close_after_startup_error(error).await;
+            if cancel.is_cancelled() || recovery(&error) == Recovery::Fatal {
+                return Err(error);
             }
-        };
+            attempt += 1;
+            if recovering.is_none() {
+                record.reconnecting();
+            }
+            recovering.get_or_insert_with(std::time::Instant::now);
+            display = output.replace_room(
+                &alias,
+                false,
+                ConnectionProgress::working(4, t().session.progress_reconnecting, format!("{error:#}")),
+                None,
+                reporter,
+                cancel,
+            )
+            .await?;
+            continue;
+        }
         if let Some(since) = recovering.take() {
             tracing::info!(elapsed_ms = since.elapsed().as_millis(), "direct session recovered");
         }
         attempt = 0;
         let alive = controller.forwarder.session.end_waiter();
-        let result = tokio::select! {
-            result = alive => result,
-            _ = cancel.cancelled() => Ok(()),
+        tokio::pin!(alive);
+        let result = loop {
+            tokio::select! {
+                result = &mut alive => break result,
+                _ = cancel.cancelled() => break Ok(()),
+                Ok(()) = modes.changed() => {
+                    let wanted = *modes.borrow_and_update();
+                    if wanted == controller.profile.audio_only { continue; }
+                    if let Err(error) = playback.switch(&mut controller, reporter, wanted).await {
+                        break Err(error);
+                    }
+                    profile.audio_only = controller.profile.audio_only;
+                }
+            }
         };
         preferences = Some(session_control.preferences());
         audio = Some(session_control.audio().settings());
         let result = result.and(controller.close().await);
         if cancel.is_cancelled() {
-            close.close();
+            output.close_video();
             return Ok(());
         }
         match result {
@@ -220,10 +213,9 @@ pub(super) async fn run_owner(
                     record.reconnecting();
                 }
                 recovering.get_or_insert_with(std::time::Instant::now);
-                display = viewing::replace_room(
-                    &sender,
+                display = output.replace_room(
                     &alias,
-                    None,
+                    false,
                     ConnectionProgress::working(4, t().session.progress_reconnecting, format!("{error:#}")),
                     None,
                     reporter,
@@ -232,7 +224,7 @@ pub(super) async fn run_owner(
                 .await?;
             }
             result => {
-                close.close();
+                output.close_video();
                 return result;
             }
         }
@@ -326,7 +318,7 @@ async fn connect_once(
             && let Ok(Some(saved)) = store.load().await
         {
             preferences = Some(
-                crate::features::stream_control::StreamControlPreferences::from_saved(saved, profile),
+                crate::features::stream_control::saved_preferences(saved),
             );
         }
         if audio.is_none() {
@@ -337,10 +329,7 @@ async fn connect_once(
         if let Ok(device) = store.load_device().await {
             preferences
                 .get_or_insert_with(|| {
-                    crate::features::stream_control::StreamControlPreferences::from_saved(
-                        crate::features::stream_control::default_settings(profile),
-                        profile,
-                    )
+                    crate::features::stream_control::saved_preferences(crate::features::stream_control::default_settings(profile))
                 })
                 .device
                 .get_or_insert(device);
@@ -351,10 +340,8 @@ async fn connect_once(
         muted: false,
     });
     audio.muted |= profile.muted;
-    let mut signal = connected.signal;
-    signal.set_visit(visit);
     let mut connection = ControllerConnection::establish_on(
-        signal,
+        connected.signal,
         crate::transport::signal::identity::Local {
             identity: local.identity.clone(),
             pake: connected.pake_key,
@@ -366,7 +353,8 @@ async fn connect_once(
         audio,
         Some(reporter),
         cancel,
-        crate::session::negotiation::ControlPurpose::Viewing,
+        crate::session::negotiation::ControlPurpose::media(profile),
+        visit,
     )
     .await?;
     let handle = connection.stream_control_handle();
@@ -398,7 +386,7 @@ async fn wait(
         recovery_backoff(attempt)
     };
     tracing::info!(attempt, delay_ms = delay.as_millis(), %error, "reconnecting the direct session after a delay");
-    let retry = crate::application::viewer::RetryNow::default();
+    let retry = RetryNow::default();
     reporter(ConnectionProgress::working(
         if recovery(error) == Recovery::WaitDevice { 1 } else { 4 },
         if recovery(error) == Recovery::WaitDevice {

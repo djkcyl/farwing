@@ -1,3 +1,4 @@
+use crate::account::server::ProfileServer as _;
 use super::*;
 use crate::features::host::assist::{Action, Mode, Passwords, Rotation, Settings};
 
@@ -460,7 +461,7 @@ impl DeviceCenterApp {
                             false,
                             egui::Checkbox::new(
                                 &mut true,
-                                crate::application::app::friends::cap_label(
+                                crate::i18n::cap_label(
                                     farwing_protocol::caps::VIEW,
                                 ),
                             ),
@@ -468,7 +469,7 @@ impl DeviceCenterApp {
                         for cap in Settings::OFFERED {
                             let mut on = chosen.iter().any(|c| c == cap);
                             if ui
-                                .checkbox(&mut on, crate::application::app::friends::cap_label(cap))
+                                .checkbox(&mut on, crate::i18n::cap_label(cap))
                                 .changed()
                             {
                                 if on {

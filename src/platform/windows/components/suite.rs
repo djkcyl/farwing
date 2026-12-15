@@ -162,7 +162,7 @@ pub(crate) fn request(
     resume: bool,
 ) -> Result<bool> {
     if operation == Operation::Uninstall {
-        crate::account::auth::restore_portable()?;
+        super::profile::restore_portable()?;
     }
     let owner = vault::sid(std::process::id())?;
     let args = format!(
@@ -205,7 +205,7 @@ pub(crate) fn request(
 }
 /// The installing user's side after the elevated install.
 pub(super) fn installed(resume: bool) -> Result<()> {
-    crate::account::auth::enroll_resident()?;
+    super::profile::enroll_resident()?;
     host_service::startup::set(true)?;
     super::application::integrate_user()?;
     if resume {

@@ -1,16 +1,11 @@
 //! Account-scoped assistance codes. No plaintext or third-party client imports.
-use super::*;
-use crate::account::assist::{SavedDevice, normalize_target, validate_connect_code};
+use crate::account::assist::{AssistCodes, SavedCode, SavedDevice, normalize_target, validate_connect_code};
+use crate::platform::credentials::{CredentialError, UserEntry, credential_store_lock};
+use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 
-pub(crate) struct AssistCodeStore {
+pub struct AssistCodeStore {
     service: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct SavedCode {
-    pub publisher_id: String,
-    pub code: String,
 }
 
 impl AssistCodeStore {
@@ -27,15 +22,15 @@ impl AssistCodeStore {
     }
 
     /// Codes are kept per target: a short number or a device ID.
-    fn entry(&self, id: &str) -> Result<Entry> {
+    fn entry(&self, id: &str) -> Result<UserEntry> {
         let id = normalize_target(id)?;
-        Entry::new(&self.service, &id).map_err(|_| anyhow::anyhow!("{}", crate::i18n::t().session.credential_store_unavailable))
+        UserEntry::new(&self.service, &id).map_err(|_| anyhow::anyhow!("{}", crate::i18n::t().session.credential_store_unavailable))
     }
 
-    fn read(entry: &Entry) -> Result<Option<SavedCode>> {
+    fn read(entry: &UserEntry) -> Result<Option<SavedCode>> {
         let bytes = match entry.get_secret() {
             Ok(bytes) => bytes,
-            Err(KeyringError::NoEntry) => return Ok(None),
+            Err(CredentialError::NoEntry) => return Ok(None),
             Err(_) => bail!("{}", crate::i18n::t().session.saved_code_unreadable),
         };
         let value: SavedCode = serde_json::from_slice(&bytes)
@@ -45,14 +40,16 @@ impl AssistCodeStore {
         Ok(Some(value))
     }
 
-    fn delete(entry: &Entry) -> Result<()> {
+    fn delete(entry: &UserEntry) -> Result<()> {
         match entry.delete_credential() {
-            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Ok(()) | Err(CredentialError::NoEntry) => Ok(()),
             Err(_) => bail!("{}", crate::i18n::t().session.saved_code_clear_failed),
         }
     }
+}
 
-    pub(crate) fn load(&self, id: &str, publisher_id: Option<&str>) -> Result<Option<SavedCode>> {
+impl AssistCodes for AssistCodeStore {
+    fn load(&self, id: &str, publisher_id: Option<&str>) -> Result<Option<SavedCode>> {
         // An empty `publisher_id` (a favourite not yet connected to) finds
         // only a code saved without a device.
         if let Some(publisher_id) = publisher_id.filter(|id| !id.is_empty()) {
@@ -64,7 +61,7 @@ impl AssistCodeStore {
 
     /// `publisher_id` is empty for a favourite not yet connected to: the
     /// first successful connection binds the code to its device.
-    pub(crate) fn save(&self, id: &str, publisher_id: &str, code: String) -> Result<()> {
+    fn save(&self, id: &str, publisher_id: &str, code: String) -> Result<()> {
         if !publisher_id.is_empty() {
             crate::account::api::validate_device_id(publisher_id)?;
         }
@@ -83,7 +80,7 @@ impl AssistCodeStore {
             .map_err(|_| anyhow::anyhow!("{}", crate::i18n::t().session.code_save_failed))
     }
 
-    pub(crate) fn remove_device(&self, device: &SavedDevice) -> Result<()> {
+    fn remove_device(&self, device: &SavedDevice) -> Result<()> {
         device.validate()?;
         let _lock = credential_store_lock("assist-codes.lock")?;
         let entry = self.entry(&device.connect_id)?;
@@ -93,7 +90,7 @@ impl AssistCodeStore {
         Ok(())
     }
 
-    pub(crate) fn reject_code(&self, id: &str, rejected: &str) -> Result<()> {
+    fn reject_code(&self, id: &str, rejected: &str) -> Result<()> {
         let _lock = credential_store_lock("assist-codes.lock")?;
         let entry = self.entry(id)?;
         if Self::read(&entry)?.is_some_and(|v| v.code == rejected) {

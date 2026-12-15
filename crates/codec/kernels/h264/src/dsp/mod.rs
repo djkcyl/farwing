@@ -9,7 +9,7 @@ pub mod transform;
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
 #[allow(unsafe_code)]
 mod x86;
-#[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+#[cfg(all(feature = "encoder", target_arch = "x86_64", not(feature = "scalar-dsp")))]
 pub(crate) use x86::transpose8;
 
 pub struct Block<'a> {

@@ -24,7 +24,7 @@ struct Store {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Settled {
-    tier: super::parameters::Tier,
+    tier: crate::media::geometry::Tier,
     saved_at: i64,
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn remember(device: &str, route: &str, bps: u32) {
 
 /// The tier automatic quality settled at in the last session with
 /// `device`, if recent: the next one starts there.
-pub(crate) fn remembered_tier(device: &str) -> Option<super::parameters::Tier> {
+pub(crate) fn remembered_tier(device: &str) -> Option<crate::media::geometry::Tier> {
     if device.is_empty() {
         return None;
     }
@@ -131,7 +131,7 @@ pub(crate) fn remembered_tier(device: &str) -> Option<super::parameters::Tier> {
 }
 
 /// Record the tier automatic quality settled at with `device`.
-pub(crate) fn remember_tier(device: &str, tier: super::parameters::Tier) {
+pub(crate) fn remember_tier(device: &str, tier: crate::media::geometry::Tier) {
     if device.is_empty() {
         return;
     }
@@ -171,27 +171,5 @@ pub(crate) fn remember_tier(device: &str, tier: super::parameters::Tier) {
     })();
     if let Err(error) = result {
         tracing::debug!(%error, "automatic tier memory could not be saved");
-    }
-}
-
-/// The start bitrate for a session: near the remembered estimate (with a
-/// margin), within the tier's bounds.
-pub(crate) fn start_rate(remembered: Option<u32>, floor: u32, initial: u32, maximum: u32) -> u32 {
-    match remembered {
-        Some(bps) => ((f64::from(bps) * 0.8) as u32).clamp(floor.min(maximum), maximum),
-        None => initial,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::start_rate;
-
-    #[test]
-    fn start_rate_uses_the_memory_within_bounds() {
-        assert_eq!(start_rate(None, 300_000, 3_000_000, 20_000_000), 3_000_000);
-        assert_eq!(start_rate(Some(10_000_000), 300_000, 3_000_000, 20_000_000), 8_000_000);
-        assert_eq!(start_rate(Some(100_000_000), 300_000, 3_000_000, 20_000_000), 20_000_000);
-        assert_eq!(start_rate(Some(10_000), 300_000, 3_000_000, 20_000_000), 300_000);
     }
 }

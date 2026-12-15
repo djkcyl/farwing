@@ -4,22 +4,34 @@ fn main() {
         Ok("windows"),
         "Farwing currently supports Windows only; other platform backends were removed"
     );
+    windows_resources();
+    build_neteq();
+    #[cfg(feature = "controller")]
+    build_fonts();
+    #[cfg(feature = "desktop")]
+    bundle_drivers();
+}
+
+fn windows_resources() {
     println!("cargo:rerun-if-changed=assets/windows.rc");
     println!("cargo:rerun-if-changed=assets/windows.manifest");
     println!("cargo:rerun-if-changed=assets/icon.ico");
-    println!("cargo:rerun-if-changed=assets/tray");
-    embed_resource::compile_for("assets/windows.rc", ["Farwing"], embed_resource::NONE)
+    let defines: &[&str] = if cfg!(feature = "desktop") {
+        println!("cargo:rerun-if-changed=assets/tray");
+        &[]
+    } else {
+        &["FARWING_NO_TRAY"]
+    };
+    embed_resource::compile_for("assets/windows.rc", ["Farwing"], defines)
         .manifest_required()
         .expect("compile Windows application icon");
-    build_neteq();
-    build_fonts();
-    bundle_drivers();
 }
 
 /// Signed driver packages are optional build inputs. Farwing does not ship
 /// prebuilt driver binaries; a package is embedded only when all of its files
 /// are present (see drivers/README.md), otherwise the installer reports that
 /// this build has no driver package and the rest of the client is unaffected.
+#[cfg(feature = "desktop")]
 fn bundle_drivers() {
     use std::path::PathBuf;
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -116,6 +128,7 @@ fn bundle_drivers() {
     std::fs::write(output.join("driver_certificate.rs"), generated).unwrap();
 }
 
+#[cfg(feature = "controller")]
 fn build_fonts() {
     use std::io::Write;
     let directory = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

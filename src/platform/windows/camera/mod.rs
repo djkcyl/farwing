@@ -358,7 +358,7 @@ impl Capture {
                 width,
                 height,
             },
-            winit::dpi::PhysicalSize::new(width, height),
+            dpi::PhysicalSize::new(width, height),
             0,
         )?;
         Ok(texture.clone())

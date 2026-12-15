@@ -655,6 +655,7 @@ impl Router {
             }
             let edge = key.edge;
             if key.route == Route::Local {
+                #[cfg(feature = "plugins")]
                 crate::plugins::hotkeys::key_event(0, edge.key, edge.down);
                 let i = usize::from(edge.key);
                 self.dispatch_down[i] = edge.down;
@@ -1003,6 +1004,7 @@ impl Router {
             }
             return true;
         }
+        #[cfg(feature = "plugins")]
         if let Some(target) = &self.target {
             if crate::plugins::hotkeys::key_event(target.owner, vk, down) {
                 self.consumed[index] = down;

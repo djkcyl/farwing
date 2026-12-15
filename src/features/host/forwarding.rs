@@ -10,7 +10,7 @@ use super::peer::uplink::{Cipher, Uplink};
 use crate::media::frame_crypto::{Encryptor, FrameKey};
 use crate::features::stream_control::wire::{ForwardStatus, ForwardedTrack, MediaForward};
 use crate::session::host_client::HostClient;
-use farwing_protocol::api::{ForwardMode, Forwarding};
+use farwing_protocol::api::Forwarding;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -18,17 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
-/// How the host owner wants the picture to pass the forwarder.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Mode {
-    /// Frames are encrypted for the participants; the server passes
-    /// ciphertext.
-    #[default]
-    E2ee,
-    /// The server can see the picture (browsers without encoded transforms).
-    Compatible,
-}
+pub(crate) use farwing_protocol::api::ForwardMode as Mode;
 
 static MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -37,11 +27,11 @@ pub(crate) fn set_mode(mode: Mode) {
     MODE.store(mode == Mode::Compatible, Ordering::Release);
 }
 
-fn preferred() -> ForwardMode {
+fn preferred() -> Mode {
     if MODE.load(Ordering::Acquire) {
-        ForwardMode::Compatible
+        Mode::Compatible
     } else {
-        ForwardMode::E2ee
+        Mode::E2ee
     }
 }
 
@@ -104,10 +94,10 @@ struct Entry {
 
 impl Entry {
     /// A participant for a room in `mode`.
-    fn candidate(&self, now: Instant, mode: ForwardMode) -> bool {
+    fn candidate(&self, now: Instant, mode: Mode) -> bool {
         self.eligible
             && self.allowed
-            && !(self.e2ee_only && mode == ForwardMode::Compatible)
+            && !(self.e2ee_only && mode == Mode::Compatible)
             && self.excluded_until.is_none_or(|until| now >= until)
     }
 }
@@ -153,7 +143,7 @@ impl Keys {
 
 struct Room {
     id: String,
-    mode: ForwardMode,
+    mode: Mode,
     keys: Option<Keys>,
     uplink: Arc<Uplink>,
     sessions: BTreeSet<String>,
@@ -164,8 +154,6 @@ struct State {
     entries: BTreeMap<u64, Entry>,
     client: Option<HostClient>,
     ice: Vec<RTCIceServer>,
-    /// The host's settings for the uplink's sound.
-    host: Option<crate::features::host::access::Handle>,
     features: Option<(Option<Forwarding>, Instant)>,
     room: Option<Room>,
     retry_at: Option<Instant>,
@@ -194,9 +182,12 @@ pub(crate) fn repair_refused(ssrc: u32) {
     }
 }
 
-/// The server connection rooms are opened with.
-pub(crate) fn set_client(client: HostClient) {
-    state().client = Some(client);
+/// The server session and the host that owns its forwarding rights.
+pub(crate) struct Subscription {
+    pub client: HostClient,
+    pub session_id: String,
+    pub allowed: bool,
+    pub e2ee_only: bool,
 }
 
 /// A participant's place in forwarding; leaves on drop.
@@ -236,26 +227,24 @@ pub(crate) fn set_allowed(key: u64, allowed: bool) {
     WAKE.notify_one();
 }
 
-/// Registers participant `key` of server session `session_id`; `forwarded`
+/// Registers participant `key` of the server session; `forwarded`
 /// are the flags its tracks read.
 pub(crate) fn register(
     key: u64,
-    session_id: String,
+    subscription: Subscription,
     forwarded: Arc<Flags>,
     eligible: bool,
-    allowed: bool,
-    e2ee_only: bool,
     ice: Vec<RTCIceServer>,
-    host: crate::features::host::access::Handle,
     audio: Arc<dyn Fn() -> bool + Send + Sync>,
     recovery: Arc<crate::features::host::recovery::Inbox>,
 ) -> Registration {
     let (instruction, receiver) = watch::channel(None);
     let mut state = state();
-    if state.ice.is_empty() {
+    let Subscription { client, session_id, allowed, e2ee_only } = subscription;
+    if state.entries.is_empty() || state.ice.is_empty() {
         state.ice = ice;
     }
-    state.host.get_or_insert(host);
+    state.client = Some(client);
     state.entries.insert(
         key,
         Entry {
@@ -369,6 +358,10 @@ async fn step() -> bool {
         let mut state = state();
         if state.entries.is_empty() && state.room.is_none() {
             state.running = false;
+            state.client = None;
+            state.ice.clear();
+            state.features = None;
+            state.retry_at = None;
             return false;
         }
         let due = state
@@ -388,7 +381,7 @@ async fn step() -> bool {
     // when this host takes end-to-end only and the server does not offer it.
     let e2ee_only = crate::transport::nat::settings::current().e2ee_only;
     let mode = forwarding.as_ref().and_then(|f| {
-        let preferred = if e2ee_only { ForwardMode::E2ee } else { preferred() };
+        let preferred = if e2ee_only { Mode::E2ee } else { preferred() };
         if f.modes.contains(&preferred) {
             Some(preferred)
         } else if e2ee_only {
@@ -528,24 +521,21 @@ async fn step() -> bool {
     true
 }
 
-fn mode_name(mode: ForwardMode) -> &'static str {
+fn mode_name(mode: Mode) -> &'static str {
     match mode {
-        ForwardMode::E2ee => "e2ee",
-        ForwardMode::Compatible => "compatible",
+        Mode::E2ee => "e2ee",
+        Mode::Compatible => "compatible",
     }
 }
 
-async fn open(client: &HostClient, mode: ForwardMode, candidates: &BTreeMap<u64, String>) {
+async fn open(client: &HostClient, mode: Mode, candidates: &BTreeMap<u64, String>) {
     let result: anyhow::Result<(String, Arc<Uplink>, Option<Keys>)>;
-    let (ice, host) = {
-        let state = state();
-        (state.ice.clone(), state.host.clone())
-    };
+    let ice = state().ice.clone();
     let sessions: Vec<String> = candidates.values().cloned().collect();
     result = async {
-        let keys = (mode == ForwardMode::E2ee).then(Keys::new).transpose()?;
+        let keys = (mode == Mode::E2ee).then(Keys::new).transpose()?;
         let (uplink, offer) =
-            Uplink::new(ice, keys.as_ref().map(|k| k.cipher.clone()), host).await?;
+            Uplink::new(ice, keys.as_ref().map(|k| k.cipher.clone()), Some(client.host.clone())).await?;
         let uplink = Arc::new(uplink);
         match client.sfu_create_room(sessions.clone(), mode, offer).await {
             Ok(created) => {

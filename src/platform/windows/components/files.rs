@@ -1,11 +1,14 @@
 //! Protected staging and shared filesystem checks for component deployment.
 use crate::i18n::t;
 use anyhow::{Result, ensure};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "desktop")]
+use std::path::PathBuf;
+#[cfg(feature = "desktop")]
+use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
 use windows::{
     Win32::{
         Foundation::*, Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-        System::Com::CoTaskMemFree, UI::Shell::*,
     },
     core::{PCWSTR, w},
 };
@@ -62,10 +65,12 @@ pub(crate) fn reject_reparse(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "desktop")]
 pub(crate) struct Staging {
     pub path: PathBuf,
     files: Vec<PathBuf>,
 }
+#[cfg(feature = "desktop")]
 impl Staging {
     pub fn new(entries: &[(&str, &[u8])]) -> Result<Self> {
         let base = unsafe {
@@ -104,6 +109,7 @@ impl Staging {
         Ok(stage)
     }
 }
+#[cfg(feature = "desktop")]
 impl Drop for Staging {
     fn drop(&mut self) {
         for path in &self.files {

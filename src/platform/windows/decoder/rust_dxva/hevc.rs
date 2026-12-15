@@ -608,7 +608,7 @@ fn matrix(s: &SeqParameterSet, p: &PicParameterSet) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "publish"))]
 mod replay {
     use super::Hevc;
     use sha2::{Digest, Sha256};
@@ -644,7 +644,7 @@ mod replay {
             current.extend_from_slice(nal);
         }
         units.push(current);
-        let adapter = crate::platform::windows::capture::encoding_adapters()
+        let adapter = crate::platform::graphics::encoding_adapters()
             .unwrap()
             .into_iter()
             .find(|adapter| adapter.vendor == 0x10de)
@@ -736,7 +736,7 @@ mod replay {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "publish"))]
 mod lossless {
     use super::Hevc;
     use crate::media::encoding::{Codec, Color, Format, FrameControl, QualityTarget, Rate};
@@ -752,7 +752,7 @@ mod lossless {
     #[ignore]
     fn lossless_round_trip() {
         let (width, height) = (1920u32, 1080u32);
-        let adapters = crate::platform::windows::capture::encoding_adapters().unwrap();
+        let adapters = crate::platform::graphics::encoding_adapters().unwrap();
         let nvidia = adapters.iter().find(|a| a.vendor == 0x10de).expect("an NVIDIA GPU");
         let (device, _context) = crate::platform::windows::capture::create_device(nvidia.luid).unwrap();
         // Desktop-like: flat areas, sharp edges, gradients and noise.

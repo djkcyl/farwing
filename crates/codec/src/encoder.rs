@@ -1,6 +1,7 @@
 //! Immediate-output software encoding; no input queue or future-frame lookahead.
 mod h264;
 use crate::{Codec, Format};
+pub use crate::maximum_fps;
 use anyhow::{Result, ensure};
 use std::sync::{
     Arc,
@@ -12,12 +13,6 @@ pub const fn maximum_size(codec: Codec) -> (u32, u32) {
     match codec {
         Codec::H264 => (3840, 2160),
         Codec::Av1 | Codec::H265 => (0, 0),
-    }
-}
-pub const fn maximum_fps(codec: Codec) -> u32 {
-    match codec {
-        Codec::H264 => 144,
-        Codec::Av1 | Codec::H265 => 0,
     }
 }
 #[derive(Clone, Copy)]

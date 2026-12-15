@@ -2,6 +2,7 @@
 use super::{VideoConfig, capture, encoder, format};
 use crate::features::stream_control::publisher;
 use crate::i18n::t;
+use crate::platform::graphics::{EncodingAdapter, encoding_adapters};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use std::sync::Arc;
 pub(crate) struct Capabilities {
     pub screen: capture::Screen,
     pub codecs: Vec<format::Capability>,
-    pub adapters: Vec<capture::EncodingAdapter>,
+    pub adapters: Vec<EncodingAdapter>,
 }
 
 #[derive(Default)]
@@ -37,7 +38,7 @@ impl Cache {
     ) -> Result<Arc<Capabilities>> {
         let mut cached = self.0.lock().await;
         ensure!(active(), "{}", t().features.host_media_cancelled);
-        let adapters = tokio::task::spawn_blocking(capture::encoding_adapters).await??;
+        let adapters = tokio::task::spawn_blocking(encoding_adapters).await??;
         ensure!(active(), "{}", t().features.host_media_cancelled);
         if let Some(capabilities) = cached.as_ref()
             && same_probe_source(&capabilities.screen, &screen)
@@ -104,10 +105,10 @@ struct ProbeKey {
 }
 
 impl ProbeKey {
-    fn new(screen: &capture::Screen, adapters: &[capture::EncodingAdapter], gpu_compatibility: bool) -> Self {
+    fn new(screen: &capture::Screen, adapters: &[EncodingAdapter], gpu_compatibility: bool) -> Self {
         let index = |luid: u64| adapters.iter().position(|a| a.luid == luid);
         Self {
-            build: env!("CARGO_PKG_VERSION").to_owned(),
+            build: crate::product::VERSION.to_owned(),
             gpu_compatibility,
             adapters: adapters
                 .iter()
@@ -226,7 +227,7 @@ mod disk {
 
 async fn probe(
     screen: capture::Screen,
-    adapters: Vec<capture::EncodingAdapter>,
+    adapters: Vec<EncodingAdapter>,
     gpu_compatibility: bool,
     active: impl Fn() -> bool + Send + 'static,
 ) -> Result<Capabilities> {
@@ -293,7 +294,7 @@ fn probe_in_child(
         .stderr(Stdio::null());
     crate::diagnostics::logging::configure_child(&mut command);
     let mut child = command.spawn().context("无法启动编码能力检查进程")?;
-    let _job = crate::plugins::process::Job::attach(&child);
+    let _job = crate::platform::windows::process_job::Job::attach(&child);
     let mut input = child.stdin.take().context("检查进程没有输入")?;
     let mut output = child.stdout.take().context("检查进程没有输出")?;
     let reader = std::thread::spawn(move || {
@@ -354,9 +355,10 @@ impl Prepared {
             &options.decoders,
             settings,
             screen.render_adapter.unwrap_or(screen.adapter),
+            crate::media::selection::resolve_gpu,
         )?);
         let auto_start = super::bandwidth::remembered_tier(&options.device_id)
-            .unwrap_or(super::parameters::Tier::P1080);
+            .unwrap_or(crate::media::geometry::Tier::P1080);
         let mut config = publisher::config_of(&options.stream, auto_start, VideoConfig::default());
         negotiated.apply_requested(
             &mut config,

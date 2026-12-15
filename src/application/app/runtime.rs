@@ -1,14 +1,18 @@
 //! Device-center asynchronous worker and cancellation ownership.
+use crate::account::server::ProfileServer as _;
 mod guest;
 use super::assist::AssistResult;
 use super::messages::{DeviceMutation, GuiCommand, GuiEvent, MutationOutcome};
 use super::login_form::LoginMethod;
 use super::{StartupStage, WORKER_TICK, assist, device_sync, power};
+use crate::account::auth::CredentialStores;
 use crate::account::client::AuthenticatedClient;
+use crate::account::session_restore::RestoreTrigger;
 use crate::account::login::{self, LoginProgress};
 use crate::account::server::ServerConfig;
 use crate::i18n::t;
-use crate::session::presence::{ActivePresence, PresenceEvent, PresenceState};
+use crate::session::host_client::HostClient;
+use crate::session::presence::{ActivePresence, PresenceEvent, PresenceMode, PresenceState};
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -72,6 +76,18 @@ pub(super) struct ActiveLogin {
     pub(super) progress: Receiver<LoginProgress>,
 }
 
+struct SignedIn {
+    account: Arc<AuthenticatedClient>,
+    hosting: HostClient,
+}
+
+impl Drop for SignedIn {
+    fn drop(&mut self) {
+        // Retire this GUI's host grants while keeping the account API for logout.
+        self.hosting.host.retire();
+    }
+}
+
 pub(super) async fn cancel_login_task(task: &mut Option<ActiveLogin>) {
     if let Some(login) = task.take() {
         login.task.abort();
@@ -100,7 +116,8 @@ pub(super) async fn gui_worker_loop(
     events: Sender<GuiEvent>,
     mut foreground: watch::Receiver<bool>,
 ) {
-    if crate::platform::windows::host_service::resident::managed() {
+    let mut mode = PresenceMode::current();
+    if mode == PresenceMode::Resident {
         if let Err(error) = crate::platform::windows::host_service::resident::request(
             crate::platform::windows::host_service::resident::Request::Resume,
         )
@@ -111,7 +128,7 @@ pub(super) async fn gui_worker_loop(
             ))));
         }
     }
-    let device_runtime = match crate::session::device_session::DeviceRuntime::start() {
+    let device_runtime = match crate::session::device_session::DeviceRuntime::start(CredentialStores::for_profile()) {
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = events.send(GuiEvent::SessionUnavailable((t().app.cant_read_identity)(
@@ -131,7 +148,7 @@ pub(super) async fn gui_worker_loop(
     let mut host_shown: Option<u64> = None;
     let mut reachability: Option<(u64, bool)> = None;
     let mut probe: Option<(u64, crate::session::startup::Probe)> = None;
-    let mut client: Option<Arc<AuthenticatedClient>> = None;
+    let mut signed_in: Option<SignedIn> = None;
     let mut allow_load = true;
     let mut device_sync = device_sync::DeviceSync::default();
     let mut presence_online = false;
@@ -158,7 +175,6 @@ pub(super) async fn gui_worker_loop(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut host_signal: Option<ActivePresence> = None;
     let mut presence_stopped = false;
-    let mut resident_mode = crate::platform::windows::host_service::resident::managed();
     // "Direct only" decides at start whether the in-process host connects
     // to the server; a change rebuilds it, as the background service does.
     let mut serverless = crate::transport::nat::settings::current().serverless;
@@ -181,38 +197,36 @@ pub(super) async fn gui_worker_loop(
             },
             _ = tick.tick() => None,
         };
-        if let Some(host) = client
-            .as_ref()
-            .filter(|c| c.is_active())
-            .map(|c| &c.host)
-            .or_else(|| guest.client.as_ref().map(|c| &c.host))
-        {
-            host.assistance.touch_ui();
-        }
-        let mode = crate::platform::windows::host_service::resident::managed();
+        let current_mode = PresenceMode::current();
         let direct_only = crate::transport::nat::settings::current().serverless;
-        if mode != resident_mode || (!mode && direct_only != serverless) {
+        if mode != current_mode || (current_mode == PresenceMode::InProcess && direct_only != serverless) {
             if direct_only != serverless {
                 tracing::info!(direct_only, "direct-only setting changed; rebuilding the host presence");
             }
             stop_active_signal(&mut host_signal).await;
             guest.close().await;
-            resident_mode = mode;
+            mode = current_mode;
             presence_stopped = false;
         }
         serverless = direct_only;
+        let hosting = signed_in
+            .as_ref()
+            .map(|owner| &owner.hosting)
+            .filter(|client| client.is_active())
+            .or(guest.client.as_ref());
+        if let Some(current) = hosting {
+            current.host.assistance.touch_ui();
+        }
         if let Some(command) = command {
+            let client = signed_in.as_ref().map(|owner| &owner.account);
             match command {
                 GuiCommand::HostAssist { generation, action } => {
                     if generation == catalog_generation
                         && logout_task.is_none()
-                        && let Some(current) = client
-                            .as_ref()
-                            .map(|c| crate::session::host_client::HostClient::from(c.clone()))
-                            .or_else(|| guest.client.clone())
+                        && let Some(current) = hosting
                     {
                         let result =
-                            if crate::platform::windows::host_service::resident::managed() {
+                            if mode == PresenceMode::Resident {
                                 crate::platform::windows::host_service::resident::request(
                                 crate::platform::windows::host_service::resident::Request::Assist {
                                     account: current.generation(), action,
@@ -231,21 +245,17 @@ pub(super) async fn gui_worker_loop(
                 GuiCommand::RefreshHostAudioDevices { generation } => {
                     if generation == catalog_generation
                         && logout_task.is_none()
-                        && let Some(client) = client.as_ref().filter(|c| c.is_active())
+                        && let Some(owner) = signed_in.as_ref().filter(|s| s.account.is_active())
                     {
-                        client.host.refresh_audio_devices().await;
+                        owner.hosting.host.refresh_audio_devices().await;
                     }
                 }
                 GuiCommand::SaveHostSettings { generation } => {
                     if generation == catalog_generation
                         && logout_task.is_none()
-                        && let Some(host) = client
-                            .as_ref()
-                            .filter(|c| c.is_active())
-                            .map(|c| c.host.clone())
-                            .or_else(|| guest.client.as_ref().map(|c| c.host.clone()))
+                        && let Some(current) = hosting
                     {
-                        host.persist_settings().await;
+                        current.host.persist_settings().await;
                     }
                 }
                 GuiCommand::View {
@@ -260,7 +270,7 @@ pub(super) async fn gui_worker_loop(
                 } => {
                     let result = if let Some(direct) = direct {
                         // No account needed: the host's direct endpoint authorises.
-                        Ok(crate::session::controller::windows::start_direct(
+                        Ok(crate::application::viewer::window::start_direct(
                             alias.clone(),
                             direct,
                             options,
@@ -276,10 +286,9 @@ pub(super) async fn gui_worker_loop(
                             }
                         }
                         client
-                            .as_ref()
                             .or(guest_controller.as_ref().filter(|_| assist.is_some()))
                             .map(|client| {
-                                crate::session::controller::windows::start(
+                                crate::application::viewer::window::start(
                                     Arc::clone(client),
                                     alias.clone(),
                                     device_id.clone(),
@@ -302,7 +311,7 @@ pub(super) async fn gui_worker_loop(
                 } => {
                     if generation == catalog_generation
                         && logout_task.is_none()
-                        && let Some(client) = &client
+                        && let Some(client) = client
                     {
                         if let Err(error) = crate::features::port_mapping::ui::open(
                             Arc::clone(client),
@@ -320,7 +329,7 @@ pub(super) async fn gui_worker_loop(
                 } => {
                     if generation == catalog_generation
                         && logout_task.is_none()
-                        && let Some(client) = &client
+                        && let Some(client) = client
                     {
                         if let Err(error) = crate::features::file_transfer::ui::open(
                             Arc::clone(client),
@@ -338,7 +347,7 @@ pub(super) async fn gui_worker_loop(
                 } => {
                     if generation == catalog_generation
                         && logout_task.is_none()
-                        && let Some(client) = &client
+                        && let Some(client) = client
                     {
                         crate::diagnostics::remote::service::start(
                             Arc::clone(client),
@@ -361,7 +370,7 @@ pub(super) async fn gui_worker_loop(
                             generation,
                             Err(t().app.friends_unavailable.into()),
                         ));
-                    } else if let Some(client) = &client {
+                    } else if let Some(client) = client {
                         let client = Arc::clone(client);
                         let events = events.clone();
                         tokio::spawn(async move {
@@ -386,7 +395,7 @@ pub(super) async fn gui_worker_loop(
                             generation,
                             Err(t().common.signed_out.into()),
                         ));
-                    } else if let Some(client) = &client {
+                    } else if let Some(client) = client {
                         let client = Arc::clone(client);
                         let events = events.clone();
                         tokio::spawn(async move {
@@ -411,7 +420,7 @@ pub(super) async fn gui_worker_loop(
                             generation,
                             Err(t().common.signed_out.into()),
                         ));
-                    } else if let Some(client) = &client {
+                    } else if let Some(client) = client {
                         let client = Arc::clone(client);
                         let events = events.clone();
                         tokio::spawn(async move {
@@ -446,7 +455,7 @@ pub(super) async fn gui_worker_loop(
                         }
                     }
                     let acting = client
-                        .clone()
+                        .cloned()
                         .or_else(|| guest_controller.clone().filter(|_| operation.is_query()));
                     if generation != catalog_generation
                         || logout_task.is_some()
@@ -486,7 +495,7 @@ pub(super) async fn gui_worker_loop(
                             generation,
                             Err(t().app.device_operations_unavailable.into()),
                         ));
-                    } else if let Some(client) = &client {
+                    } else if let Some(client) = client {
                         let client = Arc::clone(client);
                         mutation_generation = generation;
                         mutation_is_power = matches!(&change, DeviceMutation::Power { .. });
@@ -513,15 +522,19 @@ pub(super) async fn gui_worker_loop(
                                     })
                                 }
                                 DeviceMutation::Power { device, action } => {
-                                    let receipt = client
-                                        .power_owned_device(&device, action, || {
+                                    let receipt = crate::session::controller::power_owned_device(
+                                        &client,
+                                        &device,
+                                        action,
+                                        || {
                                             let _ = report.send(GuiEvent::PowerDispatched(
                                                 generation,
                                                 device.device_id.clone(),
                                                 action,
                                             ));
-                                        })
-                                        .await?;
+                                        },
+                                    )
+                                    .await?;
                                     Ok(MutationOutcome::Power(Box::new(power::AcceptedPower {
                                         device,
                                         action,
@@ -535,7 +548,7 @@ pub(super) async fn gui_worker_loop(
                 GuiCommand::PrepareExit => {
                     tracing::info!("device center preparing to exit");
                     let update_exit = super::instance::take_update_exit();
-                    let result = if crate::platform::windows::host_service::resident::managed() {
+                    let result = if mode == PresenceMode::Resident {
                         use crate::platform::windows::host_service::resident;
                         let paused = resident::pause_for_exit().await;
                         if paused.is_err() {
@@ -546,8 +559,9 @@ pub(super) async fn gui_worker_loop(
                             }
                         }
                         paused.map_err(|e| format!("{e:#}"))
-                    } else if update_exit && let Some(current) = &client {
+                    } else if update_exit && let Some(current) = &signed_in {
                         current
+                            .hosting
                             .host
                             .prepare_update()
                             .await
@@ -560,7 +574,7 @@ pub(super) async fn gui_worker_loop(
                 }
                 GuiCommand::Reconnect => {
                     crate::session::reconnect::now();
-                    if crate::platform::windows::host_service::resident::managed() {
+                    if mode == PresenceMode::Resident {
                         tokio::spawn(async {
                             use crate::platform::windows::host_service::resident;
                             if let Err(error) = resident::request(resident::Request::Reconnect).await {
@@ -604,7 +618,7 @@ pub(super) async fn gui_worker_loop(
                     device_sync.reset().await;
                     presence_online = false;
                     stop_active_signal(&mut host_signal).await;
-                    client = None;
+                    signed_in = None;
                     let _ = events.send(GuiEvent::Chat(None));
                     allow_load = false;
                     let (progress, receiver) = std::sync::mpsc::channel();
@@ -650,8 +664,12 @@ pub(super) async fn gui_worker_loop(
                     presence_online = false;
                     allow_load = false;
                     let _ = events.send(GuiEvent::Chat(None));
-                    if let Some(client) = client.take() {
-                        logout_task = Some(tokio::spawn(async move { client.logout().await }));
+                    if let Some(owner) = signed_in.take() {
+                        let client = Arc::clone(&owner.account);
+                        drop(owner);
+                        logout_task = Some(tokio::spawn(async move {
+                            client.logout().await
+                        }));
                     } else {
                         let _ = events.send(GuiEvent::LoggedOut(
                             crate::account::client::LogoutOutcome {
@@ -813,9 +831,9 @@ pub(super) async fn gui_worker_loop(
                         let _ = events.send(GuiEvent::Warning(message));
                     }
                     PresenceEvent::DeviceChanged(change) => {
-                        let name = client
+                        let name = signed_in
                             .as_ref()
-                            .map(|c| c.account_name())
+                            .map(|owner| owner.account.account_name())
                             .unwrap_or_default();
                         device_sync.change(change, &events, catalog_generation, &name);
                     }
@@ -836,7 +854,7 @@ pub(super) async fn gui_worker_loop(
                 _ => next_server_name = Instant::now() + std::time::Duration::from_secs(30),
             }
         }
-        if client.as_ref().is_some_and(|client| !client.is_active()) {
+        if signed_in.as_ref().is_some_and(|owner| !owner.account.is_active()) {
             cancel_operation(&mut assist_lists_task).await;
             cancel_operation(&mut assist_operation_task).await;
             cancel_operation(&mut server_name_task).await;
@@ -848,7 +866,7 @@ pub(super) async fn gui_worker_loop(
 
             device_sync.reset().await;
             presence_online = false;
-            client = None;
+            signed_in = None;
             let _ = events.send(GuiEvent::Chat(None));
             allow_load = false;
             let _ = events.send(GuiEvent::AccountEnded(
@@ -865,9 +883,9 @@ pub(super) async fn gui_worker_loop(
                 .unwrap_or_else(|e| Err(e.into()))
                 .map_err(|e| format!("{e:#}"));
             if let Ok(MutationOutcome::Changed { change, .. }) = &result {
-                let name = client
+                let name = signed_in
                     .as_ref()
-                    .map(|c| c.account_name())
+                    .map(|owner| owner.account.account_name())
                     .unwrap_or_default();
                 device_sync.change(change.clone(), &events, catalog_generation, &name);
             } else if result.is_err() && mutation_is_power {
@@ -890,7 +908,7 @@ pub(super) async fn gui_worker_loop(
             let _ = events.send(GuiEvent::Presence(PresenceState::Offline));
         }
 
-        if client.is_none()
+        if signed_in.is_none()
             || logout_task.is_some()
             || probe
                 .as_ref()
@@ -898,7 +916,7 @@ pub(super) async fn gui_worker_loop(
         {
             cancel_probe(&mut probe).await;
         }
-        if client.is_none()
+        if signed_in.is_none()
             && allow_load
             && login_task.is_none()
             && logout_task.is_none()
@@ -907,16 +925,19 @@ pub(super) async fn gui_worker_loop(
                 catalog_generation,
                 StartupStage::Credentials,
             ));
-            match AuthenticatedClient::from_saved_session_with_device(device_runtime.handle()) {
+            match AuthenticatedClient::from_saved_session_with_device(
+                device_runtime.handle(), RestoreTrigger::ExplicitLogin,
+            ) {
                 Ok(loaded) => {
                     restoring = Some((catalog_generation, Instant::now()));
                     host_shown = None;
-                    let loaded = Arc::new(loaded);
+                    let account = Arc::new(loaded);
+                    let hosting = HostClient::signed_in(Arc::clone(&account));
                     let _ = events.send(GuiEvent::Chat(Some((
-                        Arc::clone(&loaded),
+                        Arc::clone(&account),
                         tokio::runtime::Handle::current(),
                     ))));
-                    client = Some(loaded);
+                    signed_in = Some(SignedIn { account, hosting });
                     presence_stopped = false;
                 }
                 Err(error) => {
@@ -939,14 +960,15 @@ pub(super) async fn gui_worker_loop(
                 }
             }
         }
-        if client.is_none() && guest_allowed && logout_task.is_none() {
+        if signed_in.is_none() && guest_allowed && logout_task.is_none() {
             guest
-                .poll(device_runtime.handle(), catalog_generation, &events)
+                .poll(device_runtime.handle(), catalog_generation, &events, mode)
                 .await;
         } else if guest.client.is_some() {
             guest.close().await;
         }
-        if let Some(active_client) = &client {
+        if let Some(owner) = &signed_in {
+            let active_client = &owner.account;
             if logout_task.is_some() {
                 continue;
             }
@@ -955,7 +977,7 @@ pub(super) async fn gui_worker_loop(
             if probe.is_none() {
                 probe = Some((
                     catalog_generation,
-                    crate::session::startup::Probe::start(&active_client.host),
+                    crate::session::startup::Probe::start(&owner.hosting.host),
                 ));
             }
             if let Some((_, running)) = &mut probe
@@ -1029,7 +1051,7 @@ pub(super) async fn gui_worker_loop(
                         &format!("{error:#}"),
                     )));
                     device_sync.reset().await;
-                    client = None;
+                    signed_in = None;
                     let _ = events.send(GuiEvent::Chat(None));
                     stop_active_signal(&mut host_signal).await;
                     // The login page still lets others connect to this device.
@@ -1050,14 +1072,14 @@ pub(super) async fn gui_worker_loop(
                 host_shown = Some(catalog_generation);
                 let _ = events.send(GuiEvent::Host(
                     catalog_generation,
-                    active_client.host.clone(),
+                    owner.hosting.host.clone(),
                 ));
             }
             if host_signal.is_none()
                 && !presence_stopped
                 && probe.as_ref().is_some_and(|(_, probe)| probe.online())
             {
-                host_signal = Some(ActivePresence::start(Arc::clone(active_client)));
+                host_signal = Some(ActivePresence::start_host(owner.hosting.clone(), mode));
             }
         }
     }
@@ -1067,7 +1089,7 @@ pub(super) async fn gui_worker_loop(
     cancel_probe(&mut probe).await;
     cancel_login_task(&mut login_task).await;
     tracing::info!("device center shutdown: viewers");
-    crate::session::controller::windows::shutdown().await;
+    crate::application::viewer::window::shutdown().await;
     cancel_operation(&mut assist_lists_task).await;
     cancel_operation(&mut assist_operation_task).await;
     tracing::info!("device center shutdown: device list");
@@ -1086,6 +1108,7 @@ pub(super) async fn gui_worker_loop(
     }
     tracing::info!("device center shutdown: presence");
     stop_active_signal(&mut host_signal).await;
+    drop(signed_in);
     tracing::info!("device center shutdown: guest host");
     guest.close().await;
     tracing::info!("device center shutdown: device runtime");
@@ -1105,8 +1128,9 @@ fn this_device_only() -> Option<crate::account::api::DeviceList> {
             device_id: device.identity.device_id.clone(),
             alias: device.name.clone(),
             status: "offline".into(),
-            controlled_support: true,
-            version_name: env!("CARGO_PKG_VERSION").into(),
+            platform: crate::product::PLATFORM,
+            controlled_support: crate::product::SUPPORTS_HOST,
+            version_name: crate::product::VERSION.into(),
             ..Default::default()
         },
         devices: Vec::new(),

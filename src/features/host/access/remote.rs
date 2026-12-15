@@ -22,24 +22,26 @@ impl Handle {
     }
     pub(crate) async fn apply_remote(
         &self,
-        snapshot: crate::platform::windows::host_service::resident::Snapshot,
+        capabilities: Option<crate::features::host::desktop::Capabilities>,
+        mut status: Status,
+        settings: settings::HostSettings,
+        assistance: crate::features::host::assist::Snapshot,
     ) {
-        self.media.replace(snapshot.capabilities).await;
+        self.media.replace(capabilities).await;
         let mut state = lock(&self.ownership);
-        if !state.active {
+        if !state.access.active() {
             return;
         }
         if state.dirty {
             // Pending local preferences must not freeze the observed live session.
-            let mut status = snapshot.status;
             status.saving = state.status.saving;
             status.settings_error = state.status.settings_error.clone();
             state.status = status;
             return;
         }
-        state.apply_settings(snapshot.settings);
-        state.status = snapshot.status;
-        self.assistance.replace(snapshot.assistance);
+        state.apply_settings(settings);
+        state.status = status;
+        self.assistance.replace(assistance);
     }
     pub(crate) fn remote_failed(&self, error: String) {
         let mut state = lock(&self.ownership);

@@ -3,9 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod decoder;
+#[cfg(feature = "encoder")]
 pub mod encoder;
 mod format;
-pub use format::{Codec, Format, PixelFormat};
+pub use format::{Codec, Format, PixelFormat, maximum_fps};
 
 /// Parsers needed by hardware decoders and RTP metadata, not software backends.
 pub mod syntax {

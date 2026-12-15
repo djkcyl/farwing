@@ -29,6 +29,7 @@ pub(crate) struct TitleBarAlert {
     pub duration: String,
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn cancel_pointer_operation(
     moving: &mut WindowMoveState,
     resizing: &mut WindowResizeState,

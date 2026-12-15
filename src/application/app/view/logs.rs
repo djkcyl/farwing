@@ -154,7 +154,7 @@ impl DeviceCenterApp {
                                     ui.set_min_width(width);
                                     ui.set_max_width(width);
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(module.name);
+                                    ui.label(module.name.text());
                                     let targets = module
                                         .targets
                                         .iter()

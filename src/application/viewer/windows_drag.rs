@@ -105,7 +105,7 @@ impl WindowDrag {
                         ui.horizontal(|ui| {
                             if snapshot.stage == Stage::Failed {
                                 ui.label(
-                                    snapshot.error.as_deref().unwrap_or(t().viewer.drag_failed),
+                                    snapshot.error.as_deref().unwrap_or(t().common.drag_failed),
                                 );
                                 if ui.button(t().common.close).clicked() {
                                     dismiss.push(index);

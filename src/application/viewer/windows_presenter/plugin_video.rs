@@ -1,7 +1,18 @@
 //! Generic D3D11 executor. Pixel algorithms are supplied by external modules.
+use super::plugin_capture;
+use super::shader::{VideoShaderRenderer, VideoTextureView};
+use super::worker::Metadata;
 use crate::i18n::t;
-use super::*;
+use crate::media::video_color::RenderColor;
 use crate::plugins::{Graph, Tap};
+use anyhow::{Context, Result};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use winit::dpi::PhysicalSize;
 
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_QUEUE: usize = 16;
@@ -70,10 +81,38 @@ impl Pool {
         Ok(target)
     }
 }
-#[derive(Clone, Copy)]
-pub(super) struct Metadata {
-    pub timing: RenderedFrameTiming,
-    pub received_at: Instant,
+pub(super) struct Presentation {
+    pub input_hdr: bool,
+    pub captures: Captures,
+    pub shared: Option<Arc<crate::plugins::ChainShared>>,
+    pub effects: Option<Engine>,
+    pub revision: u64,
+    pub cache_revision: u64,
+    pub nominal_fps: f64,
+    pub input: Option<Metadata>,
+    pub output: Option<Metadata>,
+    pub generated: bool,
+    pub analysis_at: Instant,
+    pub analysis_new: bool,
+}
+
+impl Default for Presentation {
+    fn default() -> Self {
+        Self {
+            input_hdr: false,
+            captures: Captures::default(),
+            shared: None,
+            effects: None,
+            revision: 0,
+            cache_revision: 0,
+            nominal_fps: 60.0,
+            input: None,
+            output: None,
+            generated: false,
+            analysis_at: Instant::now(),
+            analysis_new: false,
+        }
+    }
 }
 #[derive(Clone)]
 pub(super) struct Picture {

@@ -7,14 +7,14 @@ use anyhow::{Result, ensure};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
+use farwing_net::channel::{Channel, WeakChannel};
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Status {
     pub active: bool,
@@ -23,7 +23,7 @@ pub(crate) struct Status {
 #[derive(Default)]
 struct State {
     capabilities: executor::Capabilities,
-    channels: HashMap<String, Weak<RTCDataChannel>>,
+    channels: HashMap<String, WeakChannel>,
     generation: u64,
     incoming: Option<mpsc::Sender<(u64, Vec<u8>)>>,
     receiver: Option<mpsc::Receiver<(u64, Vec<u8>)>>,
@@ -48,39 +48,36 @@ impl Receiver {
             state.capabilities = capabilities;
         }
     }
-    pub fn bind(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn bind(&self, channel: &Channel) {
         let mut s = lock(&self.0);
         if s.channels
             .get(channel.label())
-            .is_some_and(|old| !old.ptr_eq(&Arc::downgrade(channel)))
+            .is_some_and(|old| !old.ptr_eq(&channel.downgrade()))
         {
             s.generation = s.generation.wrapping_add(1);
         }
         s.channels
-            .insert(channel.label().to_owned(), Arc::downgrade(channel));
+            .insert(channel.label().to_owned(), channel.downgrade());
     }
-    pub fn close(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn close(&self, channel: &Channel) {
         let mut s = lock(&self.0);
         if s.channels
             .get(channel.label())
-            .is_some_and(|old| old.ptr_eq(&Arc::downgrade(channel)))
+            .is_some_and(|old| old.ptr_eq(&channel.downgrade()))
         {
             s.channels.remove(channel.label());
             s.generation = s.generation.wrapping_add(1);
         }
     }
-    pub async fn receive(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<bool> {
-        if !executor::claims(bytes) {
-            return Ok(false);
-        }
+    pub async fn receive(&self, channel: &Channel, bytes: &[u8]) -> Result<()> {
         let delivery = {
             let s = lock(&self.0);
             if !s
                 .channels
                 .get(channel.label())
-                .is_some_and(|old| old.ptr_eq(&Arc::downgrade(channel)))
+                .is_some_and(|old| old.ptr_eq(&channel.downgrade()))
             {
-                return Ok(true);
+                return Ok(());
             }
             s.incoming.clone().map(|tx| (tx, s.generation))
         };
@@ -89,7 +86,7 @@ impl Receiver {
                 .await
                 .map_err(|_| anyhow::anyhow!(t().features.host_file_queue_closed))?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 pub(super) async fn run(
@@ -116,8 +113,8 @@ pub(super) async fn run(
             let open = |name| {
                 s.channels
                     .get(name)
-                    .and_then(Weak::upgrade)
-                    .is_some_and(|c| c.ready_state() == RTCDataChannelState::Open)
+                    .and_then(WeakChannel::upgrade)
+                    .is_some_and(|c| c.is_open())
             };
             (
                 s.generation,
@@ -206,7 +203,7 @@ async fn send(
             } else {
                 crate::protocol::peer::channel::SESSION
             })
-            .and_then(Weak::upgrade)
+            .and_then(WeakChannel::upgrade)
             .ok_or_else(|| anyhow::anyhow!(t().features.host_file_channel_closed))?
     };
     let permitted = || lease.requested() && (lease.file_access() || rejection);

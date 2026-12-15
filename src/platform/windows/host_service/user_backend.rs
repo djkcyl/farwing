@@ -26,6 +26,7 @@ fn remember(pid: u32, process: Handle) {
 }
 /// `pid` is the signed-in user's backend in `session`: this image, that
 /// session, the user's own logon (needs the service's privileges).
+#[cfg(feature = "desktop")]
 pub(super) fn verify(pid: u32, session: u32) -> Result<()> {
     ensure!(
         process::session(pid)? == session,
@@ -368,6 +369,7 @@ impl Lease {
         }
     }
 }
+#[cfg(feature = "desktop")]
 fn user_sid(session: u32) -> Result<String> {
     Ok(user_identity(session)?.0)
 }
@@ -419,6 +421,7 @@ fn user_identity(session: u32) -> Result<Identity> {
     token_identity(token.0)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn idle() -> Result<bool> {
     use windows::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
     let session = process::session(std::process::id())?;
@@ -456,6 +459,7 @@ pub(crate) fn idle() -> Result<bool> {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn supervise(running: impl Fn() -> bool) -> Result<()> {
     let mut launched: Option<(u32, process::Agent)> = None;
     let mut observer: Option<(u32, Pipe)> = None;

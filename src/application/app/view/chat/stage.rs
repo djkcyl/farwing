@@ -274,7 +274,7 @@ fn picture(chat: &ChatService, source: &Source, big: bool, low: bool, call: bool
 /// when there is none yet.
 fn paint_picture(ui: &egui::Ui, chat: &ChatService, source: &Source, rect: Rect, big: bool, low: bool, call: bool) -> Option<Rect> {
     let picture = picture(chat, source, big, low, call)?;
-    let Some(id) = crate::ui::video_textures::texture(picture.handle) else {
+    let Some(id) = crate::ui::video_textures::texture(picture) else {
         ui.ctx().request_repaint();
         return None;
     };

@@ -4,7 +4,8 @@
 use bytes::Bytes;
 
 use crate::media::VideoCodec;
-use crate::media::decoder::{DecoderCandidate, NativeVideoDecoder};
+use crate::media::decoder::{NativeVideoDecoder, PlaybackTarget, preferred_candidates};
+use farwing_client_core::media::decoder::{DecoderCandidate, same_configuration, supports};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::video_format::VideoFormatSignature;
 
@@ -31,7 +32,7 @@ pub(crate) struct DecoderPool {
 
     software_slot: Option<std::rc::Rc<crate::media::decoder::software_slot::SoftwareSlot>>,
 
-    writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
+    target: PlaybackTarget,
 }
 
 pub(crate) struct DecoderTransition {
@@ -52,7 +53,7 @@ impl DecoderPool {
         extra_data: Bytes,
     ) -> Self {
         let candidates =
-            DecoderCandidate::preferred(codec, preference, decoder.surface_writer().as_ref())
+            preferred_candidates(codec, preference, decoder.target())
                 .into_iter()
                 .map(|kind| Candidate {
                     kind,
@@ -66,7 +67,7 @@ impl DecoderPool {
         Self {
             software_slot: decoder.software_slot(),
 
-            writer: decoder.surface_writer(),
+            target: decoder.target().clone(),
             decoder: Some(decoder),
             candidates,
             active,
@@ -191,7 +192,7 @@ impl DecoderPool {
         if codec_changed {
             self.codec = codec;
             self.candidates =
-                DecoderCandidate::preferred(codec, self.preference, self.writer.as_ref())
+                preferred_candidates(codec, self.preference, &self.target)
                     .into_iter()
                     .map(|kind| Candidate {
                         kind,
@@ -230,12 +231,7 @@ impl DecoderPool {
         keyframe: bool,
         input_format: Option<VideoFormatSignature>,
     ) -> DecoderTransition {
-        if result == VideoDecodeResult::Decoded {
-            self.error_count = 0;
-        } else if result.counts_towards_fallback(keyframe) {
-            self.error_count = self.error_count.saturating_add(1);
-        }
-        if self.error_count < 5 && result != VideoDecodeResult::Fallback {
+        if !crate::media::decoder_result::should_fallback(&mut self.error_count, result, keyframe) {
             return DecoderTransition {
                 replaced: false,
                 result: Some(result),
@@ -330,7 +326,7 @@ impl DecoderPool {
                 height,
                 self.frame_rate,
                 self.extra_data.clone(),
-                self.writer.clone(),
+                self.target.clone(),
                 self.software_slot.clone(),
             ) {
                 Ok(mut decoder) => {
@@ -343,9 +339,7 @@ impl DecoderPool {
                     }
                     decoder.set_notification(self.notification.clone());
 
-                    if let Some(writer) = decoder.surface_writer() {
-                        self.writer = Some(writer);
-                    }
+                    self.target = decoder.target().clone();
                     self.active = index;
                     self.decoder = Some(decoder);
                     return true;
@@ -365,36 +359,4 @@ impl DecoderPool {
         }
         false
     }
-}
-
-fn supports(kind: DecoderCandidate, codec: VideoCodec, format: VideoFormatSignature) -> bool {
-    match kind {
-        DecoderCandidate::WindowsD3d11 { .. } => {
-            (format.chroma_format_idc == 1
-                || matches!(codec, VideoCodec::H265 | VideoCodec::Av1)
-                    && format.chroma_format_idc == 3)
-                && format.bit_depth_luma == format.bit_depth_chroma
-                && (format.bit_depth_luma == 8
-                    || matches!(codec, VideoCodec::H265 | VideoCodec::Av1)
-                        && format.bit_depth_luma == 10)
-        }
-        DecoderCandidate::Software => {
-            farwing_codec::Format {
-                codec,
-                chroma: format.chroma_format_idc,
-                depth: format.bit_depth_luma,
-            }
-            .can_decode()
-                && format.bit_depth_luma == format.bit_depth_chroma
-        }
-    }
-}
-
-fn same_configuration(a: VideoFormatSignature, b: VideoFormatSignature) -> bool {
-    a.chroma_format_idc == b.chroma_format_idc
-        && a.bit_depth_luma == b.bit_depth_luma
-        && a.coded_width == b.coded_width
-        && a.coded_height == b.coded_height
-        && a.visible_width == b.visible_width
-        && a.visible_height == b.visible_height
 }

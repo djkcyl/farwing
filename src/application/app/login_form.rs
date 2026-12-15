@@ -1,5 +1,6 @@
 //! Login page state: the Farwing Server address, its certificate trust and the
 //! account credentials.
+use crate::account::server::ProfileServer as _;
 use super::*;
 use crate::account::server::{CertificateProbe, ServerConfig};
 use crate::i18n::t;

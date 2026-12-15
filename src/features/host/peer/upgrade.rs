@@ -1,9 +1,9 @@
 //! Local installer notification over the existing, reliable TEXT channel.
 use super::ReportTarget;
 use anyhow::{Context, Result, ensure};
+use farwing_net::channel::WeakChannel;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 pub(crate) struct UpdateNotice {
     routes: ReportTarget,
@@ -30,29 +30,21 @@ impl UpdateNotice {
                 .borrow()
                 .text
                 .as_ref()
-                .and_then(std::sync::Weak::upgrade)
+                .and_then(WeakChannel::upgrade)
                 .context("更新通知通道尚未就绪")?;
             ensure!(
-                channel.ordered()
-                    && channel.max_packet_lifetime().is_none()
-                    && channel.max_retransmits().is_none(),
+                channel.is_reliable_ordered(),
                 "更新通知需要已就绪的可靠有序通道"
             );
-            match channel.ready_state() {
-                RTCDataChannelState::Open => {}
-                RTCDataChannelState::Closing | RTCDataChannelState::Closed => {
-                    // A TEXT close alone is not proof that the media session ended.
-                    self.cancel.cancelled().await;
-                    return Ok(false);
-                }
-                _ => anyhow::bail!("更新通知通道尚未就绪"),
+            if channel.is_closing_or_closed() {
+                // A TEXT close alone is not proof that the media session ended.
+                self.cancel.cancelled().await;
+                return Ok(false);
             }
+            ensure!(channel.is_open(), "更新通知通道尚未就绪");
             let bytes = crate::features::stream_control::publisher::update_started();
             if let Err(error) = crate::transport::outbox::send(&channel, bytes::Bytes::from(bytes)).await {
-                if matches!(
-                    channel.ready_state(),
-                    RTCDataChannelState::Closing | RTCDataChannelState::Closed
-                ) {
+                if channel.is_closing_or_closed() {
                     self.cancel.cancelled().await;
                     return Ok(false);
                 }
@@ -65,10 +57,7 @@ impl UpdateNotice {
                 if channel.buffered_amount().await == 0 {
                     return Ok(true);
                 }
-                if matches!(
-                    channel.ready_state(),
-                    RTCDataChannelState::Closing | RTCDataChannelState::Closed
-                ) {
+                if channel.is_closing_or_closed() {
                     self.cancel.cancelled().await;
                     return Ok(false);
                 }

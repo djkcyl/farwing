@@ -5,6 +5,7 @@ use crate::features::{
     remote_cursor::{self, CursorImage},
 };
 use base64::Engine;
+use farwing_net::channel::WeakChannel;
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -17,7 +18,7 @@ pub(super) async fn run(
     mut route: watch::Receiver<ReportRoutes>,
     cancel: CancellationToken,
     lease: crate::features::host::Lease,
-    kcp: crate::transport::fct::FctControl,
+    kcp: farwing_net::fct::FctControl,
 ) {
     let mut timer = tokio::time::interval(Duration::from_millis(33));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -29,7 +30,7 @@ pub(super) async fn run(
             return;
         }
         let routes = route.borrow_and_update().clone();
-        let Some(channel) = routes.control.as_ref().and_then(std::sync::Weak::upgrade) else {
+        let Some(channel) = routes.control.as_ref().and_then(WeakChannel::upgrade) else {
             continue;
         };
         if revision != Some(routes.revision) {

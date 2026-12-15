@@ -1,6 +1,7 @@
 use super::*;
 use crate::i18n::t;
-use std::os::windows::{io::AsRawHandle, process::CommandExt};
+pub(crate) use crate::platform::windows::process_job::Job;
+use std::os::windows::process::CommandExt;
 use std::{
     io::BufRead,
     process::{Child, Command, Stdio},
@@ -13,10 +14,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
-    System::{
-        JobObjects::*,
-        Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
-    },
+    System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
 };
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -460,31 +458,6 @@ fn validate(rendered: &sdk::Rendered) -> Result<()> {
         );
     }
     Ok(())
-}
-pub(crate) struct Job(HANDLE);
-impl Job {
-    pub(crate) fn attach(child: &Child) -> Result<Self> {
-        let job = Self(unsafe { CreateJobObjectW(None, None) }?);
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        unsafe {
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as _,
-                size_of_val(&info) as u32,
-            )?;
-            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))?;
-        }
-        Ok(job)
-    }
-}
-impl Drop for Job {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
 }
 pub(super) struct AnalysisSlot(HANDLE);
 impl AnalysisSlot {

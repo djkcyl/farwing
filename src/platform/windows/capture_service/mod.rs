@@ -1,21 +1,25 @@
 //! Privileged capture only. Account, encoding and network ownership stay in the GUI.
+#[cfg(feature = "desktop")]
 mod agent;
 mod client;
 mod texture;
-use super::{
-    capture::Screen,
-    host_service::{pipe::Pipe, process},
-};
+use super::capture::Screen;
+#[cfg(feature = "desktop")]
+use super::host_service::{pipe::Pipe, process};
 use crate::i18n::t;
+#[cfg(feature = "desktop")]
 pub(crate) use agent::run as agent;
 use anyhow::{Result, ensure};
 pub(crate) use client::Client;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop")]
 use std::time::{Duration, Instant};
 static NAME: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::product::pipe_name("Capture.v1"));
+#[cfg(feature = "desktop")]
 static AGENT_PREFIX: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::product::pipe_name("Capture.Agent."));
+#[cfg(feature = "desktop")]
 const LIMIT: u32 = 8;
 
 #[derive(Serialize, Deserialize)]
@@ -68,6 +72,7 @@ fn counter() -> Result<(i64, i64)> {
     ensure!(frequency > 0, "{}", t().system.capture_clock_unavailable);
     Ok((now, frequency))
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn serve(running: impl Fn() -> bool + Sync) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let mut workers = Vec::new();
@@ -94,6 +99,7 @@ pub(crate) fn serve(running: impl Fn() -> bool + Sync) -> Result<()> {
         Ok(())
     })
 }
+#[cfg(feature = "desktop")]
 fn relay(pipe: Pipe, running: &impl Fn() -> bool) -> Result<()> {
     let pid = pipe.peer_pid(true)?;
     super::host_service::install::verify_client(pid)?;

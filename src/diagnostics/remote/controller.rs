@@ -5,14 +5,13 @@ use super::*;
 use crate::transport::transfer::{self, Chunk, Flow, Window};
 use anyhow::{Result, ensure};
 use bytes::Bytes;
+use farwing_net::channel::{Channel, WeakChannel};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Phase {
@@ -38,8 +37,8 @@ pub(crate) struct Snapshot {
 struct State {
     generation: u64,
     view: Snapshot,
-    session: Weak<RTCDataChannel>,
-    bulk: Weak<RTCDataChannel>,
+    session: WeakChannel,
+    bulk: WeakChannel,
     /// Messages and chunks of the running download.
     inbox: Option<(u32, mpsc::UnboundedSender<Incoming>)>,
     requests: u32,
@@ -98,7 +97,7 @@ impl Controller {
                 _ = job.cancelled() => Err(anyhow::anyhow!("{}", crate::i18n::t().session.rdiag_cancelled)),
                 result = download(&owner, generation, &session, &bulk, id, stream, rx, &job) => result,
             };
-            if result.is_err() && !stop.is_cancelled() && session.ready_state() == RTCDataChannelState::Open {
+            if result.is_err() && !stop.is_cancelled() && session.is_open() {
                 let _ = crate::transport::outbox::send(
                     &session,
                     Bytes::from(frame(0, 0, Body::Cancel(Cancel { stream }))),
@@ -152,7 +151,7 @@ impl Controller {
         }
     }
     /// Bind the session or bulk channel of a (new) connection.
-    pub fn bind(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn bind(&self, channel: &Channel) {
         let mut s = lock(&self.0);
         match channel.label() {
             crate::protocol::peer::channel::SESSION => {
@@ -161,9 +160,9 @@ impl Controller {
                 s.view = Snapshot::default();
                 s.inbox = None;
                 s.stop = CancellationToken::new();
-                s.session = Arc::downgrade(channel);
+                s.session = channel.downgrade();
             }
-            crate::protocol::peer::channel::BULK => s.bulk = Arc::downgrade(channel),
+            crate::protocol::peer::channel::BULK => s.bulk = channel.downgrade(),
             _ => {}
         }
     }
@@ -208,8 +207,8 @@ impl Drop for Partial {
 async fn download(
     owner: &Controller,
     generation: u64,
-    session: &Arc<RTCDataChannel>,
-    bulk: &Arc<RTCDataChannel>,
+    session: &Channel,
+    bulk: &Channel,
     id: u32,
     stream: u32,
     mut inbox: mpsc::UnboundedReceiver<Incoming>,

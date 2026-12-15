@@ -104,33 +104,28 @@ impl std::fmt::Display for ModuleName {
         f.write_str(self.text())
     }
 }
-impl From<ModuleName> for egui::WidgetText {
-    fn from(name: ModuleName) -> Self {
-        name.text().into()
-    }
-}
 macro_rules! modules {
     ($(($id:literal, $external:literal, [$($target:literal),+])),+ $(,)?) => {
         pub const MODULES: &[Module] = &[$(Module {id: $id, name: ModuleName($id), external: $external, targets: &[$($target),+] }),+];
     };
 }
 modules! {
-    ("app", false, ["farwing::application::app", "farwing::session::controller"]),
-    ("auth", false, ["farwing::account::auth", "farwing::account::login", "farwing::account::session_restore"]),
-    ("api", false, ["farwing::account::api", "farwing::account::client", "farwing::account::nrd_http", "farwing::account::assist"]),
-    ("presence", false, ["farwing::session::presence", "farwing::session::device_session"]),
-    ("host", false, ["farwing::features::host", "farwing_codec::encoder", "farwing::platform::windows::software_encoder", "farwing::media::encoding", "farwing::platform::windows::capture", "farwing::platform::windows::encoder", "farwing::platform::windows::nvenc", "farwing::platform::windows::amf", "farwing::platform::windows::qsv", "farwing::platform::windows::gdi", "farwing::platform::windows::preprocess", "farwing::platform::windows::transfer", "farwing::platform::windows::gpu_conversion", "farwing::platform::windows::cursor", "farwing::platform::windows::wol"]),
-    ("signal", false, ["farwing::transport::signal"]),
-    ("rtc", false, ["farwing::transport::rtc", "farwing::transport::fct"]),
-    ("recovery", false, ["farwing::transport::video_receiver", "farwing::nack_audit", "farwing::transport::rsfec"]),
-    ("decoder", false, ["farwing::media::decoder", "farwing::media::decoder_pool", "farwing::media::decoder_result", "farwing::media::codec_parameters", "farwing_codec::decoder", "farwing_h264", "farwing_av1::bitstream", "farwing_av1::decoder", "farwing::platform::windows::decoder", "farwing::platform::windows::surface"]),
-    ("viewer", false, ["farwing::application::viewer", "farwing::session::controller::windows", "farwing::media::video_color", "farwing::media::video_format", "farwing::platform::windows::video_shader", "farwing::platform::windows::swapchain"]),
-    ("audio", false, ["farwing::media::audio", "farwing::media::microphone"]),
-    ("control", false, ["farwing::features::stream_control", "farwing::features::viewing_settings"]),
+    ("app", false, ["farwing::application::app", "farwing_client_core::session::controller", "farwing::session::controller"]),
+    ("auth", false, ["farwing::account::auth", "farwing_client_core::account::auth", "farwing_client_core::account::login", "farwing_client_core::account::session_restore", "farwing::account::login", "farwing::account::session_restore"]),
+    ("api", false, ["farwing::account::api", "farwing::account::client", "farwing_client_core::account::api", "farwing_client_core::account::client", "farwing_client_core::account::http", "farwing_client_core::account::assist", "farwing::account::nrd_http", "farwing::account::assist"]),
+    ("presence", false, ["farwing::session::presence", "farwing_client_core::session::presence", "farwing_client_core::account::registration", "farwing::session::device_session"]),
+    ("host", false, ["farwing::features::host", "farwing_codec::encoder", "farwing::platform::windows::software_encoder", "farwing::media::encoding", "farwing::media::publish", "farwing_client_core::media::publish", "farwing_client_core::media::encoding", "farwing_client_core::features::host", "farwing_net::send", "farwing::platform::windows::capture", "farwing::platform::windows::encoder", "farwing::platform::windows::nvenc", "farwing::platform::windows::amf", "farwing::platform::windows::qsv", "farwing::platform::windows::gdi", "farwing::platform::windows::preprocess", "farwing::platform::windows::transfer", "farwing::platform::windows::gpu_conversion", "farwing::platform::windows::cursor", "farwing::platform::windows::wol"]),
+    ("signal", false, ["farwing::transport::signal", "farwing::session::host", "farwing_client_core::session::signal", "farwing_client_core::session::host", "farwing_client_core::transport::direct", "farwing_net::signal"]),
+    ("rtc", false, ["farwing::transport::rtc", "farwing::session::controller::forwarding", "farwing_net::rtc", "farwing_net::fct", "farwing_net::nat"]),
+    ("recovery", false, ["farwing_net::video_receiver", "farwing::nack_audit", "farwing_net::rsfec"]),
+    ("decoder", false, ["farwing::media::decoder", "farwing_client_core::media::decoder", "farwing::media::decoder_pool", "farwing::media::decoder_result", "farwing_net::codec_parameters", "farwing_codec::decoder", "farwing_h264", "farwing_av1::bitstream", "farwing_av1::decoder", "farwing::platform::windows::decoder", "farwing::platform::windows::surface"]),
+    ("viewer", false, ["farwing::application::viewer", "farwing_net::video_color", "farwing_net::video_format", "farwing::platform::windows::video_shader", "farwing::platform::windows::swapchain"]),
+    ("audio", false, ["farwing::media::audio", "farwing_client_core::media::audio", "farwing::features::voice::uplink", "farwing::platform::windows::voice_video", "farwing::media::microphone"]),
+    ("control", false, ["farwing::features::stream_control", "farwing_client_core::features::stream_control", "farwing::features::viewing_settings"]),
     ("keyboard", false, ["farwing::application::viewer::windows_keyboard"]),
-    ("mouse", false, ["farwing::application::viewer::windows_mouse", "farwing::application::viewer::windows_cursor", "farwing::features::remote_cursor"]),
+    ("mouse", false, ["farwing::application::viewer::windows_mouse", "farwing::application::viewer::windows_cursor", "farwing::features::remote_cursor", "farwing_client_core::features::remote_cursor"]),
     ("input", false, ["farwing::features::remote_input", "farwing::transport::rtc::input"]),
-    ("performance", false, ["farwing::diagnostics::performance", "farwing::features::network_control", "farwing::transport::timing", "farwing::transport::rtcp_timing", "farwing::transport::rtc::clock"]),
+    ("performance", false, ["farwing::diagnostics::performance", "farwing::features::network_control", "farwing_client_core::features::network_control", "farwing_net::timing", "farwing_net::rtcp_timing", "farwing::transport::rtc::clock", "farwing_net::rtc::clock"]),
     ("plugins", false, ["farwing::plugins"]),
     ("ui", false, ["farwing::ui", "farwing::ui_timing", "farwing::platform::windows::graphics"]),
     ("webrtc", true, ["webrtc", "webrtc_data", "webrtc_util", "interceptor"]),
@@ -172,7 +167,7 @@ impl Settings {
         let mut directives = format!(
             // Hole-punch and path-switch decisions (a few lines per session)
             // go with the application's own.
-            "{},farwing={app},farwing_codec={app},farwing_h264={app},farwing_av1={app},webrtc_ice::agent::punch={app},webrtc_ice::agent::path={app}",
+            "{},farwing={app},farwing_client_core={app},farwing_codec={app},farwing_h264={app},farwing_av1={app},webrtc_ice::agent::punch={app},webrtc_ice::agent::path={app}",
             self.dependencies.directive(),
             app = self.application.directive()
         );

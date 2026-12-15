@@ -61,6 +61,8 @@ pub(in crate::application::viewer) fn player_title_bar(
         } else {
             0.0
         };
+    #[cfg(not(feature = "plugins"))]
+    let view_actions_width = view_actions_width - (crate::ui::theme::VIEWER_CAPTION_BUTTON + 4.0);
     let title = bar.title.trim_start_matches(crate::VIEWER_TITLE_PREFIX);
     let title_width = if bar.screens.device_switch.is_some() {
         crate::ui::controls::viewer_device_button_width(ui, title)
@@ -236,6 +238,7 @@ pub(in crate::application::viewer) fn player_title_bar(
             *bar.plugin_menu_open = false;
         }
     }
+    #[cfg(feature = "plugins")]
     if title_icon_button(
         &mut actions,
         TitleIcon::Plugins,
@@ -368,7 +371,7 @@ pub(in crate::application::viewer) fn player_title_bar(
         .inner;
     action.toggle_mouse = match &holder {
         Some(holder) => mouse_button.on_disabled_hover_text(
-            crate::features::stream_control::control_turn::held_by(&holder.nickname),
+            crate::features::stream_control::held_by(&holder.nickname),
         ),
         None => mouse_button,
     }

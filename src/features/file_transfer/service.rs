@@ -1,140 +1,23 @@
-use super::model::{FileInfo, entry};
 use super::*;
 use crate::i18n::t;
 use crate::account::client::AuthenticatedClient;
 use crate::session::controller::ControllerConnection;
-use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use storage::Store;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Direction {
-    Upload,
-    Download,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum TaskState {
-    Queued,
-    Running,
-    Paused,
-    Failed,
-    Done,
-    Cancelled,
-    Skipped,
-}
-impl TaskState {
-    pub fn label(self) -> &'static str {
-        let text = &t().features;
-        match self {
-            Self::Queued => text.transfer_state_queued,
-            Self::Running => text.transfer_state_running,
-            Self::Paused => text.transfer_state_paused,
-            Self::Failed => text.transfer_state_failed,
-            Self::Done => text.transfer_state_done,
-            Self::Cancelled => text.transfer_cancelled,
-            Self::Skipped => text.transfer_state_skipped,
-        }
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct PartialFile {
-    pub info: FileInfo,
-    pub target: String,
-    pub done: bool,
-    pub skipped: bool,
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Record {
-    pub key: String,
-    pub direction: Direction,
-    pub source: String,
-    pub destination: String,
-    pub policy: i32,
-    pub state: TaskState,
-    pub error: Option<String>,
-    pub total: u64,
-    pub confirmed: u64,
-    pub folder: String,
-    pub files: Vec<FileInfo>,
-    pub partial: Vec<PartialFile>,
-    pub local_root: Option<PathBuf>,
-    pub initialized: bool,
-    pub started: bool,
-}
-impl Record {
-    pub fn new(direction: Direction, source: String, destination: String, policy: i32) -> Self {
-        Self {
-            key: uuid::Uuid::new_v4().to_string(),
-            direction,
-            source,
-            destination,
-            policy,
-            state: TaskState::Queued,
-            error: None,
-            total: 0,
-            confirmed: 0,
-            folder: String::new(),
-            files: vec![],
-            partial: vec![],
-            local_root: None,
-            initialized: false,
-            started: false,
-        }
-    }
-    pub(super) fn completed_bytes(&self) -> u64 {
-        if self.state == TaskState::Done {
-            self.total
-        } else {
-            self.partial
-                .iter()
-                .filter(|p| p.done || p.skipped)
-                .map(|p| p.info.size)
-                .sum()
-        }
-    }
-}
-#[derive(Clone, Default)]
-pub(crate) struct Progress {
-    pub bytes: u64,
-    pub speed: f64,
-    sample: Option<(std::time::Instant, u64)>,
-}
-#[derive(Clone, Default)]
-pub(crate) struct Listing {
-    pub path: String,
-    pub entries: Arc<Vec<FileEntry>>,
-    pub busy: bool,
-    pub error: Option<String>,
-    pub revision: u64,
-}
-#[derive(Clone, Default)]
-pub(crate) struct Snapshot {
-    pub mutation: u64,
-    pub connected: bool,
-    pub connection_generation: u64,
-    pub connecting: bool,
-    pub error: Option<String>,
-    pub local: Listing,
-    pub remote: Listing,
-    pub records: Vec<Arc<Record>>,
-    pub progress: HashMap<String, Progress>,
-    pub operation_busy: bool,
-}
-pub(crate) enum Command {
-    Connect,
-    Browse(bool, String),
-    Add(Vec<Record>),
-    Pause(String),
-    Resume(String),
-    Cancel(String),
-    Remove(String),
-    PauseAll,
-    ResumeAll,
-    ClearCompleted,
-    Create(bool, String, String),
-    Rename(bool, String, String),
-    Delete(bool, String, bool),
-}
+pub(crate) use farwing_client_core::features::file_transfer::state::{
+    Command, Direction, Record, Snapshot, TaskState, join_remote,
+};
+#[cfg(feature = "desktop")]
+pub(crate) use farwing_client_core::features::file_transfer::state::Listing;
+
 struct Service {
     state: Arc<Mutex<Snapshot>>,
     commands: mpsc::Sender<Command>,
@@ -189,20 +72,7 @@ impl Repository {
         }
         self.store.save(&next)?;
         *records = next;
-        let mut view = lock(&self.view);
-        let completed = record.state == TaskState::Done
-            && !view
-                .records
-                .iter()
-                .any(|r| r.key == record.key && r.state == TaskState::Done);
-        if let Some(item) = view.records.iter_mut().find(|r| r.key == record.key) {
-            *item = Arc::new(record.clone());
-        } else {
-            view.records.push(Arc::new(record.clone()));
-        }
-        if completed {
-            view.mutation = view.mutation.wrapping_add(1);
-        }
+        lock(&self.view).saved(record);
         Ok(())
     }
     pub fn report(&self, error: String) {
@@ -212,23 +82,7 @@ impl Repository {
         lock(&self.view).progress.get(key).map_or(0, |p| p.bytes)
     }
     pub fn progress(&self, key: &str, bytes: u64, finished: bool) {
-        let mut s = lock(&self.view);
-        let p = s.progress.entry(key.into()).or_default();
-        let now = std::time::Instant::now();
-        if let Some((old, n)) = p.sample {
-            let dt = now.duration_since(old).as_secs_f64();
-            if dt >= 0.5 {
-                p.speed = bytes.saturating_sub(n) as f64 / dt;
-                p.sample = Some((now, bytes));
-            }
-        } else {
-            p.sample = Some((now, bytes));
-        }
-        p.bytes = bytes;
-        if finished {
-            p.speed = 0.;
-            p.sample = None;
-        }
+        lock(&self.view).update_progress(key, bytes, finished);
     }
     fn get(&self, key: &str) -> Option<Record> {
         lock(&self.records).iter().find(|r| r.key == key).cloned()
@@ -677,7 +531,7 @@ async fn run(
                                 None => Err(anyhow::anyhow!("{}", t().features.transfer_connection_not_ready)),
                             }
                         } else {
-                            tokio::task::spawn_blocking(move || local_list(&path))
+                            tokio::task::spawn_blocking(move || storage::local_list(&path))
                                 .await
                                 .unwrap_or_else(|e| Err(e.into()))
                         };
@@ -856,72 +710,6 @@ fn pause_queued(repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
-    if path == ":/" {
-        let mut entries: Vec<_> = ('A'..='Z')
-            .filter_map(|c| {
-                let path = format!("{c}:\\");
-                PathBuf::from(&path).is_dir().then(|| FileEntry {
-                    entry_type: entry::DRIVE,
-                    name: format!("({c}:)"),
-                    full_path: path,
-                    icon_type: "disk".into(),
-                    ..Default::default()
-                })
-            })
-            .collect();
-        entries.extend(
-            crate::platform::windows::file_locations::known_folders()
-                .into_iter()
-                .map(|(path, name, icon)| FileEntry {
-                    entry_type: entry::DIRECTORY,
-                    name: name.into(),
-                    full_path: path.to_string_lossy().into_owned(),
-                    icon_type: icon.into(),
-                    ..Default::default()
-                }),
-        );
-        return Ok(entries);
-    }
-    let root = storage::canonical_dir(std::path::Path::new(path))?;
-    let mut entries = vec![];
-    for e in std::fs::read_dir(root)? {
-        let e = e?;
-        let m = std::fs::symlink_metadata(e.path())?;
-        use std::os::windows::fs::MetadataExt;
-        let link = m.file_attributes() & 0x400 != 0;
-        entries.push(FileEntry {
-            entry_type: match (m.is_dir(), link) {
-                (true, true) => entry::DIRECTORY_LINK,
-                (true, false) => entry::DIRECTORY,
-                (false, true) => entry::FILE_LINK,
-                (false, false) => entry::FILE,
-            },
-            name: e.file_name().to_string_lossy().into_owned(),
-            size: m.len(),
-            modified_ns: storage::modified_ns(&m),
-            full_path: e.path().to_string_lossy().into_owned(),
-            // Files carry their extension (with the dot) as the icon; the
-            // root locations above use named icons instead.
-            icon_type: if m.is_dir() {
-                String::new()
-            } else {
-                e.path()
-                    .extension()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| format!(".{}", v.to_string_lossy()))
-                    .unwrap_or_default()
-            },
-            hidden: m.file_attributes() & 0x2 != 0,
-        });
-        ensure!(entries.len() <= storage::MAX_FILES, "{}", t().features.transfer_too_many_entries);
-    }
-    entries.sort_by(|a, b| {
-        (a.entry_type >= entry::FILE, a.name.to_lowercase())
-            .cmp(&(b.entry_type >= entry::FILE, b.name.to_lowercase()))
-    });
-    Ok(entries)
-}
 async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToken) -> Result<()> {
     let (remote, path, name, kind) = match c {
         Command::Create(r, p, n) => (r, p, n, 0),
@@ -983,16 +771,4 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
         Ok(())
     })
     .await?
-}
-pub(crate) fn join_remote(parent: &str, name: &str) -> String {
-    let separator = if parent.contains('\\') || parent.as_bytes().get(1) == Some(&b':') {
-        '\\'
-    } else {
-        '/'
-    };
-    format!(
-        "{}{separator}{}",
-        parent.trim_end_matches(['\\', '/']),
-        name
-    )
 }

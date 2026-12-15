@@ -360,15 +360,16 @@ impl DeviceCenterApp {
                     Err(error) => self.status = StatusMessage::error(error.to_string()),
                 }
             }
-            use crate::features::host::{EncoderCodec, EncoderMode, EncodingSettings};
+            use crate::media::publish::{EncoderCodec, EncoderMode, EncodingSettings};
             let original = host.encoding_settings();
             let mut selected = original;
             let capabilities = host.capabilities();
+            let backend = crate::media::publish::backend_filter();
             let available = |settings: EncodingSettings| {
                 settings.validate().is_ok()
                     && capabilities
                         .as_ref()
-                        .is_none_or(|caps| caps.codecs.iter().any(|cap| settings.accepts(cap)))
+                        .is_none_or(|caps| caps.codecs.iter().any(|cap| settings.accepts(cap, backend)))
             };
             form_row(
                 ui,

@@ -30,12 +30,14 @@ pub mod diagnostics;
 pub mod features;
 pub mod i18n;
 pub mod media;
-pub mod protocol;
+pub use farwing_client_core::protocol;
 pub mod session;
 pub(crate) mod storage;
 pub mod transport;
 
+#[cfg(feature = "plugins")]
 pub mod plugins;
+#[cfg(feature = "controller")]
 mod ui;
 
 mod platform;

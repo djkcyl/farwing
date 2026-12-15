@@ -4,19 +4,24 @@ use egui::{FontId, Rect, Sense};
 
 #[derive(Clone, Copy)]
 pub(crate) enum DialogIcon {
+    #[cfg(feature = "desktop")]
     Required,
     Waiting,
     Error,
     Ready,
     Warning,
     Info,
+    #[cfg(feature = "desktop")]
     Edit,
+    #[cfg(feature = "desktop")]
     Files,
 }
 
 fn paint_dialog_icon(ui: &mut egui::Ui, rect: Rect, icon: DialogIcon) {
     let color = match icon {
-        DialogIcon::Required | DialogIcon::Warning => theme::AMBER,
+        #[cfg(feature = "desktop")]
+        DialogIcon::Required => theme::AMBER,
+        DialogIcon::Warning => theme::AMBER,
         DialogIcon::Error => theme::RED,
         _ => theme::ACCENT,
     };
@@ -56,13 +61,16 @@ fn paint_dialog_icon(ui: &mut egui::Ui, rect: Rect, icon: DialogIcon) {
             line(vec2(-7., 0.), vec2(-2., 5.));
             line(vec2(-2., 5.), vec2(7., -5.));
         }
+        #[cfg(feature = "desktop")]
         DialogIcon::Required => {
             line(vec2(0., 6.), vec2(0., -7.));
             line(vec2(-5., -2.), vec2(0., -7.));
             line(vec2(0., -7.), vec2(5., -2.));
             line(vec2(-8., 8.), vec2(8., 8.));
         }
+        #[cfg(feature = "desktop")]
         DialogIcon::Files => paint_file_icon(&p, rect, color, true),
+        #[cfg(feature = "desktop")]
         DialogIcon::Edit => {
             p.add(egui::Shape::closed_line(
                 vec![

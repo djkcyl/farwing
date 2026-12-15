@@ -821,7 +821,7 @@ impl State {
                 );
             }
             self.driver = Some(Heartbeat::open()?);
-            if let Some(adapter) = capture::encoding_adapters()?.first() {
+            if let Some(adapter) = crate::platform::graphics::encoding_adapters()?.first() {
                 // Reasserting the render adapter can disturb a live fallback.
                 // All displays on our adapter already share its selected GPU.
                 if !targets.iter().any(|t| {

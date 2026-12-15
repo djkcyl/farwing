@@ -1,14 +1,20 @@
 use super::{
-    model::FileInfo,
-    service::{PartialFile, Record},
-    wire::{self, conflict},
+    model::{FileEntry, FileInfo, PartialFile, entry},
+    wire,
 };
+#[cfg(feature = "controller")]
+use super::service::Record;
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
+pub(super) use farwing_client_core::features::file_transfer::plan::{Holding, MAX_FILES};
+use farwing_client_core::features::file_transfer::plan::{self as resume, Conflict, Existing};
+#[cfg(any(feature = "controller", test))]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "controller")]
+use std::io::Read;
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
+    io::{Seek, SeekFrom},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -18,9 +24,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) const MAX_FILES: usize = 100_000;
-/// Bytes before a resume point whose SHA-256 both sides compare (§8).
-pub(super) const TAIL: u64 = 1024 * 1024;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -70,20 +73,10 @@ pub(super) fn safe_relative(name: &str) -> Result<PathBuf> {
     Ok(result)
 }
 pub(super) fn validate_manifest(files: &[FileInfo]) -> Result<u64> {
-    ensure!(files.len() <= MAX_FILES, "{}", t().features.transfer_manifest_too_large);
-    let mut names = std::collections::HashSet::new();
-    let mut total = 0u64;
-    for f in files {
-        safe_relative(&f.rel_path)?;
-        ensure!(
-            names.insert(f.rel_path.replace('/', "\\").to_lowercase()),
-            "{}", t().features.transfer_manifest_duplicate
-        );
-        ensure!(!f.directory || f.size == 0, "{}", t().features.transfer_manifest_directory_data);
-        total = total.checked_add(f.size).context(t().features.transfer_size_overflow)?;
-        ensure!(f.size <= i64::MAX as u64, "{}", t().features.transfer_size_out_of_range);
-    }
-    Ok(total)
+    resume::validate_manifest(files, |name| {
+        safe_relative(name)?;
+        Ok(name.replace('/', "\\").to_lowercase())
+    })
 }
 /// Modification time in nanoseconds since the Unix epoch (100 ns steps).
 pub(super) fn modified_ns(m: &std::fs::Metadata) -> u64 {
@@ -288,37 +281,8 @@ pub(super) fn open_source(root: &Path, item: &FileInfo) -> Result<File> {
     );
     Ok(f)
 }
-/// SHA-256 of the at most [`TAIL`] bytes of `file` before `offset`; empty at 0.
-pub(super) fn tail_sha256(file: &mut File, offset: u64) -> Result<Vec<u8>> {
-    if offset == 0 {
-        return Ok(Vec::new());
-    }
-    let start = offset - offset.min(TAIL);
-    file.seek(SeekFrom::Start(start))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    let mut remaining = offset - start;
-    while remaining > 0 {
-        let n = remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..n])?;
-        hasher.update(&buffer[..n]);
-        remaining -= n as u64;
-    }
-    Ok(hasher.finalize().to_vec())
-}
-/// The start a sender can confirm for `plan` of its source `item`: the
-/// receiver's offset when its tail matches the same bytes here, else 0.
 pub(super) fn confirm(root: &Path, item: &FileInfo, plan: &wire::ItemPlan) -> Result<u64> {
-    if plan.skip || plan.offset == 0 || item.directory {
-        return Ok(0);
-    }
-    ensure!(plan.offset <= item.size, "{}", t().features.transfer_resume_offset_beyond_source);
-    let mut file = open_source(root, item)?;
-    Ok(if tail_sha256(&mut file, plan.offset)? == plan.tail_sha256 {
-        plan.offset
-    } else {
-        0
-    })
+    resume::confirm(item, plan, || open_source(root, item))
 }
 // Hold ancestor directory handles without FILE_SHARE_DELETE until finalization.
 // This prevents a selected parent being swapped for a junction during a write.
@@ -354,11 +318,6 @@ pub(super) struct Receiving {
     pub position: u64,
     pub _locks: Vec<File>,
 }
-/// What a receiver offers for one manifest item, and the record entry it keeps.
-pub(super) struct Holding {
-    pub plan: wire::ItemPlan,
-    pub partial: PartialFile,
-}
 /// Decide where receiving `item` under `root` starts: its partial file (with
 /// the tail digest), already saved, skipped by `policy`, or from the start.
 pub(super) fn plan(
@@ -370,88 +329,37 @@ pub(super) fn plan(
 ) -> Result<Holding> {
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "{}", t().features.transfer_resume_task_invalid);
     let relative = safe_relative(&item.rel_path)?;
-    let skip = |partial: PartialFile| Holding {
-        plan: wire::ItemPlan {
-            skip: true,
-            ..Default::default()
-        },
-        partial,
-    };
-    if let Some(old) = old {
-        ensure!(
-            old.info.same(item),
-            wire::Failure::new(wire::code::CHANGED, t().features.transfer_source_changed)
-        );
-        if old.done || old.skipped {
-            return Ok(skip(old.clone()));
-        }
-        if !item.directory {
-            let target = safe_relative(&old.target)?;
-            let temp = temp_path(root, &target, key);
-            match std::fs::symlink_metadata(&temp) {
-                Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
-                    let _locks = parents(root, &target, false)?;
-                    let mut file = OpenOptions::new()
-                        .read(true)
-                        .share_mode(1)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(&temp)?;
-                    check_handle(&file, root)?;
-                    let offset = file.metadata()?.len();
-                    if offset <= item.size {
-                        return Ok(Holding {
-                            plan: wire::ItemPlan {
-                                offset,
-                                tail_sha256: tail_sha256(&mut file, offset)?,
-                                skip: false,
-                            },
-                            partial: old.clone(),
-                        });
-                    }
-                }
-                Ok(_) => anyhow::bail!("{}", t().features.transfer_resume_temp_replaced),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Saved just before its record was: the target carries the
-                    // item's size and time from finalization.
-                    if finalized(&root.join(&target), item) {
-                        return Ok(skip(PartialFile {
-                            done: true,
-                            ..old.clone()
-                        }));
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        return Ok(Holding {
-            plan: Default::default(),
-            partial: old.clone(),
-        });
-    }
-    let partial = PartialFile {
-        info: item.clone(),
-        target: item.rel_path.clone(),
-        done: false,
-        skipped: false,
-    };
-    if !item.directory && policy == conflict::SKIP && root.join(&relative).exists() {
-        return Ok(skip(PartialFile {
-            skipped: true,
-            ..partial
-        }));
-    }
-    Ok(Holding {
-        plan: Default::default(),
-        partial,
+    resume::plan(item, policy, old, || root.join(&relative).exists(), |name| {
+        inspect_partial(root, key, name, item.size)
     })
 }
-fn finalized(path: &Path, item: &FileInfo) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| {
-        m.is_file()
-            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && m.len() == item.size
-            && item.same_time(modified_ns(&m))
-    })
+
+fn inspect_partial(root: &Path, key: &str, name: &str, size: u64) -> Result<Existing> {
+    let target = safe_relative(name)?;
+    let temp = temp_path(root, &target, key);
+    match std::fs::symlink_metadata(&temp) {
+        Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
+            let _locks = parents(root, &target, false)?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&temp)?;
+            check_handle(&file, root)?;
+            let offset = file.metadata()?.len();
+            Existing::partial(&mut file, offset, size)
+        }
+        Ok(_) => anyhow::bail!("{}", t().features.transfer_resume_temp_replaced),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(root.join(&target)) {
+                Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
+                    Ok(Existing::Saved { size: m.len(), modified_ns: modified_ns(&m) })
+                }
+                _ => Ok(Existing::Missing),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 /// Open the partial file of `partial` positioned at `offset`; the bytes
 /// after `offset` are discarded.
@@ -531,26 +439,6 @@ fn seal(file: &File, mtime_ns: u64) -> Result<()> {
     unsafe { SetFileInformationByHandle(handle, FileBasicInfo, (&raw const update).cast(), size) }?;
     Ok(())
 }
-fn unique_name(root: &Path, relative: &Path) -> Result<PathBuf> {
-    let stem = relative
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .context(t().features.transfer_file_name_invalid)?
-        .to_owned();
-    let ext = relative
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| format!(".{s}"))
-        .unwrap_or_default();
-    let mut target = relative.to_path_buf();
-    for n in 1..10000 {
-        target.set_file_name(format!("{stem} ({n}){ext}"));
-        if std::fs::symlink_metadata(root.join(&target)).is_err() {
-            return Ok(target);
-        }
-    }
-    anyhow::bail!("{}", t().features.transfer_unique_name_unavailable)
-}
 /// Save a complete partial file under its final name per `policy`: replace
 /// (overwrite), pick a free "name (n)" (rename) or drop it (skip) when the
 /// name is taken by then.
@@ -587,14 +475,16 @@ pub(super) async fn finish(
                 not_link(&root.join(&target))?.is_file(),
                 "{}", t().features.transfer_target_became_directory
             );
-            match policy {
-                conflict::OVERWRITE => replace = true,
-                conflict::SKIP => {
+            match resume::on_conflict(&relative, policy, |name| {
+                std::fs::symlink_metadata(root.join(name)).is_ok()
+            })? {
+                Conflict::Overwrite => replace = true,
+                Conflict::Skip => {
                     std::fs::remove_file(&source)?;
                     partial.skipped = true;
                     return Ok(partial);
                 }
-                _ => target = unique_name(&root, &relative)?,
+                Conflict::Rename(name) => target = name,
             }
         }
         use std::os::windows::ffi::OsStrExt;
@@ -656,8 +546,76 @@ pub(super) fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<(
     }
     Ok(())
 }
+pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
+    if path == ":/" {
+        let mut entries: Vec<_> = ('A'..='Z')
+            .filter_map(|c| {
+                let path = format!("{c}:\\");
+                PathBuf::from(&path).is_dir().then(|| FileEntry {
+                    entry_type: entry::DRIVE,
+                    name: format!("({c}:)"),
+                    full_path: path,
+                    icon_type: "disk".into(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        entries.extend(
+            crate::platform::windows::file_locations::known_folders()
+                .into_iter()
+                .map(|(path, name, icon)| FileEntry {
+                    entry_type: entry::DIRECTORY,
+                    name: name.into(),
+                    full_path: path.to_string_lossy().into_owned(),
+                    icon_type: icon.into(),
+                    ..Default::default()
+                }),
+        );
+        return Ok(entries);
+    }
+    let root = canonical_dir(std::path::Path::new(path))?;
+    let mut entries = vec![];
+    for e in std::fs::read_dir(root)? {
+        let e = e?;
+        let m = std::fs::symlink_metadata(e.path())?;
+        use std::os::windows::fs::MetadataExt;
+        let link = m.file_attributes() & 0x400 != 0;
+        entries.push(FileEntry {
+            entry_type: match (m.is_dir(), link) {
+                (true, true) => entry::DIRECTORY_LINK,
+                (true, false) => entry::DIRECTORY,
+                (false, true) => entry::FILE_LINK,
+                (false, false) => entry::FILE,
+            },
+            name: e.file_name().to_string_lossy().into_owned(),
+            size: m.len(),
+            modified_ns: modified_ns(&m),
+            full_path: e.path().to_string_lossy().into_owned(),
+            // Files carry their extension (with the dot) as the icon; the
+            // root locations above use named icons instead.
+            icon_type: if m.is_dir() {
+                String::new()
+            } else {
+                e.path()
+                    .extension()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(".{}", v.to_string_lossy()))
+                    .unwrap_or_default()
+            },
+            hidden: m.file_attributes() & 0x2 != 0,
+        });
+        ensure!(entries.len() <= MAX_FILES, "{}", t().features.transfer_too_many_entries);
+    }
+    entries.sort_by(|a, b| {
+        (a.entry_type >= entry::FILE, a.name.to_lowercase())
+            .cmp(&(b.entry_type >= entry::FILE, b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+#[cfg(feature = "controller")]
 #[derive(Clone)]
 pub(crate) struct Store(PathBuf);
+#[cfg(feature = "controller")]
 impl Store {
     pub(crate) fn new(account: &str, device: &str) -> Result<Self> {
         crate::account::api::validate_device_id(device)?;
@@ -701,6 +659,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::wire::conflict;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("farwing-ft-{name}-{}", uuid::Uuid::new_v4()));

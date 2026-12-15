@@ -170,6 +170,7 @@ pub(crate) fn inspect(
 
 /// CLI is only a narrowly scoped local elevation helper; cloud authorization
 /// stays in the original account worker. No arbitrary scripts or registry keys.
+#[cfg(feature = "desktop")]
 pub(crate) fn configure_elevated(guid: String, mac: String) -> Result<()> {
     let key = AdapterKey { guid, mac };
     let result = inspect(Some(&key), true, &CancellationToken::new())?;

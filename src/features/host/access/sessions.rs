@@ -54,13 +54,6 @@ impl Record {
         })
     }
 }
-/// Upper bound of concurrent participants this host admits.
-pub(super) fn participant_limit(state: &Ownership) -> usize {
-    state
-        .max_participants
-        .clamp(1, farwing_protocol::limits::MAX_PARTICIPANTS) as usize
-}
-
 
 pub(super) fn finish_session(state: &mut Ownership) {
     let participants = std::mem::take(&mut state.participants);
@@ -88,7 +81,7 @@ pub(super) fn finish_session(state: &mut Ownership) {
 }
 
 pub(super) fn disconnect_session(state: &mut Ownership, expected: &str, managed: bool) -> bool {
-    if !state.active || expected.is_empty() {
+    if !state.access.active() || expected.is_empty() {
         return false;
     }
     if managed {
@@ -122,7 +115,7 @@ pub(super) fn disconnect_session(state: &mut Ownership, expected: &str, managed:
 /// Withdraw or restore `control` for one participant. The participant
 /// keeps watching; its held keys are released by the input thread.
 pub(super) fn block_control(state: &mut Ownership, expected: &str, blocked: bool, managed: bool) -> bool {
-    if !state.active || expected.is_empty() {
+    if !state.access.active() || expected.is_empty() {
         return false;
     }
     if managed {
@@ -145,8 +138,8 @@ pub(super) fn block_control(state: &mut Ownership, expected: &str, blocked: bool
     else {
         return false;
     };
-    if participant.control_blocked != blocked {
-        participant.control_blocked = blocked;
+    if participant.control.blocked != blocked {
+        participant.control.blocked = blocked;
         tracing::info!(
             participant = participant.connection.participant,
             blocked,
@@ -204,7 +197,7 @@ pub(super) fn refresh_connections(state: &mut Ownership) {
         .map(|p| {
             let mut connection = p.connection.clone();
             connection.elapsed_seconds = p.connected_since.map(|at| at.elapsed().as_secs());
-            connection.control_blocked = p.control_blocked;
+            connection.control_blocked = p.control.blocked;
             connection
         })
         .collect();

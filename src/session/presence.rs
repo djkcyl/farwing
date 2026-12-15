@@ -1,57 +1,38 @@
 //! Logged-in device presence and account push ownership, shared by GUI and CLI.
 //! Network retry policy is independent of account/device revocation.
 //!
-//! The same authenticated room now also owns configured local controlled-device access.
+//! A viewer uses the account's presence without running a local host.
 
+#[cfg(feature = "host")]
+mod hosting;
+#[cfg(feature = "host")]
+pub(crate) mod resident;
+#[cfg(feature = "host")]
 use super::host_client::HostClient;
-use crate::account::api::ApiFailure;
+use crate::account::api::RealtimeTicket;
+use crate::account::client::AuthenticatedClient;
 use crate::account::device_change::{ChangeKind, DeviceChange};
 use crate::transport::signal::{
-    SignalFailure, SignalPushHandler, SignalRole, SignalSession, SocketState,
+    SignalPushHandler, SignalRole, SignalSession, SocketState,
 };
 use anyhow::Result;
+use farwing_protocol::realtime::types;
 use std::{
     sync::{
         Arc,
         mpsc::{self, Receiver, Sender},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) enum PresenceState {
-    Connecting,
-    Online,
-    Reconnecting,
-    Offline,
-}
-
-pub(crate) enum PresenceEvent {
-    State(PresenceState),
-    Warning(String),
-    DeviceChanged(DeviceChange),
-    DevicesResync,
-    AccountEnded,
-}
-
-static DEVICE_PUSHES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
-
-fn device_push_sender() -> &'static tokio::sync::watch::Sender<u64> {
-    DEVICE_PUSHES.get_or_init(|| tokio::sync::watch::channel(0).0)
-}
-
-/// Changes on every device push any presence connection of this process
-/// receives (including a device coming online), so waiting for a device
-/// need not poll.
-pub(crate) fn device_pushes() -> tokio::sync::watch::Receiver<u64> {
-    device_push_sender().subscribe()
-}
-
-fn note_device_push() {
-    device_push_sender().send_modify(|count| *count = count.wrapping_add(1));
-}
+pub(crate) use farwing_client_core::session::presence::{
+    PresenceEvent, PresenceState, note_device_push,
+};
+#[cfg(feature = "host")]
+pub(super) use farwing_client_core::session::presence::refuse_incoming;
+use farwing_client_core::session::presence::{Disconnect, PresenceRetry, run_account};
 
 /// How long closing waits before the presence is stopped where it is.
 const CLOSE_WAIT: Duration = Duration::from_secs(6);
@@ -62,33 +43,114 @@ pub(crate) struct ActivePresence {
     pub(crate) events: Receiver<PresenceEvent>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresenceMode {
+    InProcess,
+    #[cfg(feature = "host")]
+    Resident,
+}
+
+impl PresenceMode {
+    pub(crate) fn current() -> Self {
+        #[cfg(feature = "host")]
+        if crate::platform::presence::managed() {
+            return Self::Resident;
+        }
+        Self::InProcess
+    }
+}
+
+enum Owner {
+    Account(Arc<AuthenticatedClient>),
+    #[cfg(feature = "host")]
+    Host(HostClient),
+}
+
+impl Owner {
+    fn account(&self) -> Option<Arc<AuthenticatedClient>> {
+        match self {
+            Self::Account(account) => Some(Arc::clone(account)),
+            #[cfg(feature = "host")]
+            Self::Host(client) => client.account(),
+        }
+    }
+
+    #[cfg(feature = "host")]
+    fn host(&self) -> Option<&HostClient> {
+        match self {
+            Self::Account(_) => None,
+            Self::Host(client) => Some(client),
+        }
+    }
+
+    fn ended(&self) -> CancellationToken {
+        match self {
+            Self::Account(account) => account.ended(),
+            #[cfg(feature = "host")]
+            Self::Host(client) => client.ended(),
+        }
+    }
+
+    async fn ticket(&self) -> Result<RealtimeTicket> {
+        match self {
+            Self::Account(account) => {
+                account.request_waiting(|api| async move { api.presence_ticket().await }).await
+            }
+            #[cfg(feature = "host")]
+            Self::Host(client) => client.presence_ticket().await,
+        }
+    }
+}
+
 impl ActivePresence {
-    pub(crate) fn start(client: impl Into<HostClient>) -> Self {
-        let client = client.into();
+    pub(crate) fn start_account(account: Arc<AuthenticatedClient>, mode: PresenceMode) -> Self {
+        Self::start(Owner::Account(account), mode)
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn start_host(client: HostClient, mode: PresenceMode) -> Self {
+        Self::start(Owner::Host(client), mode)
+    }
+
+    fn start(client: Owner, mode: PresenceMode) -> Self {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let (events, receiver) = mpsc::channel();
         let task = tokio::spawn(async move {
             let ended = client.ended();
             let run = async {
-                if crate::platform::windows::host_service::resident::managed() {
-                    run_remote(client.clone(), events.clone(), task_cancel.clone()).await
-                } else {
-                    run_presence(client.clone(), events.clone(), task_cancel.clone()).await
+                match mode {
+                    #[cfg(feature = "host")]
+                    PresenceMode::Resident => {
+                        resident::observe(&client, events.clone(), task_cancel.clone()).await
+                    }
+                    PresenceMode::InProcess => run_presence(&client, events.clone(), task_cancel.clone()).await,
                 }
             };
             tokio::pin!(run);
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
-                _ = ended.cancelled() => {
-                    task_cancel.cancel();
-                    if let Err(error) = client.clear_saved_generation() {
-                        let _ = events.send(PresenceEvent::Warning((crate::i18n::t().session.warning_clear_credentials_failed)(&format!("{error:#}"))));
-                    }
-                    let _ = events.send(PresenceEvent::AccountEnded);
-                    run.await
-                },
-                result = &mut run => result,
+                _ = ended.cancelled() => None,
+                result = &mut run => Some(result),
+            };
+            // The last request in the presence task can itself retire the login.
+            if ended.is_cancelled() {
+                task_cancel.cancel();
+                let cleared = match &client {
+                    Owner::Account(account) => account.clear_saved_generation(),
+                    #[cfg(feature = "host")]
+                    Owner::Host(host) => host.clear_saved_generation(),
+                };
+                if let Err(error) = cleared {
+                    let _ = events.send(PresenceEvent::Warning(
+                        (crate::i18n::t().session.warning_clear_credentials_failed)(&format!("{error:#}")),
+                    ));
+                }
+                let _ = events.send(PresenceEvent::AccountEnded);
+            }
+            match result {
+                Some(result) => result,
+                None => run.await,
             }
         });
         Self {
@@ -103,12 +165,12 @@ impl ActivePresence {
         // Exit, pause and sign-out wait here. A handler still waiting on an
         // unreachable server must not keep them waiting for good.
         match tokio::time::timeout(CLOSE_WAIT, &mut self.task).await {
-            Ok(Err(error)) => tracing::warn!(%error, "host presence task ended unexpectedly"),
+            Ok(Err(error)) => tracing::warn!(%error, "device presence task ended unexpectedly"),
             Ok(Ok(_)) => (),
             Err(_) => {
                 tracing::warn!(
                     seconds = CLOSE_WAIT.as_secs(),
-                    "host presence did not close in time; stopping it"
+                    "device presence did not close in time; stopping it"
                 );
                 self.task.abort();
                 let _ = (&mut self.task).await;
@@ -117,118 +179,125 @@ impl ActivePresence {
     }
 }
 
-// This mutex is never acquired: its HANDLE only reserves the object name.
-struct Reservation {
-    _handle: crate::platform::windows::host_service::pipe::Handle,
-}
-unsafe impl Send for Reservation {}
-
 async fn run_presence(
-    client: HostClient,
+    owner: &Owner,
     events: Sender<PresenceEvent>,
     task_cancel: CancellationToken,
 ) -> Result<()> {
-    // This process hosts: its participants' records go up with its account.
-    if let Some(account) = client.account() {
-        let cancel = task_cancel.clone();
-        tokio::spawn(async move { crate::account::records::upload(&account, &cancel).await });
-    }
+    let key = match owner {
+        Owner::Account(account) => account.presence_key(),
+        #[cfg(feature = "host")]
+        Owner::Host(client) => client.presence_key(),
+    };
     // Reservation lifetime (not mutex thread ownership) spans the whole room.
     // During installation the new background waits for the portable room's
     // normal close; two account owners must never kick each other off the server.
-    let _owner = loop {
-        use windows::{
-            Win32::{
-                Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
-                System::Threading::CreateMutexW,
-            },
-            core::PCWSTR,
-        };
-        let name: Vec<u16> =
-            crate::product::global_object(&format!("Presence.{}", client.presence_key()))
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let handle = Reservation {
-            _handle: crate::platform::windows::host_service::pipe::Handle(unsafe {
-                CreateMutexW(None, false, PCWSTR(name.as_ptr()))?
-            }),
-        };
-        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-            break handle;
-        }
-        drop(handle);
-        tokio::select! { _ = task_cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_millis(100)) => () }
+    let Some(_reservation) = crate::platform::presence::reserve(&key, &task_cancel).await? else {
+        return Ok(());
     };
-    let _assistance = crate::features::host::assist::Running::start(client.clone());
-    let offline = client.offline();
-    let _wol = (!offline).then(|| crate::features::host::wol::Running::start(client.clone()));
-    let _wol_setup =
-        (!offline).then(|| crate::features::host::wol::setup::Running::start(client.clone()));
-    // One host session serves server and direct participants
-    // (`docs/protocol/v2-design.md` §12). It outlives each server connection,
-    // and runs on its own while the server is unreachable or not used.
-    let router = crate::transport::signal::router::Router::new();
-    let direct_enabled = crate::transport::nat::settings::current().direct;
-    let direct = crate::transport::direct::host::Supervisor::start(client.clone(), Arc::clone(&router));
-    let mut host = crate::transport::signal::host::Session::new(client.clone());
-    let mut local = SignalSession::offline(Arc::clone(&router));
-    let result = if offline {
+    #[cfg(feature = "host")]
+    if let Some(client) = owner.host() {
+        return hosting::run(owner, client, events, task_cancel).await;
+    }
+    if crate::transport::nat::settings::current().serverless {
         let _ = events.send(PresenceEvent::State(PresenceState::Offline));
-        local
-            .run_host(&mut host, task_cancel.cancelled())
-            .await
-            .map(|_| ())
-    } else {
-        serve_presence(&client, &events, &task_cancel, &mut host, &mut local, &router, direct_enabled).await
+        task_cancel.cancelled().await;
+        return Ok(());
+    }
+    let online = Online {
+        owner,
+        direct: false,
+        #[cfg(feature = "host")]
+        host: None,
     };
-    tracing::info!("host presence closing: host session");
-    host.close().await;
-    tracing::info!("host presence closing: local signalling");
-    let _ = local.close().await;
-    tracing::info!("host presence closing: direct endpoint");
-    drop(direct);
-    tracing::info!("host presence closed");
-    result
+    serve_presence(online, &events, &task_cancel).await
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Online<'a> {
+    owner: &'a Owner,
+    direct: bool,
+    #[cfg(feature = "host")]
+    host: Option<&'a mut hosting::LocalHost>,
+}
+
+impl Online<'_> {
+    /// Keep serving direct participants during ticket requests, connection and backoff.
+    async fn while_connecting<F: std::future::Future>(&mut self, until: F) -> Result<F::Output> {
+        #[cfg(feature = "host")]
+        if let Some(host) = &mut self.host {
+            return host.session.run(&mut host.local, until).await;
+        }
+        Ok(until.await)
+    }
+
+    async fn connected(
+        &mut self,
+        mut session: SignalSession,
+        events: &Sender<PresenceEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        #[cfg(feature = "host")]
+        if let Some(host) = &mut self.host {
+            session.attach_router(Arc::clone(&host.router));
+            host.session.server_connected();
+        }
+        #[cfg(feature = "controller")]
+        let _carrier = self.owner.account().and_then(|account| {
+            session.carry_controller_sessions(&account.device_id(), account.user_id())
+        });
+        #[cfg(feature = "host")]
+        if let Some(client) = self.owner.host() {
+            if self.direct && client.account_user_id().is_some() {
+                hosting::refresh_access(client);
+            }
+            client.host.wol.online(true);
+        }
+        let _ = events.send(PresenceEvent::State(PresenceState::Online));
+        let watch = watch_connection(session.socket_state(), events, cancel, self.owner);
+        let result = async {
+            #[cfg(feature = "host")]
+            if let Some(host) = &mut self.host {
+                let result = host.session.run(&mut session, watch).await;
+                if !cancel.is_cancelled() {
+                    host.session.retain_direct(&mut host.local).await;
+                }
+                return result;
+            }
+            run_account(&mut session, watch).await
+        }
+        .await;
+        tracing::debug!("device presence: closing the server connection");
+        let closed = session.close().await;
+        result.and(closed)
+    }
+}
+
 async fn serve_presence(
-    client: &HostClient,
+    mut online: Online<'_>,
     events: &Sender<PresenceEvent>,
     task_cancel: &CancellationToken,
-    host: &mut crate::transport::signal::host::Session,
-    local: &mut SignalSession,
-    router: &Arc<crate::transport::signal::router::Router>,
-    direct: bool,
 ) -> Result<()> {
-    let mut policy = HostRoomRetry::default();
-    let mut initial_requests = 0;
-    let mut backoff = false;
+    let owner = online.owner;
+    let mut policy = PresenceRetry::default();
     loop {
         if task_cancel.is_cancelled() {
             return Ok(());
         }
-        if client.is_guest() {
+        #[cfg(feature = "host")]
+        if let Some(client) = owner.host().filter(|client| client.is_guest()) {
             let mut desired = client.host.subscribe();
             while !client.host.requested() {
                 tokio::select! { _ = task_cancel.cancelled() => return Ok(()), result = desired.changed() => { result?; } }
             }
         }
-        let _ = events.send(PresenceEvent::State(if backoff {
-            PresenceState::Reconnecting
-        } else {
-            PresenceState::Connecting
-        }));
-        // Direct participants are served while the server is reached.
-        let request = local
-            .run_host(host, async {
-                tokio::select! {
-                    _ = task_cancel.cancelled() => None,
-                    result = client.presence_ticket() => Some(result),
-                }
-            })
-            .await?;
+        let _ = events.send(PresenceEvent::State(policy.state()));
+        let request = online.while_connecting(async {
+            tokio::select! {
+                _ = task_cancel.cancelled() => None,
+                result = owner.ticket() => Some(result),
+            }
+        })
+        .await?;
         let Some(request) = request else {
             return Ok(());
         };
@@ -238,32 +307,14 @@ async fn serve_presence(
                 room
             }
             Err(error) => {
-                if error
-                    .downcast_ref::<ApiFailure>()
-                    .is_some_and(|failure| failure.retires_account() || failure.invalid_device())
-                {
+                let Some(delay) = policy.ticket_failed(&error, online.direct) else {
                     return Err(error);
-                }
-                let delay = if backoff {
-                    policy.failed_backoff_request()
-                } else {
-                    initial_requests += 1;
-                    if initial_requests >= 3 {
-                        if !direct {
-                            return Err(error);
-                        }
-                        // Keep trying in the background: direct connections
-                        // work meanwhile.
-                        backoff = true;
-                    }
-                    Duration::from_millis(500)
                 };
                 let _ = events.send(PresenceEvent::Warning((crate::i18n::t().session.warning_presence_request_failed)(&format!("{error:#}"))));
-                let cancelled = local
-                    .run_host(host, async {
-                        tokio::select! { _ = task_cancel.cancelled() => true, _ = super::reconnect::wait(delay) => false }
-                    })
-                    .await?;
+                let cancelled = online.while_connecting(async {
+                    tokio::select! { _ = task_cancel.cancelled() => true, _ = super::reconnect::wait(delay) => false }
+                })
+                .await?;
                 if cancelled {
                     return Ok(());
                 }
@@ -271,340 +322,136 @@ async fn serve_presence(
             }
         };
         let room_cancel = task_cancel.child_token();
-        let push_client = client.clone();
-        let push_cancel = room_cancel.clone();
-        let push_events = events.clone();
-        let observer: SignalPushHandler = Arc::new(move |push| {
-            if push_cancel.is_cancelled() || !push_client.is_active() {
-                return;
-            }
-            if crate::account::server_changed::push(push) {
-                return;
-            }
-            // Friends' grants and the account's devices decide who may
-            // connect directly while the server is out of reach: refresh
-            // that cache when they change, not only when it is used.
-            if !push_client.is_guest()
-                && (push.kind == farwing_protocol::realtime::types::FRIEND_CHANGED
-                    || push.kind == farwing_protocol::realtime::types::DEVICE_CHANGED)
-                && let Ok(runtime) = tokio::runtime::Handle::try_current()
-            {
-                let client = push_client.clone();
-                runtime.spawn(async move {
-                    if let Err(error) = client.refresh_account_cache().await {
-                        tracing::debug!(error = %format!("{error:#}"), "account device cache not refreshed");
-                    }
-                });
-            }
-            // Notices, and friends or requests changing: the device centre
-            // reads them again.
-            if push.kind == farwing_protocol::realtime::types::NOTICE
-                || push.kind == farwing_protocol::realtime::types::FRIEND_CHANGED
-            {
-                crate::account::notices::pushed();
-                return;
-            }
-            if push_client.host.assistance.push(push) {
-                return;
-            }
-            if push_client.is_guest() {
-                return;
-            }
-            if push.kind == farwing_protocol::realtime::types::WOL_WAKE {
-                if push_client.host.wol_permitted() {
-                    push_client.host.wol.push(push, &push_cancel);
-                }
-                return;
-            }
-            if push_client.host.power.push(push) {
-                return;
-            }
-            let change = match DeviceChange::parse(push) {
-                Ok(Some(change)) => change,
-                Ok(None) => return,
-                Err(_) => {
-                    tracing::warn!("discarded malformed device push");
-                    return;
-                }
-            };
-            if change.kind == ChangeKind::Removed && change.id == push_client.device_id() {
-                // Exact current-device match. No credential I/O on the
-                // realtime socket worker.
-                tracing::info!("current device was removed from the account; retiring account generation");
-                push_client.retire();
-            } else {
-                note_device_push();
-                let _ = push_events.send(PresenceEvent::DeviceChanged(change));
-            }
-        });
-        let session = local
-            .run_host(
-                host,
-                SignalSession::connect_observed(room, SignalRole::Host, &room_cancel, Some(observer)),
-            )
-            .await?;
-        // Cancelled while connecting: the connection is closed below.
+        let observer = push_handler(owner, events.clone(), room_cancel.clone());
+        let session = online.while_connecting(
+            SignalSession::connect_observed(room, SignalRole::Presence, &room_cancel, Some(observer)),
+        )
+        .await?;
         let result = match session {
-            Ok(mut session) => {
-                session.attach_router(Arc::clone(router));
-                // This process's controller sessions of the same account
-                // ride on this connection (`docs/protocol/v2-design.md` §11).
-                let _carrier = client.account_user_id().and_then(|user| {
-                    session.carry_controller_sessions(&client.device_id(), &user)
-                });
-                host.server_connected();
-                // The hosting process's caches of the account's devices and
-                // of the friends' devices that may control it authorise them
-                // for direct connections, also later while the server is
-                // unreachable (`docs/access-model.md` §2.2).
-                if direct && client.account_user_id().is_some() {
-                    let refresh = client.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = refresh.refresh_account_cache().await {
-                            tracing::debug!(error = %format!("{error:#}"), "account device cache not refreshed");
-                        }
-                    });
-                }
-                client.host.wol.online(true);
-                let _ = events.send(PresenceEvent::State(PresenceState::Online));
-                let mut socket_state = session.socket_state();
-                let watch = async {
-                    let mut state_open = true;
-                    loop {
-                        tokio::select! {
-                            _ = task_cancel.cancelled() => break,
-                            state = socket_state.changed(), if state_open => {
-                                if state.is_err() { state_open = false; continue; }
-                                let socket = *socket_state.borrow_and_update();
-                                client.host.wol.online(socket == SocketState::Connected);
-                                let presence = match socket {
-                                    SocketState::Connected => PresenceState::Online,
-                                    SocketState::Connecting | SocketState::Reconnecting => PresenceState::Reconnecting,
-                                    SocketState::Closed => PresenceState::Offline,
-                                };
-                                let _ = events.send(PresenceEvent::State(presence));
-                            }
-                        }
-                    }
-                };
-                let result = session.run_host(host, watch).await;
-                // Participants of the lost server connection cannot be
-                // reached any more; direct ones continue.
-                if !task_cancel.is_cancelled() {
-                    host.retain_direct(local).await;
-                }
-                tracing::debug!("host presence: closing the server connection");
-                let closed = session.close().await;
-                result.and(closed)
-            }
+            Ok(session) => online.connected(session, events, task_cancel).await,
             Err(error) => Err(error),
         };
         room_cancel.cancel();
-        client.host.wol.online(false);
+        #[cfg(feature = "host")]
+        if let Some(client) = owner.host() {
+            client.host.wol.online(false);
+        }
         if task_cancel.is_cancelled() {
             return Ok(());
         }
-        if matches!(
-            result
-                .as_ref()
-                .err()
-                .and_then(|error| error.downcast_ref::<SignalFailure>()),
-            Some(SignalFailure::Kicked(_))
-        ) {
-            return result;
-        }
-        let delay = policy.lost_room();
-        backoff = true;
-        initial_requests = 0;
+        let delay = match policy.disconnected(&result) {
+            Disconnect::CheckAccount => {
+                if let Some(account) = owner.account() {
+                    let _ = account.account_info().await;
+                }
+                return Err(Disconnect::session_ended());
+            }
+            Disconnect::Stop => return result,
+            Disconnect::Retry(delay) => delay,
+        };
         if let Err(error) = result {
             let _ = events.send(PresenceEvent::Warning((crate::i18n::t().session.warning_presence_lost)(&format!("{error:#}"))));
         }
         let _ = events.send(PresenceEvent::State(PresenceState::Reconnecting));
-        let cancelled = local
-            .run_host(host, async {
-                tokio::select! { _ = task_cancel.cancelled() => true, _ = super::reconnect::wait(delay) => false }
-            })
-            .await?;
+        let cancelled = online.while_connecting(async {
+            tokio::select! { _ = task_cancel.cancelled() => true, _ = super::reconnect::wait(delay) => false }
+        })
+        .await?;
         if cancelled {
             return Ok(());
         }
     }
 }
 
-// Presence rebuild backoff. Ticket-response and socket-open time are
-// distinct: >=30s starts a random 1..5s backoff; repeated short failures
-// double the delay up to the server limit.
-struct HostRoomRetry {
-    delay_seconds: u32,
-    maximum_seconds: u32,
-    last_room_response: Option<Instant>,
-}
-impl Default for HostRoomRetry {
-    fn default() -> Self {
-        Self {
-            delay_seconds: 0,
-            maximum_seconds: farwing_protocol::timing::MAX_RECONNECT_DELAY_S,
-            last_room_response: None,
-        }
-    }
-}
-impl HostRoomRetry {
-    fn room_response(&mut self, room: &crate::account::api::RealtimeTicket) {
-        if room.max_reconnect_delay_s > 0 {
-            self.maximum_seconds = room.max_reconnect_delay_s;
-        }
-        self.last_room_response = Some(Instant::now());
-    }
-    fn lost_room(&mut self) -> Duration {
-        if self
-            .last_room_response
-            .is_none_or(|time| time.elapsed() >= Duration::from_secs(30))
-        {
-            self.delay_seconds = rand::random_range(1..=5);
-        } else {
-            self.delay_seconds = self
-                .delay_seconds
-                .saturating_mul(2)
-                .min(self.maximum_seconds);
-        }
-        self.delay_seconds = self.delay_seconds.max(1);
-        Duration::from_secs(self.delay_seconds as u64)
-    }
-    fn failed_backoff_request(&mut self) -> Duration {
-        self.delay_seconds = self
-            .delay_seconds
-            .saturating_mul(2)
-            .min(self.maximum_seconds)
-            .max(1);
-        Duration::from_secs(self.delay_seconds as u64)
-    }
-}
-
-async fn run_remote(
-    client: HostClient,
+fn push_handler(
+    owner: &Owner,
     events: Sender<PresenceEvent>,
     cancel: CancellationToken,
-) -> Result<()> {
-    use crate::account::auth::{KeyringSessionStore, SessionStore};
-    use crate::platform::windows::host_service::resident::{self, Reply, Request};
-    // Reuse the credential handle, not its contents: each check must still see
-    // logout/account changes and portable/resident storage transitions.
-    let sessions = KeyringSessionStore::new()?;
-    let mut device_cursor = None;
-    // The service's notification pushes, as last seen.
-    let mut notices = None::<u64>;
-    // The background host answers a watch when its state changes from the
-    // revision we have (at the latest after `resident::WATCH`); actions go
-    // to it as they are queued.
-    let mut revision = None::<u64>;
-    let actions = client.host.remote_actions();
-    let mut check = tokio::time::interval(Duration::from_secs(1));
-    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut watch: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send>>> = None;
-    // After a failed watch, the next one waits a moment.
-    let mut next_watch = Instant::now();
-    while !cancel.is_cancelled() {
-        let maintaining = crate::platform::windows::components::maintaining();
-        if watch.is_none() && !maintaining && Instant::now() >= next_watch {
-            watch = Some(Box::pin(resident::request(Request::Snapshot {
-                ui: client.host.assistance.ui_present(),
-                device_cursor: device_cursor.clone(),
-                language: Some(crate::i18n::language().tag().to_owned()),
-                seen: revision,
-            })));
+) -> SignalPushHandler {
+    let ended = owner.ended();
+    #[cfg(feature = "host")]
+    let host = owner.host().cloned();
+    let account = owner.account();
+    Arc::new(move |push| {
+        if cancel.is_cancelled() || ended.is_cancelled() {
+            return;
         }
-        let reply = tokio::select! {
+        if crate::account::server_changed::push(push) {
+            return;
+        }
+        #[cfg(feature = "host")]
+        if let Some(client) = &host
+            && account.is_some()
+            && matches!(push.kind.as_str(), types::FRIEND_CHANGED | types::DEVICE_CHANGED)
+        {
+            hosting::refresh_access(client);
+        }
+        if matches!(push.kind.as_str(), types::NOTICE | types::FRIEND_CHANGED) {
+            crate::account::notices::pushed();
+            return;
+        }
+        #[cfg(feature = "host")]
+        if let Some(client) = &host {
+            if client.host.assistance.push(push) || client.is_guest() {
+                return;
+            }
+            if push.kind == types::WOL_WAKE {
+                if client.host.wol_permitted() {
+                    client.host.wol.push(push, &cancel);
+                }
+                return;
+            }
+            if client.host.power.push(push) {
+                return;
+            }
+        }
+        let Some(account) = &account else { return };
+        let change = match DeviceChange::parse(push) {
+            Ok(Some(change)) => change,
+            Ok(None) => return,
+            Err(_) => {
+                tracing::warn!("discarded malformed device push");
+                return;
+            }
+        };
+        if change.kind == ChangeKind::Removed && change.id == account.device_id() {
+            // Credential I/O runs in the owner task, never on the socket worker.
+            tracing::info!("current device was removed from the account; retiring account generation");
+            account.retire();
+        } else {
+            note_device_push();
+            let _ = events.send(PresenceEvent::DeviceChanged(change));
+        }
+    })
+}
+
+async fn watch_connection(
+    mut state: tokio::sync::watch::Receiver<SocketState>,
+    events: &Sender<PresenceEvent>,
+    cancel: &CancellationToken,
+    _owner: &Owner,
+) {
+    loop {
+        tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = actions.notified() => None,
-            _ = check.tick() => None,
-            reply = async { watch.as_mut().expect("guarded").await }, if watch.is_some() => {
-                watch = None;
-                Some(reply)
-            }
-        };
-        if maintaining {
-            continue;
-        }
-        let saved = sessions.load()?.map(|s| s.generation());
-        if !client.matches_saved(saved.as_deref().unwrap_or_default()) {
-            client.retire();
-            break;
-        }
-        // Several participants may be disconnected at once.
-        while let Some(action) = client.host.take_remote_action() {
-            let action = match action {
-                crate::features::host::RemoteAction::Retry => Request::Retry {
-                    account: client.generation(),
-                },
-                crate::features::host::RemoteAction::Disconnect(session) => Request::Disconnect {
-                    account: client.generation(),
-                    session,
-                },
-                crate::features::host::RemoteAction::BlockControl(session, blocked) => {
-                    Request::BlockControl {
-                        account: client.generation(),
-                        session,
-                        blocked,
-                    }
+            changed = state.changed() => {
+                if changed.is_err() {
+                    // Let the message reader report the worker's terminal error.
+                    cancel.cancelled().await;
+                    break;
                 }
-            };
-            if let Err(e) = resident::request(action).await {
-                let _ = events.send(PresenceEvent::Warning((crate::i18n::t().session.warning_background_failed)(&format!("{e:#}"))));
-            }
-        }
-        let Some(reply) = reply else {
-            continue;
-        };
-        match reply {
-            Ok(Reply::Snapshot(mut snapshot)) if snapshot.account == client.generation() => {
-                revision = Some(snapshot.revision);
-                super::reconnect::set_remote(snapshot.retry_at_ms.map(|at| {
-                    let left = (at - chrono::Utc::now().timestamp_millis()).max(0) as u64;
-                    Instant::now() + Duration::from_millis(left)
-                }));
-                crate::account::reporting::replace(snapshot.publication.clone());
-                if notices.is_some_and(|seen| seen != snapshot.notices) {
-                    crate::account::notices::pushed();
+                let socket = *state.borrow_and_update();
+                #[cfg(feature = "host")]
+                if let Some(client) = _owner.host() {
+                    client.host.wol.online(socket == SocketState::Connected);
                 }
-                notices = Some(snapshot.notices);
-                crate::transport::direct::managed::sync_local_settings(&snapshot.direct.settings);
-                crate::transport::direct::managed::remember(snapshot.direct.clone());
-                let _ = events.send(PresenceEvent::State(snapshot.online.clone()));
-                if let Some(batch) = snapshot.device_changes.take() {
-                    if batch.resync || !batch.changes.is_empty() {
-                        note_device_push();
-                    }
-                    if batch.resync {
-                        let _ = events.send(PresenceEvent::DevicesResync);
-                    }
-                    for change in batch.changes {
-                        let _ = events.send(PresenceEvent::DeviceChanged(change));
-                    }
-                    device_cursor = Some(batch.cursor);
-                }
-                client.host.apply_remote(*snapshot).await;
-            }
-            Ok(Reply::Snapshot(_)) => {
-                revision = None;
-                next_watch = Instant::now() + Duration::from_millis(500);
-                super::reconnect::set_remote(None);
-                device_cursor = None;
-                let _ = events.send(PresenceEvent::State(PresenceState::Connecting));
-            }
-            Ok(_) => (),
-            Err(e) => {
-                revision = None;
-                next_watch = Instant::now() + Duration::from_millis(500);
-                // Installation intentionally replaces the endpoint; uninstall
-                // hands ownership back to portable presence. Do not publish a
-                // stale RPC failure after that handoff.
-                if crate::platform::windows::components::maintaining() || !resident::managed() {
-                    continue;
-                }
-                client.host.remote_failed(format!("{e:#}"));
-                let _ = events.send(PresenceEvent::State(PresenceState::Offline));
+                let presence = match socket {
+                    SocketState::Connected => PresenceState::Online,
+                    SocketState::Connecting | SocketState::Reconnecting => PresenceState::Reconnecting,
+                    SocketState::Closed => PresenceState::Offline,
+                };
+                let _ = events.send(PresenceEvent::State(presence));
             }
         }
     }
-    Ok(())
 }

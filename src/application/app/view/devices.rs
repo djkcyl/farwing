@@ -27,7 +27,7 @@ struct Entry {
     viewing: bool,
     own_session: bool,
     connect_issue: Option<String>,
-    status: crate::application::app::device_status::DeviceStatus,
+    status: crate::application::device_status::DeviceStatus,
 }
 
 enum Action {

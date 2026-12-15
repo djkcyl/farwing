@@ -256,7 +256,7 @@ impl D3D11SurfaceWriter {
     }
 
     pub(crate) fn supports_software_av1(&self, depth: u8, chroma: u8) -> bool {
-        use crate::platform::decoder::{WindowsCpuFormat as F, WindowsCpuVideoFrame};
+        use farwing_codec::{PixelFormat as F, decoder::Frame};
         let (format, len) = match (chroma, depth) {
             (1, 8) => (F::Nv12, 6),
             (1, 10) => (F::P010, 12),
@@ -264,7 +264,7 @@ impl D3D11SurfaceWriter {
             (3, 10) => (F::Y410, 16),
             _ => return false,
         };
-        self.upload_cpu(&WindowsCpuVideoFrame {
+        self.upload_cpu(&Frame {
             pts: 0,
             width: 2,
             height: 2,
@@ -278,17 +278,18 @@ impl D3D11SurfaceWriter {
 
     pub(crate) fn upload_cpu(
         &self,
-        frame: &crate::platform::decoder::WindowsCpuVideoFrame,
+        frame: &farwing_codec::decoder::Frame,
     ) -> Result<D3D11Surface> {
-        use crate::platform::decoder::WindowsCpuFormat;
+        use farwing_codec::PixelFormat;
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_DEFAULT,
         };
         let (format, bytes, planar) = match frame.format {
-            WindowsCpuFormat::Nv12 => (DXGI_FORMAT_NV12, 1, true),
-            WindowsCpuFormat::P010 => (DXGI_FORMAT_P010, 2, true),
-            WindowsCpuFormat::Ayuv => (DXGI_FORMAT_AYUV, 4, false),
-            WindowsCpuFormat::Y410 => (DXGI_FORMAT_Y410, 4, false),
+            PixelFormat::Nv12 => (DXGI_FORMAT_NV12, 1, true),
+            PixelFormat::P010 => (DXGI_FORMAT_P010, 2, true),
+            PixelFormat::Ayuv => (DXGI_FORMAT_AYUV, 4, false),
+            PixelFormat::Y410 => (DXGI_FORMAT_Y410, 4, false),
+            PixelFormat::Bgra => return Err(crate::media::decode_api::DecodeError::Unsupported.into()),
         };
         let (w, h) = (frame.coded_width, frame.coded_height);
         anyhow::ensure!(

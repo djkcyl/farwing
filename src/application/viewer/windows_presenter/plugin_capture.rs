@@ -1,6 +1,12 @@
 //! Bounded optional readback. No plugin callback or pipe I/O runs on this thread.
-use super::*;
+use super::shader::{VideoShaderRenderer, VideoTextureView};
 use crate::plugins::{Sample, Shared};
+use anyhow::{Context, Result, bail};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::{Common::*, DXGI_ERROR_WAS_STILL_DRAWING};
+use winit::dpi::PhysicalSize;
 
 struct Pending {
     sequence: u64,

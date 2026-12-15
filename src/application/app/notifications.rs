@@ -509,7 +509,7 @@ impl Center {
                     .grants()
                     .into_iter()
                     .filter(|c| p.caps_limit.as_ref().is_none_or(|limit| limit.contains(c)))
-                    .map(|c| super::friends::cap_label(&c))
+                    .map(|c| crate::i18n::cap_label(&c))
                     .collect::<Vec<_>>()
                     .join("、");
                 let pairing = p.pairing.clone();

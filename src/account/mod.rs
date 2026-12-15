@@ -1,18 +1,15 @@
-//! Account ownership and module boundaries.
+//! Bind the shared account to this profile, device runtime and local services.
 
-pub mod api;
-pub mod assist;
+pub use farwing_client_core::account::{api, assist};
+#[cfg(feature = "controller")]
+pub(crate) use farwing_client_core::account::feature_ability;
+pub(crate) use farwing_client_core::account::{device_change, notices, power, session_restore};
+
 pub mod auth;
 pub mod client;
-pub(crate) mod device_change;
-pub(crate) mod http;
 pub mod login;
-pub(crate) mod notices;
-pub(crate) mod power;
-pub(crate) mod records;
+#[cfg(feature = "host")]
+pub(crate) use farwing_client_core::account::records;
+pub(crate) mod reporting;
 pub mod server;
 pub(crate) mod server_changed;
-pub(crate) mod session_restore;
-
-pub(crate) mod feature_ability;
-pub(crate) mod reporting;

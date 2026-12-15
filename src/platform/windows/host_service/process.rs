@@ -14,13 +14,8 @@ use windows::{
     core::{PCWSTR, PWSTR, w},
 };
 
-pub(crate) fn session(pid: u32) -> Result<u32> {
-    let mut session = 0;
-    unsafe {
-        ProcessIdToSessionId(pid, &mut session)?;
-    }
-    Ok(session)
-}
+pub(crate) use super::super::desktop_state::{active_session, remote_session, session};
+
 /// Whether a user is signed in to `session`; overlays never draw over the
 /// logon screen.
 pub(crate) fn logged_on(session: u32) -> bool {
@@ -42,54 +37,6 @@ pub(crate) fn logged_on(session: u32) -> bool {
     }
 }
 
-/// Whether this process runs in a Remote Desktop session. Its screens are
-/// the ones the remote user sees; Windows shows virtual (indirect) displays
-/// only in the console session, never in a remote one.
-pub(crate) fn remote_session() -> bool {
-    let Ok(session) = session(std::process::id()) else {
-        return false;
-    };
-    unsafe {
-        let mut data = PWSTR::null();
-        let mut bytes = 0;
-        if WTSQuerySessionInformationW(None, session, WTSClientProtocolType, &mut data, &mut bytes)
-            .is_err()
-        {
-            return false;
-        }
-        // USHORT: 0 console, 1 legacy, 2 Remote Desktop.
-        let remote = !data.is_null() && bytes >= 2 && data.0.cast::<u16>().read_unaligned() != 0;
-        if !data.is_null() {
-            WTSFreeMemory(data.0.cast());
-        }
-        remote
-    }
-}
-
-pub(crate) fn active_session() -> u32 {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, u32)>>> =
-        std::sync::OnceLock::new();
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some((when, session)) = *cache
-        && when.elapsed() < std::time::Duration::from_millis(100)
-    {
-        return session;
-    }
-    let session = query_active_session();
-    *cache = Some((std::time::Instant::now(), session));
-    session
-}
-fn query_active_session() -> u32 {
-    // The session on this computer's own screens, also while it shows the
-    // lock or sign-in screen because its user works over Remote Desktop:
-    // that user's remote session gets no picture while its window is in the
-    // background, and signing in here brings the session back.
-    // `u32::MAX` while Windows attaches the console to another session.
-    unsafe { WTSGetActiveConsoleSessionId() }
-}
 pub(crate) fn image(pid: u32) -> Result<std::path::PathBuf> {
     let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
     let mut path = vec![0u16; 32768];

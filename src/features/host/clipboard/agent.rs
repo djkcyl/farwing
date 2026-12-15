@@ -629,30 +629,4 @@ pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
     result
 }
 
-pub(crate) fn desktop_available() -> bool {
-    use windows::Win32::{Foundation::HANDLE, System::StationsAndDesktops::*};
-    if process::session(std::process::id()).ok() != Some(process::active_session()) {
-        return false;
-    }
-    if crate::platform::capture::session_locked() != Some(false) {
-        return false;
-    }
-    unsafe {
-        let Ok(desktop) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
-        else {
-            return false;
-        };
-        let mut name = [0u16; 128];
-        let result = GetUserObjectInformationW(
-            HANDLE(desktop.0),
-            UOI_NAME,
-            Some(name.as_mut_ptr().cast()),
-            256,
-            None,
-        );
-        let _ = CloseDesktop(desktop);
-        result.is_ok()
-            && String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(128)])
-                .eq_ignore_ascii_case("default")
-    }
-}
+pub(crate) use crate::platform::windows::desktop_state::desktop_available;

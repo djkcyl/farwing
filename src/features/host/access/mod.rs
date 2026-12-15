@@ -12,19 +12,11 @@ mod status;
 pub(crate) use status::*;
 use sessions::*;
 
-/// The host already admits as many participants as it allows; the session
-/// ends as closed by the host, not as a media failure.
-#[derive(Debug)]
-pub(crate) struct ParticipantLimit;
-impl std::fmt::Display for ParticipantLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(t().features.host_participant_limit)
-    }
-}
-impl std::error::Error for ParticipantLimit {}
+pub(crate) use farwing_client_core::features::host::access::{AccessRequest, ParticipantLimit};
+use farwing_client_core::features::host::access::{Authority, Control, Grants, Lease as AccessLease, Streams};
 
 struct Ownership {
-    permission: u64,
+    access: Authority,
     settings_revision: u64,
     encoding: super::EncodingSettings,
     clipboard: super::clipboard::Settings,
@@ -32,26 +24,18 @@ struct Ownership {
     port_mapping: bool,
     remote_power: bool,
     wol: bool,
-    /// Concurrent participants this host admits (published as policy).
-    max_participants: u32,
     /// How this host's picture passes the server's forwarder.
     forwarding: super::forwarding::Mode,
     camera: settings::CameraSettings,
     exclude_calls: bool,
-    power_executing: bool,
     port_revision: u64,
     audio_device: watch::Sender<Option<super::audio::Device>>,
     audio_defaults: super::audio::DefaultDevices,
     audio_quality: crate::media::audio::encoder::Quality,
     audio_inventory: super::audio::Inventory,
-    /// Epoch of every media session; bumped to end them all.
-    media: u64,
-    stream_generations: std::collections::BTreeMap<usize, u64>,
+    stream_generations: Streams,
     /// Concurrent participants, by local key in admission order.
     participants: std::collections::BTreeMap<u64, Participant>,
-    next_participant: u64,
-    allowed: bool,
-    active: bool,
     dirty: bool,
     /// The last visitor left (for a code that changes after each visit).
     visit_ended: bool,
@@ -62,7 +46,6 @@ struct Ownership {
     remote_disconnects: std::collections::VecDeque<String>,
     /// Control blocks to apply in the resident.
     remote_blocks: std::collections::VecDeque<(String, bool)>,
-    updating: bool,
     update_notice: Option<Arc<super::peer::UpdateNotice>>,
     status: Status,
 }
@@ -70,7 +53,7 @@ struct Ownership {
 impl Ownership {
     fn settings(&self) -> settings::HostSettings {
         settings::HostSettings {
-            allow_control: self.allowed,
+            allow_control: self.access.allowed(),
             encoding: self.encoding,
             audio_device: self.audio_device.borrow().clone(),
             audio_defaults: self.audio_defaults,
@@ -80,7 +63,7 @@ impl Ownership {
             port_mapping: self.port_mapping,
             remote_power: self.remote_power,
             wol: self.wol,
-            max_participants: self.max_participants,
+            max_participants: self.access.max_participants,
             forwarding: self.forwarding,
             camera: self.camera.clone(),
             exclude_calls: self.exclude_calls,
@@ -88,7 +71,7 @@ impl Ownership {
     }
     /// Take stored or observed settings as they are (no session effects).
     fn apply_settings(&mut self, settings: settings::HostSettings) {
-        self.allowed = settings.allow_control;
+        self.access.restore(settings.allow_control, settings.max_participants);
         self.encoding = settings.encoding;
         self.audio_device.send_replace(settings.audio_device);
         self.audio_defaults = settings.audio_defaults;
@@ -98,7 +81,6 @@ impl Ownership {
         self.port_mapping = settings.port_mapping;
         self.remote_power = settings.remote_power;
         self.wol = settings.wol;
-        self.max_participants = settings.max_participants;
         self.forwarding = settings.forwarding;
         super::forwarding::set_mode(settings.forwarding);
         self.camera = settings.camera;
@@ -126,7 +108,7 @@ struct Record {
 
 /// One connected controller or viewer.
 struct Participant {
-    stream_generations: std::collections::BTreeMap<usize, u64>,
+    stream_generations: Streams,
     /// This participant's own streams; the first participant's also fill
     /// the single-connection `Status::streams`.
     streams: std::collections::BTreeMap<usize, StreamStatus>,
@@ -134,11 +116,7 @@ struct Participant {
     connected_since: Option<std::time::Instant>,
     connected: bool,
     update_notice: Option<Arc<super::peer::UpdateNotice>>,
-    /// The owner withdrew `control` for the rest of this session.
-    control_blocked: bool,
-    /// The host's user let this participant control for this session
-    /// only, without the grant.
-    temporary_control: bool,
+    control: Control,
     record: Record,
 }
 
@@ -171,7 +149,7 @@ impl Default for Handle {
             desired: watch::channel(None).0,
             port_changed: watch::channel(0).0,
             ownership: Arc::new(Mutex::new(Ownership {
-                permission: 0,
+                access: Authority::default(),
                 settings_revision: 0,
                 encoding: Default::default(),
                 clipboard: Default::default(),
@@ -179,22 +157,16 @@ impl Default for Handle {
                 port_mapping: false,
                 remote_power: false,
                 wol: false,
-                max_participants: farwing_protocol::limits::DEFAULT_MAX_PARTICIPANTS,
                 forwarding: Default::default(),
                 camera: Default::default(),
                 exclude_calls: true,
-                power_executing: false,
                 port_revision: 0,
                 audio_device: watch::channel(None).0,
                 audio_defaults: Default::default(),
                 audio_quality: Default::default(),
                 audio_inventory: Default::default(),
-                media: 0,
                 stream_generations: Default::default(),
                 participants: Default::default(),
-                next_participant: 1,
-                allowed: false,
-                active: true,
                 dirty: false,
                 visit_ended: false,
                 last_controlled: None,
@@ -202,7 +174,6 @@ impl Default for Handle {
                 remote_action: None,
                 remote_disconnects: Default::default(),
                 remote_blocks: Default::default(),
-                updating: false,
                 update_notice: None,
                 status: Status::default(),
             })),
@@ -224,7 +195,7 @@ impl Handle {
     pub(crate) async fn prepare_update(&self) -> anyhow::Result<()> {
         let notices: Vec<_> = {
             let mut state = lock(&self.ownership);
-            state.updating = true;
+            state.access.updating = true;
             state
                 .participants
                 .values()
@@ -247,7 +218,7 @@ impl Handle {
         Ok(())
     }
     pub(crate) fn cancel_update(&self) {
-        lock(&self.ownership).updating = false;
+        lock(&self.ownership).access.updating = false;
     }
     pub(crate) fn bind_account(&mut self, account: String) {
         self.account = account;
@@ -278,7 +249,7 @@ impl Handle {
             .prepare(
                 screen,
                 self.encoding_settings().gpu_compatibility,
-                move || !cancel.is_cancelled() && lock(&owner.ownership).active,
+                move || !cancel.is_cancelled() && lock(&owner.ownership).access.active(),
             )
             .await?;
         Ok(())
@@ -293,41 +264,39 @@ impl Handle {
             return;
         }
         let mut state = lock(&self.ownership);
-        if !state.active || !state.allowed {
+        if state.access.request().is_none() {
             return;
         }
-        state.permission = state.permission.wrapping_add(1);
+        state.access.invalidate();
         finish_session(&mut state);
         state.status.ready = false;
         state.status.error = None;
         state.status.message = t().features.host_enabling.into();
-        self.desired.send_replace(Some(AccessRequest {
-            generation: state.permission,
-        }));
+        self.desired.send_replace(state.access.request());
     }
     pub(crate) fn retire(&self) {
+        {
+            let mut state = lock(&self.ownership);
+            if !state.access.retire() {
+                return;
+            }
+            finish_session(&mut state);
+            state.status.ready = false;
+            state.status.message = t().features.host_offline.into();
+            self.desired.send_replace(None);
+        }
         self.wol.online(false);
         self.power.invalidate();
         self.assistance.unavailable();
-        let mut state = lock(&self.ownership);
-        state.active = false;
-        state.permission = state.permission.wrapping_add(1);
-        finish_session(&mut state);
-        state.status.ready = false;
-        state.status.message = t().features.host_offline.into();
-        self.desired.send_replace(None);
     }
     pub(crate) fn room_closed(&self) {
         self.assistance.unavailable();
         let mut state = lock(&self.ownership);
-        state.permission = state.permission.wrapping_add(1);
+        state.access.invalidate();
         finish_session(&mut state);
         state.status.ready = false;
         state.status.message = t().features.host_offline.into();
-        self.desired
-            .send_replace((state.active && state.allowed).then_some(AccessRequest {
-                generation: state.permission,
-            }));
+        self.desired.send_replace(state.access.request());
     }
     pub(crate) fn disconnect(&self) {
         let session = lock(&self.ownership)
@@ -365,15 +334,14 @@ impl Handle {
     /// stopping, a Windows session change) comes back by itself; access
     /// turned off doesn't.
     pub(crate) fn end_reason(&self) -> &'static str {
-        if lock(&self.ownership).active {
+        if lock(&self.ownership).access.active() {
             farwing_protocol::realtime::reason::REVOKED
         } else {
             farwing_protocol::realtime::reason::HOST_CLOSED
         }
     }
     pub(crate) fn requested(&self) -> bool {
-        let state = lock(&self.ownership);
-        state.active && state.allowed && !state.power_executing
+        lock(&self.ownership).access.requested()
     }
     pub(crate) fn subscribe(&self) -> watch::Receiver<Option<AccessRequest>> {
         self.desired.subscribe()
@@ -418,41 +386,21 @@ impl Handle {
     pub(crate) fn lease(&self, request: &AccessRequest) -> Lease {
         Lease {
             handle: self.clone(),
-            permission: request.generation,
-            media: None,
-            track: 0,
-            stream_generation: None,
+            access: request.lease(),
             stop: None,
             assistance: None,
-            grants: None,
-            control_limited: false,
-            participant: None,
+            grants: Grants::default(),
         }
     }
 }
 
-/// Session capabilities of one participant (`docs/protocol/v2-design.md`
-/// §3): the server's grants for own devices and friends, the local template
-/// for assistance. Shared by every clone of the session's lease so that a
-/// `session.permissions` change applies at once.
-pub(crate) type SessionGrants = Arc<std::sync::RwLock<Vec<String>>>;
-
 #[derive(Clone)]
 pub(crate) struct Lease {
     handle: Handle,
-    permission: u64,
-    media: Option<u64>,
-    track: usize,
-    stream_generation: Option<u64>,
+    access: AccessLease,
     stop: Option<tokio_util::sync::CancellationToken>,
     assistance: Option<tokio_util::sync::CancellationToken>,
-    /// `None` before a session binds its participant's grants.
-    grants: Option<SessionGrants>,
-    /// The server does not let this controller (a browser) control: the
-    /// host's user cannot allow it for the session either.
-    control_limited: bool,
-    /// The participant this lease belongs to (`peer_lease`).
-    participant: Option<u64>,
+    grants: Grants,
 }
 
 /// Unique connection owner. Callback clones only hold the checked lease.
@@ -466,13 +414,40 @@ mod tests {
     fn allowed() -> (Handle, Lease) {
         let handle = Handle::default();
         handle.set_allowed(true);
-        let request = AccessRequest {
-            generation: lock(&handle.ownership).permission,
-        };
+        let request = lock(&handle.ownership).access.request().unwrap();
         let lease = handle
             .lease(&request)
             .with_grants(vec!["view".into(), CONTROL.into()]);
         (handle, lease)
+    }
+
+    #[test]
+    fn revoked_lease_stops_its_transport_feedback_only() {
+        use crate::media::publish::transport;
+        use farwing_net::send::Bounds;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let bounds = Bounds {
+            reservation: 300_000,
+            maximum: 8_000_000,
+            initial: 2_000_000,
+            probe: 8_000_000,
+        };
+        let (handle, lease) = allowed();
+        let host = transport(Arc::new(move || lease.requested()), CancellationToken::new(), bounds);
+        let call = CancellationToken::new();
+        let owner = call.clone();
+        let other = transport(Arc::new(move || !owner.is_cancelled()), call, bounds);
+
+        let before = Duration::from_millis(10);
+        let after = Duration::from_millis(20);
+        host.remote_report(0, before);
+        handle.retire();
+        host.remote_report(0, after);
+        other.remote_report(0, after);
+        assert_eq!(host.round_trip(), Some(before));
+        assert_eq!(other.round_trip(), Some(after));
     }
 
     #[test]
@@ -531,7 +506,7 @@ mod tests {
         for (limit, controls) in [(None, true), (Some(&limit[..]), false)] {
             let peer = lease.with_grants(vec!["view".into()]).with_limit(limit).peer_lease().unwrap();
             let key = peer.participant().unwrap();
-            lock(&handle.ownership).participants.get_mut(&key).unwrap().temporary_control = true;
+            lock(&handle.ownership).participants.get_mut(&key).unwrap().control.temporary = true;
             assert_eq!(peer.granted(CONTROL), controls);
             assert_eq!(peer.grants().iter().any(|cap| cap == CONTROL), controls);
         }

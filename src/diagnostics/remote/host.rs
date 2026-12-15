@@ -7,22 +7,21 @@ use crate::protocol::peer::flags;
 use crate::transport::transfer::{self, Chunk, Credit, Flow};
 use anyhow::{ensure, Result};
 use bytes::Bytes;
+use farwing_net::channel::{Channel, WeakChannel};
 use sha2::{Digest, Sha256};
 use std::sync::{
-    Arc, Weak,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 #[derive(Clone)]
 pub(crate) struct Host(Arc<Shared>);
 struct Shared {
-    session: Mutex<Weak<RTCDataChannel>>,
-    bulk: Mutex<Weak<RTCDataChannel>>,
+    session: Mutex<WeakChannel>,
+    bulk: Mutex<WeakChannel>,
     input: mpsc::Sender<Received>,
     /// Credit of the stream being sent.
     credit: Mutex<Option<(u32, Credit)>>,
@@ -38,8 +37,8 @@ impl Host {
     ) -> Self {
         let (input, requests) = mpsc::channel(16);
         let host = Self(Arc::new(Shared {
-            session: Mutex::new(Weak::new()),
-            bulk: Mutex::new(Weak::new()),
+            session: Mutex::default(),
+            bulk: Mutex::default(),
             input,
             credit: Mutex::new(None),
             changed: Notify::new(),
@@ -53,12 +52,10 @@ impl Host {
         host
     }
     /// Bind the session or bulk channel of this connection.
-    pub(crate) fn attach(&self, channel: &Arc<RTCDataChannel>) {
+    pub(crate) fn attach(&self, channel: &Channel) {
         match channel.label() {
-            crate::protocol::peer::channel::SESSION => {
-                *lock(&self.0.session) = Arc::downgrade(channel)
-            }
-            crate::protocol::peer::channel::BULK => *lock(&self.0.bulk) = Arc::downgrade(channel),
+            crate::protocol::peer::channel::SESSION => *lock(&self.0.session) = channel.downgrade(),
+            crate::protocol::peer::channel::BULK => *lock(&self.0.bulk) = channel.downgrade(),
             _ => {}
         }
     }
@@ -90,7 +87,7 @@ impl Host {
     async fn send(&self, frame: Vec<u8>) -> Result<()> {
         let channel = lock(&self.0.session)
             .upgrade()
-            .filter(|c| c.ready_state() == RTCDataChannelState::Open)
+            .filter(Channel::is_open)
             .ok_or_else(|| anyhow::anyhow!(crate::i18n::t().session.diag_channel_closed))?;
         tokio::time::timeout(TIMEOUT, crate::transport::outbox::send(&channel, Bytes::from(frame))).await??;
         Ok(())
@@ -110,7 +107,7 @@ impl Host {
         mut requests: mpsc::Receiver<Received>,
     ) {
         let allowed = || lease.diagnostics_access() && connected.load(Ordering::Acquire);
-        let mut announced: Option<(Weak<RTCDataChannel>, bool)> = None;
+        let mut announced: Option<(WeakChannel, bool)> = None;
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -119,9 +116,7 @@ impl Host {
                 _ = tick.tick() => {
                     // Status on every (re)opened session channel and change.
                     let session = lock(&self.0.session).clone();
-                    let open = session
-                        .upgrade()
-                        .is_some_and(|c| c.ready_state() == RTCDataChannelState::Open);
+                    let open = session.upgrade().is_some_and(|c| c.is_open());
                     let now = allowed();
                     if open
                         && !announced.as_ref().is_some_and(|(c, a)| c.ptr_eq(&session) && *a == now)

@@ -22,7 +22,7 @@ pub(crate) fn probe(
     let adapter =
         (u64::from(desc.AdapterLuid.HighPart as u32) << 32) | u64::from(desc.AdapterLuid.LowPart);
     let mut candidates = Vec::new();
-    let mut adapters = super::capture::encoding_adapters()?;
+    let mut adapters = super::graphics::encoding_adapters()?;
     adapters.sort_by_key(|candidate| candidate.luid != adapter);
     for candidate in adapters {
         let luid = candidate.luid;
@@ -259,7 +259,7 @@ impl Drop for Runtime {
     }
 }
 
-pub(crate) use crate::media::encoding::{Encoded, FrameControl, FrameTiming};
+pub(crate) use crate::media::encoding::{Encoded, FrameControl};
 
 pub(crate) enum Encoder {
     Nvidia(super::nvenc::Encoder),

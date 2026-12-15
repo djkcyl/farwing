@@ -222,7 +222,7 @@ async fn capture_request(session: &mut Screens, capture: &CaptureControl) -> Res
         Some(track) => {
             let track = usize::try_from(track)
                 .ok()
-                .filter(|track| *track < crate::features::host::peer::screens::TRACK_COUNT)
+                .filter(|track| *track < crate::media::desktop_tracks::VIDEO.len())
                 .ok_or_else(|| refuse(error_code::BAD_REQUEST, display_reason::INVALID))?;
             session.start_on(capture.screen_id, Some(track)).await
         }
@@ -306,8 +306,8 @@ mod tests {
     use super::*;
     use crate::features::stream_control::wire::DisplayKind;
 
-    fn screen(id: i32, width: u32, height: u32) -> crate::features::host::capture::Screen {
-        crate::features::host::capture::Screen {
+    fn screen(id: i32, width: u32, height: u32) -> crate::media::capture::Screen {
+        crate::media::capture::Screen {
             id,
             device_name: String::new(),
             display_name: format!("DISPLAY{id}"),

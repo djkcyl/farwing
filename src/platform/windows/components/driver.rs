@@ -1,5 +1,9 @@
 //! Common PnP package lifecycle. Backends supply identity and occupancy checks.
-use super::{Kind, Status, files::Staging};
+use super::{
+    Status,
+    device::{Device, DeviceSet, unavailable_reason},
+    files::Staging,
+};
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -11,13 +15,11 @@ use windows::{
         Devices::DeviceAndDriverInstallation::*, Foundation::*, Security::WinTrust::*,
         System::Registry::*,
     },
-    core::{GUID, PCWSTR},
+    core::PCWSTR,
 };
 
 pub(crate) struct Package {
-    pub kind: Kind,
-    pub class: GUID,
-    pub hardware: &'static str,
+    pub device: Device,
     pub node: &'static str,
     pub description: &'static str,
     pub inf: &'static str,
@@ -47,49 +49,6 @@ impl std::error::Error for NotStarted {}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
-}
-struct DeviceSet(HDEVINFO);
-impl Drop for DeviceSet {
-    fn drop(&mut self) {
-        let _ = unsafe { SetupDiDestroyDeviceInfoList(self.0) };
-    }
-}
-fn property(
-    set: &DeviceSet,
-    device: &SP_DEVINFO_DATA,
-    property: SETUP_DI_REGISTRY_PROPERTY,
-) -> Result<Vec<String>> {
-    let mut bytes = vec![0u8; 65536];
-    let mut needed = 0;
-    if let Err(error) = unsafe {
-        SetupDiGetDeviceRegistryPropertyW(
-            set.0,
-            device,
-            property,
-            None,
-            Some(&mut bytes),
-            Some(&mut needed),
-        )
-    } {
-        if error.code() == ERROR_INVALID_DATA.to_hresult() {
-            return Ok(Vec::new());
-        }
-        return Err(error.into());
-    }
-    ensure!(
-        needed as usize <= bytes.len() && needed % 2 == 0,
-        "{}",
-        t().system.driver_invalid_device_property
-    );
-    let chars: Vec<_> = bytes[..needed as usize]
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .collect();
-    Ok(chars
-        .split(|c| *c == 0)
-        .filter(|s| !s.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect())
 }
 fn inf_directory() -> Result<PathBuf> {
     Ok(PathBuf::from(
@@ -194,52 +153,7 @@ fn verify_catalog(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn unavailable_reason(flags: CM_DEVNODE_STATUS_FLAGS, problem: CM_PROB) -> Option<String> {
-    if problem == CM_PROB_UNSIGNED_DRIVER {
-        Some(t().system.driver_unsigned.into())
-    } else if problem == CM_PROB_DISABLED {
-        Some(t().system.driver_device_disabled.into())
-    } else if problem == CM_PROB_NEED_RESTART {
-        Some(t().system.driver_restart_required.into())
-    } else if problem.0 != 0 {
-        Some((t().system.driver_not_ready)(problem.0))
-    } else if !flags.contains(DN_STARTED) {
-        Some(t().system.driver_installed_not_started.into())
-    } else {
-        None
-    }
-}
 impl Package {
-    fn nodes(&self) -> Result<(DeviceSet, Vec<SP_DEVINFO_DATA>)> {
-        let set = DeviceSet(unsafe {
-            SetupDiGetClassDevsW(
-                Some(&self.class),
-                None,
-                None,
-                SETUP_DI_GET_CLASS_DEVS_FLAGS(0),
-            )
-        }?);
-        let mut nodes = Vec::new();
-        for index in 0..16384 {
-            let mut info = SP_DEVINFO_DATA {
-                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
-                ..Default::default()
-            };
-            if let Err(error) = unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut info) } {
-                if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
-                    return Ok((set, nodes));
-                }
-                return Err(error.into());
-            }
-            if property(&set, &info, SPDRP_HARDWAREID)?
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(self.hardware))
-            {
-                nodes.push(info);
-            }
-        }
-        anyhow::bail!("{}", t().system.driver_device_list_too_long)
-    }
     /// Whether this build embeds the signed package (see build.rs).
     pub fn bundled(&self) -> bool {
         !self.files.is_empty()
@@ -324,11 +238,11 @@ impl Package {
     /// Automatic application upgrades replace an outdated owned package. A
     /// current package rejected by this Windows boot is not a package update.
     pub fn needs_package_update(&self) -> Result<bool> {
-        let (set, nodes) = self.nodes()?;
+        let (set, nodes) = self.device.nodes()?;
         ensure!(
             nodes.len() <= 1,
             "{}",
-            (t().system.driver_multiple_devices)(self.kind.label())
+            (t().system.driver_multiple_devices)(self.device.kind.label())
         );
         let Some(device) = nodes.first() else {
             return Ok(false);
@@ -339,34 +253,12 @@ impl Package {
         }
         Ok(!self.current_package(&bound)?)
     }
-    /// Read only the matching device's runtime state after an interface-open
-    /// failure. Do not scan the driver store or compare embedded package files
-    /// on an audio request, and do not infer installation state from CreateFile.
-    pub fn unavailable_reason(&self) -> Result<Option<String>> {
-        let (_set, nodes) = self.nodes()?;
-        ensure!(
-            nodes.len() <= 1,
-            "{}",
-            (t().system.driver_multiple_devices)(self.kind.label())
-        );
-        let Some(device) = nodes.first() else {
-            return Ok(Some(t().system.driver_device_not_installed.into()));
-        };
-        let (mut flags, mut problem) = (CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
-        let result = unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device.DevInst, 0) };
-        ensure!(
-            result == CR_SUCCESS,
-            "{}",
-            (t().system.driver_status_read_failed)(&format!("{result:?}"))
-        );
-        Ok(unavailable_reason(flags, problem))
-    }
     pub fn status(&self) -> Result<Status> {
-        let (set, nodes) = self.nodes()?;
+        let (set, nodes) = self.device.nodes()?;
         ensure!(
             nodes.len() <= 1,
             "{}",
-            (t().system.driver_multiple_devices)(self.kind.label())
+            (t().system.driver_multiple_devices)(self.device.kind.label())
         );
         let packages = self.matching_packages()?;
         let Some(device) = nodes.first() else {
@@ -417,20 +309,20 @@ impl Package {
         ensure!(
             self.bundled(),
             "{}",
-            (t().system.driver_package_not_bundled)(self.kind.label())
+            (t().system.driver_package_not_bundled)(self.device.kind.label())
         );
-        let (set, nodes) = self.nodes()?;
+        let (set, nodes) = self.device.nodes()?;
         ensure!(
             nodes.len() <= 1,
             "{}",
-            (t().system.driver_multiple_devices)(self.kind.label())
+            (t().system.driver_multiple_devices)(self.device.kind.label())
         );
         let created = nodes.is_empty();
         if let Some(device) = nodes.first() {
             ensure!(
                 self.repair,
                 "{}",
-                (t().system.driver_device_exists)(self.kind.label())
+                (t().system.driver_device_exists)(self.device.kind.label())
             );
             ensure!(
                 self.matches_inf(&inf_directory()?.join(bound_package(&set, device)?))?,
@@ -439,7 +331,8 @@ impl Package {
             );
         }
         let stage = Staging::new(self.files).context(t().system.driver_stage_failed)?;
-        super::trust_certificate(self.kind).context(t().system.driver_trust_certificate_failed)?;
+        super::trust_certificate(self.device.kind)
+            .context(t().system.driver_trust_certificate_failed)?;
         verify_catalog(&stage.path.join(self.catalog))
             .context(t().system.driver_catalog_check_failed)?;
         let mut info = nodes.first().copied().unwrap_or(SP_DEVINFO_DATA {
@@ -451,13 +344,14 @@ impl Package {
                 SetupDiCreateDeviceInfoW(
                     set.0,
                     PCWSTR(wide(self.node).as_ptr()),
-                    &self.class,
+                    &self.device.class,
                     PCWSTR(wide(self.description).as_ptr()),
                     None,
                     DICD_GENERATE_ID,
                     Some(&mut info),
                 )?;
                 let hardware: Vec<u8> = self
+                    .device
                     .hardware
                     .encode_utf16()
                     .chain([0, 0])
@@ -476,7 +370,7 @@ impl Package {
         if let Err(error) = unsafe {
             UpdateDriverForPlugAndPlayDevicesW(
                 None,
-                PCWSTR(wide(self.hardware).as_ptr()),
+                PCWSTR(wide(self.device.hardware).as_ptr()),
                 PCWSTR(wide(&stage.path.join(self.inf).to_string_lossy()).as_ptr()),
                 if created {
                     UPDATEDRIVERFORPLUGANDPLAYDEVICES_FLAGS(0)
@@ -516,11 +410,11 @@ impl Package {
         Ok(reboot.as_bool())
     }
     pub fn removal(&self) -> Result<Removal> {
-        let (set, nodes) = self.nodes()?;
+        let (set, nodes) = self.device.nodes()?;
         ensure!(
             nodes.len() <= 1,
             "{}",
-            (t().system.driver_multiple_devices)(self.kind.label())
+            (t().system.driver_multiple_devices)(self.device.kind.label())
         );
         let packages = self.matching_packages()?;
         if let Some(device) = nodes.first() {

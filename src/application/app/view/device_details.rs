@@ -154,7 +154,7 @@ fn specification(
     );
     cell.set_clip_rect(value_rect.intersect(ui.clip_rect()));
     let display = if value.trim().is_empty() {
-        t().center.not_provided.into()
+        t().common.not_provided.into()
     } else {
         hardware_summary(hardware, value)
     };
@@ -615,7 +615,7 @@ impl DeviceCenterApp {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| device.platform_label());
         let version = if device.version_name.is_empty() {
-            text.not_provided
+            t().common.not_provided
         } else {
             &device.version_name
         };
@@ -975,7 +975,7 @@ impl DeviceCenterApp {
                     .and_then(|d| d.details.iter().find(|(row, _)| *row == hardware.row()))
                     .map(|(_, v)| v.as_str())
                     .unwrap_or(if detail.is_some() {
-                        text.not_provided
+                        t().common.not_provided
                     } else if self.server_unreachable {
                         // Read once the server is back.
                         "—"

@@ -1,22 +1,20 @@
-//! Shared Opus packetization and RTP/RTCP sending. Each audio direction owns its source.
+//! Encode each audio direction from its own captured PCM and negotiated settings.
 use super::encoder::{Config as Encoding, create_encoder as make_encoder};
 use bytes::Bytes;
 use crossbeam_queue::ArrayQueue;
+pub(crate) use farwing_net::send::audio::RATE;
+use farwing_net::send::audio::{AudioSender, OpusFrame};
 use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use webrtc::{
-    rtp::packet::Packet, rtp_transceiver::rtp_sender::RTCRtpSender,
+    rtp_transceiver::rtp_sender::RTCRtpSender,
     track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
-pub(crate) const RATE: u32 = 48_000;
 pub(crate) const BLOCK: usize = 480;
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
 pub(crate) struct Frame {
     pub samples: [f32; BLOCK * 2],
     pub timestamp: u32,
@@ -37,149 +35,30 @@ pub(crate) trait Source: Send + Sync {
         Ok(None)
     }
 }
-#[derive(Clone, Copy)]
-struct SentClock {
-    timestamp: u32,
-    at: Instant,
-    generation: u64,
-    first: Instant,
-}
 #[derive(Default)]
 pub(crate) struct Transmitter {
-    loss: AtomicU32,
-    pub sent: AtomicU64,
-    pub reports: AtomicU64,
-    octets: AtomicU64,
-    sent_clock: Mutex<Option<SentClock>>,
+    pub rtp: AudioSender,
 }
-impl Transmitter {
-    pub fn reset_loss(&self) {
-        self.loss.store(0, Ordering::Relaxed);
-    }
-    pub(crate) async fn feedback(&self, sender: Arc<RTCRtpSender>) {
-        while let Ok((packets, _)) = sender.read_rtcp().await {
-            let params = sender.get_parameters().await;
-            for packet in packets {
-                let reports = if let Some(p) = packet
-                    .as_any()
-                    .downcast_ref::<webrtc::rtcp::receiver_report::ReceiverReport>(
-                ) {
-                    &p.reports
-                } else if let Some(p) = packet
-                    .as_any()
-                    .downcast_ref::<webrtc::rtcp::sender_report::SenderReport>()
-                {
-                    &p.reports
-                } else {
-                    continue;
-                };
-                for report in reports {
-                    if params.encodings.iter().any(|e| e.ssrc == report.ssrc) {
-                        self.loss.store(
-                            (u32::from(report.fraction_lost) * 100 + 128) / 256,
-                            Ordering::Relaxed,
-                        );
-                        self.reports.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-    }
 
+impl Transmitter {
     pub(crate) async fn send_reports(
         &self,
         source: &impl Source,
         connection: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
         sender: Arc<RTCRtpSender>,
     ) {
-        use webrtc::rtcp::{
-            packet::Packet as RtcpPacket,
-            sender_report::SenderReport,
-            source_description::{
-                SdesType, SourceDescription, SourceDescriptionChunk, SourceDescriptionItem,
-            },
-        };
-        let anchor = (Instant::now(), std::time::SystemTime::now());
-        let mut epoch = None;
-        let mut due = None;
-        loop {
-            let wake = source.report_wake().notified();
-            tokio::pin!(wake);
-            wake.as_mut().enable();
-            if source.stopped().load(Ordering::Acquire) {
-                break;
-            }
-            let clock = (*lock(&self.sent_clock)).filter(|c| source.current(c.generation));
-            match clock {
-                Some(c) if epoch != Some(c.generation) => {
-                    epoch = Some(c.generation);
-                    due = Some(c.first + Duration::from_millis(2500));
-                }
-                None => {
-                    epoch = None;
-                    due = None;
-                }
-                _ => {}
-            }
-            let Some(deadline) = due else {
-                wake.await;
-                continue;
-            };
-            tokio::select! {
-                _=&mut wake=>continue,
-                _=tokio::time::sleep_until(deadline.into())=>{}
-            }
-            let Some(c) = (*lock(&self.sent_clock)).filter(|c| source.current(c.generation)) else {
-                continue;
-            };
-            let Some(peer) = connection.upgrade() else {
-                break;
-            };
-            let params = sender.get_parameters().await;
-            let Some(encoding) = params.encodings.first() else {
-                continue;
-            };
-            let now = Instant::now();
-            let report = SenderReport {
-                ssrc: encoding.ssrc,
-                ntp_time: webrtc::rtp::extension::abs_send_time_extension::unix2ntp(
-                    anchor.1 + anchor.0.elapsed(),
-                ),
-                rtp_time: c.timestamp.wrapping_add(
-                    (now.duration_since(c.at).as_secs_f64() * f64::from(RATE)) as u32,
-                ),
-                packet_count: self.sent.load(Ordering::Relaxed) as u32,
-                octet_count: self.octets.load(Ordering::Relaxed) as u32,
-                ..Default::default()
-            };
-            // webrtc builds SDP CNAME from TrackLocal::stream_id (audio_0).
-            let sdes = SourceDescription {
-                chunks: vec![SourceDescriptionChunk {
-                    source: encoding.ssrc,
-                    items: vec![SourceDescriptionItem {
-                        sdes_type: SdesType::SdesCname,
-                        text: Bytes::from_static(b"audio_0"),
-                    }],
-                }],
-            };
-            let packets: Vec<Box<dyn RtcpPacket + Send + Sync>> =
-                vec![Box::new(report), Box::new(sdes)];
-            if source.current(c.generation) {
-                match peer.write_rtcp(&packets).await {
-                    Ok(_) => tracing::debug!(
-                        packets = self.sent.load(Ordering::Relaxed),
-                        "audio sender report sent"
-                    ),
-                    Err(error) => tracing::debug!(%error,"audio sender report failed"),
-                }
-            }
-            due = Some(Instant::now() + Duration::from_secs_f64(2.5 + rand::random::<f64>() * 5.0));
-        }
+        self.rtp
+            .send_reports(
+                source.report_wake(),
+                source.stopped(),
+                |generation| source.current(generation),
+                connection,
+                sender,
+            )
+            .await;
     }
     pub(crate) async fn send(&self, source: &impl Source, track: Arc<TrackLocalStaticRTP>) {
-        let wall_clock = (Instant::now(), std::time::SystemTime::now());
-        let mut sequence = rand::random::<u16>();
-        let origin = rand::random::<u32>();
+        let mut packets = self.rtp.packets(Arc::clone(&track));
         let mut generation = u64::MAX;
         let mut encoder = None;
         let mut encoding: Option<Encoding> = None;
@@ -219,7 +98,9 @@ impl Transmitter {
                 encoder = match make_encoder(config) {
                     Ok(e) => Some(e),
                     Err(e) => {
-                        source.fault((crate::i18n::t().session.audio_encoder_init_failed)(&format!("{e:?}")));
+                        source.fault((crate::i18n::t().session.audio_encoder_init_failed)(
+                            &format!("{e:?}"),
+                        ));
                         None
                     }
                 };
@@ -233,7 +114,9 @@ impl Transmitter {
                     if let Err(error) =
                         encoder.set_bitrate(opusic_c::Bitrate::Value(config.bitrate))
                     {
-                        source.fault((crate::i18n::t().session.audio_bitrate_failed)(&format!("{error:?}")));
+                        source.fault((crate::i18n::t().session.audio_bitrate_failed)(&format!(
+                            "{error:?}"
+                        )));
                         continue;
                     }
                 }
@@ -260,7 +143,7 @@ impl Transmitter {
             if pcm.len() < RATE as usize * config.packet_ms as usize / 1000 * channels {
                 continue;
             }
-            let loss = self.loss.load(Ordering::Relaxed).min(100) as u8;
+            let loss = self.rtp.loss();
             let encoded = encoder
                 .set_packet_loss(loss)
                 .and_then(|_| encoder.encode_float_to_slice(&pcm, &mut output));
@@ -276,7 +159,9 @@ impl Transmitter {
             let length = match encoded {
                 Ok(n) => n,
                 Err(e) => {
-                    source.fault((crate::i18n::t().session.audio_encode_failed)(&format!("{e:?}")));
+                    source.fault((crate::i18n::t().session.audio_encode_failed)(&format!(
+                        "{e:?}"
+                    )));
                     continue;
                 }
             };
@@ -292,45 +177,17 @@ impl Transmitter {
                     continue;
                 }
             };
-            let packet = Packet {
-                header: webrtc::rtp::header::Header {
-                    version: 2,
-                    marker,
-                    sequence_number: sequence,
-                    timestamp: origin.wrapping_add(first_timestamp),
-                    ..Default::default()
-                },
+            let frame = OpusFrame {
                 payload,
+                encoded_size: length,
+                timestamp: first_timestamp,
+                captured: first_capture,
+                generation,
+                level,
+                marker,
             };
-            use webrtc::rtp::extension::{
-                HeaderExtension, abs_send_time_extension::AbsSendTimeExtension,
-                audio_level_extension::AudioLevelExtension,
-            };
-            let extensions = [
-                HeaderExtension::AudioLevel(AudioLevelExtension {
-                    level,
-                    voice: false,
-                }),
-                HeaderExtension::AbsSendTime(AbsSendTimeExtension::new(
-                    wall_clock.1 + wall_clock.0.elapsed(),
-                )),
-            ];
-            match track.write_rtp_with_extensions(&packet, &extensions).await {
-                Ok(n) if n > 0 => {
-                    self.sent.fetch_add(1, Ordering::Relaxed);
-                    self.octets.fetch_add(length as u64, Ordering::Relaxed);
-                    let mut clock = lock(&self.sent_clock);
-                    let now = Instant::now();
-                    let first = clock
-                        .filter(|c| c.generation == generation)
-                        .map_or(now, |c| c.first);
-                    *clock = Some(SentClock {
-                        timestamp: packet.header.timestamp,
-                        at: first_capture,
-                        generation,
-                        first,
-                    });
-                    drop(clock);
+            match packets.send(frame).await {
+                Ok(true) => {
                     source.report_wake().notify_one();
                     marker = false;
                 }
@@ -340,9 +197,6 @@ impl Transmitter {
                     marker = true;
                 }
             }
-            // A failed write may already have encrypted/submitted the packet.
-            // Never reuse its SRTP sequence number on a later payload.
-            sequence = sequence.wrapping_add(1);
         }
     }
 }

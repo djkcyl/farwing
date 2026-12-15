@@ -6,11 +6,15 @@ publish = false
 license = "AGPL-3.0-only"
 description = "Farwing low-delay video codecs and shared bitstream syntax"
 
+[features]
+default = ["encoder"]
+encoder = ["farwing-h264/encoder"]
+
 [dependencies]
 anyhow = "1.0"
 bytes = "1.11.1"
 yuv = "0.8.17"
-farwing-h264 = { path = "kernels/h264" }
+farwing-h264 = { path = "kernels/h264", default-features = false }
 farwing-av1 = { path = "kernels/av1" }
 farwing-h265-syntax = { path = "kernels/hevc" }
 

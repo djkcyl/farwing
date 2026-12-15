@@ -4,7 +4,7 @@
 //! forwarder offers); a call goes straight to the other device, each side
 //! signing its description's fingerprints.
 
-use crate::features::host::peer::chat_video::{ChatUplink, Layout, Shown};
+use super::uplink::{ChatUplink, Layout, Quality, Shown};
 use super::engine::Engine;
 use super::keys::{DeviceKeys, FRAME_KEY};
 use super::settings::VoiceSettings;
@@ -22,14 +22,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::api::setting_engine::SettingEngine;
 use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
@@ -56,32 +50,6 @@ fn ice(servers: &[IceServer]) -> Vec<RTCIceServer> {
             credential: s.credential.clone(),
         })
         .collect()
-}
-
-async fn connection(ice: &[IceServer]) -> Result<Arc<RTCPeerConnection>> {
-    let mut media = MediaEngine::default();
-    farwing_rtc_wire::register_codecs(&mut media)?;
-    farwing_rtc_wire::register_header_extensions(&mut media, &[])?;
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    let mut settings = SettingEngine::default();
-    settings.set_receive_mtu(1500);
-    let api = APIBuilder::new()
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .with_setting_engine(settings)
-        .build();
-    let configuration = RTCConfiguration {
-        ice_servers: ice
-            .iter()
-            .map(|s| RTCIceServer {
-                urls: s.urls.clone(),
-                username: s.username.clone(),
-                credential: s.credential.clone(),
-            })
-            .collect(),
-        ..Default::default()
-    };
-    Ok(Arc::new(api.new_peer_connection(configuration).await?))
 }
 
 /// The far end's receiver reports on the mic's sender steer the Opus rate.
@@ -128,7 +96,7 @@ pub(crate) struct ChannelVoice {
     keys: Arc<DeviceKeys>,
     outgoing: mpsc::UnboundedSender<Envelope>,
     ice: Vec<IceServer>,
-    uplink: crate::features::host::peer::chat_video::ChatUplink,
+    uplink: ChatUplink,
     downlink: tokio::sync::Mutex<Option<Arc<RTCPeerConnection>>>,
     /// The share's description in the voice state.
     screen: Mutex<Option<farwing_protocol::chat::VoiceScreen>>,
@@ -184,10 +152,10 @@ impl ChannelVoice {
         let key = (0u8, FrameKey::generate());
         engine.set_key(FrameKey::new(key.0, &key.1)?);
         let cipher = (joined.mode == VoiceMode::E2ee).then(|| engine.cipher()).flatten();
-        let uplink = crate::features::host::peer::chat_video::ChatUplink::new(
+        let uplink = ChatUplink::new(
             ice(&joined.ice_servers),
             cipher,
-            crate::features::host::peer::chat_video::Layout::Channel,
+            Layout::Channel,
         )
         .await?;
         let voice = Arc::new(Self {
@@ -301,7 +269,7 @@ impl ChannelVoice {
     /// Shares `shown` at `quality` (with its sound or not), or stops.
     pub(crate) async fn set_screen(
         &self,
-        share: Option<(Shown, crate::features::host::peer::chat_video::Quality, bool)>,
+        share: Option<(Shown, Quality, bool)>,
     ) -> Result<()> {
         let description = match share {
             Some((shown, quality, audio)) => {
@@ -450,7 +418,7 @@ impl ChannelVoice {
     async fn answer(self: &Arc<Self>, offer: VoiceOffer) -> Result<()> {
         let mut downlink = self.downlink.lock().await;
         if downlink.is_none() {
-            let pc = connection(&self.ice).await?;
+            let pc = farwing_net::rtc::voice::open_downlink(ice(&self.ice)).await?;
             let weak = Arc::downgrade(self);
             let weak_pc = Arc::downgrade(&pc);
             pc.on_track(Box::new(move |track, _, _| {
@@ -713,7 +681,7 @@ impl CallVoice {
     /// Shares `shown` at `quality` (with its sound or not), or stops.
     pub(crate) async fn set_screen(
         self: &Arc<Self>,
-        share: Option<(Shown, crate::features::host::peer::chat_video::Quality, bool)>,
+        share: Option<(Shown, Quality, bool)>,
     ) -> Result<()> {
         let link = self.link().await?;
         let description = match share {

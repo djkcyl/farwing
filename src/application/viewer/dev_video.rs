@@ -6,7 +6,7 @@ use super::decode_pipeline::{DecoderConfig, decoder_manager};
 pub(crate) use super::decode_pipeline::DecodedObservation;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::media::VideoCodec;
-use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink, VideoReceiverFeedback};
+use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -26,7 +26,6 @@ pub(crate) struct HeadlessDecoderConfig {
     pub decoder: crate::media::selection::DecoderPreference,
     pub size: (u32, u32),
     pub frame_rate: u32,
-    pub receiver_feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
     pub performance: PerformanceMonitor,
     pub observer: std::sync::mpsc::Sender<DecodedObservation>,
 }
@@ -47,7 +46,7 @@ impl HeadlessDecoder {
             decode_enabled: Arc::new(AtomicBool::new(true)),
             decode_idle,
             pause_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            surface_writer: None,
+            target: crate::media::decoder::PlaybackTarget::headless(),
             observer: Some(config.observer),
         };
         let thread_shutdown = Arc::clone(&shutdown);
@@ -61,7 +60,6 @@ impl HeadlessDecoder {
                 config.performance,
                 thread_shutdown,
                 thread_error,
-                config.receiver_feedback,
                 None,
             );
         });

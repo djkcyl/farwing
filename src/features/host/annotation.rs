@@ -5,10 +5,10 @@ mod model;
 use crate::media::capture::Screen;
 use crate::protocol::annotation::{self as protocol, Op, reason};
 use anyhow::Result;
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
+use farwing_net::channel::{Channel, WeakChannel};
 
 #[derive(Clone, Default)]
 pub(crate) struct Context {
@@ -58,7 +58,7 @@ struct Work {
 }
 struct Binding {
     generation: u64,
-    channel: Weak<RTCDataChannel>,
+    channel: WeakChannel,
     viewing: bool,
     /// The overlay was dropped while the controller could not hear it.
     reset: bool,
@@ -76,7 +76,7 @@ impl Receiver {
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let binding = Arc::new(Mutex::new(Binding {
             generation: 0,
-            channel: Weak::new(),
+            channel: WeakChannel::default(),
             viewing,
             reset: false,
         }));
@@ -114,7 +114,7 @@ impl Receiver {
                 let mut context = context();
                 let current = {
                     let b = super::lock(&state);
-                    context.allowed &= b.viewing && b.channel.strong_count() != 0;
+                    context.allowed &= b.viewing && b.channel.upgrade().is_some();
                     b.generation
                 };
                 if generation != current || !context.allowed {
@@ -165,17 +165,17 @@ impl Receiver {
         });
         (Self { binding, input }, worker)
     }
-    pub fn bind(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn bind(&self, channel: &Channel) {
         let mut b = super::lock(&self.binding);
         b.generation = b.generation.wrapping_add(1);
-        b.channel = Arc::downgrade(channel);
+        b.channel = channel.downgrade();
         b.reset = false;
     }
-    pub fn close(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn close(&self, channel: &Channel) {
         let mut b = super::lock(&self.binding);
-        if b.channel.ptr_eq(&Arc::downgrade(channel)) {
+        if b.channel.ptr_eq(&channel.downgrade()) {
             b.generation = b.generation.wrapping_add(1);
-            b.channel = Weak::new();
+            b.channel = WeakChannel::default();
         }
     }
     /// Drop the overlay (the transport is gone); [`Self::notify_reset`]
@@ -215,7 +215,7 @@ impl Receiver {
     /// Takes one request, in order. Its answer goes when the renderer has
     /// it: the next request does not wait, so strokes that queued up are
     /// drawn together.
-    pub async fn receive(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<bool> {
+    pub async fn receive(&self, channel: &Channel, bytes: &[u8]) -> Result<bool> {
         let Some(received) = protocol::decode(bytes)? else {
             return Ok(false);
         };
@@ -223,7 +223,7 @@ impl Receiver {
         anyhow::ensure!(id != 0 && !received.response, "annotation frame that is not a request");
         let generation = {
             let b = super::lock(&self.binding);
-            if !b.channel.ptr_eq(&Arc::downgrade(channel)) {
+            if !b.channel.ptr_eq(&channel.downgrade()) {
                 return Ok(true);
             }
             b.generation
@@ -264,7 +264,7 @@ impl Receiver {
         Ok(true)
     }
     /// Refuses a request that found no room (its answer still goes).
-    pub async fn refuse(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<()> {
+    pub async fn refuse(&self, channel: &Channel, bytes: &[u8]) -> Result<()> {
         if let Some(received) = protocol::decode(bytes)?
             && received.request_id != 0
             && !received.response
@@ -273,8 +273,8 @@ impl Receiver {
         }
         Ok(())
     }
-    async fn answer(&self, channel: &Arc<RTCDataChannel>, id: u32, outcome: Outcome) -> Result<()> {
-        if super::lock(&self.binding).channel.ptr_eq(&Arc::downgrade(channel)) {
+    async fn answer(&self, channel: &Channel, id: u32, outcome: Outcome) -> Result<()> {
+        if super::lock(&self.binding).channel.ptr_eq(&channel.downgrade()) {
             crate::transport::outbox::send(
                 channel,
                 bytes::Bytes::from(protocol::response(id, outcome.map_err(Refusal::reason))),

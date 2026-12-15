@@ -131,6 +131,7 @@ fn has_host_sid(token: Option<HANDLE>) -> Result<bool> {
 }
 /// The vault's access list: SYSTEM, administrators, the owner and the
 /// background host's own SID. Applied at every service start.
+#[cfg(feature = "desktop")]
 pub(crate) fn admit_host() -> Result<()> {
     let (Some(owner), root) = (owner()?, root()?) else {
         return Ok(());
@@ -159,12 +160,14 @@ pub(crate) fn host_data() -> Result<PathBuf> {
     )?;
     Ok(path)
 }
+#[cfg(feature = "desktop")]
 fn acl(owner: &str) -> Result<String> {
     Ok(format!(
         "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{owner})(A;OICI;FA;;;{})",
         host_sid()?
     ))
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn create(owner: &str) -> Result<()> {
     // Parse, do not interpolate an unchecked SID into SDDL.
     let mut parsed = PSID::default();

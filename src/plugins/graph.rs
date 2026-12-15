@@ -114,6 +114,7 @@ pub(crate) struct Compiled {
     pub videos: Vec<super::video::VideoRequest>,
     pub output_source: u64,
     pub analyses: Vec<AnalysisSpec>,
+    #[cfg(feature = "desktop")]
     pub warnings: Vec<String>,
 }
 fn port(id: &str, name: &str, data_type: sdk::PortType, many: bool) -> sdk::NodePort {
@@ -873,6 +874,7 @@ pub(crate) fn compile(
             "{}",
             t().features.plugin_backend_limit
         );
+        #[cfg(feature = "desktop")]
         let warnings = document
             .nodes
             .iter()
@@ -884,6 +886,7 @@ pub(crate) fn compile(
             videos,
             output_source,
             analyses,
+            #[cfg(feature = "desktop")]
             warnings,
         })
     };

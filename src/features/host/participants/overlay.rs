@@ -85,7 +85,7 @@ fn run() {
             driver.overlay = None;
             RUNNING.store(false, Ordering::Release);
             // Someone who joined meanwhile saw the flag still set.
-            if super::state().members.is_empty() || RUNNING.swap(true, Ordering::AcqRel) {
+            if super::members() == 0 || RUNNING.swap(true, Ordering::AcqRel) {
                 return;
             }
             continue;

@@ -33,7 +33,8 @@ impl DeviceCenterApp {
             let state = &mut self.center_ui.logs.export;
             state.error = None;
             state.result = None;
-            match Task::start(input, ui.ctx().clone()) {
+            let ctx = ui.ctx().clone();
+            match Task::start(input, move || ctx.request_repaint()) {
                 Ok(task) => state.task = Some(task),
                 Err(e) => state.error = Some((text.export_failed)(&format!("{e:#}"))),
             }

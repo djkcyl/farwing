@@ -301,6 +301,7 @@ impl ScreenWindows {
     pub fn owns(&self, id: WindowId) -> bool {
         self.windows.contains_key(&id)
     }
+    #[cfg(feature = "desktop")]
     pub fn focus(&self) {
         if let Some(slot) = self.windows.values().next() {
             slot.window.set_visible(true);

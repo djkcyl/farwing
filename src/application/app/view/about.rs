@@ -37,9 +37,9 @@ impl DeviceCenterApp {
                     ui.label(
                         RichText::new(format!(
                             "v{}  ·  {} {}",
-                            env!("CARGO_PKG_VERSION"),
-                            "Windows",
-                            std::env::consts::ARCH
+                            crate::product::VERSION,
+                            crate::account::api::platform_label(crate::product::PLATFORM),
+                            crate::product::ARCH
                         ))
                         .size(crate::ui::theme::SMALL)
                         .color(MUTED),

@@ -5,7 +5,7 @@ use crate::media::VideoCodec;
 use crate::media::decoder::RenderSurface;
 use crate::media::video_color::RenderColor;
 use crate::transport::rtc::{
-    EncodedVideoFrame, FrameSenderTiming, VideoFrameSink, VideoReceiverFeedback,
+    EncodedVideoFrame, FrameSenderTiming, VideoFrameSink,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
@@ -18,6 +18,11 @@ use stream_menu::{StreamControlUi, show_stream_control_window};
 use tokio::sync::{mpsc, oneshot};
 
 mod audio_view;
+pub(crate) mod window;
+pub use window::{
+    run_assist_viewer_window, run_direct_viewer_window, run_native_viewer_session,
+    run_saved_viewer_window,
+};
 pub(crate) mod device_switch;
 mod performance_alerts;
 mod performance_panel;
@@ -39,12 +44,15 @@ mod windows_drag;
 mod windows_mouse;
 
 pub(crate) mod windows_presenter;
+#[cfg(feature = "desktop")]
 pub(crate) struct DesktopInputHook {
     _hook: windows_keyboard::KeyboardHook,
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn desktop_input_message(message: *const std::ffi::c_void) -> bool {
     windows_keyboard::message(message) || windows_mouse::router().message(message)
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn desktop_input_hook() -> Result<DesktopInputHook> {
     windows_keyboard::remove_unused_raw_keyboard()?;
     windows_keyboard::KeyboardHook::install().map(|hook| DesktopInputHook { _hook: hook })
@@ -52,151 +60,13 @@ pub(crate) fn desktop_input_hook() -> Result<DesktopInputHook> {
 
 mod windows_ui;
 
-const CONNECTION_PROGRESS_STEPS: u8 = 13;
+pub use farwing_client_core::session::controller::progress::{
+    ConnectionProgress, ConnectionProgressState, RetryNow,
+};
 
-#[derive(Clone, Debug)]
-pub enum ConnectionProgressState {
-    Working,
-    Updating(Instant),
-    Ready,
-    Failed,
-}
-
-#[derive(Clone, Debug)]
-pub struct ConnectionProgress {
-    pub step: u8,
-    pub title: String,
-    pub detail: String,
-    pub state: ConnectionProgressState,
-    /// The other side ended the session (rather than it failing).
-    pub(crate) ended: bool,
-    pub(crate) background: Option<crate::application::wallpaper::Source>,
-    /// An automatic reconnection is waiting; the user may skip the wait.
-    pub(crate) retry: Option<RetryNow>,
-}
-
-/// Ends the current wait of an automatic reconnection ("Retry now").
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RetryNow(std::sync::Arc<tokio::sync::Notify>);
-
-impl RetryNow {
-    pub(crate) fn trigger(&self) {
-        self.0.notify_one();
-    }
-    pub(crate) async fn requested(&self) {
-        self.0.notified().await;
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct ViewerDisplayHandle {
-    pub surface_writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
-    /// The video presenter's device on the writer's adapter, created while
-    /// the connection is made (taken once).
-    pub renderer_device: PreparedRenderer,
-    /// Wakes the window's event loop to take a queued window event now
-    /// rather than at its next UI update.
-    pub wake: Option<WindowWake>,
-}
-
-pub(crate) type WindowWake = Arc<dyn Fn() + Send + Sync>;
-
-pub(crate) type PreparedRenderer = Arc<Mutex<Option<PreparedVideo>>>;
-
-/// The video presenter's device, and the swap chain of the hidden video
-/// window it will show in, made while the connection is established.
-pub(crate) struct PreparedVideo {
-    pub device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
-    pub context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-    pub swap_chain: Option<PreparedSwapChain>,
-}
-
-pub(crate) struct PreparedSwapChain {
-    pub hwnd: isize,
-    pub size: winit::dpi::PhysicalSize<u32>,
-    pub creation: crate::platform::swapchain::SwapChainCreation,
-}
-// Made on the warm-up thread and handed over once to the render thread; DXGI
-// swap chains are free-threaded and this one is never used concurrently.
-unsafe impl Send for PreparedSwapChain {}
-
-impl ConnectionProgress {
-    pub(crate) fn updating(started: Instant) -> Self {
-        Self {
-            state: ConnectionProgressState::Updating(started),
-            ..Self::working(
-                1,
-                t().viewer.waiting_for_update,
-                t().viewer.waiting_for_update_detail,
-            )
-        }
-    }
-
-    pub fn working(step: u8, title: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self {
-            step,
-            title: title.into(),
-            detail: detail.into(),
-            state: ConnectionProgressState::Working,
-            ended: false,
-            background: None,
-            retry: None,
-        }
-    }
-
-    pub fn ready(detail: impl Into<String>) -> Self {
-        Self {
-            step: CONNECTION_PROGRESS_STEPS,
-            title: t().viewer.connected.to_owned(),
-            detail: detail.into(),
-            state: ConnectionProgressState::Ready,
-            ended: false,
-            background: None,
-            retry: None,
-        }
-    }
-
-    /// The other side ended the session; `reason` says why.
-    pub(crate) fn ended(reason: impl Into<String>) -> Self {
-        Self {
-            title: t().viewer.connection_ended.to_owned(),
-            ended: true,
-            ..Self::failed(reason)
-        }
-    }
-
-    pub fn failed(detail: impl Into<String>) -> Self {
-        Self {
-            step: 0,
-            title: t().viewer.cannot_connect.to_owned(),
-            detail: detail.into(),
-            state: ConnectionProgressState::Failed,
-            ended: false,
-            background: None,
-            retry: None,
-        }
-    }
-
-    /// Offer "Retry now" while this progress is shown.
-    pub(crate) fn with_retry(mut self, retry: &RetryNow) -> Self {
-        self.retry = Some(retry.clone());
-        self
-    }
-
-    /// A failure.
-    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
-        Self::failed(format!("{error:#}"))
-    }
-}
-
-impl ConnectionProgress {
-    pub(crate) fn background(source: crate::application::wallpaper::Source) -> Self {
-        Self {
-            background: Some(source),
-            ..Self::working(0, "", "")
-        }
-    }
-}
+pub(crate) use crate::platform::decoder::playback::{
+    PreparedRenderer, PreparedSwapChain, PreparedVideo, ViewerDisplayHandle, WindowWake,
+};
 
 fn configure_viewer_visuals(ctx: &egui::Context) {
     crate::ui::theme::configure(ctx);
@@ -386,9 +256,7 @@ pub struct NativeViewerSession {
     decode_activity: Box<DecodeActivity>,
     /// The hardware decoder's surface writer: the video presenter can be
     /// built on its adapter while the first picture decodes.
-    presentation_writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
-    presentation_device: PreparedRenderer,
-    window_wake: Option<WindowWake>,
+    display: ViewerDisplayHandle,
 }
 
 #[derive(Clone)]
@@ -414,7 +282,6 @@ pub(crate) struct ViewerLaunchConfig {
     pub initial_width: u32,
     pub initial_height: u32,
     pub frame_rate: u32,
-    pub receiver_feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
     pub performance: PerformanceMonitor,
     pub stream_control: StreamControlHandle,
     pub display: ViewerDisplayHandle,
@@ -434,10 +301,9 @@ impl NativeViewerSession {
             initial_width,
             initial_height,
             frame_rate,
-            receiver_feedback,
             performance,
             stream_control,
-            display,
+            mut display,
         } = config;
         let (video_sink, video_source) = mpsc::unbounded_channel();
         let frame_queue = Arc::new(Mutex::new(PresentQueue::default()));
@@ -448,12 +314,7 @@ impl NativeViewerSession {
         let software_decode = Arc::new(AtomicBool::new(!decoder.mode.hardware()));
         let decode_enabled = Arc::new(AtomicBool::new(true));
         let (decode_idle_sender, decode_idle) = tokio::sync::watch::channel(0);
-        let presentation_writer = display
-            .surface_writer
-            .clone()
-            .filter(|_| decoder.mode.hardware());
-        let presentation_device = display.renderer_device.clone();
-        let window_wake = display.wake.clone();
+        let target = display.decoder_target(decoder.mode.hardware());
         let pause_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let manager_pause_epoch = Arc::clone(&pause_epoch);
         let manager_software = Arc::clone(&software_decode);
@@ -475,8 +336,7 @@ impl NativeViewerSession {
                     decode_enabled: manager_enabled,
                     decode_idle: decode_idle_sender,
                     pause_epoch: manager_pause_epoch,
-
-                    surface_writer: display.surface_writer,
+                    target,
                     observer: None,
                 },
                 video_source,
@@ -485,7 +345,6 @@ impl NativeViewerSession {
                 manager_performance,
                 manager_shutdown,
                 manager_fatal_error,
-                receiver_feedback,
                 Some(startup_sender),
             );
         });
@@ -513,9 +372,7 @@ impl NativeViewerSession {
                 pause_epoch,
                 idle: decode_idle,
             }),
-            presentation_writer,
-            presentation_device,
-            window_wake,
+            display,
         };
         Ok(session)
     }
@@ -624,7 +481,7 @@ impl NativeViewerSession {
 
     /// Wakes this session's window to take a queued window event now.
     pub(crate) fn window_wake(&self) -> Option<WindowWake> {
-        self.window_wake.clone()
+        self.display.wake.clone()
     }
 
     pub fn close_handle(&self) -> ViewerCloseHandle {

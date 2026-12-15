@@ -149,7 +149,7 @@ pub(in crate::application::viewer) fn lacking(
 
 /// Why something is unavailable: its permission was not granted.
 pub(in crate::application::viewer) fn missing(cap: &str) -> String {
-    (t().viewer.permission_missing)(crate::application::app::friends::cap_label(cap))
+    (t().viewer.permission_missing)(crate::i18n::cap_label(cap))
 }
 
 /// A bitrate in the quality menu: `1.5M`, `8M`, `22M`.
@@ -652,7 +652,7 @@ pub(super) fn show_stream_control_window(
     }
     let multi_screen = snapshot.screens.len() > 1;
     // A camera tab's menu is its camera's; a screen's is the stream's.
-    let camera = crate::features::host::cameras::is_camera(screen_id);
+    let camera = snapshot.screens.iter().any(|s| s.id == screen_id && s.display.is_camera());
     match state.page {
         Page::Camera(_) if !camera => state.page = Page::Quality,
         Page::Camera(_) => {}
@@ -757,7 +757,7 @@ pub(super) fn show_stream_control_window(
                                 if locked {
                                     ui.label(
                                         RichText::new((t().viewer.shared_view)(
-                                            crate::features::host::shared_view::FPS,
+                                            crate::media::desktop_tracks::SHARED_FPS,
                                         ))
                                         .size(crate::ui::theme::SMALL)
                                         .strong(),

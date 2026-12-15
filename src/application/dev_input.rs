@@ -443,7 +443,7 @@ impl Runner {
                     handle
                         .participants()
                         .controlled_by_other()
-                        .map(|m| crate::features::stream_control::control_turn::held_by(&m.nickname))
+                        .map(|m| crate::features::stream_control::held_by(&m.nickname))
                         .unwrap_or_else(|| "请求被拒绝".into())
                 );
             }

@@ -3,6 +3,7 @@
 //! The administrator publishes release metadata in the server configuration;
 //! the check needs no login. Without a configured server or feed there is no
 //! update source and nothing is contacted.
+use crate::account::server::ProfileServer as _;
 use crate::i18n::t;
 use anyhow::{Context, Result};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -212,7 +213,7 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         .await
         .context(t().app.cant_get_version)?;
     match release {
-        Some(release) => release_state(release, env!("CARGO_PKG_VERSION"), allow_prerelease),
+        Some(release) => release_state(release, crate::product::VERSION, allow_prerelease),
         None => Ok(State::NoRelease),
     }
 }

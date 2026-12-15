@@ -2,14 +2,14 @@
 //! channel, the file exchange's `TRANSFER`/`FLOW` on the bulk channel
 //! through its shared writer gate.
 use super::*;
+use farwing_net::channel::{Channel, WeakChannel};
 use std::sync::Weak;
-use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 #[derive(Clone, Default)]
 pub(crate) struct Controller(Arc<Mutex<Binding>>, Arc<AtomicU64>, Arc<AtomicU64>);
 #[derive(Default)]
 struct Binding {
-    text: Weak<RTCDataChannel>,
-    file: Weak<RTCDataChannel>,
+    text: WeakChannel,
+    file: WeakChannel,
     endpoint: Option<Endpoint>,
     reverse: Vec<(u64, Arc<Ticket>)>,
     active: Weak<Ticket>,
@@ -44,7 +44,7 @@ impl Drop for Binding {
     }
 }
 impl Controller {
-    pub fn bind(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn bind(&self, channel: &Channel) {
         let mut binding = lock(&self.0);
         binding.input_flags = Some((self.1.clone(), self.2.clone()));
         let slot = match channel.label() {
@@ -52,8 +52,9 @@ impl Controller {
             crate::protocol::peer::channel::BULK => &mut binding.file,
             _ => return,
         };
-        let replaced = slot.upgrade().is_some() && !slot.ptr_eq(&Arc::downgrade(channel));
-        *slot = Arc::downgrade(channel);
+        let channel = channel.downgrade();
+        let replaced = slot.upgrade().is_some() && !slot.ptr_eq(&channel);
+        *slot = channel;
         if replaced {
             binding.stop();
             binding.seen_native = false;
@@ -102,24 +103,23 @@ impl Controller {
             endpoint.enable(enabled && binding.error.is_none());
         }
     }
-    pub fn close(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn close(&self, channel: &Channel) {
         let mut binding = lock(&self.0);
-        if binding.text.ptr_eq(&Arc::downgrade(channel))
-            || binding.file.ptr_eq(&Arc::downgrade(channel))
-        {
+        let channel = channel.downgrade();
+        if binding.text.ptr_eq(&channel) || binding.file.ptr_eq(&channel) {
             binding.stop();
-            binding.text = Weak::new();
-            binding.file = Weak::new();
+            binding.text = WeakChannel::default();
+            binding.file = WeakChannel::default();
             binding.seen_native = false;
             binding.error = None;
         }
     }
     /// A `DRAG` frame (session channel) or `TRANSFER`/`FLOW` of a drag's
     /// file exchange (bulk channel).
-    pub fn receive(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8], bulk: bool) -> Result<()> {
+    pub fn receive(&self, channel: &Channel, bytes: &[u8], bulk: bool) -> Result<()> {
         let mut binding = lock(&self.0);
         let current = if bulk { &binding.file } else { &binding.text };
-        if !current.ptr_eq(&Arc::downgrade(channel)) {
+        if !current.ptr_eq(&channel.downgrade()) {
             return Ok(());
         }
         if bulk {
@@ -249,10 +249,9 @@ impl Controller {
         let binding = lock(&self.0);
         binding.error.is_none()
             && binding.endpoint.as_ref().is_some_and(Endpoint::available)
-            && [&binding.text, &binding.file].iter().all(|c| {
-                c.upgrade()
-                    .is_some_and(|c| c.ready_state() == RTCDataChannelState::Open)
-            })
+            && [&binding.text, &binding.file]
+                .iter()
+                .all(|c| c.upgrade().is_some_and(|c| c.is_open()))
     }
     pub fn begin(&self, paths: Vec<PathBuf>, point: Point) -> Result<Arc<Ticket>> {
         ensure!(self.available(), "{}", t().features.drag_native_not_ready);
@@ -274,7 +273,7 @@ fn fail(state: &Weak<Mutex<Binding>>, endpoint: &Endpoint, error: String) {
     }
 }
 async fn write(
-    channel: Arc<RTCDataChannel>,
+    channel: Channel,
     mut input: mpsc::Receiver<Vec<u8>>,
     state: Weak<Mutex<Binding>>,
     endpoint: Endpoint,

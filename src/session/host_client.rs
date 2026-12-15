@@ -1,4 +1,5 @@
 //! Online host identity. Guests and accounts share hosting, never account management.
+use crate::account::server::ProfileServer as _;
 use super::device_session::DeviceHandle;
 use crate::account::{
     api::{RealtimeTicket, ServerApi},
@@ -11,17 +12,27 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
-pub(crate) struct HostClient {
+pub(crate) struct HostClient(Arc<HostOwner>);
+
+pub(crate) struct HostOwner {
     pub host: host::Handle,
     identity: Identity,
 }
-#[derive(Clone)]
+
+impl std::ops::Deref for HostClient {
+    type Target = HostOwner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 enum Identity {
     Account(Arc<AuthenticatedClient>),
-    Guest(Arc<Guest>),
+    Guest(Guest),
     /// No server at all: direct connections only
     /// (`docs/protocol/v2-design.md` §12.7).
-    Local(Arc<Local>),
+    Local(Local),
 }
 struct Local {
     device: crate::transport::direct::LocalDevice,
@@ -34,35 +45,50 @@ struct Guest {
     api: tokio::sync::Mutex<Option<ServerApi>>,
     ended: CancellationToken,
 }
-impl Drop for Guest {
+impl Drop for HostOwner {
     fn drop(&mut self) {
-        self.ended.cancel();
-    }
-}
-impl From<Arc<AuthenticatedClient>> for HostClient {
-    fn from(client: Arc<AuthenticatedClient>) -> Self {
-        Self {
-            host: client.host.clone(),
-            identity: Identity::Account(client),
+        self.host.retire();
+        match &self.identity {
+            Identity::Guest(guest) => guest.ended.cancel(),
+            Identity::Local(local) => local.ended.cancel(),
+            Identity::Account(_) => {}
         }
     }
 }
+
 impl HostClient {
+    pub(crate) fn signed_in(account: Arc<AuthenticatedClient>) -> Self {
+        let mut host = host::Handle::load(account.user_id(), &account.device_id());
+        host.bind_account(account.account_generation());
+        let owner = Arc::new(HostOwner {
+            host,
+            identity: Identity::Account(Arc::clone(&account)),
+        });
+        // A login can outlive its hosting role (for example, in a viewer).
+        let weak = Arc::downgrade(&owner);
+        account.on_end(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.host.retire();
+            }
+        });
+        Self(owner)
+    }
+
     pub fn guest(device: DeviceHandle) -> Result<Self> {
         // The installation exists before its first registration returns a device ID.
         let id = device.identity().client_identity()?.client_id;
         let generation = format!("guest:{id}");
         let mut host = host::Handle::load_guest(&id);
         host.bind_account(generation.clone());
-        Ok(Self {
+        Ok(Self(Arc::new(HostOwner {
             host,
-            identity: Identity::Guest(Arc::new(Guest {
+            identity: Identity::Guest(Guest {
                 device,
                 generation,
                 api: tokio::sync::Mutex::new(None),
                 ended: CancellationToken::new(),
-            })),
-        })
+            }),
+        })))
     }
     /// This installation signed out: a guest of the server, or a local host
     /// when there is no server or only direct connections are allowed (a
@@ -93,14 +119,14 @@ impl HostClient {
         let generation = format!("guest:{}", device.identity.client_id);
         let mut host = host::Handle::load_guest(&device.identity.client_id);
         host.bind_account(generation.clone());
-        Ok(Self {
+        Ok(Self(Arc::new(HostOwner {
             host,
-            identity: Identity::Local(Arc::new(Local {
+            identity: Identity::Local(Local {
                 device,
                 generation,
                 ended: CancellationToken::new(),
-            })),
-        })
+            }),
+        })))
     }
     pub fn is_guest(&self) -> bool {
         matches!(self.identity, Identity::Guest(_))
@@ -213,6 +239,7 @@ impl HostClient {
         }
     }
     pub async fn close(&self) {
+        self.host.retire();
         match &self.identity {
             Identity::Account(c) => c.close().await,
             Identity::Guest(c) => {
@@ -239,7 +266,10 @@ impl HostClient {
                 // A guest host has a registered device but no account; its
                 // guest session lives in memory only.
                 let identity = guest.device.ensure(false).await?;
-                let mut api = ServerApi::for_identity(identity.client_identity()?)?;
+                let mut api = ServerApi::for_identity(
+                    &crate::account::server::ServerConfig::require()?,
+                    identity.client_identity()?,
+                )?;
                 let session = api.create_guest().await?;
                 api.authenticate_guest(session)?;
                 *active = Some(api);
@@ -261,7 +291,7 @@ impl HostClient {
     }
     pub(crate) async fn wol_info(
         &self,
-        info: crate::features::host::wol::packet::LanInfo,
+        info: farwing_protocol::api::WolInfoRequest,
     ) -> Result<bool> {
         if self.is_guest() {
             bail!("{}", t().session.error_guest_no_wol);
@@ -396,5 +426,72 @@ impl HostClient {
     ) -> Result<()> {
         self.request(|api| async move { api.host_assist_decision(id, &decision).await })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::api::ClientIdentity;
+    use crate::transport::direct::LocalDevice;
+
+    fn test_owner() -> Result<HostClient> {
+        let device = LocalDevice::from_identity(
+            ClientIdentity::new("local-test", "", &[7; 32])?,
+            "local".to_owned(),
+        )?;
+        Ok(HostClient(Arc::new(HostOwner {
+            host: host::Handle::default(),
+            identity: Identity::Local(Local {
+                device,
+                generation: "guest:local-test".to_owned(),
+                ended: CancellationToken::new(),
+            }),
+        })))
+    }
+
+    #[test]
+    fn last_host_owner_retires_leases_even_if_the_settings_handle_survives() -> Result<()> {
+        let owner = test_owner()?;
+        let settings = owner.host.clone();
+        let presence = owner.clone();
+        let ended = owner.ended();
+        settings.set_allowed(true);
+        let request = presence.host.subscribe();
+        let lease = presence.host.lease(request.borrow().as_ref().unwrap());
+        drop(owner);
+        assert!(lease.requested());
+        drop(presence);
+        assert!(!lease.requested());
+        assert!(ended.is_cancelled());
+        assert!(request.borrow().is_none());
+        settings.set_allowed(true);
+        assert!(!settings.requested());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_forwarding_releases_the_previous_host() -> Result<()> {
+        use crate::features::host::forwarding;
+        use std::time::Duration;
+        let client = test_owner()?;
+        let ended = client.ended();
+        let participant = forwarding::register(
+            1,
+            forwarding::Subscription {
+                client,
+                session_id: "test".into(),
+                allowed: false,
+                e2ee_only: true,
+            },
+            Arc::default(),
+            false,
+            Vec::new(),
+            Arc::new(|| false),
+            Arc::default(),
+        );
+        drop(participant);
+        tokio::time::timeout(Duration::from_secs(2), ended.cancelled()).await?;
+        Ok(())
     }
 }

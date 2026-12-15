@@ -17,6 +17,14 @@ impl std::str::FromStr for Codec {
     }
 }
 
+/// Software encoding ceiling used by negotiation before an encoder is opened.
+pub const fn maximum_fps(codec: Codec) -> u32 {
+    match codec {
+        Codec::H264 => 144,
+        Codec::Av1 | Codec::H265 => 0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     pub codec: Codec,

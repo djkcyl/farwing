@@ -1,19 +1,12 @@
 //! Local player navigation. Device selection never changes the control contract.
+use crate::account::api::DeviceInfo;
+use crate::account::client::AuthenticatedClient;
 use crate::i18n::t;
+use crate::session::controller::viewing::{SwitchRequest, ViewerTarget};
 use std::sync::{Arc, Mutex};
-
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use winit::window::WindowId;
-
-use crate::account::api::DeviceInfo;
-use crate::account::client::AuthenticatedClient;
-
-pub(crate) struct SwitchRequest {
-    pub from: String,
-    pub device: DeviceInfo,
-    pub window: WindowId,
-}
 
 #[derive(Clone)]
 pub(crate) struct DeviceSwitcher {
@@ -29,7 +22,7 @@ pub(crate) struct DeviceSwitcher {
 struct PickerState {
     devices: Vec<DeviceInfo>,
     loading: bool,
-    switching: bool,
+    switching: Option<WindowId>,
     error: Option<String>,
 }
 
@@ -52,39 +45,45 @@ impl DeviceSwitcher {
 
     pub(crate) fn failed(&self, message: String) {
         let mut state = super::mutex_lock(&self.state);
-        state.switching = false;
+        state.switching = None;
         state.error = Some(message);
     }
 
-    fn request_switch(&self, device: DeviceInfo, window: WindowId) {
+    fn request_switch(&self, device: &DeviceInfo, window: WindowId) {
         let mut state = super::mutex_lock(&self.state);
-        if state.switching || self.cancel.is_cancelled() {
+        if state.switching.is_some() || self.cancel.is_cancelled() {
             return;
         }
-        state.switching = true;
+        state.switching = Some(window);
         state.error = None;
         if self
             .sender
             .try_send(SwitchRequest {
                 from: self.current.clone(),
-                device,
-                window,
+                target: ViewerTarget {
+                    device_id: device.device_id.clone(),
+                    alias: device.alias.clone(),
+                },
             })
             .is_err()
         {
-            state.switching = false;
-            state.error = Some(t().viewer.connection_ended.into());
+            state.switching = None;
+            state.error = Some(t().session.connection_ended.into());
         }
     }
 
     pub(super) fn is_switching(&self) -> bool {
+        self.switching_window().is_some()
+    }
+
+    pub(super) fn switching_window(&self) -> Option<WindowId> {
         super::mutex_lock(&self.state).switching
     }
 
     fn refresh(&self, ctx: &egui::Context) {
         {
             let mut state = super::mutex_lock(&self.state);
-            if state.loading || state.switching {
+            if state.loading || state.switching.is_some() {
                 return;
             }
             state.loading = true;
@@ -134,7 +133,7 @@ impl DeviceSwitcher {
                 super::stream_menu::menu_style(ui);
                 ui.set_width(crate::ui::theme::DEVICE_MENU_WIDTH);
                 let state = super::mutex_lock(&self.state).clone();
-                if crate::ui::controls::device_menu_header(ui, state.loading || state.switching) {
+                if crate::ui::controls::device_menu_header(ui, state.loading || state.switching.is_some()) {
                     self.refresh(ui.ctx());
                 }
                 ui.add_space(4.0);
@@ -149,7 +148,7 @@ impl DeviceSwitcher {
                     ui.ctx(),
                     "switch-device-progress",
                     t().controls.switch_device,
-                    state.switching.then_some(t().viewer.checking_target_device),
+                    state.switching.is_some().then_some(t().viewer.checking_target_device),
                 );
                 if state.devices.is_empty() && !state.loading {
                     ui.weak(t().viewer.no_other_online_devices);
@@ -195,7 +194,7 @@ impl DeviceSwitcher {
                                     alias.to_owned()
                                 };
                                 let device_status =
-                                    crate::application::app::device_status::connection_status(
+                                    crate::application::device_status::connection_status(
                                         device,
                                         &self.client.device_id(),
                                     );
@@ -214,12 +213,12 @@ impl DeviceSwitcher {
                                             !selected
                                                 && !unavailable
                                                 && !state.loading
-                                                && !state.switching,
+                                                && state.switching.is_none(),
                                         )
                                     })
                                     .inner;
                                 if response.clicked() {
-                                    self.request_switch(device.clone(), window);
+                                    self.request_switch(device, window);
                                 }
                             }
                         });

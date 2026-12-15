@@ -41,7 +41,7 @@ static PROCESS: Mutex<State> = Mutex::new(State {
 // PROCESS serializes users so restoring this privilege cannot race another
 // scheduling call. Other token privileges are left unchanged.
 struct PriorityPrivilege {
-    token: super::host_service::pipe::Handle,
+    token: super::Handle,
     previous: TOKEN_PRIVILEGES,
 }
 impl PriorityPrivilege {
@@ -53,7 +53,7 @@ impl PriorityPrivilege {
                 TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
                 &mut raw,
             )?;
-            let token = super::host_service::pipe::Handle(raw);
+            let token = super::Handle(raw);
             let mut luid = LUID::default();
             LookupPrivilegeValueW(None, SE_INC_BASE_PRIORITY_NAME, &mut luid)?;
             let wanted = TOKEN_PRIVILEGES {

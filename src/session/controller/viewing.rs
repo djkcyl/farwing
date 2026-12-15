@@ -1,214 +1,104 @@
-//! Viewing-window attachment, reconnect ownership and cancellation.
-use super::connection::{ResolvedConnection, resolve_connection_with_client};
+//! Viewing sessions, playback transitions, reconnection and cancellation.
+use super::connection::resolve_connection_with_client;
 use super::{
-    ConnectionProgressReporter, ControllerConnection, RECOVERY_LIMIT, Recovery, assist,
-    await_media_startup, cancellable, recovery_backoff, recovery_for, retry_session_failure,
-    room_released, room_replaced, windows,
+    ConnectionProgressReporter, ControllerConnection, PlaybackSummary, RECOVERY_LIMIT, Recovery,
+    VideoInput, assist, await_media_startup, cancellable, recovery_for, report_progress,
+    retry_session_failure, room_released,
 };
 use crate::account::client::AuthenticatedClient;
-use crate::application::viewer::{
-    ConnectionProgress, NativeViewerSession, ViewerDisplayHandle, ViewerWindowEvent,
-    run_connecting_viewer_window,
-};
+use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::ConnectionMediaOptions;
-use anyhow::{Context as _, Result, anyhow};
+use crate::media::{ConnectionMediaOptions, VideoCodec};
+use crate::transport::rtc::{NativePeer, VideoFrameSink};
+use anyhow::{Context as _, Result};
+use farwing_client_core::session::controller::progress::ConnectionProgress;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-pub async fn run_saved_viewer_window(
-    alias: String,
-    options: ConnectionMediaOptions,
-    target_id: Option<String>,
-) -> Result<()> {
-    run_viewer_window(alias, options, target_id, None, None).await
+#[derive(Clone)]
+pub(crate) struct ViewerTarget {
+    pub device_id: String,
+    pub alias: String,
 }
 
-/// Standalone viewer for a remote-assistance target (`assist` command).
-pub async fn run_assist_viewer_window(
-    alias: String,
-    options: ConnectionMediaOptions,
-    request: crate::account::assist::AssistRequest,
-) -> Result<()> {
-    run_viewer_window(alias, options, None, Some(request), None).await
+pub(crate) struct SwitchRequest {
+    pub from: String,
+    pub target: ViewerTarget,
 }
 
-pub(super) async fn run_viewer_window(
-    alias: String,
-    options: ConnectionMediaOptions,
-    target_id: Option<String>,
-    assist: Option<crate::account::assist::AssistRequest>,
-    hosted: Option<windows::WindowContext>,
-) -> Result<()> {
-    run_viewer_window_with(alias, options, target_id, assist, None, hosted).await
+/// The presentation backend owns display resources and any active player.
+/// A replacement completes only after the old display has released its input.
+pub(crate) trait Presentation {
+    type Display;
+    type Video: VideoPlayer;
+
+    fn enable_switching(
+        &mut self,
+        client: Arc<AuthenticatedClient>,
+        current: String,
+        requests: mpsc::Sender<SwitchRequest>,
+        cancel: CancellationToken,
+    );
+    fn switch_failed(&self, message: String);
+
+    async fn replace_room(
+        &self,
+        alias: &str,
+        switching_device: bool,
+        progress: ConnectionProgress,
+        target: Option<(&str, &str)>,
+        reporter: &mut ConnectionProgressReporter,
+        cancel: &CancellationToken,
+    ) -> Result<Self::Display>;
+
+    fn listening(
+        &mut self,
+        control: StreamControlHandle,
+        alias: &str,
+        error: Option<String>,
+    ) -> Result<()>;
+    async fn launch_video(
+        &self,
+        peer: &Arc<NativePeer>,
+        input: VideoInput,
+        alias: &str,
+        display: Self::Display,
+    ) -> Result<Self::Video>;
+    fn playing(&mut self, video: Self::Video) -> Result<()>;
+    fn close_video(&mut self);
 }
 
-/// [`run_viewer_window`], optionally for a host reached directly.
-pub(super) async fn run_viewer_window_with(
-    alias: String,
-    options: ConnectionMediaOptions,
-    target_id: Option<String>,
-    assist: Option<crate::account::assist::AssistRequest>,
-    direct: Option<super::direct::DirectRequest>,
-    hosted: Option<windows::WindowContext>,
-) -> Result<()> {
-    let owns_presence = hosted.is_none() && direct.is_none();
-    let background = hosted.as_ref().and_then(|h| h.background.clone());
-    let window_key = hosted.as_ref().map(|h| h.key.clone());
-    let (progress_sender, progress_receiver) = std::sync::mpsc::channel();
-    let (viewer_sender, viewer_receiver) = std::sync::mpsc::channel();
-    let reporter: ConnectionProgressReporter = Arc::new(move |progress| {
-        let _ = progress_sender.send(progress);
-    });
-    if let Some(background) =
-        background.filter(|s| target_id.as_deref() == Some(s.device_id.as_str()))
-    {
-        reporter(ConnectionProgress::background(background));
-    }
-    let task_alias = alias.clone();
-    let (display_sender, display_receiver) = oneshot::channel();
-    let cancel = hosted
-        .as_ref()
-        .map(|h| h.cancel.clone())
-        .unwrap_or_default();
-    let owner_cancel = cancel.clone();
-    let close_sender = viewer_sender.clone();
-    let (monitor_sender, _monitor_receiver) = hosted
-        .as_ref()
-        .map(|h| (h.monitor.clone(), h.monitor.subscribe()))
-        .unwrap_or_else(|| tokio::sync::watch::channel(None));
-    let (target_sender, _target_receiver) = hosted
-        .as_ref()
-        .map(|h| (h.target.clone(), h.target.subscribe()))
-        .unwrap_or_else(|| tokio::sync::watch::channel(None));
-    let owner_task = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = owner_cancel.cancelled() => {let _=close_sender.send(ViewerWindowEvent::Close);},
-            _ = async {
-                if let Err(error) = tokio::signal::ctrl_c().await {
-                    tracing::warn!(%error, "Ctrl+C listener unavailable");
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                owner_cancel.cancel();
-                let _ = close_sender.send(ViewerWindowEvent::Close);
-            },
-        }
-    });
-    let task_cancel = cancel.clone();
-    let terminal_sender = viewer_sender.clone();
-    let terminal_alias = alias.clone();
-    let connection_task = tokio::spawn(async move {
-        let mut reporter = reporter;
-        let result = run_viewer_connection_owner(
-            task_alias,
-            options,
-            ViewerConnectionWindow {
-                sender: viewer_sender,
-                display: display_receiver,
-                owns_presence,
-                monitor: monitor_sender,
-                target: target_sender,
-                target_id,
-                assist,
-                direct,
-                client: hosted.and_then(|h| h.client),
-            },
-            &task_cancel,
-            &mut reporter,
-        )
-        .await;
-        if !task_cancel.is_cancelled()
-            && let Err(error) = &result
-        {
-            if room_replaced(error) {
-                // The same device reconnected in another window: this one
-                // closes without an error.
-                let _ = terminal_sender.send(ViewerWindowEvent::Close);
-            } else if room_released(error) {
-                // Ended by the other side (kicked, access revoked, ...): say
-                // why in this window instead of letting it vanish.
-                tracing::info!(reason = %error, "viewer session ended by the other side");
-                let (progress_tx, progress_rx) = std::sync::mpsc::channel();
-                let (display_tx, display_rx) = oneshot::channel();
-                if terminal_sender
-                    .send(ViewerWindowEvent::Reconnect {
-                        alias: terminal_alias,
-                        window: None,
-                        progress: progress_rx,
-                        display: display_tx,
-                    })
-                    .is_ok()
-                {
-                    let _ = progress_tx.send(ConnectionProgress::ended(format!("{error}")));
-                    // The window fails a reconnect nobody acknowledges; take
-                    // its display (and drop it) so the notice stays up.
-                    tokio::spawn(async move {
-                        let _ = display_rx.await;
-                    });
-                }
-            } else {
-                tracing::warn!(error = %format!("{error:#}"), "viewer connection failed");
-                reporter(ConnectionProgress::from_error(error));
-            }
-        }
-        result
-    });
-
-    let window_result = if let Some(key) = window_key {
-        crate::ui::window_manager::viewer(
-            key,
-            crate::application::viewer::windows_presenter::ConnectingWindowsRunConfig {
-                alias,
-                progress: progress_receiver,
-                session: viewer_receiver,
-                display_sender,
-            },
-        )
-        .await
-    } else {
-        tokio::task::block_in_place(|| {
-            run_connecting_viewer_window(alias, progress_receiver, viewer_receiver, display_sender)
-        })
-    };
-    cancel.cancel();
-    let _ = owner_task.await;
-    // The owner observes cancellation in every network wait and joins cleanup;
-    // aborting this task would discard an in-flight room/peer owner.
-    let connection_result = connection_task
-        .await
-        .context("controller connection task stopped unexpectedly")?;
-    if let Err(error) = &connection_result {
-        tracing::debug!(%error, "connection owner finished");
-    }
-    window_result.and(connection_result)
+/// The decoder accepts encoded frames before its first frame is ready.
+pub(crate) trait VideoPlayer {
+    fn video_sink(&self) -> VideoFrameSink;
+    fn ensure_running(&self) -> Result<()>;
+    async fn startup(&mut self) -> Result<()>;
 }
 
-pub(super) struct ViewerConnectionWindow {
-    pub(super) client: Option<Arc<AuthenticatedClient>>,
-    pub(super) sender: std::sync::mpsc::Sender<ViewerWindowEvent>,
-    pub(super) display: oneshot::Receiver<ViewerDisplayHandle>,
-    pub(super) owns_presence: bool,
-    pub(super) monitor:
+pub(crate) struct ViewingRequest<P: Presentation> {
+    pub(crate) client: Option<Arc<AuthenticatedClient>>,
+    pub(crate) output: P,
+    pub(crate) display: oneshot::Receiver<P::Display>,
+    pub(crate) owns_presence: bool,
+    pub(crate) monitor:
         tokio::sync::watch::Sender<Option<crate::diagnostics::performance::PerformanceMonitor>>,
-    pub(super) target: tokio::sync::watch::Sender<Option<windows::ViewerTarget>>,
-    pub(super) target_id: Option<String>,
-    pub(super) assist: Option<crate::account::assist::AssistRequest>,
-    pub(super) direct: Option<super::direct::DirectRequest>,
+    pub(crate) target: tokio::sync::watch::Sender<Option<ViewerTarget>>,
+    pub(crate) target_id: Option<String>,
+    pub(crate) assist: Option<crate::account::assist::AssistRequest>,
+    pub(crate) direct: Option<super::direct::DirectRequest>,
 }
 
-pub(super) async fn run_viewer_connection_owner(
+pub(crate) async fn run_viewer_connection_owner<P: Presentation>(
     alias: String,
     options: ConnectionMediaOptions,
-    window: ViewerConnectionWindow,
+    request: ViewingRequest<P>,
     cancel: &CancellationToken,
     reporter: &mut ConnectionProgressReporter,
 ) -> Result<()> {
-    let ViewerConnectionWindow {
-        sender: viewer_sender,
+    let ViewingRequest {
+        mut output,
         display: display_receiver,
         owns_presence,
         monitor,
@@ -217,14 +107,14 @@ pub(super) async fn run_viewer_connection_owner(
         assist,
         direct,
         client: hosted_client,
-    } = window;
+    } = request;
     if let Some(request) = direct {
         // No account and no server: the direct endpoint is the session owner.
         return super::direct::run_owner(
             alias,
             options,
             request,
-            viewer_sender,
+            output,
             display_receiver,
             monitor,
             target,
@@ -261,24 +151,23 @@ pub(super) async fn run_viewer_connection_owner(
         } else {
             cancellable(cancel, resolve_connection_with_client(client, &alias, options, Some(reporter), target_id.as_deref())).await?
         };
-        // Standalone processes keep the host presence room (设备在线状态；
-        // 被控权限开关已从界面移除，不开放被控). The account-ended token
-        // still closes the viewer so a revoked session cannot keep watching.
+        // A standalone viewer owns account presence only. Revocation still
+        // closes the viewer even when it has an independent signal connection.
         if owns_presence && !resolved.client.is_guest() {
             let client = Arc::clone(&resolved.client);
             let stop = presence_stop.clone();
             let cancel = cancel.clone();
-            let sender = viewer_sender.clone();
             presence_task = Some(tokio::spawn(async move {
                 let ended = client.ended();
-                let presence = crate::session::presence::ActivePresence::start(client);
+                let presence = crate::session::presence::ActivePresence::start_account(
+                    client, crate::session::presence::PresenceMode::current(),
+                );
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 loop {
                     tokio::select! {
                         biased;
                         _ = ended.cancelled() => {
                             cancel.cancel();
-                            let _ = sender.send(ViewerWindowEvent::Close);
                             break;
                         },
                         _ = stop.cancelled() => break,
@@ -296,14 +185,14 @@ pub(super) async fn run_viewer_connection_owner(
             }));
         }
         let mut display = cancellable(cancel, async { display_receiver.await.context("player display was not created") }).await?;
-        let (switch_sender, mut switch_receiver) = tokio::sync::mpsc::channel::<crate::application::viewer::device_switch::SwitchRequest>(1);
+        let (switch_sender, mut switch_receiver) = mpsc::channel::<SwitchRequest>(1);
         let mut retries = 0;
         let mut update_started = None;
         // Set while a lost session is being recovered.
         let mut recovering = None::<std::time::Instant>;
         loop {
             monitor.send_replace(None);
-            target.send_replace(Some(windows::ViewerTarget {
+            target.send_replace(Some(ViewerTarget {
                 device_id: resolved.target_device_id.clone(), alias: resolved.summary.alias.clone(),
             }));
             let update_attempt = resolved.refresh_after_upgrade;
@@ -318,7 +207,10 @@ pub(super) async fn run_viewer_connection_owner(
                 {
                     retries += 1;
                     let since = recovering.expect("checked above");
-                    wait_before_rebuild(&resolved, &error, retries, since, reporter, cancel).await?;
+                    farwing_client_core::session::controller::wait_before_rebuild(
+                        &*resolved.client, &resolved.target_device_id, resolved.assist.is_some(),
+                        &error, retries, since, reporter, cancel,
+                    ).await?;
                     continue;
                 }
                 Err(error) if !cancel.is_cancelled() && retry_session_failure(&error) && retries < 5 => {
@@ -338,8 +230,12 @@ pub(super) async fn run_viewer_connection_owner(
             // retry budget until media startup succeeds, otherwise repeated
             // disconnects before the first frame could reset it indefinitely.
             if !update_attempt { retries = 0; }
-            let switcher = crate::application::viewer::device_switch::DeviceSwitcher::new(
-                Arc::clone(&resolved.client), resolved.target_device_id.clone(), switch_sender.clone(), cancel.clone());
+            output.enable_switching(
+                Arc::clone(&resolved.client),
+                resolved.target_device_id.clone(),
+                switch_sender.clone(),
+                cancel.clone(),
+            );
             let session_control = controller.stream_control_handle();
             record.connected(&session_control);
             if let Some((on, off)) = crate::features::stream_control::take_dev_audio_switch() {
@@ -366,31 +262,25 @@ pub(super) async fn run_viewer_connection_owner(
                 resolved.target_device_id != resolved.client.device_id());
             session_control.request_audio_only(resolved.profile.audio_only);
             let mut modes = session_control.audio_mode_requests();
-            let mut audio_only = resolved.profile.audio_only;
-            let startup = if audio_only {
-                cancellable(cancel, await_media_startup(controller.forwarder.session.end_waiter(), controller.start_listening())).await.map(|_| None)
-            } else {
-                present_video(&mut controller, &resolved.summary.alias, display, reporter, cancel, &viewer_sender, Some(&switcher)).await.map(Some)
+            let mut playback = Playback {
+                alias: &resolved.summary.alias,
+                output: &mut output,
+                cancel,
             };
-            let mut close=match startup {
-                Ok(close)=>close,
-                Err(error)=>{
-                    let error=controller.close_after_startup_error(error).await;
-                    if update_attempt && !cancel.is_cancelled() && retry_session_failure(&error) && retries<5 {
-                        retries+=1;
-                        resolved.refresh_after_upgrade=true;
-                        let started = update_started.context(t().session.error_update_state_lost)?;
-                        display = replace_room(&viewer_sender, &resolved.summary.alias, None, ConnectionProgress::updating(started), resolved.background.clone(), reporter, cancel).await?;
-                        cancellable(cancel,async {tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;Ok(())}).await?;
-                        continue;
-                    }
-                    return Err(error);
+            if let Err(error) = playback.start(&mut controller, display, reporter).await {
+                let error = controller.close_after_startup_error(error).await;
+                if update_attempt && !cancel.is_cancelled() && retry_session_failure(&error) && retries < 5 {
+                    retries += 1;
+                    resolved.refresh_after_upgrade = true;
+                    let started = update_started.context(t().session.error_update_state_lost)?;
+                    display = output.replace_room(&resolved.summary.alias, false, ConnectionProgress::updating(started), resolved.target_image(), reporter, cancel).await?;
+                    cancellable(cancel, async {
+                        tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;
+                        Ok(())
+                    }).await?;
+                    continue;
                 }
-            };
-            if audio_only {
-                reporter(ConnectionProgress::ready(t().session.connected_audio_only));
-                viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), None), resolved.summary.alias.clone()))
-                    .map_err(|_| anyhow!("{}", t().session.error_audio_window_closed))?;
+                return Err(error);
             }
             if update_attempt {tracing::info!("media resumed after controlled update");update_started=None;}
             if let Some(since) = recovering.take() {
@@ -398,7 +288,7 @@ pub(super) async fn run_viewer_connection_owner(
             }
             retries=0;
             if !cancel.is_cancelled() && let Some(assist) = &mut resolved.assist
-                && let Err(error) = assist.remember_success(&resolved.client).await {
+                && let Err(error) = assist.remember_success(&*resolved.client).await {
                 tracing::warn!(%error, "connected assistance code was not saved");
                 reporter(ConnectionProgress::ready((t().session.connected_code_not_saved)(&error.to_string())));
             }
@@ -426,52 +316,22 @@ pub(super) async fn run_viewer_connection_owner(
                     changed = modes.changed() => {
                         if changed.is_err() { continue; }
                         let wanted = *modes.borrow_and_update();
-                        if wanted == audio_only { continue; }
-                        session_control.mouse().disable();
-                        let progress = ConnectionProgress::working(
-                            1,
-                            if wanted { t().session.progress_switching_to_audio } else { t().session.progress_restoring_picture },
-                            t().session.progress_switching_media,
-                        );
-                        let mode_display = replace_room(&viewer_sender, &resolved.summary.alias, None, progress, None, reporter, cancel).await?;
-                        close = None;
-                        let switched = if wanted {
-                            cancellable(cancel, await_media_startup(controller.forwarder.session.end_waiter(), controller.start_listening())).await
-                        } else {
-                            let started = cancellable(cancel, session_control.set_video_enabled(true)).await;
-                            match started {
-                                Err(error) => Err(error),
-                                Ok(()) => {
-                                    present_video(&mut controller, &resolved.summary.alias, mode_display, reporter, cancel, &viewer_sender, Some(&switcher)).await.map(|ready| { close = Some(ready); })
-                                }
-                            }
-                        };
-                        if let Err(error) = switched {
-                            if cancel.is_cancelled() { break Err(error); }
-                            let _ = session_control.set_video_enabled(false).await;
-                            audio_only = true;
-                            session_control.request_audio_only(true);
-                            viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), Some((t().session.error_media_switch_failed)(&format!("{error:#}")))), resolved.summary.alias.clone())).map_err(|_| anyhow!("{}", t().session.error_media_window_closed))?;
-                        } else {
-                            audio_only = wanted;
-                            if wanted {
-                                viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), None), resolved.summary.alias.clone()))
-                                    .map_err(|_| anyhow!("{}", t().session.error_audio_window_closed))?;
-                            }
+                        if wanted == controller.profile.audio_only { continue; }
+                        if let Err(error) = playback.switch(&mut controller, reporter, wanted).await {
+                            break Err(error);
                         }
-                        resolved.profile.audio_only = audio_only;
-                        controller.profile.audio_only = audio_only;
+                        resolved.profile.audio_only = controller.profile.audio_only;
                     }
                     Some(request) = switch_receiver.recv() => {
-                        if request.from != resolved.target_device_id || request.device.device_id == resolved.target_device_id { continue; }
+                        if request.from != resolved.target_device_id || request.target.device_id == resolved.target_device_id { continue; }
                         // Revalidate the real ID while the old room continues playing.
                         let next = cancellable(cancel, resolve_connection_with_client(
-                            Arc::clone(&resolved.client), &request.device.alias, options, None,
-                            Some(&request.device.device_id))).await;
+                            Arc::clone(&resolved.client), &request.target.alias, options, None,
+                            Some(&request.target.device_id))).await;
                         let next = match next {
                             Ok(next) => next,
                             Err(error) => {
-                                switcher.failed((t().session.error_switch_failed)(&error.to_string()));
+                                playback.output.switch_failed((t().session.error_switch_failed)(&error.to_string()));
                                 continue;
                             }
                         };
@@ -482,9 +342,9 @@ pub(super) async fn run_viewer_connection_owner(
                             t().session.progress_switching_device,
                             (t().session.progress_connecting_to)(&next.summary.alias),
                         );
-                        let new_display = replace_room(
-                            &viewer_sender, &next.summary.alias, Some(request.window), progress,
-                            next.background.clone(), reporter, cancel,
+                        let new_display = playback.output.replace_room(
+                            &next.summary.alias, true, progress,
+                            next.target_image(), reporter, cancel,
                         ).await?;
                         next_connection = Some((next, new_display));
                         break Ok(());
@@ -493,8 +353,8 @@ pub(super) async fn run_viewer_connection_owner(
             };
             let result = result.and(controller.close().await);
             if cancel.is_cancelled() {
-                if let Some(close) = close.as_ref() { close.close(); }
-                // Closing the HWND can race the observed server leave. Keep
+                output.close_video();
+                // Closing the viewer can race the observed server leave. Keep
                 // that reason for the main window instead of losing it here.
                 return match result {
                     Err(error) if room_released(&error) => Err(error),
@@ -523,7 +383,7 @@ pub(super) async fn run_viewer_connection_owner(
                 resolved.audio_preferences = Some(session_control.audio().settings());
                 resolved.refresh_after_upgrade = true;
                 retries = 0;
-                display = replace_room(&viewer_sender, &resolved.summary.alias, None, ConnectionProgress::updating(started), resolved.background.clone(), reporter, cancel).await?;
+                display = output.replace_room(&resolved.summary.alias, false, ConnectionProgress::updating(started), resolved.target_image(), reporter, cancel).await?;
                 continue;
             }
             if let Some(upgrade) = &upgrade { upgrade.retire(); }
@@ -537,9 +397,12 @@ pub(super) async fn run_viewer_connection_owner(
                     }
                     recovering.get_or_insert_with(std::time::Instant::now);
                     let progress = ConnectionProgress::working(4, t().session.progress_reconnecting, format!("{error:#}"));
-                    display = replace_room(&viewer_sender, &resolved.summary.alias, None, progress, resolved.background.clone(), reporter, cancel).await?;
+                    display = output.replace_room(&resolved.summary.alias, false, progress, resolved.target_image(), reporter, cancel).await?;
                 }
-                result => { if let Some(close) = close.as_ref() { close.close(); } return result; }
+                result => {
+                    output.close_video();
+                    return result;
+                }
             }
         }
     }.await;
@@ -561,140 +424,88 @@ pub(super) async fn run_viewer_connection_owner(
     }
 }
 
-/// Before rebuilding a lost session: back off, or wait until the device is
-/// online again. A device push (presence) triggers the check at once; a slow
-/// poll covers a process without a presence connection.
-async fn wait_before_rebuild(
-    resolved: &ResolvedConnection,
-    error: &anyhow::Error,
-    attempt: u32,
-    since: std::time::Instant,
-    reporter: &mut ConnectionProgressReporter,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let deadline = since + RECOVERY_LIMIT;
-    let remaining = || deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
-    let retry = crate::application::viewer::RetryNow::default();
-    let skipped = || async {
-        retry.requested().await;
-        tracing::info!("reconnecting now at the user's request");
-        Ok::<(), anyhow::Error>(())
-    };
-    if recovery_for(error, resolved.assist.is_some()) == Recovery::WaitDevice {
-        tracing::info!(attempt, %error, "waiting for the device to come back online");
-        let mut pushes = crate::session::presence::device_pushes();
-        loop {
-            reporter(ConnectionProgress::working(
-                1,
-                t().session.progress_waiting_device,
-                (t().session.progress_device_offline_wait)(remaining()),
-            ).with_retry(&retry));
-            let online = cancellable(cancel, async {
-                Ok(resolved
-                    .client
-                    .list_devices()
-                    .await
-                    .ok()
-                    .and_then(|list| {
-                        list.devices
-                            .into_iter()
-                            .chain(list.shared)
-                            .find(|device| device.device_id == resolved.target_device_id)
-                    })
-                    .is_some_and(|device| device.is_connected()))
-            })
-            .await?;
-            if online {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "{}",
-                (t().session.error_device_not_back)(RECOVERY_LIMIT.as_secs() / 60)
-            );
-            let waited = cancellable(cancel, async {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => Ok(false),
-                    Ok(()) = pushes.changed() => {
-                        tracing::debug!("device push; checking whether the device is back");
-                        Ok(false)
-                    }
-                    result = skipped() => result.map(|()| true),
+/// Account and direct views share the same player startup and mode changes.
+pub(super) struct Playback<'a, P> {
+    pub alias: &'a str,
+    pub output: &'a mut P,
+    pub cancel: &'a CancellationToken,
+}
+
+impl<P: Presentation> Playback<'_, P> {
+    pub async fn start(
+        &mut self,
+        controller: &mut ControllerConnection,
+        display: P::Display,
+        reporter: &ConnectionProgressReporter,
+    ) -> Result<()> {
+        if controller.profile.audio_only {
+            cancellable(
+                self.cancel,
+                await_media_startup(controller.forwarder.session.end_waiter(), controller.start_listening()),
+            ).await?;
+            reporter(ConnectionProgress::ready(t().session.connected_audio_only));
+            self.output.listening(controller.stream_control_handle(), self.alias, None)
+        } else {
+            present_video(controller, self.alias, display, reporter, self.cancel, self.output).await
+        }
+    }
+
+    pub async fn switch(
+        &mut self,
+        controller: &mut ControllerConnection,
+        reporter: &mut ConnectionProgressReporter,
+        audio_only: bool,
+    ) -> Result<()> {
+        let control = controller.stream_control_handle();
+        control.mouse().disable();
+        let progress = ConnectionProgress::working(
+            1,
+            if audio_only { t().session.progress_switching_to_audio } else { t().session.progress_restoring_picture },
+            t().session.progress_switching_media,
+        );
+        let display = self.output.replace_room(self.alias, false, progress, None, reporter, self.cancel).await?;
+        controller.profile.audio_only = audio_only;
+        let switched = async {
+            if !audio_only {
+                if controller.profile.camera_only {
+                    // Resuming all screens requires VIEW. Camera startup requests its own ID.
+                    control.set_viewing_enabled(true);
+                } else {
+                    cancellable(self.cancel, control.set_video_enabled(true)).await?;
                 }
-            })
-            .await?;
-            if waited {
-                return Ok(());
+            }
+            self.start(controller, display, reporter).await
+        }.await;
+        match switched {
+            Ok(()) => Ok(()),
+            Err(error) if self.cancel.is_cancelled() => Err(error),
+            Err(error) => {
+                let _ = control.set_video_enabled(false).await;
+                controller.profile.audio_only = true;
+                control.request_audio_only(true);
+                self.output.listening(
+                    control, self.alias,
+                    Some((t().session.error_media_switch_failed)(&format!("{error:#}"))),
+                )
             }
         }
     }
-    let delay = recovery_backoff(attempt);
-    tracing::info!(attempt, delay_ms = delay.as_millis(), %error, "rebuilding the session after a delay");
-    reporter(ConnectionProgress::working(
-        4,
-        t().session.progress_reconnecting,
-        (t().session.progress_retry_in)(&format!("{error:#}"), delay.as_secs(), attempt),
-    ).with_retry(&retry));
-    cancellable(cancel, async {
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => Ok(()),
-            result = skipped() => result,
-        }
-    })
-    .await
 }
 
-/// Ask the player for a new room's display: the window (`window`, a
-/// device switch keeps the one it was asked in) shows `progress` and then
-/// the new room's picture.
-pub(super) async fn replace_room(
-    sender: &std::sync::mpsc::Sender<ViewerWindowEvent>,
-    alias: &str,
-    window: Option<winit::window::WindowId>,
-    progress: ConnectionProgress,
-    background: Option<crate::application::wallpaper::Source>,
-    reporter: &mut ConnectionProgressReporter,
-    cancel: &CancellationToken,
-) -> Result<ViewerDisplayHandle> {
-    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
-    let (display_tx, display_rx) = oneshot::channel();
-    *reporter = Arc::new(move |progress| {
-        let _ = progress_tx.send(progress);
-    });
-    reporter(progress);
-    if let Some(background) = background {
-        reporter(ConnectionProgress::background(background));
-    }
-    sender
-        .send(ViewerWindowEvent::Reconnect {
-            alias: alias.to_owned(),
-            window,
-            progress: progress_rx,
-            display: display_tx,
-        })
-        .map_err(|_| anyhow!("{}", t().session.error_media_window_closed))?;
-    cancellable(cancel, async {
-        display_rx.await.context(t().session.error_media_window_closed)
-    })
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn present_video(
+async fn present_video<P: Presentation>(
     controller: &mut ControllerConnection,
     alias: &str,
-    display: ViewerDisplayHandle,
+    display: P::Display,
     reporter: &ConnectionProgressReporter,
     cancel: &CancellationToken,
-    sender: &std::sync::mpsc::Sender<ViewerWindowEvent>,
-    switcher: Option<&crate::application::viewer::device_switch::DeviceSwitcher>,
-) -> Result<crate::application::viewer::ViewerCloseHandle> {
+    output: &mut P,
+) -> Result<()> {
     let session = Arc::clone(&controller.forwarder.session);
     let (mut viewer, playback) = cancellable(
         cancel,
         await_media_startup(
             session.ended(),
-            controller.start_native_viewer_with_progress(alias, Some(reporter), display),
+            start_player(controller, alias, reporter, display, output),
         ),
     )
     .await?;
@@ -718,11 +529,6 @@ pub(super) async fn present_video(
         controller.performance_monitor().snapshot().decoder
     )));
     tracing::info!(device=alias,codec=playback.codec,track=%playback.track_id,"viewer entered playback");
-    if let Some(switcher) = switcher {
-        viewer.set_device_switch(switcher.clone());
-    }
-    let close = viewer.close_handle();
-    let wake = viewer.window_wake();
     // Measurement aid (with FARWING_DEV_MIC_TONE): the microphone starts with
     // the picture instead of from the window's menu.
     if std::env::var_os("FARWING_DEV_MIC_ON").is_some()
@@ -730,40 +536,57 @@ pub(super) async fn present_video(
     {
         tracing::warn!(%error, "development microphone start failed");
     }
-    sender
-        .send(ViewerWindowEvent::Playing(Box::new(viewer)))
-        .map_err(|_| anyhow!("{}", t().session.error_video_window_closed))?;
-    // The window takes the session at once instead of at its next UI update
-    // (up to 33 ms while connecting).
-    if let Some(wake) = wake {
-        wake();
-    }
-    Ok(close)
+    output.playing(viewer)
 }
 
-pub async fn run_native_viewer_session(
-    connection: ControllerConnection,
-    viewer: NativeViewerSession,
-) -> Result<()> {
-    let close_handle = viewer.close_handle();
-    let close_on_session_end = close_handle.clone();
-    let close_on_interrupt = close_handle;
-    let (shutdown, shutdown_rx) = oneshot::channel();
-    let keep_alive = tokio::spawn(async move {
-        let result = connection.keep_alive(shutdown_rx).await;
-        close_on_session_end.close();
-        result
-    });
-    let interrupt = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            close_on_interrupt.close();
-        }
-    });
-    let viewer_result = viewer.run();
-    interrupt.abort();
-    let _ = shutdown.send(());
-    keep_alive
-        .await
-        .context("controller shutdown task failed")??;
-    viewer_result
+async fn start_player<P: Presentation>(
+    controller: &mut ControllerConnection,
+    alias: &str,
+    reporter: &ConnectionProgressReporter,
+    display: P::Display,
+    output: &P,
+) -> Result<(P::Video, PlaybackSummary)> {
+    report_progress(Some(reporter), 9, t().session.progress_preparing_picture, "");
+    let input = controller.prepare_video().await?;
+    let (format, codec) = match input.codec {
+        VideoCodec::H264 => ("H.264/AVC", "H.264"),
+        VideoCodec::H265 => ("H.265/HEVC", "H.265"),
+        VideoCodec::Av1 => ("AV1", "AV1"),
+    };
+    report_progress(Some(reporter), 10, t().session.progress_format_chosen, format);
+    let mode = if input.profile.decoder.mode.hardware() {
+        t().session.hardware_decoding_preferred
+    } else {
+        t().session.software_decoding
+    };
+    report_progress(
+        Some(reporter),
+        11,
+        t().session.progress_preparing_decoder,
+        format!("{codec} · {mode}"),
+    );
+    let ssrc = input.track.ssrc;
+    let track_id = input.track.id.clone();
+    let performance = input.performance.clone();
+    let viewer = output.launch_video(&controller.peer, input, alias, display).await?;
+    report_progress(
+        Some(reporter),
+        11,
+        t().session.progress_decoder_ready,
+        performance.snapshot().decoder.clone(),
+    );
+    viewer.ensure_running()?;
+    let generation = controller.start_video(ssrc, viewer.video_sink(), Some(reporter)).await?;
+    let ready = controller
+        .forwarder
+        .wait_for_video_keyframe_after(generation, Duration::from_secs(2))
+        .await;
+    viewer.ensure_running()?;
+    if !ready {
+        tracing::warn!("PLI 后 2 秒内未识别到完整参数集和关键帧，已继续等待后续关键帧");
+        report_progress(Some(reporter), 12, t().session.progress_still_waiting_picture, "");
+    } else {
+        report_progress(Some(reporter), 12, t().session.progress_picture_received, "");
+    }
+    Ok((viewer, PlaybackSummary { track_id, codec }))
 }

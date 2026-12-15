@@ -339,6 +339,7 @@ pub(crate) fn progress_notice(
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn observe_form_notice(
     ctx: &Context,
     source: impl egui::AsId,

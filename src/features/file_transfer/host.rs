@@ -54,12 +54,6 @@ impl Packet {
     }
 }
 
-/// Whether `bytes` is a file-transfer frame (`FILE`, or `TRANSFER`/`FLOW` of
-/// a file stream).
-pub(crate) fn claims(bytes: &[u8]) -> bool {
-    wire::claims(bytes)
-}
-
 /// Whether an outgoing packet reports a failure; those still reach a
 /// controller whose permission was just revoked.
 pub(crate) fn is_failure(packet: &Packet) -> bool {

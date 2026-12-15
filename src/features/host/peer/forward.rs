@@ -3,6 +3,7 @@
 use super::{ReportRoutes, channels::send_business};
 use crate::features::host::forwarding::Registration;
 use crate::features::stream_control::wire::{self, SessionBody};
+use farwing_net::channel::WeakChannel;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -11,7 +12,7 @@ pub(super) async fn run(
     registration: Arc<Registration>,
     mut route: watch::Receiver<ReportRoutes>,
     cancel: CancellationToken,
-    kcp: crate::transport::fct::FctControl,
+    kcp: farwing_net::fct::FctControl,
 ) {
     let mut instructions = registration.instructions();
     let mut revision = None;
@@ -36,7 +37,7 @@ pub(super) async fn run(
         if sent.as_ref() == Some(&current) {
             continue;
         }
-        let Some(channel) = routes.text.as_ref().and_then(std::sync::Weak::upgrade) else {
+        let Some(channel) = routes.text.as_ref().and_then(WeakChannel::upgrade) else {
             continue;
         };
         let frame = wire::push(SessionBody::Forward(current.clone()));

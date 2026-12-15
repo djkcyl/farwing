@@ -234,7 +234,7 @@ impl ScreenPlayback {
                 // Keep restart required until the new mapping arrives, including cancellation.
                 // A local stop may already be sent while its ScreenSources is still in flight.
                 stopped.insert(screen_id);
-                if crate::features::host::cameras::is_camera(screen_id) {
+                if screen.display.is_camera() {
                     self.control.open_camera(screen_id).await?;
                 } else {
                     self.control.set_screen_capture(screen_id, true).await?;
@@ -327,7 +327,6 @@ impl ScreenPlayback {
             initial_width: screen.width,
             initial_height: screen.height,
             frame_rate: self.profile.stream_fps,
-            receiver_feedback: track.feedback.clone(),
             performance: track.performance.clone(),
             stream_control: self.control.clone(),
             display,

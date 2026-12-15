@@ -111,26 +111,7 @@ pub(super) fn update_media_summary(status: &mut Status) {
     status.video = current.and_then(|s| s.video);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ActiveEncoding {
-    #[serde(default)]
-    pub preferred_gpu: Option<crate::media::selection::GpuId>,
-    #[serde(default)]
-    pub preferred_codec: Option<farwing_protocol::session::Codec>,
-    #[serde(default)]
-    pub selection: crate::media::selection::SelectionReason,
-    pub backend: super::super::format::Backend,
-    pub adapter: u64,
-    pub format: super::super::format::Format,
-    pub size: (u32, u32),
-    pub fps: u32,
-    pub target_bps: u32,
-}
-
-#[derive(Clone)]
-pub(crate) struct AccessRequest {
-    pub(super) generation: u64,
-}
+pub(crate) use crate::media::publish::ActiveEncoding;
 
 pub(crate) enum RemoteAction {
     Retry,

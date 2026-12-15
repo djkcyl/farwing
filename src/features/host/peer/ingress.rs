@@ -2,7 +2,8 @@
 //! the peer `HELLO`. Transport callbacks validate their binding, then use this
 //! same receiver. Input remains synchronous.
 use super::ReportTarget;
-use crate::transport::fct::{ControlReceiver, FctControl};
+use farwing_net::channel::WeakChannel;
+use farwing_net::fct::{ControlReceiver, FctControl};
 use anyhow::Context;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -42,7 +43,7 @@ impl ControlIngress {
         let control_target = report_target.clone();
         let control_input = input.clone();
         let control_files = files.clone();
-        let control_receiver: crate::transport::fct::ControlReceiver = Arc::new(
+        let control_receiver: farwing_net::fct::ControlReceiver = Arc::new(
             move |stream_id, bytes| {
                 if control_stop.is_cancelled() {
                     return Ok(());
@@ -88,13 +89,10 @@ impl ControlIngress {
                 }
                 // A participant may ask for its own cursor colour (again
                 // later in the session to change it; 0 = the given colour).
-                if let Some(membership) = &membership
-                    && let Ok(Some(hello)) = crate::protocol::peer::decode_hello(bytes)
-                    && let Some(color) = hello.hello.profile.map(|p| p.color)
-                {
+                let responses = crate::features::stream_control::publisher::receive(bytes)?;
+                if let (Some(membership), Some(color)) = (&membership, responses.cursor_color) {
                     membership.set_color(color);
                 }
-                let responses = crate::features::stream_control::publisher::receive(bytes)?;
                 if let Some(caps) = responses.files {
                     control_files.capabilities(caps);
                 }
@@ -148,7 +146,7 @@ impl ControlIngress {
                                 .borrow_and_update()
                                 .control
                                 .as_ref()
-                                .and_then(std::sync::Weak::upgrade)
+                                .and_then(WeakChannel::upgrade)
                                 .filter(|channel| channel.id() == id);
                             if channel.is_some() {
                                 break channel;
@@ -172,7 +170,7 @@ impl ControlIngress {
                                 if response_input.generation(id) != Some(generation)
                                     || routes.handshake_answered
                                     || !routes.control.as_ref().is_some_and(|current| {
-                                        current.ptr_eq(&Arc::downgrade(&channel))
+                                        current.ptr_eq(&channel.downgrade())
                                     })
                                 {
                                     return false;

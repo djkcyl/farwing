@@ -1,62 +1,17 @@
-//! Account login against the configured Farwing Server.
-//!
-//! Accounts are created by the server administrator. A login registers (or
-//! refreshes) this installation as a device on the server, then exchanges the
-//! username and password for an account token bound to that device.
+//! CLI prompts and the login owner's device runtime.
+use anyhow::{Context, Result};
 
-use anyhow::{Context, Error, Result, bail};
-
-use crate::account::api::{ApiFailure, ErrorCode, ServerApi};
-use crate::account::auth::{KeyringSessionStore, LoginSession, SessionStore};
-use crate::account::server::ServerConfig;
-use crate::account::session_restore::{self, RestoreTrigger};
+use crate::account::auth::{CredentialStores, KeyringSessionStore};
+use crate::account::client::ProfileDevice;
+use crate::account::server::{ProfileServer, ServerConfig};
 use crate::session::device_session::{DeviceHandle, DeviceRuntime};
+use farwing_client_core::account::login;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LoginOutcome {
-    Restored,
-    New,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LoginProgress {
-    ValidatingSavedSession,
-    RegisteringDevice,
-    DeviceRegistered,
-    SubmittingCredentials,
-}
-
-/// Username and password for one login attempt. Never logged or persisted.
-#[derive(Clone)]
-pub struct Credentials {
-    pub username: String,
-    password: String,
-}
-
-impl Credentials {
-    pub fn new(username: &str, password: String) -> Result<Self> {
-        let username = username.trim();
-        if username.is_empty() || username.chars().any(char::is_control) || username.len() > 128 {
-            bail!("{}", crate::i18n::t().session.username_invalid);
-        }
-        if password.is_empty() || password.len() > 1024 {
-            bail!("{}", crate::i18n::t().session.password_required);
-        }
-        Ok(Self {
-            username: username.to_owned(),
-            password,
-        })
-    }
-}
-
-impl std::fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credentials")
-            .field("username", &self.username)
-            .field("password", &"***")
-            .finish()
-    }
-}
+pub use login::{Credentials, LoginOutcome, LoginProgress};
+pub(crate) use login::LoginCommitGate;
+#[cfg(feature = "desktop")]
+pub(crate) use login::error_message;
+pub(crate) type PreparedLogin = login::PreparedLogin<KeyringSessionStore>;
 
 /// Command-line login: prompts for anything not given on the command line.
 pub async fn interactive_login(
@@ -81,7 +36,7 @@ pub async fn interactive_login(
             .context("读取密码失败")?;
         line.trim_end_matches(['\r', '\n']).to_owned()
     } else {
-        read_hidden("密码：")?
+        crate::platform::credentials::read_hidden("密码：")?
     };
     let credentials = Credentials::new(&username, password)?;
     println!("正在登录 {} ……", server.origin());
@@ -103,37 +58,11 @@ fn prompt(label: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-/// Read a line without echo on a Windows console; falls back to a plain read
-/// when standard input is redirected.
-fn read_hidden(label: &str) -> Result<String> {
-    use std::io::Write as _;
-    use windows::Win32::System::Console::{
-        CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-        SetConsoleMode,
-    };
-    print!("{label}");
-    std::io::stdout().flush()?;
-    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.context("无法访问控制台输入")?;
-    let mut mode = CONSOLE_MODE::default();
-    let console = unsafe { GetConsoleMode(handle, &mut mode) }.is_ok();
-    if console {
-        let _ = unsafe { SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) };
-    }
-    let mut line = String::new();
-    let result = std::io::stdin().read_line(&mut line);
-    if console {
-        let _ = unsafe { SetConsoleMode(handle, mode) };
-        println!();
-    }
-    result.context("读取密码失败")?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-}
-
 pub async fn login_with_progress<F>(credentials: Credentials, report: F) -> Result<LoginOutcome>
 where
     F: FnMut(LoginProgress),
 {
-    let device = DeviceRuntime::start()?;
+    let device = DeviceRuntime::start(CredentialStores::for_profile())?;
     let result = prepare_login_with_gate(
         device.handle(),
         LoginCommitGate::default(),
@@ -146,126 +75,16 @@ where
     result
 }
 
-pub(crate) enum PreparedLogin {
-    Restored,
-    ConditionalNew {
-        session: LoginSession,
-        expected: Option<LoginSession>,
-        permit: tokio::sync::OwnedMutexGuard<bool>,
-    },
-}
-
-/// Only credential exchange/commit is serialized, so two near-simultaneous
-/// logins cannot replace one another.
-#[derive(Clone, Default)]
-pub(crate) struct LoginCommitGate(std::sync::Arc<tokio::sync::Mutex<bool>>);
-
-impl LoginCommitGate {
-    pub(crate) async fn enter(&self) -> Result<tokio::sync::OwnedMutexGuard<bool>> {
-        let permit = self.0.clone().lock_owned().await;
-        if *permit {
-            bail!("{}", crate::i18n::t().session.login_already_done);
-        }
-        Ok(permit)
-    }
-}
-
-impl PreparedLogin {
-    pub(crate) fn commit(self) -> Result<LoginOutcome> {
-        match self {
-            Self::Restored => Ok(LoginOutcome::Restored),
-            Self::ConditionalNew {
-                session,
-                expected,
-                mut permit,
-            } => {
-                if !KeyringSessionStore::new()?.save_if_matches(expected.as_ref(), &session)? {
-                    bail!("{}", crate::i18n::t().session.login_changed_elsewhere);
-                }
-                *permit = true;
-                Ok(LoginOutcome::New)
-            }
-        }
-    }
-}
-
 pub(crate) async fn prepare_login_with_gate<F>(
     device: DeviceHandle,
     gate: LoginCommitGate,
     credentials: Credentials,
-    mut report: F,
+    report: F,
 ) -> Result<PreparedLogin>
 where
     F: FnMut(LoginProgress),
 {
     let server = ServerConfig::require()?;
-    let session_store = KeyringSessionStore::new()?;
-    report(LoginProgress::RegisteringDevice);
-    let identity = device.ensure(true).await?;
-    let mut api = ServerApi::new(&server)?;
-    api.set_identity(identity.client_identity()?);
-    report(LoginProgress::DeviceRegistered);
-
-    if let Some(session) = session_store.load()?
-        && session.server() == server.key()
-        && session.username() == credentials.username
-    {
-        report(LoginProgress::ValidatingSavedSession);
-        let mut saved = api.clone();
-        saved.set_access_token(Some(session.token()))?;
-        match session_restore::restore_user(&saved, RestoreTrigger::ExplicitLogin).await {
-            Ok(_) => return Ok(PreparedLogin::Restored),
-            Err(failure) if failure.invalid_saved_credentials() => {
-                session_store.clear_if_matches(&session)?;
-            }
-            Err(error) => {
-                return Err(Error::new(error))
-                    .context(crate::i18n::t().session.saved_login_unverified);
-            }
-        }
-    }
-
-    let permit = gate.enter().await?;
-    // Registration may have rotated after a server-side device removal.
-    api.set_identity(device.ensure(false).await?.client_identity()?);
-    let expected = session_store.load()?;
-    report(LoginProgress::SubmittingCredentials);
-    let login = api
-        .login(&credentials.username, &credentials.password)
-        .await
-        .map_err(login_error)?;
-    let session = LoginSession::new(
-        server.key(),
-        login.access_token,
-        login.user_id,
-        if login.username.is_empty() {
-            credentials.username.clone()
-        } else {
-            login.username
-        },
-        login.nickname,
-    )?;
-    Ok(PreparedLogin::ConditionalNew {
-        session,
-        expected,
-        permit,
-    })
-}
-
-fn login_error(error: Error) -> Error {
-    match error.downcast_ref::<ApiFailure>().map(|failure| failure.code) {
-        Some(ErrorCode::Unauthorized) => anyhow::anyhow!("{}", crate::i18n::t().session.login_invalid),
-        Some(ErrorCode::RateLimited) => anyhow::anyhow!("{}", crate::i18n::t().session.login_too_frequent),
-        Some(ErrorCode::Network) => error.context(crate::i18n::t().session.cannot_reach_server),
-        _ => error,
-    }
-}
-
-/// User-facing message for a failed login (no credentials echoed).
-pub(crate) fn error_message(error: &Error) -> String {
-    if let Some(failure) = error.downcast_ref::<ApiFailure>() {
-        return format!("{failure}");
-    }
-    let text = format!("{error:#}");
-    text.chars().filter(|c| !c.is_control()).take(240).collect()
+    let device = ProfileDevice::new(device);
+    login::prepare_login_with_gate(&server, &device, gate, credentials, report).await
 }

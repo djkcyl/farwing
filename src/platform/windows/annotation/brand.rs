@@ -1,6 +1,13 @@
 use super::*;
-use crate::ui::theme;
 use windows::core::PCWSTR;
+
+const PADDING: f32 = 24.0;
+const LOGO_SIZE: f32 = 56.0;
+const TITLE_SIZE: f32 = 26.0;
+const INFO_SIZE: f32 = 13.0;
+const GAP: f32 = 16.0;
+const ON_LIGHT: [[u8; 3]; 2] = [[45, 58, 76], [104, 119, 137]];
+const ON_DARK: [[u8; 3]; 2] = [[223, 231, 241], [153, 174, 191]];
 
 pub(super) struct Brand {
     image: *mut GpBitmap,
@@ -12,9 +19,9 @@ pub(super) struct Brand {
 }
 impl Brand {
     pub fn new(screen: &Screen, scale: f32) -> Result<Self> {
-        let icon = crate::ui::branding::icon();
-        let mut pixels = Vec::with_capacity(icon.rgba.len());
-        for c in icon.rgba.chunks_exact(4) {
+        let icon = crate::product::icon_pixels();
+        let mut pixels = Vec::with_capacity(icon.as_raw().len());
+        for c in icon.as_raw().chunks_exact(4) {
             let a = u16::from(c[3]);
             pixels.extend([
                 ((u16::from(c[2]) * a + 127) / 255) as u8,
@@ -37,7 +44,7 @@ impl Brand {
                 crate::APP_NAME.encode_utf16().collect(),
                 format!(
                     "v{}  ·  {} × {}  ·  {}% DPI",
-                    env!("CARGO_PKG_VERSION"),
+                    crate::product::VERSION,
                     screen.width,
                     screen.height,
                     screen.dpi_scale.unwrap_or(100)
@@ -48,9 +55,9 @@ impl Brand {
         };
         unsafe {
             check(GdipCreateBitmapFromScan0(
-                icon.width as i32,
-                icon.height as i32,
-                icon.width as i32 * 4,
+                icon.width() as i32,
+                icon.height() as i32,
+                icon.width() as i32 * 4,
                 0x000e200b,
                 Some(brand.pixels.as_ptr()),
                 &mut brand.image,
@@ -62,14 +69,14 @@ impl Brand {
             ))?;
             check(GdipCreateFont(
                 brand.family,
-                theme::ANNOTATION_BRAND_TITLE_SIZE * scale,
+                TITLE_SIZE * scale,
                 FontStyleBold.0,
                 UnitPixel,
                 &mut brand.fonts[0],
             ))?;
             check(GdipCreateFont(
                 brand.family,
-                theme::ANNOTATION_BRAND_INFO_SIZE * scale,
+                INFO_SIZE * scale,
                 FontStyleRegular.0,
                 UnitPixel,
                 &mut brand.fonts[1],
@@ -80,13 +87,9 @@ impl Brand {
     pub fn draw(&self, g: *mut GpGraphics, color: u32, width: u32) -> Result<()> {
         let [_, r, bg, b] = color.to_be_bytes();
         let light = u32::from(r) * 299 + u32::from(bg) * 587 + u32::from(b) * 114 >= 128000;
-        let colors = if light {
-            theme::ANNOTATION_BRAND_ON_LIGHT
-        } else {
-            theme::ANNOTATION_BRAND_ON_DARK
-        };
-        let padding = theme::ANNOTATION_BRAND_PADDING * self.scale;
-        let size = theme::ANNOTATION_BRAND_LOGO_SIZE * self.scale;
+        let colors = if light { ON_LIGHT } else { ON_DARK };
+        let padding = PADDING * self.scale;
+        let size = LOGO_SIZE * self.scale;
         unsafe {
             check(GdipDrawImageRect(
                 g,
@@ -110,11 +113,10 @@ impl Brand {
                     u32::from_be_bytes([255, colors[i][0], colors[i][1], colors[i][2]]),
                     &mut objects.brush,
                 ))?;
-                let x = padding + size + theme::ANNOTATION_BRAND_GAP * self.scale;
+                let x = padding + size + GAP * self.scale;
                 let y = padding
                     + if i == 1 {
-                        (theme::ANNOTATION_BRAND_TITLE_SIZE + theme::ANNOTATION_BRAND_GAP * 0.5)
-                            * self.scale
+                        (TITLE_SIZE + GAP * 0.5) * self.scale
                     } else {
                         0.0
                     };

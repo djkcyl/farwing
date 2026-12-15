@@ -1,13 +1,10 @@
 //! Optional audio component, using the common PnP/installation transaction.
 use crate::i18n::t;
-use crate::platform::windows::components::{Kind, Operation, Status, driver::Package};
+use crate::platform::windows::components::{device, Operation, Status, driver::Package};
 use anyhow::{Context, Result, ensure};
-use windows::core::GUID;
 include!(concat!(env!("OUT_DIR"), "/audio_driver.rs"));
 const PACKAGE: Package = Package {
-    kind: Kind::AudioDriver,
-    class: GUID::from_u128(0x4d36e96c_e325_11ce_bfc1_08002be10318),
-    hardware: r"ROOT\FARWING_AUDIO",
+    device: device::AUDIO,
     node: "FarwingAudio",
     description: "Farwing Virtual Audio",
     inf: "FarwingAudio.inf",
@@ -20,36 +17,6 @@ pub(crate) fn status() -> Result<Status> {
 }
 pub(crate) fn needs_package_update() -> Result<bool> {
     PACKAGE.needs_package_update()
-}
-pub(crate) fn bridge_open_error(error: windows::core::Error) -> anyhow::Error {
-    use windows::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
-        ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
-    };
-    let missing = [
-        ERROR_FILE_NOT_FOUND,
-        ERROR_PATH_NOT_FOUND,
-        ERROR_DEV_NOT_EXIST,
-        ERROR_DEVICE_NOT_CONNECTED,
-    ]
-    .iter()
-    .any(|code| error.code() == code.to_hresult());
-    let reason = if missing {
-        match PACKAGE.unavailable_reason() {
-            Ok(Some(reason)) => (t().system.driver_audio_unavailable)(&reason),
-            Ok(None) => t().system.driver_audio_interface_unavailable.into(),
-            Err(status) => (t().system.driver_audio_status_failed)(&format!("{status:#}")),
-        }
-    } else if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
-        t().system.driver_audio_access_denied.into()
-    } else if error.code() == ERROR_SHARING_VIOLATION.to_hresult() {
-        t().system.driver_audio_in_use_elsewhere.into()
-    } else {
-        t().system.driver_audio_open_failed.into()
-    };
-    // Preserve the original Windows error for policy classification and the
-    // installer's occupancy guard; the diagnostic text is not an error code.
-    anyhow::Error::new(error).context(reason)
 }
 fn idle() -> Result<()> {
     if status()?.installed {

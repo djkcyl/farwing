@@ -4,6 +4,7 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{Com::*, Registry::*},
+        UI::Shell::*,
     },
     core::{Interface, PCWSTR, w},
 };
@@ -40,7 +41,7 @@ pub(super) fn register(enabled: bool) -> Result<()> {
             for (name, value) in [
                 ("DisplayName", crate::product::CLIENT_NAME.into()),
                 ("Publisher", crate::product::PRODUCT_NAME.into()),
-                ("DisplayVersion", env!("CARGO_PKG_VERSION").into()),
+                ("DisplayVersion", crate::product::VERSION.into()),
                 ("InstallLocation", directory()?.display().to_string()),
                 ("DisplayIcon", format!("\"{}\",0", image.display())),
                 (

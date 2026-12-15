@@ -1,112 +1,16 @@
 //! Per-account, per-publisher viewing choices; never remote physical modes.
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::i18n::t;
 
-use crate::features::stream_control::{
-    MAX_CUSTOM_BITRATE_MBPS, StreamControlHandle, StreamControlSettings,
+use crate::features::stream_control::{StreamControlHandle, StreamControlSettings};
+pub(crate) use farwing_client_core::features::viewing_settings::{
+    DevicePreferences, PerformancePanelMode, WeakNetwork,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum PerformancePanelMode {
-    Compact,
-    Detailed,
-}
-impl PerformancePanelMode {
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Compact => Self::Detailed,
-            Self::Detailed => Self::Compact,
-        }
-    }
-}
-
-/// Explicit user choices. Runtime readiness, held input and clipboard contents
-/// must never be serialized here or written back by session cleanup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct DevicePreferences {
-    pub display_aspect: crate::media::geometry::DisplayAspect,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codec: Option<crate::media::CodecPreference>,
-    pub clipboard_sync: bool,
-    pub clipboard_files: bool,
-    pub control_enabled: bool,
-    pub mouse_mode: crate::features::remote_input::MouseMode,
-    pub intercept_shortcuts: bool,
-    pub mouse_throttle: bool,
-    pub mouse_throttle_rate: crate::features::remote_input::MouseThrottleRate,
-    pub performance_mode: PerformancePanelMode,
-    #[serde(skip_serializing_if = "is_true")]
-    pub performance_always_visible: bool,
-    /// What gives way on a weak network (the output size never changes).
-    pub weak_network: WeakNetwork,
-    /// Cinema mode: smooth, synchronized playback and quality-first encoding.
-    pub cinema: bool,
-    /// Show this participant's pointer to the host and the others while
-    /// not controlling.
-    #[serde(skip_serializing_if = "is_true")]
-    pub share_pointer: bool,
-}
-
-/// Weak-network strategy as the viewer chooses it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum WeakNetwork {
-    #[default]
-    Bitrate,
-    FrameRate,
-}
-impl WeakNetwork {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Bitrate => t().features.viewing_weak_network_bitrate,
-            Self::FrameRate => t().features.viewing_weak_network_frame_rate,
-        }
-    }
-}
-fn is_true(value: &bool) -> bool {
-    *value
-}
-impl Default for DevicePreferences {
-    fn default() -> Self {
-        Self {
-            display_aspect: Default::default(),
-            codec: None,
-            // Clipboard text and files sync both ways unless turned off.
-            clipboard_sync: true,
-            clipboard_files: true,
-            control_enabled: false,
-            mouse_mode: crate::features::remote_input::MouseMode::Smart,
-            intercept_shortcuts: true,
-            mouse_throttle: false,
-            mouse_throttle_rate: Default::default(),
-            performance_mode: PerformancePanelMode::Compact,
-            performance_always_visible: true,
-            weak_network: WeakNetwork::Bitrate,
-            cinema: false,
-            share_pointer: true,
-        }
-    }
-}
-impl DevicePreferences {
-    fn validate(self) -> Result<Self> {
-        anyhow::ensure!(
-            !self.codec.is_some_and(|codec| codec.restricted()),
-            "{}",
-            t().features.viewing_device_codec_restricted
-        );
-        anyhow::ensure!(
-            self.mouse_mode != crate::features::remote_input::MouseMode::View,
-            "{}",
-            t().features.viewing_saved_mouse_mode_invalid
-        );
-        Ok(self)
-    }
-}
+use farwing_client_core::features::viewing_settings::{Saved, valid_stream};
 
 /// One file per account and publisher (`viewing/<account>/<publisher>.json`):
 /// stream choices, volume, microphone quality and device preferences.
@@ -115,29 +19,9 @@ pub(crate) struct ViewingSettingsStore {
     path: Arc<std::path::PathBuf>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Saved {
-    stream: Option<StreamControlSettings>,
-    audio: Option<crate::media::audio::AudioSettings>,
-    microphone: Option<crate::media::audio::encoder::Quality>,
-    device: Option<DevicePreferences>,
-    /// The parameters chosen for the device's cameras, by display ID.
-    cameras: std::collections::BTreeMap<String, crate::media::camera::Params>,
-}
-
 /// The parts are saved separately: each save reads, changes and writes the
 /// one file.
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn valid_stream(settings: StreamControlSettings) -> Result<StreamControlSettings> {
-    anyhow::ensure!(
-        (1..=MAX_CUSTOM_BITRATE_MBPS).contains(&settings.custom_bitrate_mbps),
-        "{}",
-        t().features.viewing_saved_settings_invalid
-    );
-    Ok(settings)
-}
 
 impl ViewingSettingsStore {
     pub(crate) fn new(user_id: &str, publisher_id: &str) -> Result<Self> {

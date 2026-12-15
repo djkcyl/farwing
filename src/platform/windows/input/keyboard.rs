@@ -7,8 +7,13 @@
 //! the host injects the inverse scan code, so its own layout and IME decide
 //! what the key means.
 
-pub(crate) const KEYBOARD: u32 = 0x07 << 16;
-pub(crate) const CONSUMER: u32 = 0x0C << 16;
+pub(crate) use crate::protocol::keyboard::{KEYBOARD, CONSUMER};
+#[cfg(test)]
+use crate::protocol::keyboard::modifier;
+#[cfg(feature = "host")]
+pub(crate) use crate::protocol::keyboard::LOCKS;
+#[cfg(any(feature = "host", test))]
+pub(crate) use crate::protocol::keyboard::lock_index;
 
 const K: u32 = KEYBOARD;
 const C: u32 = CONSUMER;
@@ -168,6 +173,13 @@ const KEYS: &[(u16, u32)] = &[
     (0x2b, K | 0x32),   // ISO # shares the US \ position
 ];
 
+#[cfg(all(feature = "controller", feature = "publish"))]
+pub(crate) fn key_down(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: reads only the state of the supplied virtual key.
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
 /// Usage of a set-1 scan code (`0xE0xx` for E0-extended keys).
 pub(crate) fn usage(scan: u16) -> Option<u32> {
     KEYS.iter().find(|(s, _)| *s == scan).map(|(_, u)| *u)
@@ -176,18 +188,6 @@ pub(crate) fn usage(scan: u16) -> Option<u32> {
 /// Scan code the host injects for a usage.
 pub(crate) fn scan(usage: u32) -> Option<u16> {
     KEYS.iter().find(|(_, u)| *u == usage).map(|(s, _)| *s)
-}
-
-/// Caps Lock, Num Lock and Scroll Lock, in `LockState` field order.
-pub(crate) const LOCKS: [u32; 3] = [K | 0x39, K | 0x53, K | 0x47];
-
-pub(crate) fn lock_index(usage: u32) -> Option<usize> {
-    LOCKS.iter().position(|lock| *lock == usage)
-}
-
-/// Shift, Ctrl, Alt and Windows keys on either side.
-pub(crate) fn modifier(usage: u32) -> bool {
-    (K | 0xe0..=K | 0xe7).contains(&usage)
 }
 
 /// Keys whose virtual key identifies them regardless of layout or of how the

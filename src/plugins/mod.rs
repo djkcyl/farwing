@@ -1,9 +1,11 @@
 //! Native plugin host. Business/inference/drawing implementations live in DLLs.
 mod chain;
+#[cfg(feature = "desktop")]
 mod editor;
 pub mod graph;
 pub(crate) mod hotkeys;
 mod input;
+#[cfg(feature = "desktop")]
 mod manager;
 mod metadata;
 mod parameters;
@@ -14,7 +16,9 @@ pub mod video;
 mod watch;
 
 pub(crate) use chain::Controller;
+#[cfg(feature = "desktop")]
 pub(crate) use manager::Manager;
+#[cfg(feature = "desktop")]
 pub(crate) use parameters::capturing as capturing_shortcut;
 pub(crate) use process::{Sample, Shared};
 pub(crate) use ui::paint_plugin_icon;

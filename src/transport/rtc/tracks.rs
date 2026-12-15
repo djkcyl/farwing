@@ -1,29 +1,19 @@
-//! Track subscriptions, frame ownership and decoder completion feedback.
-use super::workers::std_mutex_lock;
+//! Application audio output, track statistics and viewing subscriptions.
 use crate::diagnostics::performance::PerformanceMonitor;
-use crate::media::VideoCodec;
-use bytes::Bytes;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, mpsc, watch};
+use crate::features::stream_control::StreamControlHandle;
+use crate::media::desktop_tracks;
+pub(crate) use farwing_net::rtc::{EncodedVideoFrame, FrameSenderTiming, VideoFrameSink};
+use farwing_net::rtc::receive::{AudioTrack, TrackOutput, VideoOutput, VideoRegistry, VideoSource};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MediaKind {
-    Audio,
-    Video,
-}
+pub use farwing_client_core::session::controller::video::{ForwardedTrack, MediaKind};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ForwardedTrack {
-    pub kind: MediaKind,
-    pub id: String,
-    pub codec: String,
-    pub payload_type: u8,
-    pub ssrc: u32,
-}
+pub(crate) type VideoTrackRegistry = Arc<VideoRegistry<PerformanceMonitor>>;
+pub(crate) type VideoTrackSource = VideoSource<PerformanceMonitor>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtpForwardConfig {
@@ -35,130 +25,75 @@ pub struct RtpForwarder {
     pub(super) stop: CancellationToken,
     pub(super) announcements: mpsc::UnboundedReceiver<ForwardedTrack>,
     pub(super) forwarding_started: watch::Sender<bool>,
-    pub(super) tracks: VideoTrackRegistry,
+    pub(super) output: Arc<PlaybackOutput>,
     pub(super) selected_video: Option<Arc<VideoTrackSource>>,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct VideoTrackRegistry {
-    pub(super) entries: Arc<StdMutex<HashMap<i32, Arc<VideoTrackSource>>>>,
-    pub(super) changed: Arc<tokio::sync::Notify>,
-}
-
-pub(crate) struct VideoTrackSource {
-    pub metadata: ForwardedTrack,
-    pub index: i32,
+pub(super) struct PlaybackOutput {
+    pub tracks: VideoTrackRegistry,
+    pub announcements: mpsc::UnboundedSender<ForwardedTrack>,
+    pub audio_ready: watch::Receiver<bool>,
     pub performance: PerformanceMonitor,
-    pub(super) sinks: Arc<Mutex<Vec<VideoFrameSink>>>,
-    pub feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
-    pub(super) started: watch::Sender<bool>,
-    pub(super) keyframes: watch::Receiver<u64>,
-    /// Counts keyframes for [`Self::keyframes`]; a forwarded stream of this
-    /// track counts too.
-    pub(super) keyframe_tx: watch::Sender<u64>,
-    pub(super) nack_rtt_micros: Arc<AtomicU64>,
-    /// Whose frames of this track are decoded: the host's or the forwarder's.
-    pub(super) picture: Arc<PicturePath>,
+    pub nack_rtt_micros: Arc<AtomicU64>,
+    pub stream_control: StreamControlHandle,
 }
 
-/// Which connection's frames of a track reach the decoder: the host's
-/// (source 0) or forwarder connection n's (source n). Two may carry the
-/// track for a while; the one wanted takes over at its first keyframe, so
-/// the picture never waits for a switch.
-pub(crate) struct PicturePath {
-    shown: AtomicU64,
-    wanted: AtomicU64,
-    changed: watch::Sender<u64>,
-    /// The track's statistics: whether a switch is pending (the viewer
-    /// covers a picture held by one).
-    performance: PerformanceMonitor,
-}
+impl TrackOutput for PlaybackOutput {
+    type Stats = PerformanceMonitor;
 
-impl PicturePath {
-    pub(super) fn new(performance: PerformanceMonitor) -> Self {
-        Self {
-            shown: AtomicU64::new(0),
-            wanted: AtomicU64::new(0),
-            changed: watch::channel(0).0,
+    fn tracks(&self) -> &VideoRegistry<PerformanceMonitor> {
+        &self.tracks
+    }
+
+    fn video(&self, index: i32, track: &ForwardedTrack) -> VideoOutput<PerformanceMonitor> {
+        let performance = self.performance.for_video_track(index as u64);
+        performance.set_video_codec(format!("{} · RTP PT {}", track.codec, track.payload_type));
+        let audio = self.stream_control.audio();
+        VideoOutput {
             performance,
+            nack_rtt_micros: self.nack_rtt_micros.load(Ordering::Relaxed),
+            recovery: Box::new(self.stream_control.clone()),
+            playout: Box::new(move || audio.video_playout(false)),
+            initial_sink: None,
         }
     }
 
-    /// Source `source`'s frames should be shown.
-    pub(super) fn want(&self, source: u64) {
-        self.wanted.store(source, Ordering::Release);
-        self.performance
-            .set_switch_pending(self.shown.load(Ordering::Acquire) != source);
+    fn announced(&self, track: ForwardedTrack) {
+        let _ = self.announcements.send(track);
     }
 
-    /// The source whose frames are shown now.
-    pub(super) fn shown(&self) -> u64 {
-        self.shown.load(Ordering::Acquire)
-    }
-
-    /// Follows which source's frames are shown.
-    pub(super) fn watch(&self) -> watch::Receiver<u64> {
-        self.changed.subscribe()
-    }
-
-    /// Whether a frame from `source` may go on: its picture is shown, or it
-    /// is a keyframe of the wanted source (which [`Self::admit`] lets take
-    /// over).
-    pub(super) fn admissible(&self, source: u64, keyframe: bool) -> bool {
-        self.shown.load(Ordering::Acquire) == source
-            || (keyframe && self.wanted.load(Ordering::Acquire) == source)
-    }
-
-    /// Whether a frame from `source` goes on to the decoder; a keyframe of
-    /// the wanted one takes over.
-    pub(super) fn admit(&self, source: u64, keyframe: bool) -> bool {
-        let shown = self.shown.load(Ordering::Acquire);
-        if shown == source {
-            return true;
+    async fn audio(&self, track: AudioTrack) {
+        let audio = self.stream_control.audio();
+        match track.metadata.id.as_str() {
+            desktop_tracks::MICROPHONE => {
+                let voice = match audio.add_voice() {
+                    Ok(voice) => voice,
+                    Err(error) => {
+                        tracing::warn!(%error, "host microphone not played");
+                        return;
+                    }
+                };
+                let mut packets = 0u64;
+                track.receive(None, Some(|data, timestamp, sequence| {
+                    packets += 1;
+                    if packets == 1 {
+                        tracing::info!("host microphone heard");
+                    }
+                    voice.receive(data, timestamp, sequence);
+                })).await;
+                voice.end();
+                tracing::info!(packets, "host microphone track ended");
+            }
+            desktop_tracks::AUDIO => {
+                let generation = audio.select_source(&track.metadata.codec, track.clock_rate, track.channels);
+                self.announced(track.metadata.clone());
+                let deliver = generation.map(|generation| move |data, timestamp, sequence| {
+                    audio.receive(generation, data, timestamp, sequence);
+                });
+                track.receive(Some(self.audio_ready.clone()), deliver).await;
+            }
+            _ => {}
         }
-        if !keyframe || self.wanted.load(Ordering::Acquire) != source {
-            return false;
-        }
-        if self
-            .shown
-            .compare_exchange(shown, source, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            tracing::info!(source, "the picture comes through another connection now");
-            self.performance.set_switch_pending(false);
-            self.changed.send_replace(source);
-        }
-        true
-    }
-
-    /// Whether `source`'s frames are shown or should be: only then does it
-    /// ask for keyframes.
-    pub(super) fn needed(&self, source: u64) -> bool {
-        self.shown.load(Ordering::Acquire) == source
-            || self.wanted.load(Ordering::Acquire) == source
-    }
-}
-
-impl VideoTrackRegistry {
-    pub(crate) fn get(&self, index: i32) -> Option<Arc<VideoTrackSource>> {
-        std_mutex_lock(&self.entries).get(&index).cloned()
-    }
-
-    pub(super) fn all(&self) -> Vec<Arc<VideoTrackSource>> {
-        std_mutex_lock(&self.entries).values().cloned().collect()
-    }
-}
-
-impl VideoTrackSource {
-    pub(crate) async fn add_sink(&self, sink: VideoFrameSink) {
-        self.sinks.lock().await.push(sink);
-    }
-
-    pub(crate) fn start(&self) {
-        self.started.send_replace(true);
-    }
-    pub(crate) fn pause(&self) {
-        self.started.send_replace(false);
     }
 }
 
@@ -170,123 +105,9 @@ impl Drop for RtpForwarder {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum VideoReceiverFeedback {
-    DecoderFinished {
-        frame_id: i64,
-        result: crate::media::decoder_result::VideoDecodeResult,
-    },
-    DecodeTiming {
-        duration: Duration,
-        finished_at: Instant,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct EncodedVideoFrame {
-    pub completion: DecodeCompletion,
-    pub frame_id: i64,
-    pub data: Bytes,
-    pub rtp_timestamp: u32,
-    pub received_at: Instant,
-    pub assembled_at: Instant,
-    pub keyframe: bool,
-    pub video_capture_index: Option<u16>,
-    pub is_new_picture: Option<bool>,
-    pub frame_meta: Option<crate::media::frame_meta::FrameMeta>,
-    pub sender_timing: FrameSenderTiming,
-    pub codec: VideoCodec,
-    pub parameter_format: Option<crate::media::video_format::VideoFormatSignature>,
-    pub color_space: Option<crate::media::video_color::VideoColorSpace>,
-}
-
-/// A receive-stream admission follows its frame through queueing and decoder
-/// ownership. Dropping the last copy without a Decode result retires it too.
-#[derive(Clone, Debug)]
-pub(crate) struct DecodeCompletion(pub(super) Arc<DecodeCompletionState>);
-
-#[derive(Debug)]
-pub(super) struct DecodeCompletionState {
-    pub(super) frame_id: i64,
-    pub(super) feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
-    pub(super) completed: AtomicBool,
-}
-
-impl DecodeCompletion {
-    pub(crate) fn new(
-        frame_id: i64,
-        feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
-    ) -> Self {
-        Self(Arc::new(DecodeCompletionState {
-            frame_id,
-            feedback,
-            completed: AtomicBool::new(false),
-        }))
-    }
-
-    pub(crate) fn complete(&self, result: crate::media::decoder_result::VideoDecodeResult) {
-        self.0.complete(result);
-    }
-}
-
-impl DecodeCompletionState {
-    pub(super) fn complete(&self, result: crate::media::decoder_result::VideoDecodeResult) {
-        if !self.completed.swap(true, Ordering::AcqRel) {
-            let _ = self.feedback.send(VideoReceiverFeedback::DecoderFinished {
-                frame_id: self.frame_id,
-                result,
-            });
-        }
-    }
-}
-
-impl Drop for DecodeCompletionState {
-    fn drop(&mut self) {
-        self.complete(crate::media::decoder_result::VideoDecodeResult::Uninitialized);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct FrameSenderTiming {
-    pub capture_at: Option<Instant>,
-    pub capture_delay: Option<Duration>,
-    pub encode_delay: Option<Duration>,
-    pub pacer_delay: Option<Duration>,
-    pub sending_delay: Option<Duration>,
-    pub transport_delay: Option<Duration>,
-}
-
-#[derive(Clone)]
-pub(crate) enum VideoFrameSink {
-    Unbounded {
-        sender: mpsc::UnboundedSender<EncodedVideoFrame>,
-        wake: std::thread::Thread,
-    },
-}
-
-impl VideoFrameSink {
-    pub(super) fn send(&self, frame: EncodedVideoFrame) -> bool {
-        match self {
-            Self::Unbounded { sender, wake } => {
-                let sent = sender.send(frame).is_ok();
-                if sent {
-                    wake.unpark();
-                }
-                sent
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlayoutDelay {
-    pub min: Duration,
-    pub max: Duration,
-}
-
 impl RtpForwarder {
     pub(crate) fn select_registered_video(&mut self, index: i32) -> Option<ForwardedTrack> {
-        let source = self.tracks.get(index)?;
+        let source = self.output.tracks.get(index)?;
         let metadata = source.metadata.clone();
         self.selected_video = Some(source);
         Some(metadata)
@@ -295,13 +116,13 @@ impl RtpForwarder {
         self.selected_video.as_ref().map(|v| v.metadata.clone())
     }
     pub async fn next_track(&mut self) -> Option<ForwardedTrack> {
-        let track = self.announcements.recv().await?;
+        // PlaybackOutput holds the sender while the owner still has this lease.
+        let track = tokio::select! {
+            _ = self.stop.cancelled() => return None,
+            track = self.announcements.recv() => track?,
+        };
         if track.kind == MediaKind::Video && self.selected_video.is_none() {
-            self.selected_video = track
-                .id
-                .strip_prefix("video_")
-                .and_then(|id| id.parse().ok())
-                .and_then(|index| self.tracks.get(index));
+            self.selected_video = track.video_index().and_then(|index| self.output.tracks.get(index));
         }
         Some(track)
     }
@@ -340,14 +161,6 @@ impl RtpForwarder {
             .await;
     }
 
-    pub(crate) fn video_receiver_feedback(&self) -> mpsc::UnboundedSender<VideoReceiverFeedback> {
-        self.selected_video
-            .as_ref()
-            .expect("video selected before attaching decoder")
-            .feedback
-            .clone()
-    }
-
     pub fn start(&self) {
         self.forwarding_started.send_replace(true);
         if let Some(track) = &self.selected_video {
@@ -369,11 +182,13 @@ impl Default for RtpForwardConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::PicturePath;
+    use farwing_net::rtc::PicturePath;
 
     #[test]
     fn the_wanted_connection_takes_over_at_its_keyframe() {
-        let picture = PicturePath::new(crate::diagnostics::performance::PerformanceMonitor::new(""));
+        let picture = PicturePath::new(std::sync::Arc::new(
+            crate::diagnostics::performance::PerformanceMonitor::new(""),
+        ));
         assert!(picture.admit(0, false));
         // Joining a room: the forwarder's frames wait for a keyframe while
         // the host's go on.

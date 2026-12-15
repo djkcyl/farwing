@@ -449,10 +449,7 @@ async fn send(inner: Arc<Inner>) {
         // The toggle keys, read as they are (no hook): a press counts once.
         {
             let settings = lock(&inner.settings);
-            let down = |k: Option<super::settings::Key>| {
-                // SAFETY: a plain query of the key's state.
-                k.is_some_and(|k| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(k.vk)) < 0 })
-            };
+            let down = |k: Option<super::settings::Key>| k.is_some_and(|k| crate::platform::key_down(k.vk));
             let now = (down(settings.mute_key), down(settings.deafen_key));
             if now.0 && !keys_down.0 {
                 inner.toggles.fetch_or(1, Ordering::Relaxed);
@@ -489,10 +486,7 @@ async fn send(inner: Arc<Inner>) {
                 // The key is read as it is, in the foreground or not: no
                 // hook, no raw input taken from the windows.
                 Mode::PushToTalk => {
-                    let held = settings.key.is_some_and(|k| {
-                        // SAFETY: a plain query of the key's state.
-                        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(k.vk)) < 0 }
-                    });
+                    let held = settings.key.is_some_and(|k| crate::platform::key_down(k.vk));
                     held.then_some(PTT_TAIL)
                 }
                 Mode::Activity => {

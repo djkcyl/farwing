@@ -1,0 +1,58 @@
+[package]
+name = "farwing-client-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+description = "Farwing client account, session, feature and media policy"
+
+[workspace]
+
+[features]
+default = []
+controller = []
+publish = ["dep:unicode-segmentation", "dep:x25519-dalek"]
+host = ["publish"]
+
+[dependencies]
+farwing-net = { path = "../net" }
+farwing-protocol = { path = "../protocol", features = ["peer", "crypto"] }
+farwing-codec = { path = "../codec", default-features = false }
+aes-gcm = "0.10"
+anyhow = "1.0"
+bytes = "1.11.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+hkdf = "0.12.4"
+prost = "0.14"
+rand = "0.9"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "system-proxy", "gzip"] }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+tokio = { version = "1.49", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1.44"
+unicode-segmentation = { version = "1.13", optional = true }
+url = "2.5.8"
+uuid = { version = "1.25.0", features = ["v4"] }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"], optional = true }
+
+[dev-dependencies]
+# Only the test host produces a real encoded video track.
+webrtc = { path = "../../vendor/webrtc" }
+farwing-codec = { path = "../codec", default-features = false, features = ["encoder"] }
+rtp = "0.17.2"
+
+[patch.crates-io]
+dtls = { path = "../../vendor/dtls" }
+interceptor = { path = "../../vendor/interceptor" }
+rtcp = { path = "../../vendor/rtcp" }
+turn = { path = "../../vendor/turn" }
+webrtc-ice = { path = "../../vendor/webrtc-ice" }
+webrtc-sctp = { path = "../../vendor/webrtc-sctp" }
+webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
+webrtc-util = { path = "../../vendor/webrtc-util" }

@@ -12,7 +12,7 @@ pub(crate) mod polling;
 mod recovery;
 pub(crate) use recovery::{InputRecovery, InputWork};
 
-use crate::platform::windows::input::keyboard;
+use crate::protocol::keyboard;
 pub(crate) use crate::protocol::input::SystemCommand;
 
 const MAX_EVENTS: usize = 512;
@@ -21,45 +21,8 @@ const HEARTBEAT: Duration = Duration::from_millis(50);
 const MOTION_JITTER: Duration = Duration::from_micros(100);
 pub(crate) const BUTTONS: [u32; 5] = [1, 2, 16, 32, 64];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum MouseThrottleRate {
-    #[serde(rename = "125")]
-    Hz125,
-    #[serde(rename = "500")]
-    Hz500,
-    #[default]
-    #[serde(rename = "1000")]
-    Hz1000,
-}
-
-impl MouseThrottleRate {
-    pub(crate) const ALL: [Self; 3] = [Self::Hz125, Self::Hz500, Self::Hz1000];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Hz125 => "125 Hz",
-            Self::Hz500 => "500 Hz",
-            Self::Hz1000 => "1000 Hz",
-        }
-    }
-
-    fn interval(self) -> Duration {
-        Duration::from_millis(match self {
-            Self::Hz125 => 8,
-            Self::Hz500 => 2,
-            Self::Hz1000 => 1,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MouseMode {
-    #[default]
-    View,
-    Smart,
-    Local,
-    Remote,
-}
+pub use farwing_client_core::features::remote_input::MouseMode;
+pub(crate) use farwing_client_core::features::remote_input::MouseThrottleRate;
 
 #[derive(Clone, Debug)]
 pub(crate) enum InputEvent {
@@ -306,7 +269,7 @@ struct State {
     transport_recovery: Option<recovery::RecoveryState>,
     throttle: Option<MouseThrottleRate>,
     next_motion_at: Option<Instant>,
-    deadline_timer: Option<crate::platform::windows::input::deadline::Timer>,
+    deadline_timer: Option<crate::platform::deadline::Timer>,
     polling_warning: Option<polling::Warning>,
     listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
 }
@@ -334,7 +297,7 @@ impl RemoteInput {
             return Ok(());
         }
         if enabled && s.deadline_timer.is_none() {
-            s.deadline_timer = Some(crate::platform::windows::input::deadline::Timer::new(
+            s.deadline_timer = Some(crate::platform::deadline::Timer::new(
                 self.wake.clone(),
             )?);
         }
@@ -417,7 +380,7 @@ impl RemoteInput {
     }
 
     pub fn keyboard_supported(&self) -> bool {
-        self.lock().keyboard_platform == farwing_protocol::Platform::Windows
+        self.lock().keyboard_platform.is_desktop()
     }
 
     /// System commands (Ctrl+Alt+Del, lock, ...) target Windows hosts.
@@ -452,14 +415,10 @@ impl RemoteInput {
         Ok(())
     }
 
-    /// Native adapters supply the HID usage of the physical key, and only for
-    /// a verified Windows peer.
+    /// Native adapters supply the HID usage of the physical key.
     pub fn key(&self, owner: u64, usage: u32, down: bool) -> bool {
-        if keyboard::scan(usage).is_none() {
-            return false;
-        }
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows {
+        if !s.keyboard_platform.is_desktop() || !keyboard::physical(usage) {
             return false;
         }
         if down {
@@ -675,14 +634,7 @@ impl RemoteInput {
         s.queue.clear();
         s.keyboard_generation = s.keyboard_generation.wrapping_add(1);
         s.release_checkpoint.extend(s.remote_keys.iter().copied());
-        // Release ordinary keys before modifiers; never synthesize new downs.
-        for modifier in [false, true] {
-            for &usage in &s.remote_keys {
-                if keyboard::modifier(usage) == modifier {
-                    s.queue.push_back(InputEvent::release(usage));
-                }
-            }
-        }
+        s.queue.extend(keyboard::releases(&s.remote_keys).map(InputEvent::release));
         s.keys.clear();
         // Queued presses were dropped: send the lock state again.
         s.lock_model = None;
@@ -817,15 +769,9 @@ impl RemoteInput {
             if !s.keys.is_empty() || s.held[1..].iter().any(|v| *v) {
                 s.queue.clear();
                 s.keyboard_generation = s.keyboard_generation.wrapping_add(1);
-                let keys: Vec<_> = s.remote_keys.iter().copied().collect();
-                s.release_checkpoint.extend(keys.iter().copied());
-                for modifier in [false, true] {
-                    for &usage in &keys {
-                        if keyboard::modifier(usage) == modifier {
-                            s.queue.push_back(InputEvent::release(usage));
-                        }
-                    }
-                }
+                let state = &mut *s;
+                state.release_checkpoint.extend(state.remote_keys.iter().copied());
+                state.queue.extend(keyboard::releases(&state.remote_keys).map(InputEvent::release));
                 s.keys.clear();
                 s.lock_model = None;
                 for (index, button) in BUTTONS.into_iter().enumerate().skip(1) {
@@ -1772,6 +1718,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_discards_in_flight_motion_and_queued_presses() {
+        let input = active();
+        input.absolute(OWNER, 1, 0.1, 0.2);
+        let InputWork::Event(old) = input.next().await else {
+            panic!("expected motion");
+        };
+        assert!(input.key(OWNER, A, true));
+        input.set_ready(false);
+        input.set_ready(true);
+        input.enable(MouseMode::Remote, false).unwrap();
+        input.confirm_neutral(input.activation_generation());
+        assert!(!input.is_current(&old));
+        input.discard(&old);
+        input.absolute(OWNER, 2, 0.6, 0.7);
+        assert!(matches!(send(&input).await, InputEvent::Absolute { screen: 2, .. }));
+    }
+
+    #[tokio::test]
     async fn lock_state_carries_presses_on_the_wire() {
         let input = active();
         input.sync_locks(OWNER, [false, false, false]);
@@ -1830,6 +1794,23 @@ mod tests {
         ));
         // Keys from a non-physical page are rejected.
         assert!(!input.key(OWNER, 0x41, true));
+    }
+
+    #[test]
+    fn desktop_hid_support_is_separate_from_windows_commands() {
+        use farwing_protocol::Platform;
+        let input = active();
+        for platform in [Platform::Linux, Platform::Macos] {
+            input.set_keyboard_platform(platform);
+            assert!(input.keyboard_supported());
+            assert!(input.key(OWNER, A, true));
+            assert!(input.key(OWNER, A, false));
+            assert!(!input.supports_system_commands());
+            assert!(input.system_command(OWNER, SystemCommand::Lock).is_err());
+        }
+        input.set_keyboard_platform(Platform::Unknown);
+        assert!(!input.keyboard_supported());
+        assert!(!input.key(OWNER, A, true));
     }
 
     #[tokio::test]

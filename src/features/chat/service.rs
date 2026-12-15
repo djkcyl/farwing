@@ -877,8 +877,8 @@ async fn connect(inner: &Arc<Inner>, outgoing: &mut mpsc::UnboundedReceiver<Enve
     let endpoint = ticket["endpoints"][0].as_str().context("chat endpoint")?.to_owned();
     let server = inner.client.server_config().context("no server")?;
     let tls = server.tls(false)?;
-    let request = crate::transport::signal::realtime_request(&endpoint, None, &code)?;
-    let socket = crate::transport::signal::connect_socket(request, tls).await?;
+    let request = farwing_net::ws::realtime_request(&endpoint, None, &code)?;
+    let socket = farwing_net::ws::connect_socket(request, tls).await?;
     let (mut sink, mut stream) = socket.split();
     let text = |m: WsMessage| match m {
         WsMessage::Text(t) => Some(t.to_string()),
@@ -992,4 +992,5 @@ async fn load_member_pages(inner: &Arc<Inner>, group: Id) -> Option<Vec<farwing_
 #[path = "voice_link.rs"]
 mod voice_link;
 pub(crate) use voice_link::ShareTarget;
+#[cfg(feature = "desktop")]
 pub(crate) use voice_link::MicTest;

@@ -166,34 +166,7 @@ pub(crate) fn video_rect(presentation: (u32, u32), client: (u32, u32), top: u32)
     rect
 }
 
-pub(crate) fn fit_rect(
-    video_width: u32,
-    video_height: u32,
-    output_width: u32,
-    output_height: u32,
-) -> RECT {
-    let video_aspect = video_width as f64 / video_height.max(1) as f64;
-    let output_aspect = output_width as f64 / output_height.max(1) as f64;
-    let (width, height) = if video_aspect > output_aspect {
-        (
-            output_width,
-            (output_width as f64 / video_aspect).round() as u32,
-        )
-    } else {
-        (
-            (output_height as f64 * video_aspect).round() as u32,
-            output_height,
-        )
-    };
-    let left = output_width.saturating_sub(width) / 2;
-    let top = output_height.saturating_sub(height) / 2;
-    RECT {
-        left: left as i32,
-        top: top as i32,
-        right: left.saturating_add(width) as i32,
-        bottom: top.saturating_add(height) as i32,
-    }
-}
+pub(crate) use super::video_shader::fit_rect;
 
 #[cfg(test)]
 mod tests {

@@ -17,51 +17,8 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DefaultDevices {
-    #[default]
-    Keep,
-    Microphone,
-    Speakers,
-    Both,
-}
-impl DefaultDevices {
-    pub const ALL: [Self; 4] = [Self::Keep, Self::Microphone, Self::Speakers, Self::Both];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Keep => t().features.audio_defaults_keep,
-            Self::Microphone => t().features.audio_defaults_microphone,
-            Self::Speakers => t().features.audio_defaults_speakers,
-            Self::Both => t().features.audio_defaults_both,
-        }
-    }
-    pub fn microphone(self) -> bool {
-        matches!(self, Self::Microphone | Self::Both)
-    }
-    pub fn speakers(self) -> bool {
-        matches!(self, Self::Speakers | Self::Both)
-    }
-}
+pub(crate) use farwing_client_core::features::host::settings::{AudioDevice as Device, DefaultDevices};
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Device {
-    pub id: String,
-    pub name: String,
-}
-impl Device {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.id.is_empty()
-                && self.id.len() <= 4096
-                && !self.id.contains('\0')
-                && self.name.len() <= 4096
-                && !self.name.contains('\0'),
-            "{}", t().features.audio_device_id_invalid
-        );
-        Ok(())
-    }
-}
 #[derive(Clone, Default)]
 pub(crate) struct Inventory {
     pub devices: Vec<Device>,
@@ -140,7 +97,7 @@ struct Shared {
     /// The participant gets the forwarder's sound while this is set.
     forwarded: Mutex<Option<Arc<super::forwarding::Flags>>>,
     /// End-to-end forwarding: frames are encrypted before packetization.
-    cipher: Mutex<Option<super::peer::uplink::Cipher>>,
+    cipher: Mutex<Option<crate::media::publish::sending::Cipher>>,
     cancel: CancellationToken,
     connected: Arc<AtomicBool>,
     encoding: Mutex<Option<Config>>,
@@ -157,7 +114,7 @@ struct Shared {
     wake: Notify,
     report_wake: Notify,
     pub transmitter: Transmitter,
-    transport: super::transport::Transport,
+    transport: farwing_net::send::Transport,
 }
 #[derive(Clone)]
 pub(crate) struct Audio(Arc<Shared>);
@@ -166,7 +123,7 @@ impl Audio {
         lease: Arc<dyn AudioOwner>,
         cancel: CancellationToken,
         connected: Arc<AtomicBool>,
-        transport: super::transport::Transport,
+        transport: farwing_net::send::Transport,
     ) -> Self {
         Self(Arc::new(Shared {
             lease,
@@ -284,7 +241,7 @@ impl Audio {
     pub fn follow_forwarding(&self, forwarded: Arc<super::forwarding::Flags>) {
         *lock(&self.0.forwarded) = Some(forwarded);
     }
-    pub fn encrypt(&self, cipher: Option<super::peer::uplink::Cipher>) {
+    pub fn encrypt(&self, cipher: Option<crate::media::publish::sending::Cipher>) {
         *lock(&self.0.cipher) = cipher;
     }
     pub fn allowed(&self) -> bool {
@@ -529,7 +486,7 @@ impl Audio {
                 next_status = now + Duration::from_millis(250);
                 let mut status = lock(&self.0.status);
                 status.configured = self.encoding().is_some();
-                status.packets = self.0.transmitter.sent.load(Ordering::Relaxed);
+                status.packets = self.0.transmitter.rtp.sent.load(Ordering::Relaxed);
                 status.target_bitrate = self.encoding().map_or(0, |config| config.bitrate);
                 self.0.lease.audio_status(status.clone());
             }
@@ -544,7 +501,7 @@ impl Audio {
         self.0.wake.notify_one();
         self.0.report_wake.notify_one();
         tracing::info!(
-            packets = self.0.transmitter.sent.load(Ordering::Relaxed),
+            packets = self.0.transmitter.rtp.sent.load(Ordering::Relaxed),
             "host desktop audio closed"
         );
     }

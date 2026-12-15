@@ -13,6 +13,8 @@ thiserror = "2.0.21"
 path = "src/lib.rs"
 
 [features]
+default = ["encoder"]
+encoder = []
 # Whole-pipeline diagnostics, absent from production/timing builds.
 profile = []
 # Offline whole-decoder attribution only; never enabled by the application.

@@ -288,7 +288,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
             let sharing = state.my_voice.as_ref().and_then(|m| m.screen.clone());
             // Windows come and go: the list follows every few seconds.
             if draft.windows && draft.listed.elapsed() > std::time::Duration::from_secs(3) {
-                draft.list = crate::platform::windows::window_capture::list();
+                draft.list = crate::platform::window_capture::list();
                 draft.listed = std::time::Instant::now();
             }
             ui_repaint_soon(ctx, draft.windows);
@@ -311,12 +311,12 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                         }
                         for w in &draft.list {
                             let label = if w.program.is_empty() { w.title.clone() } else { format!("{}  ·  {}", w.title, w.program) };
-                            let chosen = draft.window == Some(w.hwnd);
+                            let chosen = draft.window == Some(w.id);
                             if ui
                                 .add(egui::Button::selectable(chosen, egui::RichText::new(label)).truncate().min_size(vec2(ui.available_width(), 30.0)))
                                 .clicked()
                             {
-                                draft.window = Some(w.hwnd);
+                                draft.window = Some(w.id);
                             }
                         }
                     } else {
@@ -335,7 +335,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(parts::muted(v.quality));
-                    for q in crate::features::host::peer::chat_video::Quality::ALL {
+                    for q in crate::features::voice::uplink::Quality::ALL {
                         ui.selectable_value(&mut draft.quality, q, q.name());
                     }
                 });
@@ -343,17 +343,17 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                     crate::ui::controls::switch(ui, &mut draft.audio);
                     ui.label(v.share_sound);
                 });
-                if draft.audio && draft.windows && !crate::platform::windows::process_loopback::supported() {
+                if draft.audio && draft.windows && !crate::platform::voice_video::capture::supports_window_audio() {
                     ui.label(parts::muted(v.system_sound));
                 }
-                let window = draft.window.and_then(|h| draft.list.iter().find(|w| w.hwnd == h));
+                let window = draft.window.and_then(|h| draft.list.iter().find(|w| w.id == h));
                 let ready = if draft.windows { window.is_some() } else { draft.screen.is_some() };
                 let start = DialogAction::new(if sharing.is_some() { v.apply } else { v.start_share }).enabled(ready);
                 let stop = sharing.is_some().then_some(v.stop_share);
                 let (ok, stopped) = dialog_actions(ui, Some(start), stop.or(Some(t().common.cancel)));
                 if ok {
                     let target = match window {
-                        Some(w) if draft.windows => crate::features::chat::ShareTarget::Window { hwnd: w.hwnd, pid: w.pid },
+                        Some(w) if draft.windows => crate::features::chat::ShareTarget::Window(w.id),
                         _ => crate::features::chat::ShareTarget::Screen(draft.screen),
                     };
                     chat.share_screen(Some((target, draft.quality, draft.audio)));
@@ -682,7 +682,7 @@ fn voice_settings(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi) {
                             v.press_key.to_owned()
                         } else {
                             s.key.map_or(v.no_key.to_owned(), |k| {
-                                crate::plugins::hotkeys::label(&crate::plugins::hotkeys::Binding { key: k.vk, modifiers: 0 })
+                                crate::ui::shortcuts::label(k.vk, 0)
                             })
                         };
                         if ui.button(label).clicked() {
@@ -692,7 +692,7 @@ fn voice_settings(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi) {
                     if chat_ui.capturing_key {
                         let pressed = ui.input(|i| {
                             i.events.iter().find_map(|e| match e {
-                                egui::Event::Key { key, pressed: true, .. } => crate::plugins::hotkeys::key_code(*key),
+                                egui::Event::Key { key, pressed: true, .. } => crate::ui::shortcuts::key_code(*key),
                                 egui::Event::PointerButton { button: egui::PointerButton::Extra1, pressed: true, .. } => Some(5),
                                 egui::Event::PointerButton { button: egui::PointerButton::Extra2, pressed: true, .. } => Some(6),
                                 egui::Event::PointerButton { button: egui::PointerButton::Middle, pressed: true, .. } => Some(4),
@@ -720,7 +720,7 @@ fn voice_settings(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi) {
                         v.press_key.to_owned()
                     } else {
                         slot.map_or(v.no_key.to_owned(), |k| {
-                            crate::plugins::hotkeys::label(&crate::plugins::hotkeys::Binding { key: k.vk, modifiers: 0 })
+                            crate::ui::shortcuts::label(k.vk, 0)
                         })
                     };
                     if ui.button(text).clicked() {
@@ -733,7 +733,7 @@ fn voice_settings(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi) {
                 if chat_ui.capturing_toggle == which
                     && let Some(vk) = ui.input(|i| {
                         i.events.iter().find_map(|e| match e {
-                            egui::Event::Key { key, pressed: true, .. } => crate::plugins::hotkeys::key_code(*key),
+                            egui::Event::Key { key, pressed: true, .. } => crate::ui::shortcuts::key_code(*key),
                             _ => None,
                         })
                     })

@@ -2,12 +2,11 @@
 use super::tracks::VideoTrackRegistry;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
-use crate::transport::rtcp_timing::RtcpTiming;
-use std::net::IpAddr;
+use farwing_net::rtc::connection_route;
+use farwing_net::rtcp_timing::RtcpTiming;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::stats::StatsReportType;
@@ -223,64 +222,6 @@ pub(super) async fn sample_network_performance(
             RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
         ) {
             break;
-        }
-    }
-}
-
-pub(crate) fn connection_route(
-    local_type: RTCIceCandidateType,
-    local_address: &str,
-    remote_type: RTCIceCandidateType,
-    remote_address: &str,
-) -> &'static str {
-    if local_type == RTCIceCandidateType::Relay || remote_type == RTCIceCandidateType::Relay {
-        "relay"
-    } else if (private_route_address(local_address) && private_route_address(remote_address))
-        || (local_type == RTCIceCandidateType::Host
-            && remote_type == RTCIceCandidateType::Host
-            && same_global_ipv6_prefix(local_address, remote_address))
-    {
-        "LAN"
-    } else {
-        // Public host/host IPv6 requires the same global /64.
-        // Candidate origin alone never establishes LAN.
-        "P2P"
-    }
-}
-
-pub(super) fn same_global_ipv6_prefix(local: &str, remote: &str) -> bool {
-    let (Ok(local), Ok(remote)) = (
-        local.parse::<std::net::Ipv6Addr>(),
-        remote.parse::<std::net::Ipv6Addr>(),
-    ) else {
-        return false;
-    };
-    let local = local.octets();
-    let remote = remote.octets();
-    local[0] & 0xe0 == 0x20 && remote[0] & 0xe0 == 0x20 && local[..8] == remote[..8]
-}
-
-pub(super) fn private_route_address(address: &str) -> bool {
-    let Ok(address) = address.parse::<IpAddr>() else {
-        return false;
-    };
-    match address {
-        IpAddr::V4(address) => {
-            address.is_private()
-                || address.is_link_local()
-                || address.is_loopback()
-                || address.octets()[0] == 0
-                || address.octets()[0] >= 224
-        }
-        IpAddr::V6(address) => {
-            address.is_loopback()
-                || address.is_unspecified()
-                || address.is_multicast()
-                || address.is_unicast_link_local()
-                || address.segments()[0] & 0xfe00 == 0xfc00
-                || address
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_private() || v4.is_link_local() || v4.is_loopback())
         }
     }
 }

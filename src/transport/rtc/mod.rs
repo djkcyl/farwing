@@ -1,27 +1,21 @@
-//! WebRTC transport. Submodules own one transport responsibility each.
+//! Client adapters for the common RTC connection and its media tracks.
 
-mod channels;
-mod clock;
-mod core;
-mod feedback;
-mod forward;
-pub(crate) mod impair;
-mod ingress;
-mod negotiation;
+pub(crate) mod forward;
 mod peer;
-mod receive;
-pub(crate) mod recovery;
 mod statistics;
 mod tracks;
-mod workers;
 
-pub use channels::DATA_CHANNEL_LABELS;
-pub(crate) use core::ConnectionCore;
-pub(crate) use statistics::connection_route;
-pub(crate) use negotiation::negotiated_mixed_kcp_version;
-pub use peer::{IceServer, NativePeer};
+pub(crate) use farwing_net::rtc::{SessionWorkers, impair, recovery};
+pub use farwing_protocol::peer::channel::ALL as DATA_CHANNEL_LABELS;
+pub use farwing_protocol::realtime::IceServer;
+pub(crate) use peer::DataChannels;
+pub use peer::NativePeer;
 pub(crate) use tracks::{
-    EncodedVideoFrame, FrameSenderTiming, PlayoutDelay, VideoFrameSink, VideoReceiverFeedback,
-    VideoTrackSource,
+    EncodedVideoFrame, FrameSenderTiming, VideoFrameSink, VideoTrackSource,
 };
 pub use tracks::{ForwardedTrack, MediaKind, RtpForwardConfig, RtpForwarder};
+
+pub(crate) fn std_mutex_lock<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

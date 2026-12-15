@@ -12,12 +12,28 @@ autobins = false
 name = "Farwing"
 path = "src/main.rs"
 
+[features]
+default = ["desktop", "plugins"]
+controller = [
+    "farwing-client-core/controller",
+    "dep:egui", "dep:egui-directx11", "dep:egui-winit", "dep:winit",
+    "dep:epaint_default_fonts", "dep:flate2", "dep:memmap2",
+]
+publish = [
+    "farwing-client-core/publish",
+    "farwing-codec/encoder", "dep:farwing-amf-sys", "dep:farwing-vpl-sys",
+    "dep:farwing-nvenc-sys", "dep:libloading", "dep:nnnoiseless", "dep:sonora", "dep:realfft",
+]
+host = ["publish", "farwing-client-core/host", "dep:rcgen", "dep:regex", "dep:zip"]
+desktop = ["controller", "host", "dep:qrcode", "dep:sha1"]
+plugins = ["controller", "dep:farwing-plugin-api", "dep:libloading", "dep:object"]
+
 [dependencies]
+farwing-client-core = { path = "crates/client-core", default-features = false }
+farwing-net = { path = "crates/net" }
 farwing-protocol = { path = "crates/protocol", features = ["peer", "crypto"] }
 farwing-rtc-wire = { path = "crates/rtc-wire" }
-aes-gcm = "0.10"
 anyhow = "1.0"
-async-trait = "0.1"
 bytemuck = { version = "1.25.2", features = ["derive", "min_const_generics"] }
 base64 = "0.22.1"
 bytes = "1.11.1"
@@ -26,41 +42,32 @@ cpal = "0.18.2"
 clap = { version = "4.6.7", features = ["derive"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dunce = "1.0"
-egui = { version = "0.36.1", default-features = false, features = ["bytemuck"] }
-flate2 = "1.1.10"
+dpi = "0.1.2"
+egui = { version = "0.36.1", optional = true, default-features = false, features = ["bytemuck"] }
+flate2 = { version = "1.1.10", optional = true }
 futures-util = "0.3.34"
-goog_cc = { path = "vendor/goog_cc" }
-farwing-amf-sys = { path = "vendor/amf-sys" }
-farwing-vpl-sys = { path = "vendor/vpl-sys" }
-hmac = "0.12.1"
-# Voice frame keys sealed to devices (`docs/protocol/chat-design.md` §10).
-hkdf = "0.12.4"
-x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+farwing-amf-sys = { optional = true, path = "vendor/amf-sys" }
+farwing-vpl-sys = { optional = true, path = "vendor/vpl-sys" }
 # The voice "AI noise suppression" level (RNNoise port).
-nnnoiseless = { version = "0.5", default-features = false }
-sonora = "0.3"
-realfft = "3.5"
-hyper = { version = "1.11.1", default-features = false }
+nnnoiseless = { optional = true, version = "0.5", default-features = false }
+sonora = { version = "0.3", optional = true }
+realfft = { version = "3.5", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif", "webp"] }
 webp = { version = "0.3.1", default-features = false }
 keyring = "4.1.6"
 keyring-core = "=1.0.0"
-kcp = { path = "vendor/kcp" }
 opusic-c = "1.6.1"
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { optional = true, version = "0.14.1", default-features = false }
 rand = "0.9"
 # Self-signed certificate of the direct endpoint (`docs/protocol/v2-design.md` §12).
-rcgen = "0.13"
+rcgen = { version = "0.13", optional = true }
 prost = "0.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "system-proxy", "gzip"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 semver = "1.0"
 sha2 = "0.10.9"
-# Chat text: emoji graphemes (`src/features/chat/emoji.rs`).
-unicode-segmentation = "1.13"
 tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
@@ -72,32 +79,31 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "vendor/webrtc" }
-webrtc-srtp = "0.17.2"
-object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
-zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
-regex = "1.13.1"
+object = { optional = true, version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
+zip = { optional = true, version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
+regex = { version = "1.13.1", optional = true }
 # LAN discovery needs SO_REUSEADDR before bind.
 socket2 = "0.6"
 
 [build-dependencies]
 cc = "1.2"
 embed-resource = "3.0.11"
-epaint_default_fonts = "=0.36.1"
-flate2 = "1.1.10"
-sha1 = "0.10.7"
+epaint_default_fonts = { version = "=0.36.1", optional = true }
+flate2 = { version = "1.1.10", optional = true }
+sha1 = { version = "0.10.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 farwing-bootstrap = { path = "crates/bootstrap" }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
-farwing-plugin-api = { path = "plugins/sdk" }
-farwing-codec = { path = "crates/codec" }
-libloading = "0.8.9"
-memmap2 = "0.9.11"
-farwing-nvenc-sys = { path = "vendor/nvenc-sys" }
-egui-directx11 = { path = "vendor/egui-directx11" }
-egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+farwing-plugin-api = { optional = true, path = "plugins/sdk" }
+farwing-codec = { path = "crates/codec", default-features = false }
+libloading = { version = "0.8.9", optional = true }
+memmap2 = { version = "0.9.11", optional = true }
+farwing-nvenc-sys = { optional = true, path = "vendor/nvenc-sys" }
+egui-directx11 = { optional = true, path = "vendor/egui-directx11" }
+egui-winit = { optional = true, version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
+winit = { optional = true, version = "0.30.13", default-features = false, features = ["rwh_06"] }
 windows = { version = "0.62.2", default-features = false, features = [
     "Foundation",
     "Graphics_Capture",

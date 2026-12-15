@@ -1,8 +1,10 @@
 //! Sending-side business protocol; deliberately separate from viewer consumers.
 use super::wire::{SessionBody, microphone_state};
-use super::*;
-use crate::features::host::VideoConfig;
-use crate::features::host::capture::Screen;
+use super::MAX_CUSTOM_BITRATE_MBPS;
+use anyhow::Result;
+use crate::media::capture::Screen;
+use crate::media::publish::{VideoConfig, format, parameters};
+use crate::protocol::peer::{self, feature};
 
 mod displays;
 pub(crate) use displays::{display_list, receive_session, refuse};
@@ -76,61 +78,10 @@ pub(crate) fn update_started() -> Vec<u8> {
     crate::protocol::host_event::encode(crate::protocol::host_event::kind::UPDATING, "")
 }
 
-/// Session kinds of [`ConnectOptions::kind`], from the server-stated purpose.
-pub(crate) mod kind {
-    pub const DESKTOP: i32 = 1;
-    pub const FILES: i32 = 5;
-    pub const PORTS: i32 = 9;
-}
-
-/// Host view of the controller's connect options (`session.start`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ConnectOptions {
-    pub kind: i32,
-    pub decoders: Vec<farwing_protocol::session::Decoder>,
-    pub display: Option<farwing_protocol::session::LocalDisplay>,
-    /// The stream the session starts with.
-    pub stream: farwing_protocol::session::StreamSettings,
-    /// The controller's device ID.
-    pub device_id: String,
-    /// The controller accepts forwarded media only end-to-end encrypted.
-    pub e2ee_only: bool,
-    features: std::collections::BTreeMap<String, u32>,
-}
-impl ConnectOptions {
-    pub fn from_wire(wire: &farwing_protocol::session::ConnectOptions) -> Self {
-        Self {
-            decoders: wire.decoders.clone(),
-            display: wire.display,
-            stream: wire.stream.unwrap_or(farwing_protocol::session::StreamSettings {
-                fps: 60,
-                cursor: true,
-                ..Default::default()
-            }),
-            // Set by the host from the server's `session.incoming`.
-            kind: 0,
-            device_id: String::new(),
-            e2ee_only: wire.e2ee_only,
-            // Every v2 controller is this build; its HELLO confirms the set.
-            features: crate::protocol::peer::controller_features(),
-        }
-    }
-    fn features(&self) -> crate::protocol::peer::PeerFeatures {
-        crate::protocol::peer::PeerFeatures::new(self.features.clone())
-    }
-    pub fn file_capabilities(&self) -> crate::features::file_transfer::host::Capabilities {
-        crate::features::file_transfer::host::Capabilities::from_feature(
-            self.features().has(crate::protocol::peer::feature::FILES),
-        )
-    }
-    pub fn clipboard_level(&self) -> i32 {
-        clipboard_level(&self.features())
-    }
-}
+pub(crate) use farwing_client_core::session::host::ConnectOptions;
 
 /// Clipboard support of a peer: 0 none, 1 text and images, 2 also files.
-fn clipboard_level(features: &crate::protocol::peer::PeerFeatures) -> i32 {
-    use crate::protocol::peer::feature;
+fn clipboard_level(features: &peer::Hello) -> i32 {
     if features.has(feature::CLIPBOARD_FILES) {
         2
     } else if features.has(feature::CLIPBOARD) {
@@ -140,9 +91,30 @@ fn clipboard_level(features: &crate::protocol::peer::PeerFeatures) -> i32 {
     }
 }
 
+fn host_hello() -> peer::Hello {
+    let mut hello = peer::hello(&[
+        feature::DISPLAY_CONFIG,
+        feature::DISPLAY_VIRTUAL,
+        feature::CLIPBOARD,
+        feature::CLIPBOARD_FILES,
+        feature::FILES,
+        feature::CURSOR_PARTICIPANTS,
+        feature::VIDEO_RECOVERY,
+        feature::ANNOTATION,
+    ]);
+    if crate::platform::pointer_input_available() {
+        hello.features.insert(feature::TOUCH.into(), 1);
+        hello.features.insert(feature::PEN.into(), 1);
+    }
+    if crate::platform::secure_attention_available() {
+        hello.features.insert(feature::INPUT_SAS.into(), 1);
+    }
+    hello
+}
+
 /// `HELLO` sent by the host when its control channel opens.
 pub(crate) fn hello_request() -> Vec<u8> {
-    crate::protocol::peer::hello_request(crate::protocol::peer::Role::Host)
+    peer::hello_request(&host_hello())
 }
 
 
@@ -151,6 +123,7 @@ pub(crate) struct Received {
     pub messages: Vec<Vec<u8>>,
     pub handshake_complete: bool,
     pub handshake_request: bool,
+    pub cursor_color: Option<u32>,
     pub refresh_state: bool,
     pub clipboard: Option<i32>,
     pub files: Option<crate::features::file_transfer::host::Capabilities>,
@@ -167,8 +140,9 @@ impl From<Vec<Vec<u8>>> for Received {
 /// The host's quality of `quality`.
 pub(crate) fn quality_of(
     quality: farwing_protocol::session::Quality,
-) -> crate::features::host::parameters::Quality {
-    use crate::features::host::parameters::{Quality, Tier};
+) -> parameters::Quality {
+    use parameters::Quality;
+    use crate::media::geometry::Tier;
     use farwing_protocol::session::Quality as Q;
     match quality {
         Q::Low => Quality::Tier(Tier::P720),
@@ -197,7 +171,7 @@ pub(crate) fn valid(settings: &farwing_protocol::session::StreamSettings) -> boo
 /// quality starts from. The format is chosen separately ([`configure`]).
 pub(crate) fn config_of(
     settings: &farwing_protocol::session::StreamSettings,
-    auto_start: crate::features::host::parameters::Tier,
+    auto_start: crate::media::geometry::Tier,
     mut config: VideoConfig,
 ) -> VideoConfig {
     use farwing_protocol::session::WeakNetwork;
@@ -217,11 +191,11 @@ pub(crate) fn config_of(
     };
     config.cursor_capture = settings.cursor;
     config.weak_network = match settings.weak_network {
-        WeakNetwork::Bitrate => crate::features::host::parameters::WeakNetwork::Bitrate,
-        WeakNetwork::FrameRate => crate::features::host::parameters::WeakNetwork::FrameRate,
+        WeakNetwork::Bitrate => parameters::WeakNetwork::Bitrate,
+        WeakNetwork::FrameRate => parameters::WeakNetwork::FrameRate,
     };
     config.cinema = settings.cinema;
-    config.requested_codec = settings.codec.map(crate::features::host::format::Codec::of);
+    config.requested_codec = settings.codec.map(format::Codec::of);
     config
 }
 
@@ -231,7 +205,7 @@ pub(crate) fn configure(
     settings: &farwing_protocol::session::StreamSettings,
     screen: &Screen,
     config: &mut VideoConfig,
-    negotiated: &crate::features::host::format::Negotiated,
+    negotiated: &format::Negotiated,
 ) -> Result<()> {
     let mut next = config_of(settings, config.auto_tier, *config);
     next.revision = next.revision.wrapping_add(1);
@@ -254,11 +228,10 @@ pub(crate) fn configure(
 
 /// Host side of the peer `HELLO` on a control or session channel.
 pub(crate) fn receive(bytes: &[u8]) -> Result<Received> {
-    let Some(received) = crate::protocol::peer::decode_hello(bytes)? else {
+    let Some(received) = peer::decode_hello(bytes)? else {
         return Ok(Received::default());
     };
     let hello = &received.hello;
-    let features = received.features();
     tracing::debug!(
         response = received.response,
         peer_version = %hello.client_version,
@@ -267,18 +240,16 @@ pub(crate) fn receive(bytes: &[u8]) -> Result<Received> {
     Ok(Received {
         handshake_complete: received.response,
         handshake_request: !received.response,
+        cursor_color: hello.profile.as_ref().map(|profile| profile.color),
         messages: if received.response {
             Vec::new()
         } else {
-            vec![crate::protocol::peer::hello_response(
-                crate::protocol::peer::Role::Host,
-                received.request_id,
-            )]
+            vec![peer::hello_response(&host_hello(), received.request_id)]
         },
-        clipboard: Some(clipboard_level(&features)),
+        clipboard: Some(clipboard_level(hello)),
         files: Some(
             crate::features::file_transfer::host::Capabilities::from_feature(
-                features.has(crate::protocol::peer::feature::FILES),
+                hello.has(feature::FILES),
             ),
         ),
         ..Default::default()

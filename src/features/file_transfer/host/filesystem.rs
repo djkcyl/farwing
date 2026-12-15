@@ -1,6 +1,6 @@
 //! Host-side resume records and the management requests (List, MakeDir,
 //! Rename, Remove, Exists). Runs in the user's executor only.
-use super::super::{model::FileEntry, service::PartialFile};
+use super::super::model::{FileEntry, PartialFile};
 use super::*;
 use crate::i18n::t;
 use serde::{Deserialize, Serialize};
@@ -284,7 +284,7 @@ pub(super) fn operation(body: Body, store: &Arc<Store>, stop: &CancellationToken
                 .flatten()
                 .cloned()
                 .collect();
-            let mut entries = super::super::service::local_list(&path)?;
+            let mut entries = super::super::storage::local_list(&path)?;
             Store::hide_temporary(&mut entries, &temporary);
             Body::Listing(wire::Listing {
                 path: if roots { String::new() } else { path },

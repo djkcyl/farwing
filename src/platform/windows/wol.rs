@@ -1,15 +1,12 @@
-//! Read-only physical IPv4 inventory, change notifications, and interface-bound WoL UDP.
+//! Read-only physical IPv4 inventory and interface-bound WoL UDP.
+#[cfg(feature = "host")]
 pub(crate) mod setup;
-use crate::features::host::wol::packet::{LanInfo, mask, valid_ip};
+use crate::features::wol::{LanInfo, mask, valid_ip};
 use anyhow::{Context, Result, ensure};
 use crate::i18n::t;
 use std::{
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     os::windows::io::AsRawSocket,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
 };
 use windows::Win32::{
     Foundation::*,
@@ -144,111 +141,6 @@ pub(crate) fn inventory() -> Result<Vec<Interface>> {
         }
     }
     anyhow::bail!("{}", t().system.profile_adapter_list_changing)
-}
-#[derive(Default)]
-pub(crate) struct Changes {
-    pub revision: AtomicU64,
-    pub notify: tokio::sync::Notify,
-}
-impl Changes {
-    fn changed(&self) {
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        self.notify.notify_one();
-    }
-}
-pub(crate) struct Watcher {
-    handles: Vec<HANDLE>,
-    context: Option<Box<Arc<Changes>>>,
-}
-// MIB registrations can be cancelled on a different thread; callback context stays boxed.
-unsafe impl Send for Watcher {}
-impl Watcher {
-    pub fn new(changes: Arc<Changes>) -> Result<Self> {
-        let mut watcher = Self {
-            handles: Vec::new(),
-            context: Some(Box::new(changes)),
-        };
-        let context = (watcher.context.as_deref().unwrap() as *const Arc<Changes>).cast();
-        unsafe {
-            let mut h = HANDLE::default();
-            NotifyIpInterfaceChange(
-                AF_INET,
-                Some(interface_changed),
-                Some(context),
-                false,
-                &mut h,
-            )
-            .ok()?;
-            watcher.handles.push(h);
-            let mut h = HANDLE::default();
-            NotifyUnicastIpAddressChange(
-                AF_INET,
-                Some(address_changed),
-                Some(context),
-                false,
-                &mut h,
-            )
-            .ok()?;
-            watcher.handles.push(h);
-            let mut h = HANDLE::default();
-            NotifyRouteChange2(AF_INET, Some(route_changed), context, false, &mut h).ok()?;
-            watcher.handles.push(h);
-        }
-        Ok(watcher)
-    }
-}
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        let mut failed = false;
-        for h in self.handles.drain(..) {
-            if unsafe { CancelMibChangeNotify2(h) }.ok().is_err() {
-                failed = true;
-            }
-        }
-        if failed {
-            // Never free memory that an OS callback may still reference.
-            if let Some(context) = self.context.take() {
-                let _ = Box::leak(context);
-            }
-            tracing::warn!(
-                "WoL network notification cancellation failed; callback context retained until exit"
-            );
-        }
-    }
-}
-unsafe fn changed(p: *const core::ffi::c_void) {
-    if !p.is_null() {
-        unsafe {
-            (&*p.cast::<Arc<Changes>>()).changed();
-        }
-    }
-}
-unsafe extern "system" fn interface_changed(
-    p: *const core::ffi::c_void,
-    _: *const MIB_IPINTERFACE_ROW,
-    _: MIB_NOTIFICATION_TYPE,
-) {
-    unsafe {
-        changed(p);
-    }
-}
-unsafe extern "system" fn address_changed(
-    p: *const core::ffi::c_void,
-    _: *const MIB_UNICASTIPADDRESS_ROW,
-    _: MIB_NOTIFICATION_TYPE,
-) {
-    unsafe {
-        changed(p);
-    }
-}
-unsafe extern "system" fn route_changed(
-    p: *const core::ffi::c_void,
-    _: *const MIB_IPFORWARD_ROW2,
-    _: MIB_NOTIFICATION_TYPE,
-) {
-    unsafe {
-        changed(p);
-    }
 }
 #[derive(Default)]
 pub(crate) struct Sent {

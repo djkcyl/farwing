@@ -71,7 +71,7 @@ pub(super) fn screen(driver: &Driver) -> Result<Option<capture::Screen>> {
     else {
         return Ok(None);
     };
-    screen.render_adapter = capture::encoding_adapters()?.first().map(|a| a.luid);
+    screen.render_adapter = crate::platform::graphics::encoding_adapters()?.first().map(|a| a.luid);
     Ok(Some(screen))
 }
 
@@ -114,7 +114,7 @@ pub(super) fn ensure(
             .iter()
             .any(|t| t.virtual_provider == Some(VirtualProvider::Farwing))
     {
-        let gpu = capture::encoding_adapters()?
+        let gpu = crate::platform::graphics::encoding_adapters()?
             .first()
             .cloned()
             .context(t().features.screen_render_adapter_missing)?;

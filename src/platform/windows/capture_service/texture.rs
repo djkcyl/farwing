@@ -9,7 +9,6 @@ use windows::{
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
-        System::Threading::*,
     },
     core::Interface,
 };
@@ -80,6 +79,7 @@ impl Surface {
             layout,
         })
     }
+    #[cfg(feature = "desktop")]
     pub fn open(device: &ID3D11Device, client: u32, value: u64, layout: Layout) -> Result<Self> {
         descriptor(layout)?;
         ensure!(
@@ -87,6 +87,7 @@ impl Surface {
             "{}",
             t().system.capture_shared_invalid_handle
         );
+        use windows::Win32::System::Threading::*;
         let process = Handle(unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, client)? });
         let mut duplicated = HANDLE::default();
         unsafe {

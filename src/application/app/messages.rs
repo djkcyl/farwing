@@ -123,7 +123,7 @@ pub(super) enum GuiEvent {
         super::viewing::Key,
         String,
         Option<String>,
-        std::result::Result<crate::session::controller::windows::ViewerHandle, String>,
+        std::result::Result<crate::application::viewer::window::ViewerHandle, String>,
     ),
     PowerDispatched(u64, String, crate::account::power::PowerAction),
     Startup(u64, StartupStage),

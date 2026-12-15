@@ -404,7 +404,7 @@ impl Topology {
         let mut targets: Vec<Target> = Vec::new();
         let virtual_sources = virtual_sources();
         // In a Remote Desktop session every screen is one the remote user sees.
-        let remote = crate::platform::windows::host_service::process::remote_session();
+        let remote = crate::platform::windows::desktop_state::remote_session();
         // All paths list every target once per source it could show: ask the
         // driver once per target (hundreds of paths, a few targets).
         let mut names = std::collections::HashMap::new();
@@ -579,6 +579,7 @@ fn target_identity(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String> {
     Ok(identity)
 }
 
+#[cfg(feature = "host")]
 impl SavedTopology {
     /// Rebind saved monitor identities to current Windows IDs. Removed monitors
     /// are returned to the caller; their old integer target IDs are never reused.
@@ -902,6 +903,7 @@ fn hdr_supported(adapter: LUID, id: u32) -> bool {
 
 /// Turns HDR on or off on this client's own virtual screen `identity`.
 /// `false` when it isn't one, or Windows can't show HDR on it.
+#[cfg(feature = "host")]
 pub(crate) fn set_virtual_hdr(identity: &str, enable: bool) -> Result<bool> {
     let Some(target) = Topology::query(false)?
         .metadata()?
@@ -940,6 +942,7 @@ pub(crate) fn set_virtual_hdr(identity: &str, enable: bool) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(feature = "host")]
 impl Target {
     pub(crate) fn revalidate(&self) -> Result<Self> {
         Topology::query(false)?

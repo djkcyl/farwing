@@ -84,7 +84,7 @@ impl Active {
 
     async fn set_screen(
         &self,
-        share: Option<(crate::features::host::peer::chat_video::Shown, crate::features::host::peer::chat_video::Quality, bool)>,
+        share: Option<(crate::features::voice::uplink::Shown, crate::features::voice::uplink::Quality, bool)>,
     ) -> anyhow::Result<()> {
         match self {
             Self::Channel(v) => v.set_screen(share).await,
@@ -133,8 +133,8 @@ impl Active {
 pub(crate) enum ShareTarget {
     /// A screen by ID (the primary if unset).
     Screen(Option<i32>),
-    /// A window (its handle) and the program it belongs to.
-    Window { hwnd: isize, pid: u32 },
+    /// A window selected from this platform's shareable sources.
+    Window(crate::platform::window_capture::WindowId),
 }
 
 impl Active {
@@ -547,7 +547,7 @@ impl ChatService {
         self.inner.runtime.spawn(async move {
             let spec = if on {
                 match tokio::task::spawn_blocking(move || {
-                    crate::features::host::peer::chat_video::camera_spec(camera.as_deref())
+                    crate::features::voice::uplink::camera_spec(camera.as_deref())
                 })
                 .await
                 {
@@ -574,14 +574,14 @@ impl ChatService {
 
     /// Shares `what` at `quality`, with its sound or not; `None`: stops
     /// sharing.
-    pub(crate) fn share_screen(&self, share: Option<(ShareTarget, crate::features::host::peer::chat_video::Quality, bool)>) {
-        use crate::features::host::peer::chat_video::Shown;
+    pub(crate) fn share_screen(&self, share: Option<(ShareTarget, crate::features::voice::uplink::Quality, bool)>) {
+        use crate::features::voice::uplink::Shown;
         let Some(v) = lock(&self.inner.voice).clone() else { return };
         let inner = Arc::clone(&self.inner);
         self.inner.runtime.spawn(async move {
             let share = match share {
                 Some((ShareTarget::Screen(id), quality, audio)) => {
-                    let screens = crate::platform::windows::capture::screens().unwrap_or_default();
+                    let screens = crate::platform::capture::screens().unwrap_or_default();
                     let screen = screens
                         .iter()
                         .find(|s| Some(s.id) == id)
@@ -594,8 +594,8 @@ impl ChatService {
                     };
                     Some((Shown::Screen(screen), quality, audio))
                 }
-                Some((ShareTarget::Window { hwnd, pid }, quality, audio)) => {
-                    Some((Shown::Window { hwnd, pid }, quality, audio))
+                Some((ShareTarget::Window(id), quality, audio)) => {
+                    Some((Shown::Window(id), quality, audio))
                 }
                 None => None,
             };

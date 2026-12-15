@@ -1,6 +1,6 @@
 //! Host transfer tasks: receive an upload into hidden partial files, or send a
 //! download within the controller's credit.
-use super::super::{TIMEOUT, service::PartialFile};
+use super::super::{TIMEOUT, model::PartialFile};
 use super::filesystem::{self, Record, Reservation, Store};
 use super::*;
 use crate::i18n::t;

@@ -4,7 +4,7 @@
 //! away follows the realtime endpoint the server hands out instead.
 use crate::account::{
     api::{RealtimeTicket, ServerApi},
-    server::ServerConfig,
+    server::{ProfileServer, ServerConfig},
 };
 use anyhow::Result;
 use farwing_protocol::realtime::{Envelope, ServerChanged, types};

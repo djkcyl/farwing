@@ -12,22 +12,7 @@ use windows::{
     core::PCWSTR,
 };
 
-pub(crate) struct Handle(pub HANDLE);
-impl Handle {
-    /// The handle, no longer closed on drop.
-    pub(crate) fn into_raw(self) -> HANDLE {
-        let handle = self.0;
-        std::mem::forget(self);
-        handle
-    }
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
+pub(crate) use super::super::Handle;
 pub(crate) struct Pipe {
     pub handle: Handle,
     reader: std::cell::RefCell<Option<Box<Prefix>>>,

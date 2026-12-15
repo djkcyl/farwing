@@ -1,17 +1,20 @@
 //! Video presentation resources, output mode and device recovery.
 use crate::i18n::t;
+#[cfg(feature = "plugins")]
 use super::plugin_video;
 use super::shader::{SHARED_TEXTURE_CACHE_SIZE, VideoShaderRenderer, VideoTextureView};
 use super::swapchain::{
     create_swap_chain, is_device_lost, swap_chain_output_size, validate_visible_geometry,
 };
-use crate::application::viewer::{DecodedVideoFrame, mutex_lock};
+use crate::application::viewer::DecodedVideoFrame;
+#[cfg(feature = "plugins")]
+use crate::application::viewer::mutex_lock;
 use crate::media::video_color::RenderColor;
 use crate::platform::graphics::{create_backbuffer, nonzero_size};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
+#[cfg(feature = "plugins")]
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -26,24 +29,14 @@ pub(super) struct D3D11Presenter {
     ready: bool,
     pub(super) hwnd: HWND,
     pub(super) hdr_output: bool,
-    pub(super) input_hdr: bool,
     pub(super) hdr_output_unavailable: bool,
     pub(super) output_monitor: isize,
     pub(super) output_monitor_hdr: bool,
     pub(super) output_hdr_checked: Option<Instant>,
-    pub(super) captures: plugin_video::Captures,
-    pub(super) plugin_state: Option<Arc<crate::plugins::ChainShared>>,
-    pub(super) effects: Option<plugin_video::Engine>,
-    pub(super) effect_revision: u64,
-    pub(super) effects_cache_revision: u64,
-    pub(super) nominal_fps: f64,
-    pub(super) effect_input: Option<plugin_video::Metadata>,
-    pub(super) effect_output: Option<plugin_video::Metadata>,
-    pub(super) effect_generated: bool,
+    #[cfg(feature = "plugins")]
+    pub(super) plugin: plugin_video::Presentation,
     pub(super) drew: bool,
     pub(super) submission_wait: Duration,
-    pub(super) analysis_at: Instant,
-    pub(super) analysis_new: bool,
     pub(super) device: ID3D11Device,
     adapter: u64,
     pub(super) context: ID3D11DeviceContext,
@@ -148,7 +141,6 @@ impl D3D11Presenter {
         let mut presenter = Self {
             hwnd,
             hdr_output: false,
-            input_hdr: false,
             hdr_output_unavailable: false,
             output_monitor: 0,
             output_monitor_hdr: false,
@@ -169,19 +161,10 @@ impl D3D11Presenter {
             buffer_count: swap_chain_creation.buffer_count,
             size: made,
             content_top: 0,
-            captures: plugin_video::Captures::default(),
-            plugin_state: None,
-            effects: None,
-            effect_revision: 0,
-            effects_cache_revision: 0,
-            nominal_fps: 60.0,
-            effect_input: None,
-            effect_output: None,
-            effect_generated: false,
+            #[cfg(feature = "plugins")]
+            plugin: plugin_video::Presentation::default(),
             drew: false,
             submission_wait: Duration::ZERO,
-            analysis_at: Instant::now(),
-            analysis_new: false,
             snapshot_requested: false,
             snapshot: None,
         };
@@ -324,6 +307,10 @@ impl D3D11Presenter {
         height: u32,
         color: RenderColor,
     ) -> Result<()> {
+        #[cfg(feature = "plugins")]
+        if !self.plugin.analysis_new && self.plugin.effects.is_some() {
+            return self.draw_effect_output(color, true);
+        }
         let (coded_width, coded_height) = surface.coded_size();
         let (visible_x, visible_y) = surface.visible_origin();
         validate_visible_geometry(
@@ -431,31 +418,58 @@ impl D3D11Presenter {
     ) -> Result<()> {
         let hdr = view.color.hdr_peak_nits.is_some();
         self.ensure_output_color(hdr)?;
-        if self.input_hdr != hdr {
+        #[cfg(feature = "plugins")]
+        if self.apply_effects(texture, view, hdr) {
+            return self.draw_effect_output(view.color, !self.plugin.analysis_new);
+        }
+        self.submission_wait = self.begin_frame()?;
+        self.video_renderer.draw(
+            &self.device,
+            &self.context,
+            self.render_target
+                .as_ref()
+                .context("D3D11 render target is unavailable")?,
+            texture,
+            view,
+            self.size,
+            self.content_top,
+        )?;
+        self.drew = true;
+        #[cfg(feature = "plugins")]
+        {
+            self.plugin.output = self.plugin.input;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "plugins")]
+    fn apply_effects(&mut self, texture: &ID3D11Texture2D, view: VideoTextureView, hdr: bool) -> bool {
+        let plugin = &mut self.plugin;
+        if plugin.input_hdr != hdr {
             // Effect/history surfaces carry different transfer functions across
             // SDR/HDR. Never present an old gamma frame as linear HDR, or vice versa.
-            self.effects = None;
-            self.effect_revision = u64::MAX;
-            self.effects_cache_revision = 0;
-            self.captures = plugin_video::Captures::default();
-            self.input_hdr = hdr;
+            plugin.effects = None;
+            plugin.revision = u64::MAX;
+            plugin.cache_revision = 0;
+            plugin.captures = plugin_video::Captures::default();
+            plugin.input_hdr = hdr;
         }
-        let state = self.plugin_state.clone();
+        let state = plugin.shared.clone();
         if let Some(state) = &state {
             let graph = state.graph.try_lock().ok().map(|g| g.clone());
             if let Some(graph) = graph
-                && graph.revision != self.effect_revision
+                && graph.revision != plugin.revision
             {
-                self.effect_revision = graph.revision;
+                plugin.revision = graph.revision;
                 let candidate = if graph.nodes.is_empty() {
                     Ok(None)
                 } else {
-                    plugin_video::Engine::new(&self.device, &graph, self.nominal_fps).map(Some)
+                    plugin_video::Engine::new(&self.device, &graph, plugin.nominal_fps).map(Some)
                 };
                 match candidate {
                     Ok(engine) => {
-                        self.effects = engine;
-                        self.effects_cache_revision = 0;
+                        plugin.effects = engine;
+                        plugin.cache_revision = 0;
                         self.video_renderer.reset_input_cache();
                         state.video_failed.store(0, Ordering::Release);
                         state
@@ -487,28 +501,28 @@ impl D3D11Presenter {
                 })
             })
             .unwrap_or_default();
-        if self.analysis_new {
-            self.captures.feed(
+        if plugin.analysis_new {
+            plugin.captures.feed(
                 0,
                 &self.device,
                 &self.context,
                 texture,
                 view,
                 &taps,
-                self.analysis_at,
+                plugin.analysis_at,
                 true,
             );
         }
-        if let Some(engine) = self.effects.as_mut() {
-            let result = if self.analysis_new {
+        if let Some(engine) = plugin.effects.as_mut() {
+            let result = if plugin.analysis_new {
                 engine.process(
                     &self.device,
                     &self.context,
                     texture,
                     view,
-                    self.analysis_at,
-                    self.effect_input,
-                    &mut self.captures,
+                    plugin.analysis_at,
+                    plugin.input,
+                    &mut plugin.captures,
                     &taps,
                 )
             } else {
@@ -518,38 +532,26 @@ impl D3D11Presenter {
                 if let Some(state) = &state {
                     state.fail((t().viewer.video_chain_stopped)(&error.to_string()));
                 }
-                self.effects = None;
+                plugin.effects = None;
                 self.video_renderer.reset_input_cache();
             } else {
-                return self.draw_effect_output(view.color, !self.analysis_new);
+                return true;
             }
         }
-        self.submission_wait = self.begin_frame()?;
-        self.video_renderer.draw(
-            &self.device,
-            &self.context,
-            self.render_target
-                .as_ref()
-                .context("D3D11 render target is unavailable")?,
-            texture,
-            view,
-            self.size,
-            self.content_top,
-        )?;
-        self.drew = true;
-        self.effect_output = self.effect_input;
-        Ok(())
+        false
     }
+
+    #[cfg(feature = "plugins")]
     pub(super) fn draw_effect_output(&mut self, color: RenderColor, redraw: bool) -> Result<()> {
-        let Some(engine) = self.effects.as_mut() else {
+        let Some(engine) = self.plugin.effects.as_mut() else {
             return Ok(());
         };
-        let Some(state) = &self.plugin_state else {
+        let Some(state) = &self.plugin.shared else {
             return Ok(());
         };
-        if engine.cache_revision != self.effects_cache_revision {
+        if engine.cache_revision != self.plugin.cache_revision {
             self.video_renderer.reset_input_cache();
-            self.effects_cache_revision = engine.cache_revision;
+            self.plugin.cache_revision = engine.cache_revision;
         }
         let due = engine.take_due(&state.skipped);
         let fresh = due.is_some();
@@ -569,8 +571,8 @@ impl D3D11Presenter {
             )?;
             self.drew = true;
             if fresh {
-                self.effect_output = picture.metadata;
-                self.effect_generated = picture.generated;
+                self.plugin.output = picture.metadata;
+                self.plugin.generated = picture.generated;
             }
         }
         Ok(())

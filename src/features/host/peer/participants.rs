@@ -3,6 +3,7 @@
 //! participants' pointers in `CURSOR` on the control channel.
 use super::{ReportRoutes, channels::send_business};
 use crate::features::host::participants::{self, Membership};
+use farwing_net::channel::WeakChannel;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -14,7 +15,7 @@ pub(super) async fn run(
     membership: Arc<Membership>,
     mut route: watch::Receiver<ReportRoutes>,
     cancel: CancellationToken,
-    kcp: crate::transport::fct::FctControl,
+    kcp: farwing_net::fct::FctControl,
 ) {
     let (mut members, mut pointers) = participants::subscribe();
     let mut timer = tokio::time::interval(POINTER_INTERVAL);
@@ -61,7 +62,7 @@ pub(super) async fn run(
             sent_event = sequence;
         }
         if let Some((sequence, frame, _)) = participants::host_event_after(sent_event)
-            && let Some(channel) = routes.text.as_ref().and_then(std::sync::Weak::upgrade)
+            && let Some(channel) = routes.text.as_ref().and_then(WeakChannel::upgrade)
         {
             let result = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -74,7 +75,7 @@ pub(super) async fn run(
         }
         let list = membership.participants_frame();
         if sent_list.as_ref() != Some(&list)
-            && let Some(channel) = routes.text.as_ref().and_then(std::sync::Weak::upgrade)
+            && let Some(channel) = routes.text.as_ref().and_then(WeakChannel::upgrade)
         {
             let result = tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -89,7 +90,7 @@ pub(super) async fn run(
         if !pointer_pending && sent_pointers == Some(current) {
             continue;
         }
-        let Some(channel) = routes.control.as_ref().and_then(std::sync::Weak::upgrade) else {
+        let Some(channel) = routes.control.as_ref().and_then(WeakChannel::upgrade) else {
             continue;
         };
         let frame = membership.pointers_frame();

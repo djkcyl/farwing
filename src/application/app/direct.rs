@@ -290,7 +290,7 @@ impl DirectUi {
         {
             self.addresses = Some((
                 Instant::now(),
-                crate::platform::windows::device_profile::lan_ipv4_addresses(),
+                crate::platform::network::lan_ipv4_addresses(),
             ));
         }
         self.addresses

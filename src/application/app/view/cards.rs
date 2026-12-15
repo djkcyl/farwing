@@ -2,7 +2,7 @@
 //! chips, banners, tabs, confirmations and the capability editor shared by
 //! friend grants and pairings.
 use super::*;
-use crate::application::app::friends::cap_label;
+use crate::i18n::cap_label;
 use farwing_protocol::caps;
 
 /// Capabilities by what they let the other side do, in display order.

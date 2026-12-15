@@ -17,29 +17,7 @@ use crate::ui::{controls, theme};
 // readiness checks and reconnect.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(21);
 
-pub(crate) const UPDATE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Device-list online state is a hint, not proof that a new media peer exists.
-/// Prefer an observed unavailable -> ready transition. When a fast restart's
-/// offline interval was missed, confirm readiness across two spaced snapshots.
-#[derive(Default)]
-pub(crate) struct UpdateReadiness {
-    unavailable_seen: bool,
-    ready_since: Option<Instant>,
-}
-impl UpdateReadiness {
-    pub(crate) fn observe(&mut self, ready: bool, now: Instant) -> bool {
-        if !ready {
-            self.unavailable_seen = true;
-            self.ready_since = None;
-            return false;
-        }
-        if self.unavailable_seen {
-            return true;
-        }
-        now.saturating_duration_since(*self.ready_since.get_or_insert(now)) >= UPDATE_PROBE_INTERVAL
-    }
-}
+pub(crate) use farwing_client_core::session::controller::target::UPDATE_PROBE_INTERVAL;
 
 #[derive(Default)]
 struct State {

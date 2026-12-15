@@ -1,15 +1,17 @@
 //! Deployment and identity of the optional privileged host service.
 use crate::i18n::t;
-use crate::platform::windows::components::{Status, application as deployment};
+use crate::platform::windows::components::{Status, location as deployment};
 use anyhow::{Context, Result, ensure};
-use std::{
-    mem::size_of,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{mem::size_of, path::PathBuf};
+#[cfg(feature = "desktop")]
+use std::time::{Duration, Instant};
+#[cfg(feature = "desktop")]
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+#[cfg(feature = "desktop")]
+use crate::platform::windows::components::application;
 use windows::{
     Win32::{
-        Foundation::*, Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT, System::Services::*,
+        Foundation::*, System::Services::*,
     },
     core::PCWSTR,
 };
@@ -194,6 +196,7 @@ fn verify_with_manager(pid: u32) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(feature = "desktop")]
 fn stop(service: &Sc) -> Result<()> {
     let mut state = SERVICE_STATUS::default();
     unsafe {
@@ -222,11 +225,13 @@ fn stop(service: &Sc) -> Result<()> {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, thiserror::Error)]
 #[error("{}", crate::i18n::t().system.service_active_sessions)]
 pub(crate) struct ActiveSession;
 
 // A repair/uninstall cannot invalidate a live input or capture agent.
+#[cfg(feature = "desktop")]
 fn ensure_idle(service: &Sc) -> Result<()> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     let mut state = SERVICE_STATUS_PROCESS::default();
@@ -311,6 +316,7 @@ pub(crate) fn running() -> Result<bool> {
     }
     Ok(state.dwCurrentState != SERVICE_STOPPED)
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn preflight() -> Result<()> {
     let manager = manager(SC_MANAGER_CONNECT)?;
     if let Some(service) = service(&manager, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)? {
@@ -319,6 +325,7 @@ pub(crate) fn preflight() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn stop_for_maintenance() -> Result<()> {
     let manager = manager(SC_MANAGER_CONNECT)?;
     if let Some(service) = service(
@@ -331,6 +338,7 @@ pub(crate) fn stop_for_maintenance() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn start_installed() -> Result<()> {
     let manager = manager(SC_MANAGER_CONNECT)?;
     let service = service(
@@ -348,6 +356,7 @@ pub(crate) fn start_installed() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "desktop")]
 pub(crate) fn install(allow_sas: bool) -> Result<bool> {
     let registered = Images {
         client: super::process::image_hash(&std::env::current_exe()?)?,
@@ -378,7 +387,7 @@ pub(crate) fn install(allow_sas: bool) -> Result<bool> {
     } else {
         false
     };
-    let transaction = match deployment::Deployment::prepare() {
+    let transaction = match application::Deployment::prepare() {
         Ok(value) => value,
         Err(error) => {
             if was_running {
@@ -474,7 +483,7 @@ pub(crate) fn install(allow_sas: bool) -> Result<bool> {
                 Some((&recovery as *const SERVICE_FAILURE_ACTIONSW).cast()),
             )?;
         }
-        deployment::register()?;
+        application::register()?;
         Ok(false)
     })();
     match result {
@@ -520,6 +529,7 @@ pub(crate) fn install(allow_sas: bool) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn uninstall() -> Result<bool> {
     let directory = directory()?;
     if directory.exists() {

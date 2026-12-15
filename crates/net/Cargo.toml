@@ -1,0 +1,47 @@
+[package]
+name = "farwing-net"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+description = "Farwing signalling, network traversal and realtime transport"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bytes = "1.11.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+farwing-codec = { path = "../codec", default-features = false }
+farwing-protocol = { path = "../protocol", features = ["peer"] }
+farwing-rtc-wire = { path = "../rtc-wire" }
+futures-util = { version = "0.3.34", features = ["sink"] }
+goog_cc = { path = "../../vendor/goog_cc" }
+kcp = { path = "../../vendor/kcp" }
+rand = "0.9"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0.21"
+tokio = { version = "1.49", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1.44"
+webrtc = { path = "../../vendor/webrtc" }
+webrtc-srtp = "0.17.2"
+
+[dev-dependencies]
+# The receiver round-trip test generates its own H.264 input.
+farwing-codec = { path = "../codec", default-features = false, features = ["encoder"] }
+
+# Standalone checks need the same WebRTC stack as the application.
+[patch.crates-io]
+dtls = { path = "../../vendor/dtls" }
+interceptor = { path = "../../vendor/interceptor" }
+rtcp = { path = "../../vendor/rtcp" }
+turn = { path = "../../vendor/turn" }
+webrtc-ice = { path = "../../vendor/webrtc-ice" }
+webrtc-sctp = { path = "../../vendor/webrtc-sctp" }
+webrtc-srtp = { path = "../../vendor/webrtc-srtp" }
+webrtc-util = { path = "../../vendor/webrtc-util" }

@@ -1,5 +1,4 @@
 //! D3D11 video texture shaders and geometry.
-use super::swapchain::fit_rect;
 use crate::media::video_color::RenderColor;
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
@@ -10,7 +9,37 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
-use winit::dpi::PhysicalSize;
+use dpi::PhysicalSize;
+use windows::Win32::Foundation::RECT;
+
+pub(crate) fn fit_rect(
+    video_width: u32,
+    video_height: u32,
+    output_width: u32,
+    output_height: u32,
+) -> RECT {
+    let video_aspect = video_width as f64 / video_height.max(1) as f64;
+    let output_aspect = output_width as f64 / output_height.max(1) as f64;
+    let (width, height) = if video_aspect > output_aspect {
+        (
+            output_width,
+            (output_width as f64 / video_aspect).round() as u32,
+        )
+    } else {
+        (
+            (output_height as f64 * video_aspect).round() as u32,
+            output_height,
+        )
+    };
+    let left = output_width.saturating_sub(width) / 2;
+    let top = output_height.saturating_sub(height) / 2;
+    RECT {
+        left: left as i32,
+        top: top as i32,
+        right: left.saturating_add(width) as i32,
+        bottom: top.saturating_add(height) as i32,
+    }
+}
 
 pub(crate) struct VideoShaderRenderer {
     display_aspect: Option<(u32, u32)>,
@@ -96,6 +125,7 @@ impl VideoShaderRenderer {
     pub(crate) fn set_orientation(&mut self, orientation: crate::media::geometry::Orientation) {
         self.orientation = orientation;
     }
+    #[cfg(feature = "plugins")]
     pub(crate) fn set_rgba_shader(&mut self, shader: ID3D11PixelShader) {
         self.rgba_pixel_shader = shader;
     }

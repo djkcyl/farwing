@@ -5,12 +5,14 @@ use super::{
 };
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::media::VideoCodec;
-use crate::media::decoder::{DecodedBatch, DecodedFrame, DecoderOutputIssue, NativeVideoDecoder};
+use crate::media::decoder::{
+    DecodedBatch, DecodedFrame, DecoderOutputIssue, NativeVideoDecoder, Picture, PlaybackTarget,
+};
 use crate::media::decoder_pool::DecoderPool;
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::video_color::RenderColor;
 use crate::media::video_format::{VideoFormatSignature, parse_stream_format};
-use crate::transport::rtc::{EncodedVideoFrame, FrameSenderTiming, VideoReceiverFeedback};
+use crate::transport::rtc::{EncodedVideoFrame, FrameSenderTiming};
 use anyhow::Result;
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +27,7 @@ pub(super) struct FrameTiming {
     pub(super) rtp_timestamp: u32,
     pub(super) received_at: Instant,
     pub(super) assembled_at: Instant,
-    pub(super) submitted_at: Instant,
+    pub(super) timer: farwing_net::rtc::DecodeTimer,
     pub(super) keyframe: bool,
     pub(super) sender_timing: FrameSenderTiming,
     pub(super) frame_meta: Option<crate::media::frame_meta::FrameMeta>,
@@ -49,7 +51,6 @@ pub(super) struct DecodedForwardContext<'a> {
     pub(super) frame_queue: &'a Mutex<super::PresentQueue>,
     pub(super) frame_wake: &'a FrameWake,
     pub(super) performance: &'a PerformanceMonitor,
-    pub(super) receiver_feedback: &'a mpsc::UnboundedSender<VideoReceiverFeedback>,
     pub(super) inflight: &'a mut HashMap<i64, u32>,
     pub(super) observer: Option<&'a std::sync::mpsc::Sender<DecodedObservation>>,
 }
@@ -209,7 +210,7 @@ pub(super) struct DecoderConfig {
     pub(super) decode_idle: tokio::sync::watch::Sender<u64>,
     pub(super) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
 
-    pub(super) surface_writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
+    pub(super) target: PlaybackTarget,
     pub(super) observer: Option<std::sync::mpsc::Sender<DecodedObservation>>,
 }
 
@@ -222,7 +223,6 @@ pub(super) fn decoder_manager(
     performance: PerformanceMonitor,
     shutdown: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
-    receiver_feedback: mpsc::UnboundedSender<VideoReceiverFeedback>,
     mut startup_sender: Option<oneshot::Sender<Result<(), String>>>,
 ) {
     if shutdown.load(Ordering::Acquire) {
@@ -278,7 +278,6 @@ pub(super) fn decoder_manager(
                     frame_queue: &frame_queue,
                     frame_wake: &frame_wake,
                     performance: &performance,
-                    receiver_feedback: &receiver_feedback,
                     inflight: &mut inflight,
                     observer: config.observer.as_ref(),
                 },
@@ -300,8 +299,8 @@ pub(super) fn decoder_manager(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let completion = frame.completion.clone();
-        let submitted_at = Instant::now();
+        let completion = &frame.completion;
+        let timer = completion.timer();
         let frame_id = frame.frame_id;
         let keyframe = frame.keyframe;
         let timestamp = frame.rtp_timestamp;
@@ -314,7 +313,6 @@ pub(super) fn decoder_manager(
                 continue 'decode;
             }
             let extra = extract_parameter_sets(frame.codec, &frame.data);
-            let pool_extra = extra.clone();
             if extra.is_none() && first_open_attempt.elapsed() < max_open_wait {
                 tracing::debug!(codec = ?frame.codec, elapsed_ms = first_open_attempt.elapsed().as_millis(),
                     "first frame has no parameter sets yet; deferring decoder open");
@@ -326,13 +324,15 @@ pub(super) fn decoder_manager(
                 .map(|format| (format.visible_width, format.visible_height))
                 .filter(|&(width, height)| width > 0 && height > 0)
                 .unwrap_or_else(|| stream_geometry(&config, format));
-            let opened = open_decoder_with_metadata(
-                &config,
+            let extra = extra.unwrap_or_default();
+            let opened = NativeVideoDecoder::open(
                 frame.codec,
                 width,
                 height,
-                extra,
-                config.surface_writer.clone(),
+                config.frame_rate,
+                config.decoder,
+                extra.clone(),
+                &config.target,
             );
             match opened {
                 Ok(decoder) => {
@@ -358,7 +358,7 @@ pub(super) fn decoder_manager(
                         height,
                         config.frame_rate,
                         config.decoder,
-                        pool_extra.unwrap_or_default(),
+                        extra,
                     );
                     opened_pool.adopt_format(format);
                     pool = Some(opened_pool);
@@ -379,7 +379,7 @@ pub(super) fn decoder_manager(
         pool.set_notification(notification.clone());
         let render_color = frame
             .color_space
-            .map(|color| color.rendering())
+            .map(RenderColor::from)
             .unwrap_or_default();
         // Bit depth controls sample precision, not the transfer function.
         // Preserve explicit SDR/PQ metadata through to the renderer.
@@ -389,7 +389,7 @@ pub(super) fn decoder_manager(
             rtp_timestamp: timestamp,
             received_at: frame.received_at,
             assembled_at: frame.assembled_at,
-            submitted_at,
+            timer,
             keyframe,
             sender_timing: frame.sender_timing,
             frame_meta: frame.frame_meta,
@@ -498,7 +498,7 @@ pub(super) fn decoder_manager(
                     input_error: Some(crate::media::decode_api::DecodeError::NoBackend.into()),
                     ..Default::default()
                 },
-                |decoder| decoder.push(frame, decode_token),
+                |decoder| decoder.push(&frame.data, decode_token),
             );
             if shutdown.load(Ordering::Acquire) {
                 break;
@@ -511,14 +511,13 @@ pub(super) fn decoder_manager(
                     frame_queue: &frame_queue,
                     frame_wake: &frame_wake,
                     performance: &performance,
-                    receiver_feedback: &receiver_feedback,
                     inflight: &mut inflight,
                     observer: config.observer.as_ref(),
                 },
             );
             if let Some(error) = input_error {
                 inflight.remove(&decode_token);
-                result = VideoDecodeResult::from_error(&error);
+                result = crate::media::decoder_result::from_error(&error);
                 tracing::warn!(%error, ?result, frame_id, keyframe, "native decoder input failed");
             } else if inflight.contains_key(&decode_token)
                 && cutover_state.note_inflight_pressure(inflight.len(), keyframe)
@@ -614,47 +613,6 @@ pub(super) fn stream_geometry(
         .unwrap_or((config.width, config.height))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn open_decoder_with_metadata(
-    config: &DecoderConfig,
-    codec: VideoCodec,
-    width: u32,
-    height: u32,
-    extra_data: Option<Bytes>,
-    surface_writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
-) -> Result<NativeVideoDecoder> {
-    tracing::debug!(
-        ?codec,
-        width,
-        height,
-        has_parameter_sets = extra_data.is_some(),
-        "opening native decoder with first-frame metadata"
-    );
-    let extra = extra_data.unwrap_or_default();
-
-    let opened = match surface_writer {
-        Some(surface_writer) => NativeVideoDecoder::open_with_surface_writer(
-            codec,
-            width,
-            height,
-            config.frame_rate,
-            config.decoder,
-            extra,
-            surface_writer,
-        ),
-        None => NativeVideoDecoder::open(
-            codec,
-            width,
-            height,
-            config.frame_rate,
-            config.decoder,
-            extra,
-        ),
-    };
-
-    opened
-}
-
 pub(super) fn video_format_label(codec: VideoCodec, format: VideoFormatSignature) -> String {
     let codec = match codec {
         VideoCodec::H264 => "H.264/AVC",
@@ -734,14 +692,9 @@ pub(super) fn forward_decoded_frames(
             );
             continue;
         };
-        let surface = image.surface;
         let decoded_at = image.ready_at;
-        let _ = context
-            .receiver_feedback
-            .send(VideoReceiverFeedback::DecodeTiming {
-                duration: decoded_at.saturating_duration_since(timing.submitted_at),
-                finished_at: decoded_at,
-            });
+        let submitted_at = timing.timer.submitted_at;
+        timing.timer.finish(decoded_at);
         context.performance.record_decoded_frame(
             decoded_at,
             image.width,
@@ -750,7 +703,7 @@ pub(super) fn forward_decoded_frames(
             decoded_at.saturating_duration_since(timing.received_at),
         );
         if let Some(observer) = context.observer {
-            let picture = surface.luma_hash(image.width, image.height).ok();
+            let picture = image.picture.luma_hash(image.width, image.height);
             let _ = observer.send(DecodedObservation {
                 picture,
                 rtp_timestamp: timing.rtp_timestamp,
@@ -765,6 +718,9 @@ pub(super) fn forward_decoded_frames(
         if !context.frame_wake.visible.load(Ordering::Acquire) {
             continue;
         }
+        let Picture::Surface(surface) = image.picture else {
+            continue;
+        };
         let mut queue = mutex_lock(context.frame_queue);
         let replaced = queue.push(DecodedVideoFrame {
             is_new_picture: timing.is_new_picture,
@@ -775,8 +731,8 @@ pub(super) fn forward_decoded_frames(
             received_at: timing.received_at,
             decoded_at,
             assembly_delay: timing.assembled_at.duration_since(timing.received_at),
-            input_queue_delay: timing.submitted_at.duration_since(timing.assembled_at),
-            decode_pipeline_delay: decoded_at.duration_since(timing.submitted_at),
+            input_queue_delay: submitted_at.duration_since(timing.assembled_at),
+            decode_pipeline_delay: decoded_at.duration_since(submitted_at),
             sender_timing: timing.sender_timing,
             rtp_timestamp: timing.rtp_timestamp,
         }, Instant::now());

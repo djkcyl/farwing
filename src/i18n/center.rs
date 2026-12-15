@@ -298,7 +298,6 @@ pub(crate) struct Center {
     pub audio_only_connect: &'static str,
 
     // ----------------------------------------------------- device details
-    pub not_provided: &'static str,
     pub copy_device_id: &'static str,
     /// The previous page's title.
     pub back_to: fn(&str) -> String,
@@ -676,7 +675,6 @@ pub(crate) const ZH_CN: Center = Center {
     unknown_version: "版本未知",
     audio_only_connect: "仅音频连接",
 
-    not_provided: "未提供",
     copy_device_id: "复制设备 ID",
     back_to: |page| format!("返回{page}"),
     refreshing: "正在刷新…",
@@ -1062,7 +1060,6 @@ pub(crate) const EN: Center = Center {
     unknown_version: "Unknown version",
     audio_only_connect: "Connect audio only",
 
-    not_provided: "Not available",
     copy_device_id: "Copy device ID",
     back_to: |page| format!("Back to {page}"),
     refreshing: "Refreshing…",

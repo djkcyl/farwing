@@ -20,16 +20,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Snapshot {
-    pub enabled: bool,
-    pub pending: bool,
-    pub remote_active: bool,
-    pub capturing: bool,
-    pub device: String,
-    pub error: Option<String>,
-    pub level: f32,
-}
+pub(crate) use farwing_client_core::media::audio::MicrophoneSnapshot as Snapshot;
 
 #[derive(Clone)]
 pub(crate) struct InputDevice {
@@ -218,7 +209,7 @@ impl Microphone {
         s.enabled = enabled;
         s.faulted = false;
         if enabled {
-            self.0.transmitter.reset_loss();
+            self.0.transmitter.rtp.reset_loss();
         }
         s.confirmed = false;
         // A host can send MicOpened before the policy reply; retain that event
@@ -317,8 +308,8 @@ impl Microphone {
             let _ = tokio::task::spawn_blocking(move || t.join()).await;
         }
         tracing::info!(
-            packets = self.0.transmitter.sent.load(Ordering::Relaxed),
-            reports = self.0.transmitter.reports.load(Ordering::Relaxed),
+            packets = self.0.transmitter.rtp.sent.load(Ordering::Relaxed),
+            reports = self.0.transmitter.rtp.reports.load(Ordering::Relaxed),
             "microphone sender closed"
         );
     }
@@ -335,7 +326,7 @@ impl Microphone {
         Ok(())
     }
     pub(crate) async fn feedback(&self, sender: Arc<RTCRtpSender>) {
-        self.0.transmitter.feedback(sender).await;
+        self.0.transmitter.rtp.feedback(sender).await;
     }
     pub(crate) async fn send_reports(
         &self,

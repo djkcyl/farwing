@@ -71,7 +71,7 @@ impl crate::ui::App for PictureWindow {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let shown = picture.and_then(|p| Some((p, crate::ui::video_textures::texture(p.handle)?)));
+        let shown = picture.and_then(|p| Some((p, crate::ui::video_textures::texture(p)?)));
         match shown {
             Some((picture, id)) => {
                 let size = vec2(picture.width.max(1) as f32, picture.height.max(1) as f32);

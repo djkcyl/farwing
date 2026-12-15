@@ -185,7 +185,7 @@ impl LocalDiagnostics {
 }
 
 fn hardware() -> Vec<(Row, String)> {
-    match crate::platform::windows::device_profile::Hardware::read() {
+    match crate::platform::device_profile::Hardware::read() {
         Ok(hardware) => {
             let mut rows = vec![
                 (Row::DeviceName, hardware.name),

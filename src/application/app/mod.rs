@@ -29,7 +29,7 @@ mod recents;
 mod records;
 mod catalog;
 mod controlled_caption;
-pub(crate) mod device_status;
+mod device_status;
 mod device_sync;
 mod diagnostics;
 pub(crate) mod notifications;
@@ -707,10 +707,10 @@ impl DeviceCenterApp {
             }
             let text = &t().app;
             self.status = match result {
-                Ok(crate::session::controller::windows::ViewerEnd::Closed) => {
+                Ok(crate::application::viewer::window::ViewerEnd::Closed) => {
                     StatusMessage::success((text.viewer_closed)(&alias))
                 }
-                Ok(crate::session::controller::windows::ViewerEnd::RoomReleased(reason)) => {
+                Ok(crate::application::viewer::window::ViewerEnd::RoomReleased(reason)) => {
                     StatusMessage::notice((text.connection_ended)(&alias, &reason.to_string()))
                 }
                 Err(error) => {

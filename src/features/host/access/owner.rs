@@ -39,14 +39,14 @@ impl Handle {
         handle
     }
     pub(crate) fn allowed(&self) -> bool {
-        lock(&self.ownership).allowed
+        lock(&self.ownership).access.allowed()
     }
     /// What the local settings allow, as published to the server. `wol`
     /// (remote boot of this device) is owned by the Wake-on-LAN setup.
     pub(crate) fn device_policy(&self) -> crate::account::api::DevicePolicy {
         let state = lock(&self.ownership);
         crate::account::api::DevicePolicy {
-            control: state.allowed,
+            control: state.access.allowed(),
             files: state.file_transfer,
             ports: state.port_mapping,
             power: state.remote_power,
@@ -55,7 +55,7 @@ impl Handle {
             // the server (`docs/access-model.md` §2.2).
             assist: self.assistance.settings().enabled
                 || crate::transport::direct::store::has_trusted(),
-            max_participants: state.max_participants,
+            max_participants: state.access.max_participants,
             camera: state.camera.allowed,
             listen: state.camera.listen,
         }
@@ -67,7 +67,7 @@ impl Handle {
     /// microphone, and the owner's camera parameters.
     pub(crate) fn set_camera_settings(&self, camera: super::settings::CameraSettings) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.camera != camera {
             state.camera = camera;
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -78,16 +78,16 @@ impl Handle {
         Ok(())
     }
     pub(crate) fn max_participants(&self) -> u32 {
-        lock(&self.ownership).max_participants
+        lock(&self.ownership).access.max_participants
     }
     /// Concurrent participants (1..=16). Connected participants beyond a
     /// lowered limit stay; only new ones are refused.
     pub(crate) fn set_max_participants(&self, limit: u32) -> anyhow::Result<()> {
         let limit = limit.clamp(1, farwing_protocol::limits::MAX_PARTICIPANTS);
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
-        if state.max_participants != limit {
-            state.max_participants = limit;
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
+        if state.access.max_participants != limit {
+            state.access.max_participants = limit;
             state.settings_revision = state.settings_revision.wrapping_add(1);
             state.dirty = true;
             state.status.saving = true;
@@ -102,7 +102,7 @@ impl Handle {
     /// applies to the next forwarding room.
     pub(crate) fn set_forwarding_mode(&self, mode: super::super::forwarding::Mode) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.forwarding != mode {
             state.forwarding = mode;
             super::super::forwarding::set_mode(mode);
@@ -125,7 +125,7 @@ impl Handle {
     }
     pub(crate) fn set_exclude_calls(&self, on: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.exclude_calls != on {
             state.exclude_calls = on;
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -140,7 +140,7 @@ impl Handle {
     }
     pub(crate) fn set_file_transfer_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.file_transfer != allowed {
             state.file_transfer = allowed;
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -155,12 +155,12 @@ impl Handle {
     }
     pub(crate) fn wol_setup_status(&self, status: super::super::wol::setup::Status) {
         let mut s = lock(&self.ownership);
-        if s.active {
+        if s.access.active() {
             s.status.wol_setup = status;
         }
     }
     pub(crate) fn wol_setup_action(&self, action: super::super::wol::setup::Action) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.guest && lock(&self.ownership).active, "{}", t().common.signed_out);
+        anyhow::ensure!(!self.guest && lock(&self.ownership).access.active(), "{}", t().common.signed_out);
         use crate::platform::windows::host_service::resident;
         if resident::managed() {
             resident::call(resident::Request::WolSetup {
@@ -174,16 +174,16 @@ impl Handle {
     }
     pub(crate) fn wol_permitted(&self) -> bool {
         let s = lock(&self.ownership);
-        !self.guest && s.active && s.allowed && s.wol
+        !self.guest && s.access.active() && s.access.allowed() && s.wol
     }
     pub(crate) fn wol_registration_permitted(&self) -> bool {
         let s = lock(&self.ownership);
-        !self.guest && s.active && s.allowed && (s.wol || self.wol_setup.enabled())
+        !self.guest && s.access.active() && s.access.allowed() && (s.wol || self.wol_setup.enabled())
     }
     pub(crate) fn set_wol_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut s = lock(&self.ownership);
         anyhow::ensure!(
-            s.active && (!allowed || !self.guest),
+            s.access.active() && (!allowed || !self.guest),
             "{}", t().features.wol_assistance_not_allowed
         );
         if s.wol != allowed {
@@ -198,7 +198,7 @@ impl Handle {
     }
     pub(crate) fn wol_status(&self, revision: u64, status: super::super::wol::Status) {
         let mut s = lock(&self.ownership);
-        if s.active && self.wol.revision() == revision {
+        if s.access.active() && self.wol.revision() == revision {
             s.status.wol = status;
         }
     }
@@ -207,17 +207,17 @@ impl Handle {
     }
     pub(crate) fn power_permitted(&self) -> bool {
         let state = lock(&self.ownership);
-        !self.guest && state.active && state.allowed && state.remote_power && !state.updating
+        !self.guest && state.access.active() && state.access.allowed() && state.remote_power && !state.access.updating
     }
     pub(crate) fn set_power_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
         anyhow::ensure!(
-            state.active && (!allowed || !self.guest),
+            state.access.active() && (!allowed || !self.guest),
             "{}", t().features.power_not_allowed_for_account
         );
         if state.remote_power != allowed {
             state.remote_power = allowed;
-            state.power_executing = false;
+            state.access.power_executing = false;
             state.status.power_message = None;
             state.settings_revision = state.settings_revision.wrapping_add(1);
             state.dirty = true;
@@ -230,10 +230,10 @@ impl Handle {
     pub(crate) fn begin_power(&self) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
         anyhow::ensure!(
-            !self.guest && state.active && state.allowed && state.remote_power && !state.updating,
+            !self.guest && state.access.active() && state.access.allowed() && state.remote_power && !state.access.updating,
             "{}", t().features.power_permission_revoked
         );
-        state.power_executing = true;
+        state.access.power_executing = true;
         state.status.power_message = Some(t().features.power_executing.into());
         Ok(())
     }
@@ -241,11 +241,11 @@ impl Handle {
         let mut state = lock(&self.ownership);
         // Windows may allow the user to cancel shutdown for unsaved applications.
         // Do not leave remote access permanently disabled after API acceptance.
-        state.power_executing = false;
+        state.access.power_executing = false;
         match result {
             Ok(()) => state.status.power_message = Some(t().features.power_accepted.into()),
             Err(error) => {
-                state.power_executing = false;
+                state.access.power_executing = false;
                 state.status.power_message = Some(error);
             }
         }
@@ -255,7 +255,7 @@ impl Handle {
     }
     pub(crate) fn set_port_mapping_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.port_mapping != allowed {
             state.port_mapping = allowed;
             state.port_revision = state.port_revision.wrapping_add(1);
@@ -275,7 +275,7 @@ impl Handle {
         settings: super::super::clipboard::Settings,
     ) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.clipboard != settings {
             state.clipboard = settings;
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -294,7 +294,7 @@ impl Handle {
     ) -> anyhow::Result<()> {
         quality.validate()?;
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.audio_quality != quality {
             state.audio_quality = quality;
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -309,7 +309,7 @@ impl Handle {
         selected: super::super::audio::DefaultDevices,
     ) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.audio_defaults != selected {
             state.audio_defaults = selected;
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -327,7 +327,7 @@ impl Handle {
             device.validate()?;
         }
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         let changed = *state.audio_device.borrow() != device;
         if changed {
             state.audio_device.send_replace(device);
@@ -398,7 +398,7 @@ impl Handle {
     ) -> anyhow::Result<()> {
         encoding.validate()?;
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         if state.encoding != encoding {
             state.encoding = encoding;
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -417,13 +417,11 @@ impl Handle {
         }
 
         let mut state = lock(&self.ownership);
-        if !state.active || state.allowed == allowed {
+        if !state.access.set_allowed(allowed) {
             return;
         }
-        state.allowed = allowed;
         self.wol.change();
         state.settings_revision = state.settings_revision.wrapping_add(1);
-        state.permission = state.permission.wrapping_add(1);
         state.dirty = true;
         finish_session(&mut state);
         state.status.ready = false;
@@ -436,9 +434,7 @@ impl Handle {
             t().features.host_disabled
         }
         .into();
-        self.desired.send_replace(allowed.then_some(AccessRequest {
-            generation: state.permission,
-        }));
+        self.desired.send_replace(state.access.request());
     }
     /// Whether the last visitor left since the previous call.
     pub(crate) fn take_visit_ended(&self) -> bool {
@@ -446,7 +442,7 @@ impl Handle {
     }
     pub(crate) fn set_assistance(&self, settings: super::super::assist::Settings) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "{}", t().features.host_account_session_ended);
+        anyhow::ensure!(state.access.active(), "{}", t().features.host_account_session_ended);
         let was_on = self.assistance.snapshot().settings.enabled;
         let on = settings.enabled;
         if self.assistance.configure(settings)? {

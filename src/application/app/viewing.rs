@@ -14,7 +14,7 @@ pub(super) struct Session {
     pub generation: u64,
     pub device_id: Option<String>,
     pub alias: String,
-    pub handle: crate::session::controller::windows::ViewerHandle,
+    pub handle: crate::application::viewer::window::ViewerHandle,
     pub closing: bool,
 }
 #[derive(Default)]
@@ -103,7 +103,7 @@ impl Registry {
     ) -> Vec<(
         u64,
         String,
-        std::result::Result<crate::session::controller::windows::ViewerEnd, String>,
+        std::result::Result<crate::application::viewer::window::ViewerEnd, String>,
     )> {
         let mut finished = Vec::new();
         self.active.retain_mut(|session| {

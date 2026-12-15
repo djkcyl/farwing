@@ -2,6 +2,7 @@
 //! A device's wallpaper comes in two WebP sizes (`farwing_protocol::wallpaper`):
 //! lists and cards take the small one, large views the full one. Its URL names
 //! its version, so what is cached for a URL never goes stale.
+use crate::account::server::ProfileServer as _;
 mod disk;
 use anyhow::{Context, Result, bail};
 use std::{
@@ -13,28 +14,12 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Source {
-    pub device_id: String,
-    pub url: String,
-}
-impl Source {
-    pub fn new(device_id: &str, url: &str) -> Self {
-        Self {
-            device_id: device_id.into(),
-            url: url.into(),
-        }
-    }
-}
-impl std::fmt::Debug for Source {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WallpaperSource").finish_non_exhaustive()
-    }
-}
+pub(crate) use farwing_client_core::session::controller::progress::WallpaperSource as Source;
 
 /// Which of a wallpaper's two images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Size {
+    #[cfg(feature = "desktop")]
     /// 360p: device lists and cards.
     Small,
     /// 1080p: device details, the connection's backdrop.
@@ -43,12 +28,14 @@ pub(crate) enum Size {
 impl Size {
     fn url(self, url: &str) -> String {
         match self {
+            #[cfg(feature = "desktop")]
             Self::Small => farwing_protocol::wallpaper::small_url(url),
             Self::Full => url.to_owned(),
         }
     }
     fn bounds(self) -> (u32, u32) {
         match self {
+            #[cfg(feature = "desktop")]
             Self::Small => farwing_protocol::wallpaper::SMALL,
             Self::Full => farwing_protocol::wallpaper::FULL,
         }
@@ -104,6 +91,7 @@ impl Wallpapers {
         self.refresh.clear();
     }
 
+    #[cfg(feature = "desktop")]
     pub fn invalidate(&mut self, id: &str) {
         for size in [Size::Small, Size::Full] {
             self.drop_entry(&(id.to_owned(), size));
@@ -118,6 +106,7 @@ impl Wallpapers {
         }
     }
 
+    #[cfg(feature = "desktop")]
     /// Both images of device `id` are downloaded again.
     pub fn refresh(&mut self, id: &str) {
         self.invalidate(id);
@@ -152,6 +141,7 @@ impl Wallpapers {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn failed(&self, id: &str, size: Size) -> bool {
         self.entries
             .get(&(id.to_owned(), size))
@@ -321,13 +311,14 @@ fn load(
 /// Download a device wallpaper from the Farwing Server. Wallpapers are only
 /// served to the owning account, so the saved login of this profile is used.
 async fn download(address: &str) -> Result<Vec<u8>> {
-    use crate::account::auth::{KeyringIdentityStore, KeyringSessionStore, SessionStore};
+    use crate::account::auth::{CredentialStores, SessionStore};
     let server = crate::account::server::ServerConfig::require()?;
     let (identity, session) = tokio::task::spawn_blocking(|| -> Result<_> {
-        let identity = KeyringIdentityStore::new()?
+        let stores = CredentialStores::for_profile();
+        let identity = stores.identities()?
             .load_existing()?
             .context(crate::i18n::t().session.api_not_registered)?;
-        let session = KeyringSessionStore::new()?.load()?.context(crate::i18n::t().common.signed_out)?;
+        let session = stores.sessions()?.load()?.context(crate::i18n::t().common.signed_out)?;
         Ok((identity, session))
     })
     .await??;

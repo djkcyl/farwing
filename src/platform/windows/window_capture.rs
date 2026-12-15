@@ -28,15 +28,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Interface};
 
+/// The native identity stays with the window capture backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowId {
+    pub(super) hwnd: isize,
+    pub(super) pid: u32,
+}
+
 /// A window that can be shared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Window {
-    pub hwnd: isize,
-    /// The program it belongs to.
-    pub pid: u32,
+    pub id: WindowId,
     pub title: String,
     /// The program's file name without its extension.
     pub program: String,
+}
+
+impl Window {
+    pub(crate) fn process_id(&self) -> u32 {
+        self.id.pid
+    }
 }
 
 /// The windows on the desktop that can be shared, front to back (not this
@@ -90,8 +101,7 @@ fn shareable(hwnd: HWND) -> Option<Window> {
             return None;
         }
         Some(Window {
-            hwnd: hwnd.0 as isize,
-            pid,
+            id: WindowId { hwnd: hwnd.0 as isize, pid },
             title,
             program: program(pid).unwrap_or_default(),
         })

@@ -2,14 +2,20 @@
 //! §9.1): the pipeline, the encoder probe and the encode groups see only this,
 //! not the desktop capture behind it.
 use super::capture::{Desktop, Frame, Source};
-use super::cursor_shape::Snapshot;
+pub(crate) use super::cursor_shape::Snapshot;
+#[cfg(feature = "host")]
+pub(crate) use super::host_service::activity::Work;
 use anyhow::Result;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+pub(crate) use windows::Win32::Graphics::Direct3D11::ID3D11Device as Device;
+
+pub(crate) fn device_lost(device: &Device) -> bool {
+    unsafe { device.GetDeviceRemovedReason() }.is_err()
+}
 
 /// A source of video frames as D3D11 textures on one device.
 pub(crate) trait FrameSource {
     /// The device its frames are on.
-    fn device(&self) -> &ID3D11Device;
+    fn device(&self) -> &Device;
     /// Changes whenever the source was reopened (its device or format may
     /// differ): the pipeline rebuilds what depends on them.
     fn generation(&self) -> u64;
@@ -46,7 +52,7 @@ pub(crate) fn open(source: &Source) -> Result<Box<dyn FrameSource>> {
 }
 
 impl FrameSource for Desktop {
-    fn device(&self) -> &ID3D11Device {
+    fn device(&self) -> &Device {
         &self.device
     }
     fn generation(&self) -> u64 {

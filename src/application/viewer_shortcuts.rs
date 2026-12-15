@@ -13,13 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) use watcher::Watcher;
+use windows::Win32::UI::{
+    Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
+    WindowsAndMessaging::GetForegroundWindow,
+};
+#[cfg(feature = "desktop")]
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
-    UI::{
-        Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
-        WindowsAndMessaging::GetForegroundWindow,
-    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,10 +77,7 @@ impl Binding {
                 return names.join(" + ");
             }
         }
-        crate::plugins::hotkeys::label(&crate::plugins::hotkeys::Binding {
-            key: self.key,
-            modifiers: self.modifiers,
-        })
+        crate::ui::shortcuts::label(self.key, self.modifiers)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,7 +303,9 @@ fn apply_refresh(state: &Runtime, revision: u64, result: Result<Option<Vec<u8>>>
         Err(e) => cache.error = Some(e.to_string()),
     }
 }
+#[cfg(feature = "desktop")]
 struct FileGuard(HANDLE);
+#[cfg(feature = "desktop")]
 impl Drop for FileGuard {
     fn drop(&mut self) {
         unsafe {
@@ -314,6 +314,7 @@ impl Drop for FileGuard {
         }
     }
 }
+#[cfg(feature = "desktop")]
 fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
     settings.validate()?;
     let name = windows::core::HSTRING::from(crate::product::local_object("Shortcuts.Settings"));
@@ -342,6 +343,7 @@ fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Default)]
 pub(crate) struct Editor {
     draft: Option<Settings>,
@@ -354,11 +356,13 @@ pub(crate) struct Editor {
     owner: u64,
     error: Option<String>,
 }
+#[cfg(feature = "desktop")]
 impl Drop for Editor {
     fn drop(&mut self) {
         self.cancel_recording();
     }
 }
+#[cfg(feature = "desktop")]
 impl Editor {
     pub fn reset(&mut self) {
         self.cancel_recording();
@@ -481,7 +485,7 @@ impl Editor {
                     } else {
                         None
                     };
-                    if let Some(mut key) = vk.or_else(|| crate::plugins::hotkeys::key_code(key)) {
+                    if let Some(mut key) = vk.or_else(|| crate::ui::shortcuts::key_code(key)) {
                         // egui merges keypad digits into the corresponding textual key.
                         if (48..=57).contains(&key)
                             && unsafe {

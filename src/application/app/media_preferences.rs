@@ -1,6 +1,6 @@
 use crate::i18n::t;
 use crate::media::selection::GpuId;
-use crate::platform::capture::EncodingAdapter;
+use crate::platform::graphics::EncodingAdapter;
 
 pub(super) fn limits_title(
     mode: crate::media::selection::ProcessingMode,
@@ -42,7 +42,7 @@ impl Inventory {
         let _ = std::thread::Builder::new()
             .name("media-adapters".into())
             .spawn(move || {
-                let _ = tx.send(crate::platform::capture::encoding_adapters());
+                let _ = tx.send(crate::platform::graphics::encoding_adapters());
             });
     }
     pub fn draw(

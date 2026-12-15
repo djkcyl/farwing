@@ -15,21 +15,10 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
+use farwing_net::channel::{Channel, WeakChannel};
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Settings {
-    pub enabled: bool,
-    pub files: bool,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            files: true,
-        }
-    }
-}
+pub(crate) use farwing_client_core::features::host::access::ClipboardSettings as Settings;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Status {
     pub active: bool,
@@ -48,38 +37,33 @@ struct Inbox {
     sender: Option<mpsc::Sender<Vec<u8>>>,
     receiver: Option<mpsc::Receiver<Vec<u8>>>,
     token: u64,
-    file: std::sync::Weak<RTCDataChannel>,
+    file: WeakChannel,
 }
 /// Frames queued towards the clipboard backend. A stream's sender stays
 /// within the credit it was granted, so a full window of chunks fits.
 pub(super) const INBOX: usize = 2048;
 impl Receiver {
     /// Negotiated capability, independent of the initial audio/file/view purpose.
-    pub fn bind_file(&self, channel: &Arc<RTCDataChannel>) {
-        super::lock(&self.0).file = Arc::downgrade(channel);
+    pub fn bind_file(&self, channel: &Channel) {
+        super::lock(&self.0).file = channel.downgrade();
     }
-    pub fn close_file(&self, channel: &Arc<RTCDataChannel>) {
+    pub fn close_file(&self, channel: &Channel) {
         let mut s = super::lock(&self.0);
-        if s.file.ptr_eq(&Arc::downgrade(channel)) {
+        if s.file.ptr_eq(&channel.downgrade()) {
             s.file = Default::default();
         }
     }
     /// Bulk channel: `TRANSFER`/`FLOW` of clipboard and drag streams.
-    /// Returns `false` for frames that belong elsewhere.
-    pub fn receive_bulk(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<bool> {
-        use crate::transport::transfer::{kind, kind_of};
-        if !matches!(kind_of(bytes), Some(kind::CLIPBOARD | kind::DRAG)) {
-            return Ok(false);
-        }
+    pub fn receive_bulk(&self, channel: &Channel, bytes: &[u8]) -> Result<()> {
         let s = super::lock(&self.0);
-        if s.file.ptr_eq(&Arc::downgrade(channel))
+        if s.file.ptr_eq(&channel.downgrade())
             && let Some(sender) = &s.sender
         {
             sender
                 .try_send(bytes.to_vec())
                 .map_err(|_| anyhow::anyhow!("{}", t().features.clipboard_data_queue_full))?;
         }
-        Ok(true)
+        Ok(())
     }
     pub fn bind(&self, channel: u16) -> u64 {
         let (sender, receiver) = mpsc::channel(INBOX);
@@ -92,22 +76,17 @@ impl Receiver {
         state.generation
     }
     /// Session channel: `CLIPBOARD` and `DRAG` frames.
-    pub fn receive(&self, generation: u64, bytes: &[u8]) -> Result<bool> {
-        if !crate::protocol::drag_drop::is_packet(bytes)
-            && !crate::features::clipboard::wire::is_frame(bytes)
-        {
-            return Ok(false);
-        }
+    pub fn receive(&self, generation: u64, bytes: &[u8]) -> Result<()> {
         let state = super::lock(&self.0);
         if state.generation != generation {
-            return Ok(true);
+            return Ok(());
         }
         if let Some(sender) = state.sender.as_ref() {
             sender
                 .try_send(bytes.to_vec())
                 .map_err(|_| anyhow::anyhow!("{}", t().features.clipboard_receive_queue_full))?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -128,7 +107,7 @@ pub(super) async fn run(
             .borrow()
             .text
             .as_ref()
-            .and_then(std::sync::Weak::upgrade);
+            .and_then(WeakChannel::upgrade);
         if let Some(channel) = channel {
             if let Err(error) = binding(
                 &receiver,
@@ -153,7 +132,7 @@ pub(super) async fn run(
                         .borrow()
                         .text
                         .as_ref()
-                        .is_some_and(|c| c.ptr_eq(&Arc::downgrade(&channel)));
+                        .is_some_and(|c| c.ptr_eq(&channel.downgrade()));
                     if !same || cancel.is_cancelled() || !lease.requested() {
                         break;
                     }
@@ -175,7 +154,7 @@ async fn binding(
     lease: &super::Lease,
     connected: &Arc<AtomicBool>,
     cancel: &CancellationToken,
-    channel: Arc<RTCDataChannel>,
+    channel: Channel,
     input: &super::input::Receiver,
     screens: &impl Fn() -> (Vec<crate::media::capture::Screen>, bool),
 ) -> Result<()> {
@@ -209,7 +188,7 @@ async fn binding(
     let result = async {
         loop {
             if cancel.is_cancelled() || !lease.requested() { break; }
-            if !routes.borrow().text.as_ref().is_some_and(|c| c.ptr_eq(&Arc::downgrade(&channel))) { break; }
+            if !routes.borrow().text.as_ref().is_some_and(|c| c.ptr_eq(&channel.downgrade())) { break; }
             let level = routes.borrow().clipboard;
             let online = level >= 1 && connected.load(Ordering::Acquire);
             // Automatic sync: the controller (§4.2); manual `Pull`: any
@@ -230,7 +209,7 @@ async fn binding(
                 crate::features::drag_drop::HostPolicy {
                     token: s.token,
                     enabled: viewing && !native_failed && lease.file_access() && connected.load(Ordering::Acquire)
-                        && s.file.upgrade().is_some_and(|c| c.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open),
+                        && s.file.upgrade().is_some_and(|c| c.is_open()),
                     screens: current_screens,
                 }
             };

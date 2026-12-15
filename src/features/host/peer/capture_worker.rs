@@ -1,17 +1,20 @@
 //! A participant's video track: its settings, automatic quality, weak-network
 //! strategy and allowance, and the encoder pipeline it watches
-//! ([`super::encode_group`], [`super::pipeline`]). The pipeline delivers the
+//! ([`encode_group`], [`pipeline`]). The pipeline delivers the
 //! frames to `sender` on this track's clock; this loop only steers.
 use super::super::Lease;
 use super::super::VideoConfig;
 use super::super::capture;
-use super::super::encoder;
 use super::super::lock;
-use super::super::output_size;
 use super::Published;
-use super::encode_group::{self, End};
-use super::send_control::{Link, SendControl};
-use crate::features::host::parameters::{Quality, Target, Tier};
+use crate::media::publish::{
+    encode_group::{self, End},
+    parameters::{Quality, Target},
+    pipeline,
+    send_control::{Link, SendControl},
+};
+use crate::media::encoding::Encoded;
+use crate::media::geometry::{Tier, output_size};
 use crate::i18n::t;
 use anyhow::Context as _;
 use anyhow::Result;
@@ -98,9 +101,9 @@ pub(super) fn capture_loop(
     business_ready: Arc<super::screens::Ready>,
     config: Arc<Mutex<VideoConfig>>,
     keyframe: Arc<AtomicBool>,
-    sender: mpsc::Sender<encoder::Encoded>,
+    sender: mpsc::Sender<Encoded>,
     started: Instant,
-    transport: crate::features::host::transport::Transport,
+    transport: farwing_net::send::Transport,
     negotiated: Arc<crate::features::host::format::Negotiated>,
     publication: tokio::sync::watch::Sender<Published>,
     pointer: Arc<Mutex<Option<crate::platform::windows::cursor_shape::Snapshot>>>,
@@ -198,7 +201,7 @@ pub(super) fn capture_loop(
             && !shared
             && source.screen().is_some();
         if wanted.quality == Quality::Lossless && !(lossless_path && wanted.color.is_lossless()) {
-            wanted.quality = Quality::Tier(crate::features::host::parameters::Tier::P2160);
+            wanted.quality = Quality::Tier(Tier::P2160);
         }
         if wanted.color.is_lossless() && wanted.quality != Quality::Lossless {
             wanted.color = crate::features::host::format::Color::Sdr;
@@ -220,7 +223,7 @@ pub(super) fn capture_loop(
                 || candidate.capability.backend != crate::features::host::format::Backend::Nvidia)
         {
             // Not the lossless encoder after all: the original picture.
-            wanted.quality = Quality::Tier(crate::features::host::parameters::Tier::P2160);
+            wanted.quality = Quality::Tier(Tier::P2160);
             control.settings(&wanted);
         }
         if wanted.format.depth < 10 && !(wanted.color.is_lossless() && wanted.quality == Quality::Lossless) {
@@ -331,7 +334,7 @@ pub(super) fn capture_loop(
                 frames: sender.clone(),
                 clock: started,
                 av1_visible_size: negotiated.av1_visible_size,
-                start: super::pipeline::Start {
+                start: pipeline::Start {
                     source: source.clone(),
                     gpu_compatibility: negotiated.gpu_compatibility,
                 },
@@ -383,9 +386,16 @@ pub(super) fn capture_loop(
             sent,
         };
         wanted.fps = control.fps(Instant::now(), wanted.weak_network, wanted.fps, bounds, link);
+        let newly_forwarded = membership.set_forwarded(
+            forwarding.then(|| (handle.participant().unwrap_or_default(), slot)),
+        );
+        // Only the low layer needs its uplink immediately. Other groups wait
+        // for the rest of the participants to follow a format change.
+        if newly_forwarded && stream.low {
+            crate::features::host::forwarding::wake();
+        }
         // This participant's allowance; the pipeline encodes for the
         // weakest active member.
-        membership.set_forwarded(forwarding.then(|| (handle.participant().unwrap_or_default(), slot)));
         let own_active = connected.load(Ordering::Acquire)
             && business_ready.get()
             && transport.media_ready()

@@ -374,9 +374,8 @@ fn decode_sample(
         } else {
             DecoderMode::Software
         },
-        gpu_device: writer.map(|w| w.device_handle()),
         extra_data: Bytes::new(),
-    })
+    }, writer.map(|w| w.device_handle()))
     .context(crate::i18n::t().session.probe_backend_create_failed)?;
     decoder.set_notification(DecoderNotification::new(cancel.clone()));
     decoder.push_packet(&sample, 1).context(crate::i18n::t().session.probe_submit_failed)?;
@@ -410,12 +409,12 @@ fn decode_sample(
                     actual
                 }
                 WindowsDecodedFrame::Cpu(frame) => {
-                    use crate::platform::decoder::WindowsCpuFormat;
+                    use farwing_codec::PixelFormat;
                     let expected = match (format.chroma, format.depth) {
-                        (1, 8) => WindowsCpuFormat::Nv12,
-                        (1, 10) => WindowsCpuFormat::P010,
-                        (3, 8) => WindowsCpuFormat::Ayuv,
-                        (3, 10) => WindowsCpuFormat::Y410,
+                        (1, 8) => PixelFormat::Nv12,
+                        (1, 10) => PixelFormat::P010,
+                        (3, 8) => PixelFormat::Ayuv,
+                        (3, 10) => PixelFormat::Y410,
                         _ => unreachable!(),
                     };
                     ensure!(frame.format == expected, "{}", crate::i18n::t().session.probe_software_format_mismatch);
@@ -428,8 +427,8 @@ fn decode_sample(
                     let ch = frame.coded_height as usize;
                     let plane = cw * ch;
                     let length = match frame.format {
-                        WindowsCpuFormat::Nv12 => plane * 3 / 2,
-                        WindowsCpuFormat::P010 => plane * 3,
+                        PixelFormat::Nv12 => plane * 3 / 2,
+                        PixelFormat::P010 => plane * 3,
                         _ => plane * 4,
                     };
                     ensure!(frame.data.len() == length, "{}", crate::i18n::t().session.probe_software_plane_mismatch);
@@ -439,7 +438,8 @@ fn decode_sample(
                             let (x, y) = (x as usize, y as usize);
                             let at = y * cw + x;
                             match frame.format {
-                                WindowsCpuFormat::Nv12 => {
+                                PixelFormat::Bgra => unreachable!(),
+                                PixelFormat::Nv12 => {
                                     let uv = plane + (y / 2 * cw + x / 2 * 2);
                                     [
                                         frame.data[at] as u16,
@@ -447,7 +447,7 @@ fn decode_sample(
                                         frame.data[uv + 1] as u16,
                                     ]
                                 }
-                                WindowsCpuFormat::P010 => {
+                                PixelFormat::P010 => {
                                     let uv = plane + y / 2 * cw + x / 2 * 2;
                                     let get = |i: usize| {
                                         u16::from_le_bytes(
@@ -456,12 +456,12 @@ fn decode_sample(
                                     };
                                     [get(at), get(uv), get(uv + 1)]
                                 }
-                                WindowsCpuFormat::Ayuv => [
+                                PixelFormat::Ayuv => [
                                     frame.data[at * 4 + 2] as u16,
                                     frame.data[at * 4 + 1] as u16,
                                     frame.data[at * 4] as u16,
                                 ],
-                                WindowsCpuFormat::Y410 => {
+                                PixelFormat::Y410 => {
                                     let v = u32::from_le_bytes(
                                         frame.data[at * 4..at * 4 + 4].try_into().unwrap(),
                                     );
@@ -544,4 +544,40 @@ fn check_codec_pattern(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::decoder::{NativeVideoDecoder, Picture, PlaybackTarget, detect_native_decoder_support};
+    use crate::media::selection::DecoderPreference;
+
+    #[test]
+    fn headless_software_decodes_h264_to_cpu_without_a_surface_writer() -> Result<()> {
+        let preference = DecoderPreference::from_hardware(false);
+        let options = crate::media::ConnectionMediaOptions { decoder: preference, ..Default::default() };
+        let mut profile = options.resolve(LocalDisplayInfo::FALLBACK)?;
+        profile.headless = true;
+        let capabilities = detect_native_decoder_support(profile)?;
+        assert!(capabilities.iter().all(|d| !d.hardware));
+        assert!(capabilities.iter().any(|d| d.codec == farwing_protocol::session::Codec::H264));
+
+        let format = Format { codec: VideoCodec::H264, chroma: 1, depth: 8 };
+        let size = (1280, 720);
+        let sample = first_picture(format, format.sample(size).unwrap());
+        let mut decoder = NativeVideoDecoder::open(
+            format.codec, size.0, size.1, 30, preference, Bytes::new(), &PlaybackTarget::headless(),
+        )?;
+        let batch = decoder.push(&sample, 17);
+        assert!(batch.input_error.is_none(), "{:?}", batch.input_error);
+        assert!(batch.output_issues.is_empty());
+        assert_eq!(batch.frames.len(), 1);
+        let frame = &batch.frames[0];
+        assert_eq!((frame.width, frame.height), size);
+        assert_eq!(frame.pts, 17);
+        assert!(matches!(frame.picture, Picture::Cpu(_)));
+        assert!(frame.picture.luma_hash(frame.width, frame.height).is_some());
+        assert_eq!(decoder.target().adapter(), None);
+        Ok(())
+    }
 }

@@ -77,6 +77,23 @@ pub(crate) fn computer_name() -> Result<String> {
 }
 
 impl Hardware {
+    pub(crate) fn profile(&self) -> crate::platform::DeviceProfile {
+        crate::platform::DeviceProfile {
+            platform: crate::product::PLATFORM,
+            name: self.name.clone(),
+            os: self.os.clone(),
+            hardware: Some(farwing_protocol::api::HardwareInfo {
+                cpu: self.cpu.clone(),
+                base_board: self.base_board.clone(),
+                video: self.video.clone(),
+                // Local diagnostics use MiB, registration uses bytes.
+                memory: self.memory.saturating_mul(1024 * 1024),
+                screen: self.screen.clone(),
+                mac: self.mac.clone(),
+            }),
+        }
+    }
+
     pub fn read() -> Result<Self> {
         let mut value = Self {
             name: computer_name()?,
@@ -164,6 +181,24 @@ impl Hardware {
         };
         Ok(value)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn profile_reports_bytes_and_keeps_diagnostics_local() {
+    let local = Hardware {
+        memory: 16_384,
+        system_uuid: "local-uuid".into(),
+        machine_guid: "local-guid".into(),
+        errors: vec!["local-error".into()],
+        ..Default::default()
+    };
+    let profile = local.profile();
+    let hardware = serde_json::to_value(profile.hardware).unwrap();
+    assert_eq!(hardware["memory"], 17_179_869_184_i64);
+    assert!(hardware.get("system_uuid").is_none());
+    assert!(hardware.get("machine_guid").is_none());
+    assert!(hardware.get("errors").is_none());
 }
 
 fn graphics() -> Result<Vec<String>> {
@@ -289,61 +324,6 @@ fn primary_mac() -> Result<String> {
     anyhow::bail!("{}", t().system.profile_adapter_list_changing)
 }
 
-/// This machine's IPv4 addresses on its LAN: Ethernet and Wi-Fi adapters
-/// that are up and have a gateway (virtual and tunnel adapters are left
-/// out), to tell a direct peer where to connect.
-pub(crate) fn lan_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
-    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-    let mut size = 16 * 1024u32;
-    for _ in 0..3 {
-        let mut storage = vec![0u64; (size as usize).div_ceil(8)];
-        let start = storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        let code = unsafe {
-            GetAdaptersAddresses(
-                u32::from(AF_INET.0),
-                GAA_FLAG_INCLUDE_GATEWAYS,
-                None,
-                Some(start),
-                &mut size,
-            )
-        };
-        if code == ERROR_BUFFER_OVERFLOW.0 && size <= 1024 * 1024 {
-            continue;
-        }
-        if code != 0 {
-            return Vec::new();
-        }
-        let mut addresses = Vec::new();
-        let mut next = start;
-        while !next.is_null() {
-            let adapter = unsafe { &*next };
-            next = adapter.Next;
-            if !matches!(adapter.IfType, 6 | 71)
-                || adapter.OperStatus != windows::Win32::NetworkManagement::Ndis::IfOperStatusUp
-                || adapter.FirstGatewayAddress.is_null()
-            {
-                continue;
-            }
-            let mut unicast = adapter.FirstUnicastAddress;
-            while !unicast.is_null() {
-                let entry = unsafe { &*unicast };
-                unicast = entry.Next;
-                let socket = entry.Address.lpSockaddr;
-                if socket.is_null() || unsafe { (*socket).sa_family } != AF_INET {
-                    continue;
-                }
-                let v4 = unsafe { &*socket.cast::<SOCKADDR_IN>() };
-                let ip = std::net::Ipv4Addr::from(u32::from_be(unsafe { v4.sin_addr.S_un.S_addr }));
-                if !ip.is_loopback() && !ip.is_link_local() && !addresses.contains(&ip) {
-                    addresses.push(ip);
-                }
-            }
-        }
-        return addresses;
-    }
-    Vec::new()
-}
-
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WallpaperSource {
     pub path: PathBuf,
@@ -358,6 +338,7 @@ impl WallpaperSource {
 }
 pub(crate) fn wallpaper_source() -> Result<WallpaperSource> {
     // The background host reads the user's wallpaper through the service.
+    #[cfg(feature = "host")]
     if super::host_service::resident::is_owner() {
         return super::host_service::requests::wallpaper_source();
     }
@@ -366,17 +347,20 @@ pub(crate) fn wallpaper_source() -> Result<WallpaperSource> {
 }
 struct WallpaperUser {
     owner: Option<String>,
-    token: Option<super::host_service::pipe::Handle>,
+    token: Option<super::Handle>,
 }
 impl WallpaperUser {
     fn enter() -> Result<Self> {
-        use super::host_service::{pipe::Handle, process, vault};
-        if vault::sid(std::process::id())? != "S-1-5-18" {
-            return Ok(Self {
-                owner: None,
-                token: None,
-            });
+        #[cfg(feature = "host")]
+        if super::host_service::vault::sid(std::process::id())? == "S-1-5-18" {
+            return Self::impersonate_owner();
         }
+        Ok(Self { owner: None, token: None })
+    }
+
+    #[cfg(feature = "host")]
+    fn impersonate_owner() -> Result<Self> {
+        use super::host_service::{pipe::Handle, process, vault};
         let owner = vault::owner()?.context(t().system.wallpaper_user_unregistered)?;
         let mut token = HANDLE::default();
         unsafe {
@@ -424,6 +408,7 @@ impl WallpaperUser {
         Ok(PathBuf::from(value?).join(r"Microsoft\Windows\Themes\TranscodedWallpaper"))
     }
 }
+#[cfg(feature = "host")]
 impl Drop for WallpaperUser {
     fn drop(&mut self) {
         if self.owner.is_some() && unsafe { windows::Win32::Security::RevertToSelf() }.is_err() {
@@ -548,6 +533,7 @@ fn transcoded_source(bytes: &[u8]) -> Option<PathBuf> {
 }
 
 pub(crate) fn wallpaper_image(source: &WallpaperSource) -> Result<Vec<u8>> {
+    #[cfg(feature = "host")]
     if super::host_service::resident::is_owner() {
         return super::host_service::requests::wallpaper_image(source);
     }

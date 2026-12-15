@@ -26,7 +26,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 /// TCP port of this process's endpoint, 0 when not listening (a profile has
@@ -85,7 +85,7 @@ impl Endpoint {
         router.set_port(Some(port));
         let cancel = CancellationToken::new();
         let shared = Arc::new(Shared {
-            client: client.clone(),
+            client,
             router,
             tls,
             local,
@@ -102,7 +102,7 @@ impl Endpoint {
         LISTENING.store(port, Ordering::Relaxed);
         tracing::info!(port, "direct endpoint listening");
         let lan = lan
-            .then(|| super::lan::Responder::start(client, Arc::clone(&shared) as Arc<dyn super::lan::Announcer>, cancel.child_token()))
+            .then(|| super::lan::Responder::start(Arc::clone(&shared) as Arc<dyn super::lan::Announcer>, cancel.child_token()))
             .flatten();
         Ok(Self {
             cancel,
@@ -417,8 +417,8 @@ impl Shared {
                     relation: authorized.relation,
                     grants: authorized.grants.clone(),
                     name: self.local.name.clone(),
-                    platform: farwing_protocol::Platform::Windows,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    platform: crate::product::PLATFORM,
+                    version: crate::product::VERSION.to_owned(),
                 },
             ),
         )
@@ -597,8 +597,8 @@ impl Shared {
                 DirectPaired {
                     grants: farwing_protocol::caps::all(),
                     name: self.local.name.clone(),
-                    platform: farwing_protocol::Platform::Windows,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    platform: crate::product::PLATFORM,
+                    version: crate::product::VERSION.to_owned(),
                 },
             ),
         )
@@ -831,7 +831,7 @@ impl Shared {
     #[allow(clippy::too_many_arguments)]
     async fn bridge<R, W>(
         &self,
-        mut reader: R,
+        reader: R,
         mut writer: W,
         hello: DirectHello,
         authorized: Authorized,
@@ -896,54 +896,26 @@ impl Shared {
         let result = async {
             write_frame(&mut writer, &Envelope::ack(&start_id, &started)).await?;
             tracing::info!(%peer, device = %hello.device_id, ?purpose, "direct session started");
-            // Frame reads are not cancel-safe: one task owns the read half.
-            let (frames_tx, mut frames) = mpsc::unbounded_channel();
-            let reading = tokio::spawn(async move {
-                loop {
-                    let frame = read_frame(&mut reader).await;
-                    let end = !matches!(frame, Ok(Some(_)));
-                    if frames_tx.send(frame).is_err() || end {
-                        break;
-                    }
-                }
-            });
-            let (out, mut out_rx) = mpsc::unbounded_channel::<Envelope>();
-            let writing = tokio::spawn(async move {
-                while let Some(envelope) = out_rx.recv().await {
-                    write_frame(&mut writer, &envelope).await?;
-                }
-                use tokio::io::AsyncWriteExt;
-                let _ = writer.shutdown().await;
-                Ok::<(), anyhow::Error>(())
-            });
-            let mut ping = tokio::time::interval(Duration::from_millis(wire::PING_INTERVAL_MS));
-            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let idle = Duration::from_millis(wire::IDLE_TIMEOUT_MS);
-            let mut idle_deadline = Instant::now() + idle;
+            let mut stream = farwing_net::signal::DirectStream::new(reader, writer);
             let ended = |why: &str| {
                 Envelope::new(types::SESSION_ENDED, SessionEnd { reason: why.to_owned() }).with_sid(&sid)
             };
             loop {
                 tokio::select! {
-                    frame = frames.recv() => match frame {
-                        Some(Ok(Some(envelope))) => {
-                            idle_deadline = Instant::now() + idle;
-                            match envelope.kind.as_str() {
-                                types::PING => { let _ = out.send(Envelope { kind: types::PONG.into(), ..envelope }); }
-                                types::PONG => {}
-                                types::RTC_OFFER | types::RTC_CANDIDATE
-                                    if envelope.sid.as_deref() == Some(sid.as_str()) =>
-                                {
-                                    self.router.inject(envelope);
-                                }
-                                types::SESSION_END => {
-                                    self.router.inject(ended(reason::CONTROLLER_LEFT));
-                                    break;
-                                }
-                                _ => {}
+                    frame = stream.next() => match frame {
+                        Ok(Some(envelope)) => match envelope.kind.as_str() {
+                            types::RTC_OFFER | types::RTC_CANDIDATE
+                                if envelope.sid.as_deref() == Some(sid.as_str()) =>
+                            {
+                                self.router.inject(envelope);
                             }
-                        }
-                        _ => {
+                            types::SESSION_END => {
+                                self.router.inject(ended(reason::CONTROLLER_LEFT));
+                                break;
+                            }
+                            _ => {}
+                        },
+                        Ok(None) | Err(_) => {
                             self.router.inject(ended(reason::CONTROLLER_LEFT));
                             break;
                         }
@@ -953,30 +925,20 @@ impl Shared {
                             // The host ended this participant; tell the
                             // controller as the server would.
                             let why = envelope.body::<SessionEnd>().map(|e| e.reason).unwrap_or_default();
-                            let _ = out.send(ended(&why));
+                            let _ = stream.send(ended(&why));
                             break;
                         }
-                        Some(envelope) => { let _ = out.send(envelope); }
+                        Some(envelope) => { let _ = stream.send(envelope); }
                         None => break,
                     },
-                    _ = ping.tick() => {
-                        let _ = out.send(Envelope::new(types::PING, farwing_protocol::realtime::Ping { t: chrono::Utc::now().timestamp_millis() }));
-                    }
-                    _ = tokio::time::sleep_until(idle_deadline) => {
-                        tracing::warn!("direct controller stopped responding");
-                        self.router.inject(ended(reason::CONTROLLER_LEFT));
-                        break;
-                    }
                     _ = self.cancel.cancelled() => {
-                        let _ = out.send(ended(reason::HOST_CLOSED));
+                        let _ = stream.send(ended(reason::HOST_CLOSED));
                         self.router.inject(ended(reason::HOST_CLOSED));
                         break;
                     }
                 }
             }
-            drop(out);
-            let _ = timeout(Duration::from_secs(2), writing).await;
-            reading.abort();
+            stream.close(Duration::from_secs(2)).await;
             Ok(())
         }
         .await;

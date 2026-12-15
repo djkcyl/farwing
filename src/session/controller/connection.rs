@@ -1,16 +1,16 @@
 //! Target resolution, restored preferences and connection setup.
 use super::{
     ConnectionProgressReporter, ConnectionSummary, ControllerConnection, assist,
-    await_media_startup, cancellable, report_progress, shared,
+    await_media_startup, cancellable, report_progress, shared, SESSIONS,
 };
-use crate::account::api::{ApiFailure, ErrorCode};
+use farwing_client_core::session::controller::target::{self, updated_target};
+use crate::session::negotiation::ControlPurpose;
 use crate::account::client::AuthenticatedClient;
-use crate::application::viewer::ConnectionProgress;
 use crate::i18n::t;
 use crate::media::{
     ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, detect_local_display,
 };
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -31,59 +31,14 @@ pub(super) struct ResolvedConnection {
     pub(super) audio_preferences: Option<crate::media::audio::AudioSettings>,
     pub(super) target_platform: farwing_protocol::Platform,
     pub(super) refresh_after_upgrade: bool,
-    pub(super) background: Option<crate::application::wallpaper::Source>,
-}
-
-/// The device being updated, among the account's own devices and those
-/// friends share with it (a friend's device updates too).
-fn updated_target<'a>(
-    list: &'a crate::account::api::DeviceList,
-    id: &str,
-) -> Result<&'a crate::account::api::DeviceInfo> {
-    list.devices
-        .iter()
-        .chain(&list.shared)
-        .find(|device| device.device_id == id)
-        .context(t().session.error_updated_device_missing)
+    pub(super) wallpaper_url: Option<String>,
 }
 
 impl ResolvedConnection {
-    async fn wait_for_updated_target(
-        &self,
-        reporter: Option<&ConnectionProgressReporter>,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        // Only a previously authenticated ReportError(-6) enables this wait.
-        // It polls ownership/readiness and never reissues an installation.
-        // Closing the retained viewer cancels the wait immediately.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let operation = async {
-            let mut readiness = crate::features::remote_upgrade::UpdateReadiness::default();
-            loop {
-                let devices = self.client.list_devices().await?;
-                let device = updated_target(&devices, &self.target_device_id)?;
-                device.validated_device_id()?;
-                anyhow::ensure!(device.platform == farwing_protocol::Platform::Windows, "{}", t().session.error_updated_platform_changed);
-                if readiness.observe(
-                    device.is_connected() && device.controlled_support && device.controllable,
-                    std::time::Instant::now(),
-                ) {
-                    tracing::info!(
-                        "updated target advertises readiness; attempting media connection"
-                    );
-                    return Ok(());
-                }
-                report_progress(reporter, 1, t().session.progress_waiting_update, "");
-                tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;
-            }
-        };
-        cancellable(cancel, async {
-            tokio::time::timeout_at(deadline, operation)
-                .await
-                .context(t().session.error_update_wait_timeout)?
-        })
-        .await
+    pub(super) fn target_image(&self) -> Option<(&str, &str)> {
+        self.wallpaper_url.as_deref().map(|url| (self.target_device_id.as_str(), url))
     }
+
     pub(super) async fn connect(
         &mut self,
         reporter: Option<&ConnectionProgressReporter>,
@@ -91,12 +46,15 @@ impl ResolvedConnection {
         retries: &mut u32,
     ) -> Result<ControllerConnection> {
         let key = shared::key(&self.controller_device_id, &self.target_device_id);
-        let _gate = shared::acquire_connection(&key, cancel).await?;
+        let _gate = SESSIONS.acquire_connection(&key, cancel).await?;
         if self.refresh_after_upgrade && self.assist.is_none() {
-            self.wait_for_updated_target(reporter, cancel).await?;
+            target::wait_for_updated_target(
+                &*self.client, &self.target_device_id, farwing_protocol::Platform::Windows,
+                reporter, cancel,
+            ).await?;
         }
         if self.assist.is_none()
-            && let Some(session) = shared::get(&key)
+            && let Some(session) = SESSIONS.get(&key)
         {
             let mut connection = ControllerConnection::from_shared(session, self.profile, true)?;
             let session = Arc::clone(&connection.forwarder.session);
@@ -108,10 +66,7 @@ impl ResolvedConnection {
                 let store = self.client.viewing_settings_store(&self.target_device_id)?;
                 if let Some(saved) = store.load().await? {
                     let preferences =
-                        crate::features::stream_control::StreamControlPreferences::from_saved(
-                            saved,
-                            self.profile,
-                        );
+                        crate::features::stream_control::saved_preferences(saved);
                     if !handle.snapshot().ready {
                         let _ = handle.restore_preferences(preferences);
                     }
@@ -137,7 +92,10 @@ impl ResolvedConnection {
                 store.restore_device(&handle).await;
                 connection.preference_writer = Some(store.clone().bind(handle.clone()));
                 connection.local_preference_writer = Some(store.bind_local_preferences(handle));
-                connection.activate_viewing().await
+                if !self.profile.camera_only {
+                    connection.activate_viewing().await?;
+                }
+                Ok(())
             };
             if let Err(error) =
                 cancellable(cancel, await_media_startup(session.ended(), setup)).await
@@ -167,7 +125,14 @@ impl ResolvedConnection {
         let mut pake_key = None;
         let room = if let Some(assist) = &mut self.assist {
             let reply = assist
-                .join(&self.client, &self.controller_device_id, &self.visit, reporter, cancel)
+                .join(
+                    &*self.client,
+                    &self.controller_device_id,
+                    &self.visit,
+                    reporter,
+                    cancel,
+                    &crate::transport::direct::client::ProfileHistory,
+                )
                 .await?;
             pake_key = reply.pake_key;
             self.target_device_id = reply.host.device_id.clone();
@@ -177,48 +142,10 @@ impl ResolvedConnection {
             }
             reply.ticket
         } else {
-            loop {
-                match cancellable(
-                    cancel,
-                    self.client.join_device(
-                        &self.target_device_id,
-                        if self.profile.camera_only {
-                            crate::account::api::Purpose::Camera
-                        } else if self.profile.audio_only {
-                            crate::account::api::Purpose::Audio
-                        } else {
-                            crate::account::api::Purpose::Desktop
-                        },
-                        &self.visit,
-                    ),
-                )
-                .await
-                {
-                    Ok(room) => break room,
-                    Err(error) => {
-                        // Only retry outcomes the server marks as transient.
-                        let retryable = error.downcast_ref::<ApiFailure>().is_some_and(|failure| {
-                            failure.code.retryable() && failure.code != ErrorCode::Network
-                                || matches!(failure.code, ErrorCode::Conflict)
-                        });
-                        if cancel.is_cancelled() || !retryable || *retries >= 5 {
-                            return Err(error);
-                        }
-                        *retries += 1;
-                        report_progress(
-                            reporter,
-                            3,
-                            t().session.progress_requesting_session_again,
-                            (t().session.progress_session_retry)(&error.to_string(), *retries),
-                        );
-                        cancellable(cancel, async {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                            Ok(())
-                        })
-                        .await?;
-                    }
-                }
-            }
+            target::join(
+                &*self.client, &self.target_device_id, ControlPurpose::media(self.profile),
+                &self.visit, retries, cancel, reporter,
+            ).await?
         };
         if self.refresh_after_upgrade {
             // Rejoining the room establishes that the target is back online.
@@ -260,10 +187,7 @@ impl ResolvedConnection {
             match cancellable(cancel, store.load()).await {
                 Ok(Some(settings)) => {
                     self.preferences = Some(
-                        crate::features::stream_control::StreamControlPreferences::from_saved(
-                            settings,
-                            self.profile,
-                        ),
+                        crate::features::stream_control::saved_preferences(settings),
                     )
                 }
                 Ok(None) => {}
@@ -274,10 +198,7 @@ impl ResolvedConnection {
         if let Some(device) = saved_device {
             let profile = self.profile;
             let preferences = self.preferences.get_or_insert_with(|| {
-                crate::features::stream_control::StreamControlPreferences::from_saved(
-                    crate::features::stream_control::default_settings(profile),
-                    profile,
-                )
+                crate::features::stream_control::saved_preferences(crate::features::stream_control::default_settings(profile))
             });
             preferences.device.get_or_insert(device);
         }
@@ -336,19 +257,13 @@ impl ResolvedConnection {
             self.audio_preferences.expect("resolved audio settings"),
             reporter,
             cancel,
-            if self.profile.camera_only {
-                crate::session::negotiation::ControlPurpose::Camera
-            } else if self.profile.audio_only {
-                crate::session::negotiation::ControlPurpose::Audio
-            } else {
-                crate::session::negotiation::ControlPurpose::Viewing
-            },
+            ControlPurpose::media(self.profile),
         )
         .await?;
         connection.follow_forwarding(&self.client, session_id).await;
         let handle = connection.stream_control_handle();
         if self.assist.is_none() {
-            shared::register(key, &connection.forwarder.session, self.client.ended());
+            SESSIONS.register(key, &connection.forwarder.session, self.client.ended());
         }
         if self.assist.is_none() && self.target_platform == farwing_protocol::Platform::Windows {
             handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
@@ -417,44 +332,8 @@ pub(super) async fn resolve_connection_with_client(
     report_progress(reporter, 1, t().session.progress_reading_local, "");
     report_progress(reporter, 2, t().session.progress_checking_device, "");
     let devices = client.list_devices().await?;
-    if let Some(id) = target_id {
-        crate::account::api::validate_device_id(id)?;
-    }
-    if target_id.map_or(devices.current_device.alias == alias, |id| {
-        devices.current_device.device_id == id
-    }) {
-        bail!("{}", t().session.error_connect_to_self);
-    }
-
-    let matches = devices
-        .devices
-        .iter()
-        .chain(&devices.shared)
-        .filter(|device| target_id.map_or(device.alias == alias, |id| device.device_id == id))
-        .collect::<Vec<_>>();
-    let device = match matches.as_slice() {
-        [] => bail!("{}", (t().session.error_no_device_named)(alias)),
-        [device] => *device,
-        _ => bail!("{}", (t().session.error_several_devices_named)(alias)),
-    };
-    let background =
-        crate::application::wallpaper::Source::new(&device.device_id, &device.wallpaper_url);
-    if let Some(reporter) = reporter {
-        reporter(ConnectionProgress::background(background.clone()));
-    }
-    if !device.platform.is_desktop() {
-        bail!("{}", t().session.error_management_only_device);
-    }
-    if !device.is_connected() {
-        bail!("{}", (t().session.error_device_offline)(alias));
-    }
-    if !device.controlled_support || !device.controllable {
-        bail!("{}", (t().session.error_device_not_controllable)(alias));
-    }
-    if device.is_shared() && !device.granted(farwing_protocol::caps::VIEW) {
-        bail!("{}", (t().session.error_device_not_shared_for_viewing)(alias));
-    }
-    let _gate = shared::connection_gate(&shared::key(&client.device_id(), &device.device_id))
+    let device = target::resolve(&devices, alias, target_id, reporter)?;
+    let _gate = SESSIONS.connection_gate(&shared::key(&client.device_id(), &device.device_id))
         .lock_owned()
         .await;
 
@@ -494,28 +373,6 @@ pub(super) async fn resolve_connection_with_client(
         audio_preferences: None,
         target_platform: device.platform,
         refresh_after_upgrade: false,
-        background: Some(background),
+        wallpaper_url: Some(device.wallpaper_url.clone()),
     })
-}
-
-#[cfg(test)]
-mod updated_target_tests {
-    #[test]
-    fn a_friends_device_is_found_after_its_update() {
-        let device = |id: &str| {
-            format!(
-                r#"{{"device_id":"{id}","status":"online","platform":"windows","capabilities":["host"],"policy":{{"control":true}},"version":"0.1.3"}}"#
-            )
-        };
-        let list: crate::account::api::DeviceList = serde_json::from_str(&format!(
-            r#"{{"current_device":{},"own":[{}],"shared":[{}]}}"#,
-            device("aaaaaaaaaaaaaaaa"),
-            device("bbbbbbbbbbbbbbbb"),
-            device("cccccccccccccccc")
-        ))
-        .unwrap();
-        assert!(super::updated_target(&list, "bbbbbbbbbbbbbbbb").is_ok());
-        assert!(super::updated_target(&list, "cccccccccccccccc").is_ok());
-        assert!(super::updated_target(&list, "dddddddddddddddd").is_err());
-    }
 }

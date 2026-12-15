@@ -250,8 +250,10 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
-        let UiEvent::Repaint(event) = event else {
-            return;
+        let event = match event {
+            UiEvent::Repaint(event) => event,
+            #[cfg(feature = "desktop")]
+            UiEvent::Request(_) => return,
         };
         if !self.owns(event.window) {
             return;
@@ -371,9 +373,11 @@ impl ConnectingWindowsRunner {
             event_loop.exit();
         }
     }
+    #[cfg(feature = "desktop")]
     pub(crate) fn closed(&self) -> bool {
         self.close_requested
     }
+    #[cfg(feature = "desktop")]
     pub(crate) fn error(&self) -> Option<String> {
         self.fatal_error.clone()
     }
@@ -381,6 +385,7 @@ impl ConnectingWindowsRunner {
         self.window.as_ref().is_some_and(|w| w.id() == id)
             || self.screens.as_ref().is_some_and(|s| s.owns(id))
     }
+    #[cfg(feature = "desktop")]
     pub(crate) fn focus(&self) {
         if let Some(window) = &self.window {
             window.set_visible(true);

@@ -13,11 +13,11 @@ impl ConnectionProgressApp {
                 ui.add_space(12.0);
                 ui.label(
                     egui::RichText::new(if failed && self.current.ended {
-                        t().viewer.connection_ended
+                        t().session.connection_ended
                     } else if failed {
                         t().viewer.connection_failed
                     } else if ready {
-                        t().viewer.connected
+                        t().session.connected
                     } else {
                         t().viewer.connecting
                     })
@@ -240,13 +240,14 @@ impl ConnectionProgressApp {
                             .truncate(),
                         );
                         content.add_space(10.0);
+                        let session = &t().session;
                         let t = &t().viewer;
                         let phase = if failed && self.current.ended {
-                            t.connection_ended
+                            session.connection_ended
                         } else if failed {
                             t.connection_failed
                         } else if ready {
-                            t.connected
+                            session.connected
                         } else {
                             match self.current.step {
                                 0..=2 => t.phase_checking_device,

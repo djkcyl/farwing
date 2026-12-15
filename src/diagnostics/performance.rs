@@ -606,6 +606,181 @@ struct RateState {
     unrepaired_loss_percent: f64,
 }
 
+impl farwing_net::rtc::receive::ReceiveStats for PerformanceMonitor {
+    fn record_rtp_packet(&self, bytes: usize) {
+        // Decrypted received RTP bytes (primary + actual RTX/FEC), not pure
+        // encoded video bytes, estimated bandwidth, or reconstructed FEC bytes.
+        self.inner
+            .received_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        let session = self.session.as_ref().unwrap_or(&self.inner);
+        session.session_packets.2.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn record_primary_arrival(&self, expected: u64) {
+        self.inner
+            .expected_packets
+            .fetch_add(expected, Ordering::Relaxed);
+        self.inner.arrived_packets.fetch_add(1, Ordering::Relaxed);
+        let session = self.session.as_ref().unwrap_or(&self.inner);
+        session.session_packets.0.fetch_add(expected, Ordering::Relaxed);
+        session.session_packets.1.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set_nack_state(&self, outstanding: usize, final_lost_packets: u64) {
+        self.inner
+            .outstanding_nacks
+            .store(outstanding as u64, Ordering::Relaxed);
+        self.inner
+            .final_lost_packets
+            .store(final_lost_packets, Ordering::Relaxed);
+    }
+
+    fn set_ingress_queue_packets(&self, packets: usize) {
+        let packets = packets as u64;
+        self.inner
+            .ingress_queue_packets
+            .store(packets, Ordering::Relaxed);
+        self.inner
+            .ingress_queue_peak_packets
+            .fetch_max(packets, Ordering::Relaxed);
+    }
+
+    fn set_frame_buffer_frames(&self, frames: usize) {
+        let frames = frames as u64;
+        self.inner
+            .frame_buffer_frames
+            .store(frames, Ordering::Relaxed);
+        self.inner
+            .frame_buffer_peak_frames
+            .fetch_max(frames, Ordering::Relaxed);
+    }
+
+    fn record_video_rtp_arrival(&self, timestamp: u32) {
+        let now = Instant::now();
+        let mut timing = mutex_lock(&self.inner.rtp_timing);
+        timing.last_arrival = Some(now);
+        let Some(base_arrival) = timing.base_arrival else {
+            timing.base_arrival = Some(now);
+            timing.base_timestamp = timestamp;
+            return;
+        };
+        let arrival_ticks = now.duration_since(base_arrival).as_secs_f64() * 90_000.0;
+        let timestamp_ticks = f64::from(timestamp.wrapping_sub(timing.base_timestamp) as i32);
+        let transit_ticks = arrival_ticks - timestamp_ticks;
+        if let Some(previous) = timing.previous_transit_ticks {
+            let delta = (transit_ticks - previous).abs();
+            timing.jitter_ticks += (delta - timing.jitter_ticks) / 16.0;
+        }
+        timing.previous_transit_ticks = Some(transit_ticks);
+        let jitter_micros =
+            (timing.jitter_ticks * 1_000_000.0 / 90_000.0).clamp(0.0, u64::MAX as f64) as u64;
+        self.inner
+            .rtp_jitter_micros
+            .store(jitter_micros, Ordering::Relaxed);
+    }
+
+    fn record_rtx_packet(&self, recovered: bool) {
+        self.inner
+            .rtx_packets_received
+            .fetch_add(1, Ordering::Relaxed);
+        if recovered {
+            self.inner
+                .rtx_packets_accepted
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_fec_packet_received(&self) {
+        self.inner
+            .fec_packets_received
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_fec_recovered(&self, recovered_packets: usize) {
+        self.inner
+            .fec_packets_recovered
+            .fetch_add(recovered_packets as u64, Ordering::Relaxed);
+    }
+
+    fn record_predecode_drops(&self, frames: usize) {
+        self.inner
+            .predecode_dropped_frames
+            .fetch_add(frames as u64, Ordering::Relaxed);
+    }
+
+    fn record_received_frame(
+        &self,
+        assembly_delay: Duration,
+        rtp_timestamp: u32,
+        assembled_at: Instant,
+        keyframe: bool,
+        sending_delay_ms: Option<u16>,
+        playout_hold: Duration,
+    ) {
+        self.inner.received_frames.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .assembly_delay_micros
+            .store(duration_micros(assembly_delay), Ordering::Relaxed);
+        self.inner
+            .playout_hold_micros
+            .store(duration_micros(playout_hold), Ordering::Relaxed);
+        self.push_sample_event(PerformanceSampleEvent::Received {
+            rtp_timestamp,
+            assembled_at,
+            sending_delay_ms,
+            playout_hold,
+        });
+
+        if self.inner.stream_switch_active.load(Ordering::Relaxed) {
+            let mut stream_switch = mutex_lock(&self.inner.stream_switch);
+            if let Some(switch) = stream_switch.as_mut()
+                && !matches!(
+                    switch.stage,
+                    StreamSwitchStage::Presented | StreamSwitchStage::Failed
+                )
+            {
+                let previous = switch.previous_received_at.replace(assembled_at);
+                if keyframe && switch.receive_gap.is_none() {
+                    switch.receive_gap =
+                        previous.and_then(|previous| assembled_at.checked_duration_since(previous));
+                }
+            }
+        }
+    }
+
+    fn set_switch_pending(&self, pending: bool) {
+        let now = duration_micros(Instant::now().duration_since(self.inner.started_at)).max(1);
+        if pending {
+            let _ = self.inner.switch_pending_micros.compare_exchange(
+                0,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        } else {
+            self.inner.switch_pending_micros.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn set_playout_timing(
+        &self,
+        target_delay: Duration,
+        jitter_delay: Duration,
+        low_latency: bool,
+    ) {
+        self.inner
+            .target_playout_delay_micros
+            .store(duration_micros(target_delay), Ordering::Relaxed);
+        self.inner
+            .jitter_playout_delay_micros
+            .store(duration_micros(jitter_delay), Ordering::Relaxed);
+        self.inner
+            .low_latency_playout
+            .store(u64::from(low_latency), Ordering::Relaxed);
+    }
+}
+
 impl PerformanceMonitor {
     pub fn new(quality: impl Into<String>) -> Self {
         let now = Instant::now();
@@ -735,28 +910,6 @@ impl PerformanceMonitor {
         }
     }
 
-    pub(crate) fn record_rtp_packet(&self, bytes: usize) {
-        // Decrypted received RTP bytes (primary + actual RTX/FEC), not pure
-        // encoded video bytes, estimated bandwidth, or reconstructed FEC bytes.
-        self.inner
-            .received_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
-        let session = self.session.as_ref().unwrap_or(&self.inner);
-        session.session_packets.2.fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    /// One packet arrived on the primary media SSRC (padding included, not
-    /// RTX or FEC repair), making `expected` more packets known to be sent.
-    pub(crate) fn record_primary_arrival(&self, expected: u64) {
-        self.inner
-            .expected_packets
-            .fetch_add(expected, Ordering::Relaxed);
-        self.inner.arrived_packets.fetch_add(1, Ordering::Relaxed);
-        let session = self.session.as_ref().unwrap_or(&self.inner);
-        session.session_packets.0.fetch_add(expected, Ordering::Relaxed);
-        session.session_packets.1.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Primary video packets known to be sent, those that arrived, and RTP
     /// bytes received, over all tracks of the session.
     pub(crate) fn media_counts(&self) -> (u64, u64, u64) {
@@ -766,128 +919,6 @@ impl PerformanceMonitor {
             session.session_packets.1.load(Ordering::Relaxed),
             session.session_packets.2.load(Ordering::Relaxed),
         )
-    }
-
-    pub(crate) fn set_nack_state(&self, outstanding: usize, final_lost_packets: u64) {
-        self.inner
-            .outstanding_nacks
-            .store(outstanding as u64, Ordering::Relaxed);
-        self.inner
-            .final_lost_packets
-            .store(final_lost_packets, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_ingress_queue_packets(&self, packets: usize) {
-        let packets = packets as u64;
-        self.inner
-            .ingress_queue_packets
-            .store(packets, Ordering::Relaxed);
-        self.inner
-            .ingress_queue_peak_packets
-            .fetch_max(packets, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_frame_buffer_frames(&self, frames: usize) {
-        let frames = frames as u64;
-        self.inner
-            .frame_buffer_frames
-            .store(frames, Ordering::Relaxed);
-        self.inner
-            .frame_buffer_peak_frames
-            .fetch_max(frames, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_video_rtp_arrival(&self, timestamp: u32) {
-        let now = Instant::now();
-        let mut timing = mutex_lock(&self.inner.rtp_timing);
-        timing.last_arrival = Some(now);
-        let Some(base_arrival) = timing.base_arrival else {
-            timing.base_arrival = Some(now);
-            timing.base_timestamp = timestamp;
-            return;
-        };
-        let arrival_ticks = now.duration_since(base_arrival).as_secs_f64() * 90_000.0;
-        let timestamp_ticks = f64::from(timestamp.wrapping_sub(timing.base_timestamp) as i32);
-        let transit_ticks = arrival_ticks - timestamp_ticks;
-        if let Some(previous) = timing.previous_transit_ticks {
-            let delta = (transit_ticks - previous).abs();
-            timing.jitter_ticks += (delta - timing.jitter_ticks) / 16.0;
-        }
-        timing.previous_transit_ticks = Some(transit_ticks);
-        let jitter_micros =
-            (timing.jitter_ticks * 1_000_000.0 / 90_000.0).clamp(0.0, u64::MAX as f64) as u64;
-        self.inner
-            .rtp_jitter_micros
-            .store(jitter_micros, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_rtx_packet(&self, recovered: bool) {
-        self.inner
-            .rtx_packets_received
-            .fetch_add(1, Ordering::Relaxed);
-        if recovered {
-            self.inner
-                .rtx_packets_accepted
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn record_fec_packet_received(&self) {
-        self.inner
-            .fec_packets_received
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_fec_recovered(&self, recovered_packets: usize) {
-        self.inner
-            .fec_packets_recovered
-            .fetch_add(recovered_packets as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_predecode_drops(&self, frames: usize) {
-        self.inner
-            .predecode_dropped_frames
-            .fetch_add(frames as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_received_frame(
-        &self,
-        assembly_delay: Duration,
-        rtp_timestamp: u32,
-        assembled_at: Instant,
-        keyframe: bool,
-        sending_delay_ms: Option<u16>,
-        playout_hold: Duration,
-    ) {
-        self.inner.received_frames.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .assembly_delay_micros
-            .store(duration_micros(assembly_delay), Ordering::Relaxed);
-        self.inner
-            .playout_hold_micros
-            .store(duration_micros(playout_hold), Ordering::Relaxed);
-        self.push_sample_event(PerformanceSampleEvent::Received {
-            rtp_timestamp,
-            assembled_at,
-            sending_delay_ms,
-            playout_hold,
-        });
-
-        if self.inner.stream_switch_active.load(Ordering::Relaxed) {
-            let mut stream_switch = mutex_lock(&self.inner.stream_switch);
-            if let Some(switch) = stream_switch.as_mut()
-                && !matches!(
-                    switch.stage,
-                    StreamSwitchStage::Presented | StreamSwitchStage::Failed
-                )
-            {
-                let previous = switch.previous_received_at.replace(assembled_at);
-                if keyframe && switch.receive_gap.is_none() {
-                    switch.receive_gap =
-                        previous.and_then(|previous| assembled_at.checked_duration_since(previous));
-                }
-            }
-        }
     }
 
     pub(crate) fn record_decoded_frame(
@@ -1049,22 +1080,6 @@ impl PerformanceMonitor {
         }
     }
 
-    /// The picture waits to come through another connection (`true`), or
-    /// no longer does.
-    pub(crate) fn set_switch_pending(&self, pending: bool) {
-        let now = duration_micros(Instant::now().duration_since(self.inner.started_at)).max(1);
-        if pending {
-            let _ = self.inner.switch_pending_micros.compare_exchange(
-                0,
-                now,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        } else {
-            self.inner.switch_pending_micros.store(0, Ordering::Relaxed);
-        }
-    }
-
     /// How long the picture has waited to come through another connection.
     pub(crate) fn switch_pending(&self) -> Option<Duration> {
         let since = self.inner.switch_pending_micros.load(Ordering::Relaxed);
@@ -1137,23 +1152,6 @@ impl PerformanceMonitor {
                 .map_or(u64::MAX, duration_micros),
             Ordering::Relaxed,
         );
-    }
-
-    pub(crate) fn set_playout_timing(
-        &self,
-        target_delay: Duration,
-        jitter_delay: Duration,
-        low_latency: bool,
-    ) {
-        self.inner
-            .target_playout_delay_micros
-            .store(duration_micros(target_delay), Ordering::Relaxed);
-        self.inner
-            .jitter_playout_delay_micros
-            .store(duration_micros(jitter_delay), Ordering::Relaxed);
-        self.inner
-            .low_latency_playout
-            .store(u64::from(low_latency), Ordering::Relaxed);
     }
 
     pub(crate) fn set_connection(&self, connection: impl Into<String>) {

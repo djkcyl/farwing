@@ -1,6 +1,7 @@
 //! System events that interrupt hosting: suspend and a change of the active
 //! Windows session (fast user switching, a remote desktop takeover).
 //! Participants are told before the interruption (`HOST_EVENT`, §10).
+#[cfg(feature = "host")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
@@ -17,10 +18,12 @@ pub(crate) enum Event {
     Suspending,
     Resumed,
     /// Another Windows session became the active console session.
+    #[cfg(feature = "host")]
     SessionSwitched,
 }
 
 static HANDLER: std::sync::OnceLock<fn(Event)> = std::sync::OnceLock::new();
+#[cfg(feature = "host")]
 static STARTED: AtomicBool = AtomicBool::new(false);
 static POWER_REGISTERED: std::sync::Once = std::sync::Once::new();
 /// Woken when the system resumes from sleep (for a viewer: its network
@@ -30,6 +33,7 @@ pub(crate) static RESUMED: tokio::sync::Notify = tokio::sync::Notify::const_new(
 /// How long the suspend notification is held so a just-queued frame leaves
 /// before the network goes down.
 const SUSPEND_GRACE: Duration = Duration::from_millis(300);
+#[cfg(feature = "host")]
 const SESSION_POLL: Duration = Duration::from_secs(1);
 
 unsafe extern "system" fn power_callback(
@@ -57,6 +61,7 @@ unsafe extern "system" fn power_callback(
 /// Report events to `handler` for the rest of the process (idempotent; the
 /// first handler wins). Handlers run on system or watcher threads and must
 /// only queue work.
+#[cfg(feature = "host")]
 pub(crate) fn start(handler: fn(Event)) {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;

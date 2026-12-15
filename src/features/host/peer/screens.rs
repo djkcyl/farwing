@@ -1,11 +1,13 @@
 use crate::i18n::t;
+use crate::media::desktop_tracks;
 mod actions;
 mod headless;
 // Fixed negotiated video-track pool; captures are attached/detached independently.
 use super::{Published, media};
 use crate::features::host::{
-    Lease, VideoConfig, capture, format::Negotiated, lock, track::VideoTrack, transport::Transport,
+    Lease, VideoConfig, capture, format::Negotiated, lock,
 };
+use farwing_net::send::{Timeline, Transport, VideoTrack};
 use crate::platform::display::topology::{Target, Topology};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -21,8 +23,6 @@ use webrtc::{
     peer_connection::RTCPeerConnection, rtp_transceiver::rtp_sender::RTCRtpSender,
     track::track_local::TrackLocal,
 };
-
-pub(crate) const TRACK_COUNT: usize = 5;
 
 #[derive(Clone)]
 pub(super) struct Inventory {
@@ -193,7 +193,7 @@ pub(crate) struct Slot {
     pub transport: Transport,
     pub sender: Arc<RTCRtpSender>,
     track: Arc<VideoTrack>,
-    clock: Arc<media::Timeline>,
+    clock: Arc<Timeline>,
     worker: Option<media::Worker>,
     observer: Option<tokio::task::JoinHandle<()>>,
     lease: Option<Lease>,
@@ -358,7 +358,9 @@ impl Screens {
                 .lease
                 .prepare_media(screen.clone(), deferred.encoding.gpu_compatibility)
                 .await?;
-            let capabilities = deferred.encoding.select(&media.codecs)?;
+            let capabilities = deferred
+                .encoding
+                .select(&media.codecs, crate::media::publish::backend_filter())?;
             let mut options = deferred.options.clone();
             options.stream = self.stream;
             let prepared = crate::features::host::desktop::Prepared::new(
@@ -427,7 +429,8 @@ impl Screens {
     }
     /// The stream as this participant gets it.
     pub(crate) fn stream_state(&self) -> crate::features::stream_control::wire::StreamState {
-        use crate::features::host::parameters::{Target, Tier};
+        use crate::features::host::parameters::Target;
+        use crate::media::geometry::Tier;
         use crate::features::stream_control::wire::{self, Quality};
         let revision = *self.reports.changed.borrow();
         let tracks = self
@@ -467,7 +470,7 @@ impl Screens {
     }
     /// The tier automatic quality settled at for this participant, if it
     /// runs in automatic quality.
-    pub(super) fn settled_tier(reports: &Reports) -> Option<crate::features::host::parameters::Tier> {
+    pub(super) fn settled_tier(reports: &Reports) -> Option<crate::media::geometry::Tier> {
         reports
             .media()
             .into_iter()
@@ -495,22 +498,22 @@ impl Screens {
             media_ready: Arc::new(Ready::default()),
             catalog: Mutex::default(),
             current: AtomicI32::new(selected.as_ref().map_or(-1, |s| s.id)),
-            publications: (0..TRACK_COUNT).map(|_| Mutex::new(None)).collect(),
-            pointers: (0..TRACK_COUNT).map(|_| Arc::default()).collect(),
+            publications: (0..desktop_tracks::VIDEO.len()).map(|_| Mutex::new(None)).collect(),
+            pointers: (0..desktop_tracks::VIDEO.len()).map(|_| Arc::default()).collect(),
             changed: watch::channel(0).0,
             recovery: Arc::default(),
             forwarded: Arc::default(),
         });
         let mut slots = Vec::new();
-        for index in 0..TRACK_COUNT {
+        for (index, id) in desktop_tracks::VIDEO.into_iter().enumerate() {
             let negotiated = Arc::new(negotiated.for_track());
             let transport = if index == 0 {
                 network.clone()
             } else {
                 network.fork(index)
             };
-            let track = Arc::new(VideoTrack::new(
-                index,
+            let track = Arc::new(VideoTrack::named(
+                id,
                 initial.format.codec,
                 negotiated.clone(),
             ));
@@ -530,7 +533,7 @@ impl Screens {
                 transport,
                 sender,
                 track,
-                clock: media::Timeline::new(),
+                clock: Timeline::new(),
                 worker: None,
                 observer: None,
                 lease: None,

@@ -2,100 +2,66 @@
 //! display, and the stream it starts with. Purpose, type and identity come
 //! from the session ticket and are stated to the host by the server.
 
-use anyhow::{Result, bail};
-use farwing_protocol::api::Purpose;
+use anyhow::Result;
 use farwing_protocol::realtime::SessionStart;
-use farwing_protocol::session::{ConnectOptions, Decoder, LocalDisplay};
-use uuid::Uuid;
-
+use farwing_protocol::session::Decoder;
+use crate::features::stream_control::{StreamControlPreferences, default_settings, saved_preferences};
+use farwing_client_core::features::stream_control::controller::connect_options;
 use crate::media::ConnectionMediaProfile;
-
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ControlPurpose {
-    Viewing,
-    Audio,
-    PortMapping,
-    FileTransfer,
-    Diagnostics,
-    /// The host's cameras only.
-    Camera,
-}
-
-impl ControlPurpose {
-    pub(crate) fn wire(self) -> Purpose {
-        match self {
-            Self::Viewing => Purpose::Desktop,
-            Self::Audio => Purpose::Audio,
-            Self::PortMapping => Purpose::Ports,
-            Self::FileTransfer => Purpose::Files,
-            Self::Diagnostics => Purpose::Diagnostics,
-            Self::Camera => Purpose::Camera,
-        }
-    }
-}
+pub(crate) use farwing_client_core::session::signal::negotiation::ControlPurpose;
 
 pub(crate) fn build_session_start(
     controller_device_id: &str,
     decoders: &[Decoder],
     profile: ConnectionMediaProfile,
-    preferences: Option<crate::features::stream_control::StreamControlPreferences>,
+    preferences: Option<StreamControlPreferences>,
     purpose: ControlPurpose,
+    visit: &str,
 ) -> Result<SessionStart> {
-    if !farwing_protocol::ids::is_device_id(controller_device_id) {
-        bail!("cannot build a session request for an invalid device identifier");
-    }
-    if decoders.is_empty() {
-        bail!("cannot build a session request without a usable video decoder");
-    }
-    Ok(SessionStart {
-        attempt_id: Uuid::new_v4().to_string(),
-        options: connect_options(decoders, profile, preferences),
-        purpose: Some(purpose.wire()),
-        visit: String::new(),
-    })
+    let preferences = preferences.unwrap_or_else(|| saved_preferences(default_settings(profile)));
+    let display_hdr = preferences.settings.hdr && crate::platform::display_hdr::any_hdr();
+    let e2ee_only = crate::transport::nat::settings::current().e2ee_only;
+    farwing_client_core::session::signal::negotiation::build_session_start(
+        controller_device_id,
+        connect_options(decoders, profile, preferences, display_hdr, e2ee_only),
+        purpose,
+        visit,
+    )
 }
 
-fn connect_options(
-    decoders: &[Decoder],
-    profile: ConnectionMediaProfile,
-    preferences: Option<crate::features::stream_control::StreamControlPreferences>,
-) -> ConnectOptions {
-    // The confirmed choices from the start: the host does not start at
-    // defaults and switch once video runs.
-    let settings = preferences.map_or_else(
-        || {
-            crate::features::stream_control::StreamControlPreferences::from_saved(
-                crate::features::stream_control::default_settings(profile),
-                profile,
-            )
-        },
-        |p| p,
-    );
-    let device = settings.device.unwrap_or_default();
-    let mut stream = crate::features::stream_control::Wanted {
-        settings: settings.settings,
-        display: profile.local_display,
-        codec: profile.codec.preferred(),
-        // The host draws the cursor into the picture unless this viewer
-        // draws it (controlling with the local or smart pointer); the
-        // policy follows the session from there.
-        cursor: !device.control_enabled
-            || device.mouse_mode == crate::features::remote_input::MouseMode::Remote,
-        weak_network: device.weak_network,
-        cinema: device.cinema,
-    }
-    .stream();
-    // HDR needs a 10-bit decoder and an HDR display here.
-    stream.hdr &= decoders.iter().any(|d| d.bit10) && crate::platform::display_hdr::any_hdr();
-    ConnectOptions {
-        decoders: decoders.to_vec(),
-        display: Some(LocalDisplay {
-            width: profile.local_display.width,
-            height: profile.local_display.height,
-            scale: 0,
-        }),
-        stream: Some(stream),
-        e2ee_only: crate::transport::nat::settings::current().e2ee_only,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use farwing_protocol::api::Purpose;
+
+    #[test]
+    fn session_start_keeps_purpose_visit_and_decoder_requirements() -> Result<()> {
+        let profile = ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?;
+        let decoder = Decoder {
+            codec: farwing_protocol::session::Codec::H264,
+            chroma444: false,
+            bit10: false,
+            width: 1920,
+            height: 1080,
+            hardware: false,
+            av1_visible_size: false,
+        };
+        let id = "a2b3c4d5e6f7g2h3";
+        for (purpose, wire, visit) in [
+            (ControlPurpose::Viewing, Purpose::Desktop, "direct-visit"),
+            (ControlPurpose::Audio, Purpose::Audio, ""),
+            (ControlPurpose::Camera, Purpose::Camera, ""),
+            (ControlPurpose::FileTransfer, Purpose::Files, ""),
+            (ControlPurpose::PortMapping, Purpose::Ports, ""),
+            (ControlPurpose::Diagnostics, Purpose::Diagnostics, ""),
+        ] {
+            let start = build_session_start(id, &[decoder], profile, None, purpose, visit)?;
+            assert_eq!(start.purpose, Some(wire));
+            assert_eq!(start.visit, visit);
+            assert_eq!(start.options.decoders, [decoder]);
+            assert!(build_session_start(id, &[], profile, None, purpose, visit).is_err());
+        }
+        Ok(())
     }
 }

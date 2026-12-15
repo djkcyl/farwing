@@ -2,16 +2,13 @@
 use super::virtual_driver::Driver;
 use crate::i18n::t;
 use crate::platform::windows::components::{
-    Kind, Operation, Status,
+    Operation, Status, device,
     driver::{Package, Removal},
 };
 use anyhow::{Context, Result, ensure};
-use windows::core::GUID;
 include!(concat!(env!("OUT_DIR"), "/display_driver.rs"));
 const PACKAGE: Package = Package {
-    kind: Kind::DisplayDriver,
-    class: GUID::from_u128(0x4D36E968_E325_11CE_BFC1_08002BE10318),
-    hardware: r"ROOT\FARWING_DISPLAY",
+    device: device::DISPLAY,
     node: "FarwingDisplay",
     description: "Farwing Virtual Display Adapter",
     inf: "FarwingDisplay.inf",
@@ -26,12 +23,7 @@ pub(crate) fn bundled() -> bool {
     PACKAGE.bundled()
 }
 pub(crate) fn status() -> Result<Status> {
-    let mut status = PACKAGE.status()?;
-    if status.ready && Driver::device_instance().is_err() {
-        status.label = t().system.driver_display_interface_not_ready.into();
-        status.ready = false;
-    }
-    Ok(status)
+    Ok(device::display_status(PACKAGE.status()?))
 }
 pub(crate) fn preflight(operation: Operation) -> Result<()> {
     let current = status()?;

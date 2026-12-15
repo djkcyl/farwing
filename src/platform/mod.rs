@@ -4,6 +4,19 @@
 pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    camera, capture, decoder, display, display_hdr, encoder, graphics, source, surface, swapchain,
-    transfer, video_shader,
+    credentials, deadline, device_profile, display, display_hdr, graphics, network, presence,
+    wol,
 };
+#[cfg(all(windows, feature = "controller"))]
+pub(crate) use windows::{call_sound, decoder, mixer, surface, swapchain, video_shader};
+#[cfg(all(windows, feature = "publish"))]
+pub(crate) use windows::{camera, capture, source};
+#[cfg(all(windows, feature = "controller", feature = "publish"))]
+pub(crate) use windows::{input::keyboard::key_down, voice_video, window_capture};
+#[cfg(all(windows, feature = "host"))]
+pub(crate) use windows::{
+    encoder, host_service::service::secure_attention_available,
+    input::pointer::available as pointer_input_available, transfer,
+};
+
+pub(crate) use farwing_client_core::account::DeviceProfile;

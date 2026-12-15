@@ -12,17 +12,9 @@ pub(crate) fn modified() -> Option<std::time::SystemTime> {
 }
 
 pub fn load() -> Result<ConnectionMediaOptions> {
-    load_from(&path()?)
+    farwing_client_core::media::preferences::load_from(&path()?)
 }
-pub(super) fn load_from(path: &std::path::Path) -> Result<ConnectionMediaOptions> {
-    Ok(crate::storage::read(path)
-        .context(crate::i18n::t().session.media_settings_read_failed)?
-        .unwrap_or_default())
-}
+
 pub(crate) fn save(options: ConnectionMediaOptions) -> Result<()> {
-    save_to(&path()?, options)
-}
-pub(super) fn save_to(path: &std::path::Path, options: ConnectionMediaOptions) -> Result<()> {
-    options.validate()?;
-    crate::storage::write(path, &options).context(crate::i18n::t().session.media_settings_save_failed)
+    farwing_client_core::media::preferences::save_to(&path()?, options)
 }

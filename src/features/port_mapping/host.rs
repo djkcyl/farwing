@@ -4,6 +4,7 @@
 use super::*;
 use crate::features::host::Lease;
 use crate::i18n::t;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 
 const MAX_STREAMS: usize = 64;
@@ -48,13 +49,13 @@ impl Receiver {
         )
     }
     /// Attach the tunnel or dgram channel.
-    pub(crate) async fn bind(&self, channel: &Arc<RTCDataChannel>) {
+    pub(crate) async fn bind(&self, channel: &Channel) {
         if channel.label() == crate::protocol::peer::channel::TUNNEL {
             self.invalidate();
         }
         self.transport.bind(channel).await;
     }
-    pub(crate) fn close(&self, channel: &Arc<RTCDataChannel>) {
+    pub(crate) fn close(&self, channel: &Channel) {
         if self.transport.owns(channel) {
             self.invalidate();
             self.transport.close();
@@ -68,7 +69,7 @@ impl Receiver {
     /// A tunnel or dgram frame. Returns false for frames of other features.
     pub(crate) async fn receive(
         &self,
-        channel: &Arc<RTCDataChannel>,
+        channel: &Channel,
         bytes: &[u8],
     ) -> Result<bool> {
         if !crate::protocol::peer::is_type(
@@ -291,7 +292,7 @@ async fn serve(
             loop {
                 ensure!(receiver.permitted(generation, policy), "{}", t().features.mapping_permission_expired);
                 tokio::select! {
-                    _ = tokio::time::sleep(super::udp::IDLE) => return Ok(()),
+                    _ = tokio::time::sleep(super::UDP_IDLE) => return Ok(()),
                     _ = stream.stop.cancelled() => return Ok(()),
                     packet = socket.recv(&mut buffer) => {
                         let count = match packet {
@@ -322,7 +323,7 @@ async fn serve(
             _ = stream.stop.cancelled() => return Ok(()),
             // Every address of a name is tried (`localhost` → `::1`, then
             // `127.0.0.1` for a service listening on IPv4 only).
-            socket = tokio::time::timeout(CONNECT_TIMEOUT, crate::transport::happy_eyeballs::connect(&targets)) => match socket {
+            socket = tokio::time::timeout(CONNECT_TIMEOUT, farwing_net::dial::connect(&targets)) => match socket {
                 Err(_) => {
                     answer(wire::code::TIMEOUT).await?;
                     anyhow::bail!("{}", t().features.mapping_target_timeout);

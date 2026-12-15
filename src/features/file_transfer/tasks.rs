@@ -1,15 +1,18 @@
 //! Controller side of FILE v2: management requests and the upload/download
 //! state machines of one persisted task record.
 use super::{
-    model::{FileInfo, entry},
-    service::{Direction, PartialFile, Record, Repository, TaskState},
+    model::{FileEntry, FileInfo, PartialFile, entry},
+    service::{Direction, Record, Repository, TaskState},
     storage,
     wire::{self, Body, code, conflict},
     *,
 };
 use crate::i18n::t;
-use crate::transport::transfer::{CHUNK, kind};
-use std::{path::PathBuf, time::Instant};
+use crate::transport::transfer::{CHUNK, Chunk, kind};
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use tokio_util::sync::CancellationToken;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 /// The remote browser's name for the drive and common-location list.
@@ -268,20 +271,6 @@ impl Saver {
     }
 }
 
-/// The next message of a transfer, or why it stopped.
-async fn next(transfer: &mut Registration) -> Result<Inbound> {
-    let stop = transfer.stream.stop.clone();
-    let message = tokio::select! {
-        biased;
-        _ = stop.cancelled() => None,
-        message = tokio::time::timeout(TIMEOUT, transfer.inbound.recv()) => Some(message),
-    };
-    message
-        .with_context(|| transfer.failure())?
-        .context(t().features.transfer_host_idle)?
-        .context(t().features.transfer_connection_ended)
-}
-
 /// A failed `ItemDone` as an error naming the item.
 fn item_failure(done: &wire::ItemDone, items: &[FileInfo]) -> anyhow::Error {
     let failure = done.failure().unwrap_or_else(|| wire::Failure::new(code::PROTOCOL, ""));
@@ -499,7 +488,7 @@ async fn send_items(
     }
     // Every byte is out; the host confirms each saved item.
     while unconfirmed > 0 {
-        let message = next(transfer).await.context(t().features.transfer_waiting_host_save)?;
+        let message = transfer.next().await.context(t().features.transfer_waiting_host_save)?;
         confirm(message, r, &mut unconfirmed)?;
         saver.save(repo, r)?;
     }
@@ -653,7 +642,7 @@ async fn receive_items(
     let mut open: Option<storage::Receiving> = None;
     let mut next_item = 0;
     while next_item < expected.len() {
-        let chunk = match next(transfer).await? {
+        let chunk = match transfer.next().await? {
             Inbound::Chunk(chunk) => chunk,
             Inbound::ItemDone(done) => {
                 ensure!(!done.error.is_empty(), "{}", t().features.transfer_download_unexpected_confirmation);

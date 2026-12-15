@@ -67,7 +67,7 @@ fn release_prompt(
                     .size(theme::SECTION)
                     .strong(),
             );
-            let mut subtitle = (text.current_version)(env!("CARGO_PKG_VERSION"));
+            let mut subtitle = (text.current_version)(crate::product::VERSION);
             if let Some(date) = published {
                 subtitle.push_str("  ·  ");
                 subtitle.push_str(&(text.released_on)(date));
