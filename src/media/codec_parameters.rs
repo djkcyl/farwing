@@ -107,11 +107,16 @@ impl ParameterTracker {
         let mut prefix_pair = None;
         for nalu in nalus.iter() {
             match nalu.kind {
-                7 => {
-                    self.h264_sps.entry(nalu.sps).or_default().format = nalu.format;
+                7 if nalu.sps >= 0 => {
+                    let entry = self.h264_sps.entry(nalu.sps).or_default();
+                    entry.format = nalu.format;
+                    // In-band SPS supersedes any earlier SDP sprop-parameter-sets entry.
+                    entry.out_of_band = None;
                 }
-                8 => {
-                    self.h264_pps.entry(nalu.pps).or_default().sps = nalu.sps;
+                8 if nalu.pps >= 0 && nalu.sps >= 0 => {
+                    let entry = self.h264_pps.entry(nalu.pps).or_default();
+                    entry.sps = nalu.sps;
+                    entry.out_of_band = None;
                 }
                 5 if first => {
                     if nalu.pps == -1 {
@@ -170,15 +175,15 @@ impl ParameterTracker {
         let mut format = None;
         for nalu in nalus {
             match nalu.kind {
-                32 => {
+                32 if nalu.vps >= 0 => {
                     self.h265_vps.insert(nalu.vps);
                 }
-                33 => {
+                33 if nalu.sps >= 0 && nalu.vps >= 0 => {
                     let sps = self.h265_sps.entry(nalu.sps).or_default();
                     sps.parent = nalu.vps;
                     sps.format = nalu.format;
                 }
-                34 => {
+                34 if nalu.pps >= 0 && nalu.sps >= 0 => {
                     self.h265_pps.entry(nalu.pps).or_default().sps = nalu.sps;
                 }
                 19..=21 if first => {
@@ -361,8 +366,26 @@ fn h265_sps_ids(unit: &[u8]) -> Option<(i32, i32)> {
 }
 
 fn slice_pps(ebsp: &[u8], hevc: bool, kind: u8) -> Option<i32> {
-    let rbsp = remove_emulation_prevention(ebsp);
-    let mut reader = BitReader::new(&rbsp);
+    // Only the leading Exp-Golomb fields (first_mb/slice_type/pps_id or
+    // first_slice_flag/no_output/pps_id) are needed; strip at most 32 RBSP
+    // bytes on the stack instead of heap-allocating and scanning the entire
+    // ~1.3 KB RTP packet payload on every frame.
+    let mut rbsp = [0u8; 32];
+    let mut len = 0usize;
+    let mut zeros = 0usize;
+    for &byte in ebsp {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        rbsp[len] = byte;
+        len += 1;
+        if len == rbsp.len() {
+            break;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    let mut reader = BitReader::new(&rbsp[..len]);
     if hevc {
         reader.read_bit()?;
         if (16..=23).contains(&kind) {
@@ -585,7 +608,15 @@ pub(crate) fn rewrite_h264_sps(unit: &[u8]) -> Option<Vec<u8>> {
         bits.extend(replacement);
         consumed = end;
     }
+    let tail_start = bits.len();
     copy_bits(&sps.rbsp, consumed, sps.rbsp.len() * 8, &mut bits);
+    // Strip old rbsp_alignment_zero_bit padding so byte-packing never appends
+    // an illegal trailing 0x00 byte after rbsp_stop_one_bit (H.264 §7.3.2.11).
+    if bits[tail_start..].contains(&true) {
+        while bits.last() == Some(&false) {
+            bits.pop();
+        }
+    }
     let mut rbsp = vec![0_u8; bits.len().div_ceil(8)];
     for (i, bit) in bits.into_iter().enumerate() {
         if bit {
@@ -633,4 +664,47 @@ fn ue_bits(value: u32) -> Vec<bool> {
 }
 fn copy_bits(bytes: &[u8], start: usize, end: usize, output: &mut Vec<bool>) {
     output.extend((start..end).map(|bit| bytes[bit / 8] & (0x80 >> (bit % 8)) != 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inband_h264_sps_pps_clears_stale_out_of_band_prefix() {
+        let mut tracker = ParameterTracker::default();
+        // Minimal valid Baseline SPS (id=0) & PPS (pps=0, sps=0) installed out-of-band.
+        tracker.h264_sps.insert(
+            0,
+            Sps {
+                parent: -1,
+                format: None,
+                out_of_band: Some(vec![0x67, 0x42, 0x00, 0x1f]),
+            },
+        );
+        tracker.h264_pps.insert(
+            0,
+            Pps {
+                sps: 0,
+                out_of_band: Some(vec![0x68, 0xce, 0x3c, 0x80]),
+            },
+        );
+
+        // In-band SPS (7) and PPS (8) arrive reusing id=0.
+        let mut sps_info = NaluInfo::unknown(7);
+        sps_info.sps = 0;
+        let mut pps_info = NaluInfo::unknown(8);
+        pps_info.sps = 0;
+        pps_info.pps = 0;
+        let mut idr_info = NaluInfo::unknown(5);
+        idr_info.pps = 0;
+        let mut nalus = vec![sps_info, pps_info, idr_info];
+        let mut payload = vec![0, 0, 0, 1, 0x65, 0x88];
+        tracker.h264(&mut nalus, true, &mut payload).unwrap();
+
+        // Stale OOB SPS/PPS must NOT be prepended onto the payload.
+        assert_eq!(payload, vec![0, 0, 0, 1, 0x65, 0x88]);
+        assert!(tracker.h264_sps[&0].out_of_band.is_none());
+        assert!(tracker.h264_pps[&0].out_of_band.is_none());
+    }
 }

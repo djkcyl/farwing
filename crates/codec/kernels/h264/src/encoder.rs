@@ -54,8 +54,8 @@ impl Config {
             || self.width % 2 != 0
             || self.height % 2 != 0
             || !(1..=144).contains(&self.fps)
-            || !(1..=500_000_000).contains(&self.bitrate)
-            || self.bitrate < self.fps.min(60)
+            || !(1..=rate::MAXIMUM_BITRATE).contains(&self.bitrate)
+            || self.bitrate < self.fps
         {
             return Err(EncodeError("invalid H264 encoder configuration"));
         }

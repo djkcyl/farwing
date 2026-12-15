@@ -2,7 +2,7 @@
 use super::plugin_video;
 use super::shader::{OFFICIAL_SHARED_TEXTURE_CACHE_SIZE, VideoShaderRenderer, VideoTextureView};
 use super::swapchain::{
-    create_swap_chain, is_device_lost, swap_chain_output_size, validate_visible_geometry,
+    create_swap_chain, fit_rect, is_device_lost, swap_chain_output_size, validate_visible_geometry,
 };
 use crate::application::viewer::{DecodedVideoFrame, mutex_lock};
 use crate::media::decoder::RenderSurface;
@@ -24,6 +24,7 @@ use winit::dpi::PhysicalSize;
 
 pub(super) struct D3D11Presenter {
     ready: bool,
+    dxgi_occluded: bool,
     pub(super) hwnd: HWND,
     pub(super) hdr_output: bool,
     pub(super) input_hdr: bool,
@@ -41,6 +42,7 @@ pub(super) struct D3D11Presenter {
     pub(super) effect_output: Option<plugin_video::Metadata>,
     pub(super) effect_generated: bool,
     pub(super) drew: bool,
+    pub(super) ready_wait: Duration,
     pub(super) submission_wait: Duration,
     pub(super) analysis_at: Instant,
     pub(super) analysis_new: bool,
@@ -167,6 +169,10 @@ impl D3D11Presenter {
     ) -> Result<Self> {
         let (device, context) = match &frame.surface {
             RenderSurface::D3D11(surface) if surface.shared_handle().is_none() => {
+                if let Err(reason) = unsafe { surface.device().GetDeviceRemovedReason() } {
+                    return Err(anyhow::Error::new(reason))
+                        .context("decoder D3D11 device removed before presenter creation");
+                }
                 (surface.device().clone(), surface.context().clone())
             }
             RenderSurface::D3D11(surface) => surface.create_renderer_device()?,
@@ -231,6 +237,7 @@ impl D3D11Presenter {
             context,
             swap_chain,
             ready: false,
+            dxgi_occluded: false,
             frame_latency_waitable: frame_latency_waitable.0 as isize,
             render_target: Some(render_target),
             backbuffer: Some(backbuffer),
@@ -254,6 +261,7 @@ impl D3D11Presenter {
             effect_output: None,
             effect_generated: false,
             drew: false,
+            ready_wait: Duration::ZERO,
             submission_wait: Duration::ZERO,
             analysis_at: Instant::now(),
             analysis_new: false,
@@ -262,6 +270,7 @@ impl D3D11Presenter {
 
     pub(super) fn ready(&mut self) -> Result<bool> {
         if !self.ready && self.frame_latency_waitable != 0 {
+            let started = Instant::now();
             let wait = unsafe {
                 WaitForSingleObjectEx(
                     HANDLE(self.frame_latency_waitable as *mut std::ffi::c_void),
@@ -270,19 +279,23 @@ impl D3D11Presenter {
                 )
             };
             match wait {
-                WAIT_OBJECT_0 => {}
+                WAIT_OBJECT_0 => {
+                    self.ready_wait = started.elapsed();
+                }
                 WAIT_TIMEOUT => return Ok(false),
                 _ => {
                     return Err(windows::core::Error::from_thread())
                         .context("poll video frame readiness");
                 }
             }
+        } else if !self.ready {
+            self.ready_wait = Duration::ZERO;
         }
         self.ready = true;
         Ok(true)
     }
 
-    pub(super) fn begin_frame(&self) -> Result<std::time::Duration> {
+    pub(super) fn begin_frame_with_clear(&mut self, clear: bool) -> Result<std::time::Duration> {
         anyhow::ensure!(
             self.ready,
             "video frame submitted before swap chain readiness"
@@ -291,11 +304,33 @@ impl D3D11Presenter {
             .render_target
             .as_ref()
             .context("D3D11 render target is unavailable")?;
-        unsafe {
-            self.context
-                .ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
+        if clear {
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
+            }
         }
-        Ok(Duration::ZERO)
+        Ok(std::mem::take(&mut self.ready_wait))
+    }
+
+    fn needs_letterbox_clear(&self, width: u32, height: u32, rotation: u16) -> bool {
+        if self.content_top > 0 {
+            return true;
+        }
+        let (display_w, display_h) = if rotation == 90 || rotation == 270 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let (display_w, display_h) = self
+            .video_renderer
+            .display_aspect()
+            .unwrap_or((display_w, display_h));
+        let rect = fit_rect(display_w, display_h, self.size.width, self.size.height);
+        rect.left != 0
+            || rect.top != 0
+            || rect.right != self.size.width as i32
+            || rect.bottom != self.size.height as i32
     }
 
     pub(super) fn reset_video_resources(&mut self) {
@@ -328,6 +363,10 @@ impl D3D11Presenter {
             coded_height,
         )
         .with_context(|| format!("decoded D3D11 texture format is {:?}", surface.format()))?;
+        // Match official 4.51 D3d11VideoRenderer (`sub_180C75860`): prepare output
+        // color / swapchain BEFORE acquiring the decoder's keyed mutex so 1Hz HDR
+        // queries and ResizeBuffers/Flush never stall the decoder thread.
+        self.ensure_output_color(color.hdr_peak_nits.is_some())?;
         let (texture, array_slice) = self.acquire_surface_texture(surface)?;
         let result = self.draw_texture(
             &texture,
@@ -356,10 +395,14 @@ impl D3D11Presenter {
     ) -> Result<(ID3D11Texture2D, u32)> {
         self.release_active_input_sync();
         if self.accepts_surface(surface) {
-            self.active_input_sync = crate::platform::surface::acquire_owned_texture_sync(
-                surface.texture(),
-                OFFICIAL_TEXTURE_SYNC_TIMEOUT_MS,
-            )?;
+            self.active_input_sync = if surface.shared_handle().is_some() {
+                crate::platform::surface::acquire_owned_texture_sync(
+                    surface.texture(),
+                    OFFICIAL_TEXTURE_SYNC_TIMEOUT_MS,
+                )?
+            } else {
+                None
+            };
             return Ok((surface.texture().clone(), surface.subresource()));
         }
         let handle = surface
@@ -436,6 +479,7 @@ impl D3D11Presenter {
         if pixels.len() < expected {
             bail!("CPU decoded surface is shorter than its dimensions");
         }
+        self.ensure_output_color(false)?;
         let recreate = self
             .cpu_upload
             .as_ref()
@@ -520,7 +564,6 @@ impl D3D11Presenter {
         view: VideoTextureView,
     ) -> Result<()> {
         let hdr = view.color.hdr_peak_nits.is_some();
-        self.ensure_output_color(hdr)?;
         if self.input_hdr != hdr {
             // Effect/history surfaces carry different transfer functions across
             // SDR/HDR. Never present an old gamma frame as linear HDR, or vice versa.
@@ -531,7 +574,9 @@ impl D3D11Presenter {
             self.input_hdr = hdr;
         }
         let state = self.plugin_state.clone();
-        if let Some(state) = &state {
+        if let Some(state) = &state
+            && state.revision.load(Ordering::Acquire) != self.effect_revision
+        {
             let graph = state.graph.try_lock().ok().map(|g| g.clone());
             if let Some(graph) = graph
                 && graph.revision != self.effect_revision
@@ -565,12 +610,13 @@ impl D3D11Presenter {
             .as_ref()
             .and_then(|s| {
                 s.taps.try_lock().ok().map(|t| {
+                    if t.is_empty() {
+                        return Vec::new();
+                    }
+                    let applied = s.applied_revision.load(Ordering::Acquire);
+                    let failed = s.video_failed.load(Ordering::Acquire);
                     t.iter()
-                        .filter(|t| {
-                            t.revision == s.applied_revision.load(Ordering::Acquire)
-                                && (t.source == 0
-                                    || s.video_failed.load(Ordering::Acquire) != t.revision)
-                        })
+                        .filter(|t| t.revision == applied && (t.source == 0 || failed != t.revision))
                         .cloned()
                         .collect::<Vec<_>>()
                 })
@@ -613,7 +659,8 @@ impl D3D11Presenter {
                 return self.draw_effect_output(view.color, !self.analysis_new);
             }
         }
-        self.submission_wait = self.begin_frame()?;
+        let needs_clear = self.needs_letterbox_clear(view.width, view.height, view.rotation);
+        self.submission_wait = self.begin_frame_with_clear(needs_clear)?;
         self.video_renderer.draw(
             &self.device,
             &self.context,
@@ -644,7 +691,10 @@ impl D3D11Presenter {
         let fresh = due.is_some();
         let picture = due.or_else(|| if redraw { engine.last() } else { None });
         if let Some(picture) = picture {
-            self.submission_wait = self.begin_frame()?;
+            let effect_view = plugin_video::view(&picture.target, color);
+            let needs_clear =
+                self.needs_letterbox_clear(effect_view.width, effect_view.height, effect_view.rotation);
+            self.submission_wait = self.begin_frame_with_clear(needs_clear)?;
             self.video_renderer.draw(
                 &self.device,
                 &self.context,
@@ -652,7 +702,7 @@ impl D3D11Presenter {
                     .as_ref()
                     .context("effect presentation target")?,
                 &picture.target.texture,
-                plugin_video::view(&picture.target, color),
+                effect_view,
                 self.size,
                 self.content_top,
             )?;
@@ -665,7 +715,23 @@ impl D3D11Presenter {
         Ok(())
     }
 
-    pub(super) fn present(&mut self) -> Result<()> {
+    pub(super) fn check_occluded(&mut self) -> Result<bool> {
+        if !self.dxgi_occluded {
+            return Ok(false);
+        }
+        const DXGI_STATUS_OCCLUDED: windows::core::HRESULT = windows::core::HRESULT(0x087A_0001);
+        let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_TEST) };
+        if status == DXGI_STATUS_OCCLUDED {
+            return Ok(true);
+        }
+        status
+            .ok()
+            .context("probe D3D11 swap chain occlusion status")?;
+        self.dxgi_occluded = false;
+        Ok(false)
+    }
+
+    pub(super) fn present(&mut self) -> Result<bool> {
         // All source reads (including plugin taps) have been submitted. The
         // keyed mutex orders those reads; Present only consumes the backbuffer.
         self.release_active_input_sync();
@@ -676,16 +742,31 @@ impl D3D11Presenter {
         };
         let started = Instant::now();
         let status = unsafe { self.swap_chain.Present(0, flags) };
-        self.ready = false;
+        const DXGI_STATUS_OCCLUDED: windows::core::HRESULT = windows::core::HRESULT(0x087A_0001);
+        let occluded = status == DXGI_STATUS_OCCLUDED;
+        self.dxgi_occluded = occluded;
+        // Only consume `self.ready` when Present actually queued a frame; clearing
+        // it on a failed Present would deadlock `frame_latency_waitable` forever.
+        if status.is_ok() && !occluded {
+            self.ready = false;
+        }
         let elapsed = started.elapsed();
-        if elapsed >= Duration::from_millis(50) || status != windows::core::HRESULT(0) {
+        if elapsed >= Duration::from_millis(50) || (status != windows::core::HRESULT(0) && !occluded)
+        {
             tracing::warn!(
                 elapsed_ms = elapsed.as_secs_f64() * 1000.0,
                 hresult = status.0,
                 "D3D11 video Present completed with delay or nonzero status"
             );
         }
-        let result = status.ok().context("present D3D11 video swap chain");
+        let result = if occluded {
+            Ok(true)
+        } else {
+            status
+                .ok()
+                .context("present D3D11 video swap chain")
+                .map(|()| false)
+        };
         self.release_active_input_sync();
         if let Some(audit) = &mut self.display_audit {
             audit.sample(&self.swap_chain);
@@ -710,12 +791,28 @@ impl D3D11Presenter {
             },
         )?;
         if self.hdr_output {
-            unsafe {
-                self.swap_chain
-                    .cast::<IDXGISwapChain3>()?
-                    .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+            let color_result = self
+                .swap_chain
+                .cast::<IDXGISwapChain3>()
+                .map_err(anyhow::Error::from)
+                .and_then(|chain| {
+                    unsafe { chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) }
+                        .context("preserve scRGB color space after resizing")
+                });
+            if let Err(error) = color_result {
+                if is_device_lost(&error) {
+                    return Err(error);
+                }
+                self.hdr_output = false;
+                self.hdr_output_unavailable = true;
+                self.resize_backbuffer(size, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                if let Ok(chain) = self.swap_chain.cast::<IDXGISwapChain3>() {
+                    let _ = unsafe {
+                        chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+                    };
+                }
+                tracing::warn!(%error, "HDR color space unavailable after resize; fell back to SDR");
             }
-            .context("preserve scRGB color space after resizing")?;
         }
         Ok(())
     }

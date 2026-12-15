@@ -496,6 +496,7 @@ impl SignalSession {
         let mut local_gathering_complete = false;
         let mut answer_installed = false;
         let mut pending_events = VecDeque::new();
+        let mut pending_remote_candidates: VecDeque<RTCIceCandidateInit> = VecDeque::new();
 
         loop {
             if peer.connection_state() == RTCPeerConnectionState::Connected {
@@ -564,6 +565,20 @@ impl SignalSession {
                                     reporter,
                                     NegotiationEvent::AnswerInstalled { sdp_bytes },
                                 );
+                                while let Some(candidate) = pending_remote_candidates.pop_front() {
+                                    tracing::trace!(candidate = ?candidate, "installing queued remote ICE candidate");
+                                    if let Err(error) = peer.add_remote_candidate(candidate).await {
+                                        tracing::warn!(%error, "discarded rejected queued remote ICE candidate");
+                                        continue;
+                                    }
+                                    progress.remote_candidates_installed += 1;
+                                    report_negotiation(
+                                        reporter,
+                                        NegotiationEvent::RemoteCandidateInstalled {
+                                            count: progress.remote_candidates_installed,
+                                        },
+                                    );
+                                }
                             }
                             Some(RemoteSoac::Candidate(candidate)) if answer_installed => {
                                 tracing::trace!(candidate = ?candidate, "installing remote ICE candidate");
@@ -579,8 +594,13 @@ impl SignalSession {
                                     },
                                 );
                             }
-                            Some(RemoteSoac::Candidate(_)) => {
-                                tracing::debug!("discarded remote ICE candidate before initial answer");
+                            Some(RemoteSoac::Candidate(candidate)) => {
+                                if pending_remote_candidates.len() < 256 {
+                                    tracing::debug!("queued remote ICE candidate arriving before initial answer");
+                                    pending_remote_candidates.push_back(candidate);
+                                } else {
+                                    tracing::warn!("dropped remote ICE candidate: pre-answer queue full");
+                                }
                             }
                             None => {}
                         }

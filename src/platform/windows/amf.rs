@@ -103,12 +103,18 @@ interface!(a::AMFIOCaps, a::AMFIOCapsVtbl);
 pub(crate) struct Encoder {
     component: Option<Owned<a::AMFComponent>>,
     context: Option<Owned<a::AMFContext>>,
-    pending: Option<(Owned<a::AMFSurface>, bool)>,
+    /// Persistent AMF surface wrapping `conversion.output` (4.51 `0x180c432b0`),
+    /// avoiding per-frame `CreateSurfaceFromDX11Native` COM allocations.
+    surface: Option<Owned<a::AMFSurface>>,
+    surface_forced_keyframe: bool,
+    queued_keyframe: bool,
+    pending_keyframe: Option<bool>,
     conversion: Conversion,
     format: Format,
     rate: Rate,
     size: (u32, u32),
     maximum: (u32, u32),
+    max_bitrate: Option<u32>,
     rate_control: super::encoder_rate::Controller,
     configured_fps: u32,
     rate_properties: [Option<i64>; 4],
@@ -124,10 +130,11 @@ impl Encoder {
         color: super::format::Color,
     ) -> Result<Self> {
         ensure!(format.valid(), "AMF输入格式无效");
-        let usages: &[i64] = if format.codec == Codec::H265 {
-            &[1, 2]
-        } else {
+        // Official 4.51 tries [ULTRA_LOW_LATENCY (1), LOW_LATENCY (2)] for both AVC and HEVC.
+        let usages: &[i64] = if format.codec == Codec::Av1 {
             &[2]
+        } else {
+            &[1, 2]
         };
         let paths: &[bool] = if format.chroma == 1 {
             &[true, false]
@@ -216,19 +223,24 @@ impl Encoder {
             let mut this = Self {
                 component: Some(component),
                 context: Some(context),
-                pending: None,
+                surface: None,
+                surface_forced_keyframe: false,
+                queued_keyframe: false,
+                pending_keyframe: None,
                 conversion,
                 format,
                 rate,
                 size,
                 maximum: size,
+                max_bitrate: None,
                 rate_control: super::encoder_rate::Controller::new(rate),
                 configured_fps: rate.fps,
                 rate_properties: [None; 4],
                 dynamic_vbv: true,
                 _library: library,
             };
-            let rate = this.initial_rate(rate);
+            this.max_bitrate = this.query_max_bitrate().ok();
+            let rate = this.clamp_rate(rate);
             this.rate = rate;
             this.rate_control = super::encoder_rate::Controller::new(rate);
             if format.codec == Codec::Av1 {
@@ -335,7 +347,9 @@ impl Encoder {
                     integer(color_profile(this.conversion.color)),
                 )?;
                 if format.codec == Codec::H265 {
-                    this.enable_multi_hw();
+                    // Official 4.51 explicitly disables multi-hw-instance HEVC encode
+                    // to avoid reordering/latency jitter across VCN engines.
+                    this.log_hw_instances();
                 }
                 this.set_initial(
                     b"OutColorPrimaries\0",
@@ -378,15 +392,23 @@ impl Encoder {
             for index in 0..4 {
                 this.rate_properties[index] = this.read_rate_property(index).ok();
             }
-            ensure!(
-                this.rate_properties[0] == Some(i64::from(rate.fps)),
-                "AMF实际帧率与请求不符"
-            );
+            let effective_fps = this.rate_properties[0]
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(rate.fps);
             let actual = Rate {
-                target: u32::try_from(this.rate_properties[1].context("AMF目标码率读回失败")?)?,
-                peak: u32::try_from(this.rate_properties[2].context("AMF峰值码率读回失败")?)?,
+                fps: effective_fps,
+                target: this.rate_properties[1]
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(rate.target),
+                peak: this.rate_properties[2]
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(rate.peak),
                 ..rate
             };
+            this.configured_fps = actual.fps;
             this.rate = actual;
             this.rate_control = super::encoder_rate::Controller::new(actual);
             this.maximum = this.query_maximum(native).unwrap_or(size);
@@ -395,50 +417,62 @@ impl Encoder {
                 size.0 <= this.maximum.0 && size.1 <= this.maximum.1,
                 "AMF尺寸超出实际能力"
             );
+            let context = this.context.as_ref().unwrap();
+            let mut surface = ptr::null_mut();
+            check(
+                context
+                    .vt()
+                    .CreateSurfaceFromDX11Native
+                    .context("AMF DX11Surface接口缺失")?(
+                    context.raw(),
+                    this.conversion.output.as_raw(),
+                    &mut surface,
+                    ptr::null_mut(),
+                ),
+                "CreateSurfaceFromDX11Native",
+            )?;
+            this.surface = Some(Owned::<a::AMFSurface>::take(surface)?);
             Ok(this)
         }
     }
-    fn initial_rate(&self, mut rate: Rate) -> Rate {
-        let maximum = (|| -> Result<u32> {
-            unsafe {
-                let comp = self.component.as_ref().context("AMF编码器已关闭")?;
-                let mut caps = ptr::null_mut();
-                check(
-                    comp.vt().GetCaps.context("AMF能力接口缺失")?(comp.raw(), &mut caps),
-                    "GetCaps",
-                )?;
-                let caps = Owned::<a::AMFCaps>::take(caps)?;
-                let mut value = a::AMFVariantStruct::default();
-                let name = if self.format.codec == Codec::Av1 {
-                    a::AMF_VIDEO_ENCODER_AV1_CAP_MAX_BITRATE
-                } else if self.format.codec == Codec::H265 {
-                    b"HevcMaxBitrate\0".as_slice()
-                } else {
-                    b"MaxBitrate\0".as_slice()
-                };
-                check(
-                    caps.vt().GetProperty.context("AMF能力属性接口缺失")?(
-                        caps.raw(),
-                        wide(name).as_ptr(),
-                        &mut value,
-                    ),
-                    "MaxBitrate",
-                )?;
-                ensure!(
-                    value.type_ == 2 && value.__bindgen_anon_1.int64Value > 0,
-                    "AMF最大码率无效"
-                );
-                Ok(u32::try_from(value.__bindgen_anon_1.int64Value).unwrap_or(u32::MAX))
-            }
-        })();
-        if let Ok(maximum) = maximum {
+    fn query_max_bitrate(&self) -> Result<u32> {
+        unsafe {
+            let comp = self.component.as_ref().context("AMF编码器已关闭")?;
+            let mut caps = ptr::null_mut();
+            check(
+                comp.vt().GetCaps.context("AMF能力接口缺失")?(comp.raw(), &mut caps),
+                "GetCaps",
+            )?;
+            let caps = Owned::<a::AMFCaps>::take(caps)?;
+            let mut value = a::AMFVariantStruct::default();
+            let name = if self.format.codec == Codec::Av1 {
+                a::AMF_VIDEO_ENCODER_AV1_CAP_MAX_BITRATE
+            } else if self.format.codec == Codec::H265 {
+                b"HevcMaxBitrate\0".as_slice()
+            } else {
+                b"MaxBitrate\0".as_slice()
+            };
+            check(
+                caps.vt().GetProperty.context("AMF能力属性接口缺失")?(
+                    caps.raw(),
+                    wide(name).as_ptr(),
+                    &mut value,
+                ),
+                "MaxBitrate",
+            )?;
+            ensure!(
+                value.type_ == 2 && value.__bindgen_anon_1.int64Value > 0,
+                "AMF最大码率无效"
+            );
+            Ok(u32::try_from(value.__bindgen_anon_1.int64Value).unwrap_or(u32::MAX))
+        }
+    }
+    fn clamp_rate(&self, mut rate: Rate) -> Rate {
+        if let Some(maximum) = self.max_bitrate {
             if rate.peak.max(rate.target) > maximum {
                 rate.target = rate.target.min(maximum);
-                rate.peak = maximum;
-                tracing::debug!(
-                    maximum,
-                    "AMF initial bitrate limited by hardware capability"
-                );
+                rate.peak = rate.peak.min(maximum).max(rate.target);
+                tracing::debug!(maximum, "AMF bitrate clamped by hardware MaxBitrate");
             }
         }
         rate
@@ -510,28 +544,25 @@ impl Encoder {
     }
     fn set_initial(&self, avc: &[u8], hevc: &[u8], value: a::AMFVariantStruct) -> Result<()> {
         let result = self.set(avc, hevc, value);
-        let required_rate = matches!(
-            avc,
-            b"FrameRate\0"
-                | b"TargetBitrate\0"
-                | b"PeakBitrate\0"
-                | b"Av1FrameRate\0"
-                | b"Av1TargetBitrate\0"
-                | b"Av1PeakBitrate\0"
-        );
-        if required_rate {
-            return result;
-        }
-        if self.format.codec == Codec::H265
-            && matches!(hevc, b"HevcUsage\0" | b"HevcColorBitDepth\0")
-            || self.format.codec == Codec::Av1
-                && matches!(avc, b"Av1Usage\0" | b"Av1ColorBitDepth\0")
-        {
+        // Official 4.51 mandatory set:
+        // AVC: Usage, FrameSize; HEVC: HevcUsage, HevcFrameSize, HevcColorBitDepth;
+        // AV1: Av1Usage, Av1FrameSize, Av1ColorBitDepth.
+        // All other tuning/rate properties log and continue so Init & probe decide.
+        let mandatory = match self.format.codec {
+            Codec::H264 => matches!(avc, b"Usage\0" | b"FrameSize\0"),
+            Codec::H265 => matches!(
+                hevc,
+                b"HevcUsage\0" | b"HevcFrameSize\0" | b"HevcColorBitDepth\0"
+            ),
+            Codec::Av1 => matches!(
+                avc,
+                b"Av1Usage\0" | b"Av1FrameSize\0" | b"Av1ColorBitDepth\0"
+            ),
+        };
+        if mandatory {
             return result;
         }
         if let Err(error) = result {
-            // C52620/C53780: optional properties do not replace the actual Init
-            // and output probe. Requested SPS/depth is still verified outside.
             tracing::debug!(%error, "AMF initial property rejected; continuing actual probe");
         }
         Ok(())
@@ -623,7 +654,7 @@ impl Encoder {
             ),
             (
                 a::AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE,
-                i64::from(rate.target / rate.fps.max(1)),
+                (i64::from(rate.peak.max(rate.target)) / i64::from(rate.buffer_fps())).max(1),
             ),
             (a::AMF_VIDEO_ENCODER_AV1_INITIAL_VBV_BUFFER_FULLNESS, 0),
             (a::AMF_VIDEO_ENCODER_AV1_INTRA_PERIOD, 0),
@@ -645,6 +676,11 @@ impl Encoder {
         ] {
             self.set_initial(name, name, integer(value))?;
         }
+        self.set_initial(
+            a::AMF_VIDEO_ENCODER_AV1_OUTPUT_FULL_RANGE_COLOR,
+            a::AMF_VIDEO_ENCODER_AV1_OUTPUT_FULL_RANGE_COLOR,
+            boolean(color.range == 2),
+        )?;
         for name in [
             a::AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE,
             a::AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE,
@@ -689,37 +725,37 @@ impl Encoder {
             frame_rate(rate.fps),
         )
     }
-    fn enable_multi_hw(&self) {
-        let result = (|| -> Result<()> {
-            unsafe {
-                let comp = self.component.as_ref().context("AMF编码器已关闭")?;
-                let mut caps = ptr::null_mut();
-                check(
-                    comp.vt().GetCaps.context("AMF GetCaps接口缺失")?(comp.raw(), &mut caps),
-                    "GetCaps",
-                )?;
-                let caps = Owned::<a::AMFCaps>::take(caps)?;
-                let mut count = a::AMFVariantStruct::default();
-                check(
-                    caps.vt().GetProperty.context("AMF GetProperty接口缺失")?(
-                        caps.raw(),
-                        wide(a::AMF_VIDEO_ENCODER_HEVC_CAP_NUM_OF_HW_INSTANCES).as_ptr(),
-                        &mut count,
-                    ),
-                    "HevcNumOfHwInstances",
-                )?;
-                if count.type_ == 2 && count.__bindgen_anon_1.int64Value > 1 {
-                    self.set(
-                        a::AMF_VIDEO_ENCODER_HEVC_MULTI_HW_INSTANCE_ENCODE,
-                        a::AMF_VIDEO_ENCODER_HEVC_MULTI_HW_INSTANCE_ENCODE,
-                        boolean(true),
-                    )?;
-                }
-                Ok(())
+    fn log_hw_instances(&self) {
+        unsafe {
+            let Some(comp) = self.component.as_ref() else {
+                return;
+            };
+            let Some(get_caps) = comp.vt().GetCaps else {
+                return;
+            };
+            let mut caps = ptr::null_mut();
+            if get_caps(comp.raw(), &mut caps) != a::AMF_RESULT_AMF_OK {
+                return;
             }
-        })();
-        if let Err(error) = result {
-            tracing::debug!(%error,"AMF optional multi-instance configuration unavailable");
+            let Ok(caps) = Owned::<a::AMFCaps>::take(caps) else {
+                return;
+            };
+            let Some(get_prop) = caps.vt().GetProperty else {
+                return;
+            };
+            let mut count = a::AMFVariantStruct::default();
+            if get_prop(
+                caps.raw(),
+                wide(a::AMF_VIDEO_ENCODER_HEVC_CAP_NUM_OF_HW_INSTANCES).as_ptr(),
+                &mut count,
+            ) == a::AMF_RESULT_AMF_OK
+                && count.type_ == 2
+            {
+                tracing::debug!(
+                    instances = count.__bindgen_anon_1.int64Value,
+                    "AMF HEVC HW instances detected; multi-hw-instance encode disabled (4.51 policy)"
+                );
+            }
         }
     }
     fn query_maximum(&self, native: i32) -> Result<(u32, u32)> {
@@ -780,18 +816,19 @@ impl Encoder {
         self.maximum
     }
     pub fn configure(&mut self, rate: Rate) -> Result<bool> {
-        let Some(update) = self.rate_control.decide(rate) else {
+        let clamped = self.clamp_rate(rate);
+        let Some(update) = self.rate_control.decide(clamped) else {
             return Ok(false);
         };
-        let changed_quality = self.rate.quality != rate.quality;
+        let eff = self.clamp_rate(update.rate);
+        let changed_quality = update.quality_changed || self.rate.quality != eff.quality;
         let values = [
-            i64::from(rate.fps),
-            i64::from(rate.target),
-            i64::from(rate.peak.max(rate.target)),
-            runtime_vbv(rate, self.format.codec),
+            i64::from(eff.fps),
+            i64::from(eff.target),
+            i64::from(eff.peak.max(eff.target)),
+            runtime_vbv(eff, self.format.codec),
         ];
         // Raise the peak before the target; lower the target before the peak.
-        // Each accepted property takes effect independently at the next input.
         let order = if self.rate_properties[1].is_none_or(|old| values[1] > old) {
             [0, 2, 1, 3]
         } else {
@@ -805,12 +842,11 @@ impl Encoder {
             }
             let (avc, hevc) = RATE_NAMES[index];
             let value = if index == 0 {
-                frame_rate(rate.fps)
+                frame_rate(eff.fps)
             } else {
                 integer(values[index])
             };
-            let result = self.set(avc, hevc, value);
-            if let Err(error) = result {
+            if let Err(error) = self.set(avc, hevc, value) {
                 let status = error.downcast_ref::<DriverError>().map(|e| e.status);
                 if index == 3
                     && matches!(
@@ -826,63 +862,63 @@ impl Encoder {
                     status,
                     Some(a::AMF_RESULT_AMF_REPEAT | a::AMF_RESULT_AMF_INPUT_FULL)
                 );
-                if !update.control_changed && busy && self.rate_control.retry_later() {
-                    tracing::warn!(%error, reason = update.reason(), ?self.rate_properties, "AMF rate update busy; accepted properties retained, retry deferred");
+                if busy && self.rate_control.retry_later() {
+                    tracing::warn!(%error, reason = update.reason(), ?self.rate_properties, "AMF rate update busy; retry deferred");
                     return Ok(false);
                 }
-                return Err(
-                    super::encoder::SwitchCandidate(format!("AMF调参失败：{error:#}")).into(),
-                );
+                // Official 4.51 (`0x180c2de70`) tolerates individual runtime property
+                // rejections by logging and continuing rather than killing the HW session.
+                tracing::warn!(%error, index, requested = values[index], "AMF runtime rate property rejected; continuing");
+                continue;
             }
-            // Keep actual state even when a later property fails. Never commit
-            // the whole request on a partial failure or an adjusted value.
-            self.rate_properties[index] = None;
             let actual = match self.read_rate_property(index) {
                 Ok(actual) => actual,
-                Err(error) if index == 3 => {
-                    self.dynamic_vbv = false;
-                    tracing::warn!(%error, "AMF effective VBV unavailable; disabling further buffer updates");
-                    continue;
-                }
                 Err(error) => {
-                    return Err(super::encoder::SwitchCandidate(format!(
-                        "AMF调参读回失败：{error:#}"
-                    ))
-                    .into());
+                    if index == 3 {
+                        self.dynamic_vbv = false;
+                    }
+                    tracing::debug!(%error, index, "AMF rate property readback unavailable; assuming requested value");
+                    values[index]
                 }
             };
             self.rate_properties[index] = Some(actual);
-            if index == 0 {
-                self.configured_fps = actual as u32;
-            }
             if actual != values[index] {
                 if index == 3 {
                     self.dynamic_vbv = false;
-                    tracing::warn!(
-                        requested_vbv = values[index],
-                        actual_vbv = actual,
-                        "AMF adjusted VBV; retaining effective buffer"
-                    );
-                } else {
-                    return Err(super::encoder::SwitchCandidate(format!(
-                        "AMF码率/帧率未生效：请求{}，实际{actual}",
-                        values[index]
-                    ))
-                    .into());
                 }
+                tracing::debug!(
+                    index,
+                    requested = values[index],
+                    actual,
+                    "AMF driver clamped runtime rate property; adopting effective value"
+                );
             }
             match index {
-                0 => self.rate.fps = actual as u32,
-                1 => self.rate.target = actual as u32,
-                2 => self.rate.peak = actual as u32,
+                0 => {
+                    self.configured_fps = u32::try_from(actual).unwrap_or(u32::MAX).max(1);
+                    self.rate.fps = self.configured_fps;
+                }
+                1 => self.rate.target = u32::try_from(actual).unwrap_or(u32::MAX),
+                2 => self.rate.peak = u32::try_from(actual).unwrap_or(u32::MAX),
                 _ => {}
             }
-            self.rate_control.record_partial(self.rate);
         }
-        self.rate = rate;
+        self.rate.observed_fps = eff.observed_fps;
+        self.rate.quality = eff.quality;
+        self.rate.quality_target = eff.quality_target;
+        // Commit the requested `update` so `rate_control` deduplicates identical
+        // inputs instead of re-issuing SetProperty every frame when AMF clamps
+        // or rejects a runtime property; `self.rate`/`self.configured_fps` still
+        // hold the driver-effective readback values.
         self.rate_control.commit(update);
-        tracing::debug!(reason = update.reason(), requested_fps = rate.fps,
-            configured_fps = self.configured_fps, properties = ?self.rate_properties, "AMF rate parameters applied");
+        tracing::debug!(
+            reason = update.reason(),
+            requested_fps = rate.fps,
+            configured_fps = self.configured_fps,
+            buffer_fps = eff.buffer_fps(),
+            properties = ?self.rate_properties,
+            "AMF rate parameters applied"
+        );
         self.report_parameters("reconfigured");
         Ok(changed_quality)
     }
@@ -897,52 +933,51 @@ impl Encoder {
             !cancel.load(std::sync::atomic::Ordering::Acquire),
             "编码已取消"
         );
-        if self.pending.is_some() {
+        if self.pending_keyframe.is_some() {
+            self.queued_keyframe |= keyframe;
             return self.output(cancel);
         }
+        let keyframe = keyframe || std::mem::take(&mut self.queued_keyframe);
         self.conversion.convert(texture)?;
         unsafe {
-            let context = self.context.as_ref().unwrap();
-            let mut surface = ptr::null_mut();
-            check(
-                context
-                    .vt()
-                    .CreateSurfaceFromDX11Native
-                    .context("AMF DX11Surface接口缺失")?(
-                    context.raw(),
-                    self.conversion.output.as_raw(),
-                    &mut surface,
-                    ptr::null_mut(),
-                ),
-                "CreateSurfaceFromDX11Native",
-            )?;
-            let surface = Owned::<a::AMFSurface>::take(surface)?;
+            let surface = self.surface.as_ref().context("AMF持久输入表面未初始化")?;
             let vt = surface.vt();
             vt.SetPts.context("AMF SetPts接口缺失")?(surface.raw(), timestamp);
             vt.SetDuration.context("AMF SetDuration接口缺失")?(
                 surface.raw(),
                 10_000_000 / i64::from(self.configured_fps.max(1)),
             );
-            if keyframe {
+            if keyframe || self.surface_forced_keyframe {
+                // Mark forced-keyframe dirty BEFORE setting properties so a partial
+                // failure on 2nd/3rd property cannot leave ForcePictureType=2 latched.
+                if keyframe {
+                    self.surface_forced_keyframe = true;
+                }
                 let settings: Vec<(&[u8], a::AMFVariantStruct)> =
                     if self.format.codec == Codec::H264 {
                         vec![
-                            (b"ForcePictureType\0", integer(2)),
-                            (b"InsertSPS\0", boolean(true)),
-                            (b"InsertPPS\0", boolean(true)),
+                            (b"ForcePictureType\0", integer(if keyframe { 2 } else { 0 })),
+                            (b"InsertSPS\0", boolean(keyframe)),
+                            (b"InsertPPS\0", boolean(keyframe)),
                         ]
                     } else if self.format.codec == Codec::Av1 {
                         vec![
-                            (a::AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE, integer(1)),
+                            (
+                                a::AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE,
+                                integer(if keyframe { 1 } else { 0 }),
+                            ),
                             (
                                 a::AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER,
-                                boolean(true),
+                                boolean(keyframe),
                             ),
                         ]
                     } else {
                         vec![
-                            (b"HevcForcePictureType\0", integer(2)),
-                            (b"HevcInsertHeader\0", boolean(true)),
+                            (
+                                b"HevcForcePictureType\0",
+                                integer(if keyframe { 2 } else { 0 }),
+                            ),
+                            (b"HevcInsertHeader\0", boolean(keyframe)),
                         ]
                     };
                 for (name, value) in settings {
@@ -954,6 +989,9 @@ impl Encoder {
                         ),
                         "force IDR",
                     )?;
+                }
+                if !keyframe {
+                    self.surface_forced_keyframe = false;
                 }
             }
             let comp = self.component.as_ref().unwrap();
@@ -977,7 +1015,7 @@ impl Encoder {
             if !accepted {
                 return Ok(Vec::new());
             }
-            self.pending = Some((surface, keyframe));
+            self.pending_keyframe = Some(keyframe);
         }
         self.output(cancel)
     }
@@ -1059,9 +1097,7 @@ impl Encoder {
                     status,
                     "AMF frame type unavailable; preserving requested type"
                 );
-                self.pending
-                    .as_ref()
-                    .is_some_and(|(_, requested)| *requested)
+                self.pending_keyframe.unwrap_or(false)
             };
             let data = std::slice::from_raw_parts(bytes, size).to_vec();
             let frame = Encoded {
@@ -1081,7 +1117,7 @@ impl Encoder {
                 format: self.format,
                 color: self.conversion.color.space(None),
             };
-            self.pending = None;
+            self.pending_keyframe = None;
             Ok(vec![frame])
         }
     }
@@ -1090,19 +1126,12 @@ fn vbv(rate: Rate) -> i64 {
     i64::from(rate.peak.max(rate.target))
 }
 fn runtime_vbv(rate: Rate, codec: Codec) -> i64 {
-    let frames = if codec != Codec::Av1 && rate.peak.max(rate.target) < 120_000_000 {
-        5
-    } else {
-        1
-    };
-    let original = vbv(rate) * frames / i64::from(rate.fps.max(1));
+    let peak = rate.peak.max(rate.target);
+    let buffer_fps = rate.buffer_fps();
     if codec == Codec::Av1 {
-        original
-    } else {
-        // AMF needs more transient allocation than NVENC to recover an IDR
-        // without a run of duplicate pictures. Preserve lower-FPS headroom.
-        original.max(vbv(rate) / 5)
+        return (i64::from(peak) / i64::from(buffer_fps)).max(1);
     }
+    i64::from(Rate::vbv_bits(peak, buffer_fps)).max(1)
 }
 fn color_profile(color: super::format::Color) -> i64 {
     if color.is_hdr() {
@@ -1119,7 +1148,8 @@ impl Drop for Encoder {
                     terminate(comp.raw());
                 }
             }
-            self.pending.take();
+            self.pending_keyframe = None;
+            self.surface.take();
             self.component.take();
             if let Some(context) = self.context.as_ref() {
                 if let Some(terminate) = context.vt().Terminate {

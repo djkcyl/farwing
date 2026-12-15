@@ -52,6 +52,11 @@ impl Feedback {
                 {
                     continue;
                 }
+                if !self.fir.contains_key(&fir.sender_ssrc) && self.fir.len() >= 64 {
+                    if let Some((&oldest_ssrc, _)) = self.fir.iter().min_by_key(|(_, (_, at))| *at) {
+                        self.fir.remove(&oldest_ssrc);
+                    }
+                }
                 self.fir
                     .insert(fir.sender_ssrc, (entry.sequence_number, now));
                 valid = true;

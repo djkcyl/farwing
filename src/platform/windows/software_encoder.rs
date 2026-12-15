@@ -69,8 +69,8 @@ impl Encoder {
             return Ok(false);
         };
         self.core.configure(update.rate.fps, update.rate.target)?;
-        let key = self.rate.quality != rate.quality;
-        self.rate = rate;
+        let key = update.quality_changed || self.rate.quality != update.rate.quality;
+        self.rate = update.rate;
         self.rate_control.commit(update);
         tracing::debug!(
             requested_fps = rate.fps,

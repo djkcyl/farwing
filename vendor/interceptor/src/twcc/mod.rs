@@ -163,10 +163,16 @@ struct Feedback {
     last_timestamp_us: i64,
     next_sequence_number: u16,
     sequence_number_count: u16,
+    deltas_bytes: usize,
     last_chunk: Chunk,
     chunks: Vec<PacketStatusChunk>,
     deltas: Vec<RecvDelta>,
 }
+
+/// Keep serialized TWCC RTCP packets safely under the 1460-byte receive-module
+/// limit and standard IPv4/IPv6 + SRTCP MTU so bursts split into multiple packets
+/// instead of being dropped.
+const MAX_TWCC_FEEDBACK_BYTES: usize = 1200;
 
 impl Feedback {
     fn new(sender_ssrc: u32, media_ssrc: u32, fb_pkt_count: u8) -> Self {
@@ -236,10 +242,19 @@ impl Feedback {
         if i16::try_from(ticks).is_err() {
             return false;
         }
+        let delta_len = if (0..=255).contains(&ticks) { 1usize } else { 2usize };
+        // Conservative serialized byte bound: 20B TWCC header + existing chunks +
+        // worst-case pending/new chunks for `missing + 1` symbols + deltas + 4B padding.
+        let extra_chunks = (usize::from(missing) + self.last_chunk.deltas.len() + 1).div_ceil(7);
+        let projected_bytes =
+            20 + (self.chunks.len() + extra_chunks) * 2 + self.deltas_bytes + delta_len + 4;
+        if self.sequence_number_count > 0 && projected_bytes > MAX_TWCC_FEEDBACK_BYTES {
+            return false;
+        }
         for _ in 0..missing {
             self.add_status(SymbolTypeTcc::PacketNotReceived);
         }
-        let status = if (0..=255).contains(&ticks) {
+        let status = if delta_len == 1 {
             SymbolTypeTcc::PacketReceivedSmallDelta
         } else {
             SymbolTypeTcc::PacketReceivedLargeDelta
@@ -249,9 +264,8 @@ impl Feedback {
             type_tcc_packet: status,
             delta: ticks * 250,
         });
+        self.deltas_bytes += delta_len;
         self.last_timestamp_us += ticks * 250;
-        // <=65535 statuses, <=2 bytes/delta and at least seven symbols per
-        // full chunk stay below the native 0x40000-byte builder bound.
         true
     }
 }

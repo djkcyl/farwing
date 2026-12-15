@@ -397,13 +397,18 @@ impl CaptureAttempt {
 
 fn capture_owner(shared: Arc<Shared>) {
     let _ = shared.owner.set(std::thread::current());
+    #[cfg(windows)]
+    if let Err(error) = crate::platform::windows::audio_thread::initialize() {
+        tracing::warn!(%error, "microphone worker COM MTA initialization failed");
+    }
     let host = cpal::default_host();
     let origin = Instant::now();
     let mut attempt = Arc::new(CaptureAttempt::default());
     let mut stream = None;
     let mut device_id = None;
     let mut generation = u64::MAX;
-    let mut failures = 0;
+    let mut failures = 0usize;
+    let mut next_retry = Instant::now();
     while !shared.stopped.load(Ordering::Acquire) {
         if shared.refresh_devices.swap(false, Ordering::AcqRel) {
             let available = host.input_devices().map(|devices| {
@@ -445,7 +450,16 @@ fn capture_owner(shared: Arc<Shared>) {
         }
         let device = match &selection {
             Some(id) => host.device_by_id(id).filter(DeviceTrait::supports_input),
-            None => host.default_input_device(),
+            None => host
+                .default_input_device()
+                .and_then(|default| {
+                    default
+                        .id()
+                        .ok()
+                        .and_then(|id| host.device_by_id(&id))
+                        .filter(DeviceTrait::supports_input)
+                        .or(Some(default))
+                }),
         };
         let id = device.as_ref().and_then(|d| d.id().ok());
         if next != generation || id != device_id {
@@ -465,6 +479,7 @@ fn capture_owner(shared: Arc<Shared>) {
             stream = None;
             attempt = Arc::new(CaptureAttempt::default());
             failures = 0;
+            next_retry = Instant::now();
             device_id = id;
             generation = next;
             shared.capturing.store(false, Ordering::Release);
@@ -489,7 +504,7 @@ fn capture_owner(shared: Arc<Shared>) {
             shared.capturing.store(false, Ordering::Release);
             shared.peak.store(0, Ordering::Relaxed);
         }
-        if stream.is_none() && failures < 3 {
+        if stream.is_none() && Instant::now() >= next_retry {
             shared.capturing.store(false, Ordering::Release);
             attempt = Arc::new(CaptureAttempt::default());
             let result = device
@@ -516,6 +531,7 @@ fn capture_owner(shared: Arc<Shared>) {
             match result {
                 Ok(s) => {
                     stream = Some(s);
+                    failures = 0;
                     let _state = lock(&shared.state);
                     if shared.current(generation) {
                         shared.capturing.store(true, Ordering::Release);
@@ -526,15 +542,25 @@ fn capture_owner(shared: Arc<Shared>) {
                     if shared.current(generation) {
                         state.error = Some(format!("麦克风不可用：{e:#}"));
                     }
-                    failures += 1;
+                    failures = failures.saturating_add(1);
+                    let delay = match failures {
+                        0..=2 => Duration::from_millis(100),
+                        3 => Duration::from_secs(1),
+                        4 => Duration::from_secs(2),
+                        _ => Duration::from_secs(5),
+                    };
+                    next_retry = Instant::now() + delay;
                 }
             }
         }
-        std::thread::park_timeout(if stream.is_none() && failures < 3 {
-            Duration::from_millis(100)
+        let sleep_for = if stream.is_none() {
+            next_retry
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(50), Duration::from_secs(1))
         } else {
             Duration::from_secs(1)
-        });
+        };
+        std::thread::park_timeout(sleep_for);
     }
     drop(stream);
     shared.capturing.store(false, Ordering::Release);

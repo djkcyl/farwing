@@ -100,6 +100,17 @@ enum Commands {
     #[command(hide = true)]
     DisplayRecovery { token: String },
     #[command(hide = true)]
+    ProbeEncoders {
+        #[arg(long)]
+        adapter: u64,
+        #[arg(long)]
+        vendor: u32,
+        #[arg(long)]
+        gpu_compatibility: bool,
+        #[arg(long)]
+        software: bool,
+    },
+    #[command(hide = true)]
     PluginVideoHost,
 
     #[command(hide = true)]
@@ -166,6 +177,7 @@ fn main() -> Result<()> {
                     | Commands::Notification { .. }
                     | Commands::PluginVideoHost
                     | Commands::DisplayRecovery { .. }
+                    | Commands::ProbeEncoders { .. }
                     | Commands::Component { .. }
                     | Commands::Service
                     | Commands::HostResident { .. }
@@ -192,6 +204,20 @@ fn main() -> Result<()> {
 
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
+    }
+    if let Commands::ProbeEncoders {
+        adapter,
+        vendor,
+        gpu_compatibility,
+        software,
+    } = &command
+    {
+        return openuuyc::application::probe_encoders(
+            *adapter,
+            *vendor,
+            *gpu_compatibility,
+            *software,
+        );
     }
     if matches!(command, Commands::Gui { .. }) && openuuyc::application::route_installed_gui()? {
         openuuyc::application::bootstrap::handoff();
@@ -301,6 +327,9 @@ fn main() -> Result<()> {
             openuuyc::application::capture_agent(&pipe, parent)
         }
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
+        Commands::ProbeEncoders { .. } => {
+            unreachable!("encoder probe worker is handled before application startup")
+        }
         Commands::PluginVideoHost => openuuyc::plugins::video::host(),
         Commands::Notification { .. } => {
             unreachable!("notification activation is handled before application startup")

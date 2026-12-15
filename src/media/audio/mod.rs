@@ -475,10 +475,11 @@ struct Engine {
 
 impl Engine {
     fn new(shared: Arc<Shared>) -> Result<Self> {
+        let generation = shared.generation.load(Ordering::Acquire);
         Ok(Self {
             shared,
             receiver: neteq::Receiver::new()?,
-            generation: 0,
+            generation,
             seen: VecDeque::with_capacity(256),
             stats: neteq::Statistics::default(),
             blocks: 0,

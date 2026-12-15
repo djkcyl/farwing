@@ -81,7 +81,9 @@ pub(in crate::application::viewer) fn ui_frame_interval(window: &Window) -> Dura
         .and_then(|monitor| monitor.refresh_rate_millihertz())
         .filter(|rate| *rate != 0)
         .unwrap_or(60_000);
-    Duration::from_secs_f64(1000.0 / f64::from(millihertz))
+    // Cap transparent UI overlay commits to at most 120Hz so high-refresh monitors
+    // (240/360/540Hz) do not saturate DWM DirectComposition over the child VideoWindow.
+    Duration::from_secs_f64(1000.0 / f64::from(millihertz)).max(Duration::from_micros(8_333))
 }
 
 pub(in crate::application::viewer) fn run_player(
@@ -861,9 +863,12 @@ impl WindowsConnectionApp {
         self.egui_winit
             .handle_platform_output(window, platform_output);
         let layout_elapsed = started.elapsed();
-        let presented = self
-            .presenter
-            .render(&self.egui_context, renderer_output, false)?;
+        let presented = self.presenter.render_or_recover(
+            window,
+            &self.egui_context,
+            renderer_output,
+            false,
+        )?;
         if self.allow_show && presented.ready() && window.is_visible() == Some(false) {
             window.set_visible(true);
         }

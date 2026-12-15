@@ -35,6 +35,7 @@ impl ConnectionCore {
         settings.set_data_channel_receive_limit(MAX_DATA_CHANNEL_MESSAGE_SIZE as usize);
         settings.set_srtp_replay_protection_window(1024);
         settings.set_srtcp_replay_protection_window(128);
+        settings.set_receive_mtu(2048);
         settings.set_continual_gathering(true);
         settings
     }

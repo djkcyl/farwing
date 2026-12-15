@@ -27,7 +27,6 @@ pub(crate) struct ParityPacket {
 struct MediaPacket {
     sequence: u16,
     data: Arc<[u8]>,
-    returned: bool,
 }
 
 #[derive(Debug)]
@@ -92,10 +91,9 @@ impl XorFecReceiver {
             // policy for this normalization helper.
             let normalized = zero_mutable_extensions(raw_rtp, &self.mutable_extensions)
                 .unwrap_or_else(|| raw_rtp.to_vec());
-            self.insert_media(sequence, Arc::from(normalized), true);
+            self.insert_media(sequence, Arc::from(normalized));
         }
-        self.recover_available();
-        Ok(self.take_recovered())
+        Ok(self.recover_available())
     }
 
     pub(crate) fn receive_repair(
@@ -144,11 +142,10 @@ impl XorFecReceiver {
         if self.repairs.len() > MAX_REPAIR_PACKETS {
             self.repairs.pop_front();
         }
-        self.recover_available();
-        Ok(self.take_recovered())
+        Ok(self.recover_available())
     }
 
-    fn insert_media(&mut self, sequence: u16, data: Arc<[u8]>, returned: bool) {
+    fn insert_media(&mut self, sequence: u16, data: Arc<[u8]>) {
         for repair in &mut self.repairs {
             for (protected, source) in repair
                 .parity
@@ -166,20 +163,14 @@ impl XorFecReceiver {
             .iter()
             .position(|packet| ahead_of(packet.sequence, sequence))
             .unwrap_or(self.media.len());
-        self.media.insert(
-            position,
-            MediaPacket {
-                sequence,
-                data,
-                returned,
-            },
-        );
+        self.media.insert(position, MediaPacket { sequence, data });
         if self.media.len() > MAX_MEDIA_PACKETS {
             self.media.pop_front();
         }
     }
 
-    fn recover_available(&mut self) {
+    fn recover_available(&mut self) -> Vec<Vec<u8>> {
+        let mut recovered: Vec<(u16, Vec<u8>)> = Vec::new();
         let mut index = 0;
         while let Some(repair) = self.repairs.get(index) {
             let mut missing = repair
@@ -195,16 +186,15 @@ impl XorFecReceiver {
             };
             if !multiple_missing {
                 let repair = self.repairs.remove(index).expect("current repair exists");
+                let recovered_seq = repair.parity.protected_sequences[missing_index];
                 match recover_packet(&repair, missing_index) {
                     Ok(data) => {
-                        self.insert_media(
-                            repair.parity.protected_sequences[missing_index],
-                            Arc::from(data),
-                            false,
-                        );
+                        let shared = Arc::from(data.as_slice());
+                        self.insert_media(recovered_seq, shared);
+                        recovered.push((recovered_seq, data));
                         // A success can unlock an earlier repair. Failure only
-                        // removes that repair; earlier successes remain owned
-                        // by the media list and are still returned below.
+                        // removes that repair; earlier successes remain in
+                        // `recovered` and are still returned below.
                         index = 0;
                     }
                     Err(error) => {
@@ -224,19 +214,13 @@ impl XorFecReceiver {
                 index += 1;
             }
         }
-    }
-
-    fn take_recovered(&mut self) -> Vec<Vec<u8>> {
-        self.media
-            .iter_mut()
-            .filter_map(|packet| {
-                if packet.returned {
-                    return None;
-                }
-                packet.returned = true;
-                Some(packet.data.to_vec())
-            })
-            .collect()
+        let anchor = self
+            .media
+            .front()
+            .map_or(0, |packet| packet.sequence)
+            .wrapping_sub(0x4000);
+        recovered.sort_by_key(|(seq, _)| seq.wrapping_sub(anchor));
+        recovered.into_iter().map(|(_, data)| data).collect()
     }
 }
 
@@ -299,4 +283,70 @@ fn recover_packet(repair: &RepairPacket, missing_index: usize) -> Result<Vec<u8>
     recovered[8..12].copy_from_slice(&fec.protected_ssrc.to_be_bytes());
     recovered.resize(length, 0);
     Ok(recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rtp(ssrc: u32, seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0u8; 12 + payload.len()];
+        pkt[0] = 0x80;
+        pkt[1] = 96;
+        pkt[2..4].copy_from_slice(&seq.to_be_bytes());
+        pkt[4..8].copy_from_slice(&(u32::from(seq) * 3000).to_be_bytes());
+        pkt[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        pkt[12..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn make_xor_parity(ssrc: u32, seqs: &[u16], packets: &[Vec<u8>]) -> ParityPacket {
+        let max_payload = packets.iter().map(|p| p.len() - 12).max().unwrap_or(0);
+        let mut parity = vec![0u8; 12 + max_payload];
+        for pkt in packets {
+            let len_bytes = ((pkt.len() - 12) as u16).to_be_bytes();
+            parity[0] ^= pkt[0];
+            parity[1] ^= pkt[1];
+            parity[2] ^= len_bytes[0];
+            parity[3] ^= len_bytes[1];
+            for i in 4..8 {
+                parity[i] ^= pkt[i];
+            }
+            for i in 12..pkt.len() {
+                parity[i] ^= pkt[i];
+            }
+        }
+        ParityPacket {
+            protected_ssrc: ssrc,
+            protected_sequences: seqs.to_vec(),
+            header_size: 12,
+            protection_length: max_payload,
+            payload: parity,
+        }
+    }
+
+    #[test]
+    fn late_recovered_packet_older_than_full_media_window_is_not_evicted() {
+        let ssrc = 0x1122_3344;
+        let mut rx = XorFecReceiver::new(ssrc, []);
+        let p0 = make_rtp(ssrc, 100, b"lost-packet-payload");
+        let p1 = make_rtp(ssrc, 101, b"kept-packet-payload");
+        let parity = make_xor_parity(ssrc, &[100, 101], &[p0.clone(), p1.clone()]);
+
+        // Receive repair while BOTH 100 and 101 are missing; repair waits in self.repairs.
+        let r = rx.receive_repair(ssrc, 500, || Ok(parity)).unwrap();
+        assert!(r.is_empty());
+
+        // Fill self.media to full capacity (192 packets) with newer sequences 102..294.
+        for seq in 102..(102 + MAX_MEDIA_PACKETS as u16) {
+            let pkt = make_rtp(ssrc, seq, b"newer");
+            assert!(rx.remember_media(seq, &pkt).unwrap().is_empty());
+        }
+        assert_eq!(rx.media.len(), MAX_MEDIA_PACKETS);
+
+        // Now packet 101 arrives late, unlocking recovery of packet 100 (older than media.front()).
+        let recovered = rx.remember_media(101, &p1).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0], p0);
+    }
 }

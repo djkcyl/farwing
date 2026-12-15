@@ -457,6 +457,123 @@ fn poll_platform_decoder(
     batch
 }
 
+const DECODER_PROBE_CACHE_SCHEMA: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedDecoderAdapter {
+    vendor_id: u32,
+    device_id: u32,
+    description: String,
+    driver_umd_version: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DecoderProbeCache {
+    schema: u32,
+    app_version: String,
+    adapters: Vec<CachedDecoderAdapter>,
+    by_codec: std::collections::BTreeMap<i32, Vec<CodecCapability>>,
+    /// Cached `(chroma, bit_depth)` pairs supported by the primary D3D11 GPU for software AV1 upload.
+    software_av1: Option<Vec<(u8, u8)>>,
+}
+
+fn decoder_probe_cache_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|home| std::path::PathBuf::from(home).join("AppData").join("Local"))
+        })?;
+    Some(base.join("OpenUUYC").join("decoder_probe_cache.json"))
+}
+
+fn load_decoder_probe_cache(
+    path: &std::path::Path,
+    adapters: &[CachedDecoderAdapter],
+) -> Option<DecoderProbeCache> {
+    let raw = std::fs::read(path).ok()?;
+    let cache: DecoderProbeCache = serde_json::from_slice(&raw).ok()?;
+    if cache.schema != DECODER_PROBE_CACHE_SCHEMA
+        || cache.app_version != env!("CARGO_PKG_VERSION")
+        || cache.adapters != adapters
+    {
+        return None;
+    }
+    for (&codec_id, caps) in &cache.by_codec {
+        if !matches!(codec_id, 1 | 2 | 5) {
+            return None;
+        }
+        if !caps.iter().all(|c| {
+            c.video_codec == codec_id
+                && matches!(c.chroma_sampling, 1 | 3)
+                && matches!(c.bit_depth, 8 | 10)
+                && c.width > 0
+                && c.height > 0
+                && c.width <= 16384
+                && c.height <= 16384
+                && c.codec_impl == 32
+        }) {
+            return None;
+        }
+    }
+    if let Some(pairs) = &cache.software_av1
+        && !pairs
+            .iter()
+            .all(|&(chroma, depth)| matches!(chroma, 1 | 3) && matches!(depth, 8 | 10))
+    {
+        return None;
+    }
+    Some(cache)
+}
+
+fn save_decoder_probe_cache(path: &std::path::Path, cache: &DecoderProbeCache) {
+    use std::sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if cache.by_codec.values().all(|caps| caps.is_empty()) {
+        // Official 4.51 rule (`0x180A86970`): do not persist when zero hardware codecs succeeded.
+        return;
+    }
+    let _guard = LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Merge with any concurrent codec-subset probe that already persisted on disk.
+    let mut merged = load_decoder_probe_cache(path, &cache.adapters).unwrap_or_else(|| {
+        DecoderProbeCache {
+            schema: cache.schema,
+            app_version: cache.app_version.clone(),
+            adapters: cache.adapters.clone(),
+            by_codec: std::collections::BTreeMap::new(),
+            software_av1: None,
+        }
+    });
+    for (&codec_id, caps) in &cache.by_codec {
+        merged.by_codec.insert(codec_id, caps.clone());
+    }
+    if cache.software_av1.is_some() {
+        merged.software_av1 = cache.software_av1.clone();
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&merged)
+        && std::fs::write(&tmp, bytes).is_ok()
+        && std::fs::rename(&tmp, path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub(crate) fn detect_native_decoder_support(
     profile: ConnectionMediaProfile,
     stop: tokio_util::sync::CancellationToken,
@@ -464,48 +581,121 @@ pub(crate) fn detect_native_decoder_support(
     std::thread::spawn(move || {
         anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
         let mut capabilities = Vec::new();
-        if profile.decoder.mode.hardware()
-            && let Ok(writers) = windows_surface::D3D11SurfaceWriter::available()
-        {
-            for (codec, id) in [
+        let fingerprints: Option<Vec<CachedDecoderAdapter>> =
+            windows_surface::D3D11SurfaceWriter::hardware_adapter_fingerprints()
+                .ok()
+                .map(|list| {
+                    list.into_iter()
+                        .map(|(vendor_id, device_id, description, driver_umd_version)| {
+                            CachedDecoderAdapter {
+                                vendor_id,
+                                device_id,
+                                description,
+                                driver_umd_version,
+                            }
+                        })
+                        .collect()
+                });
+        let cache_path = decoder_probe_cache_path();
+        let mut cache = match (&cache_path, &fingerprints) {
+            (Some(path), Some(fps)) => load_decoder_probe_cache(path, fps),
+            _ => None,
+        };
+        let mut cache_dirty = false;
+        let mut can_persist_cache = true;
+        let mut opened_writers: Option<Vec<windows_surface::D3D11SurfaceWriter>> = None;
+
+        if profile.decoder.mode.hardware() {
+            let requested_codecs: Vec<(VideoCodec, i32)> = [
                 (VideoCodec::H264, 1),
                 (VideoCodec::H265, 2),
                 (VideoCodec::Av1, 5),
-            ] {
-                if !profile.codec.accepts(codec) {
-                    continue;
+            ]
+            .into_iter()
+            .filter(|(codec, _)| profile.codec.accepts(*codec))
+            .collect();
+
+            let missing_codecs: Vec<(VideoCodec, i32)> = requested_codecs
+                .iter()
+                .copied()
+                .filter(|(_, id)| {
+                    cache
+                        .as_ref()
+                        .is_none_or(|c| !c.by_codec.contains_key(id))
+                })
+                .collect();
+
+            if missing_codecs.is_empty() {
+                if let Some(c) = &cache {
+                    for (_, id) in &requested_codecs {
+                        if let Some(caps) = c.by_codec.get(id) {
+                            capabilities.extend(caps.iter().cloned());
+                        }
+                    }
+                    tracing::info!(
+                        hardware_caps = capabilities.len(),
+                        "loaded hardware decoder capabilities from persistent cache"
+                    );
                 }
-                for chroma in [1, 3] {
-                    for depth in [8, 10] {
-                        for &(width, height) in QUALITY_DIMENSIONS[1..].iter().rev() {
-                            anyhow::ensure!(
-                                !stop.is_cancelled(),
-                                "native capability probe cancelled"
-                            );
-                            if writers.iter().any(|writer| {
-                                !stop.is_cancelled()
-                                    && WindowsVideoDecoder::probe_format(
-                                        writer.device_handle(),
-                                        codec,
-                                        width as u32,
-                                        height as u32,
-                                        depth,
-                                        chroma,
-                                    )
-                            }) {
-                                capabilities.push(CodecCapability {
-                                    video_codec: id,
-                                    width,
-                                    height,
-                                    chroma_sampling: chroma,
-                                    bit_depth: depth,
-                                    codec_impl: 32,
-                                });
-                                break;
+            } else if let Ok(writers) = windows_surface::D3D11SurfaceWriter::available() {
+                let updated = cache.get_or_insert_with(|| DecoderProbeCache {
+                    schema: DECODER_PROBE_CACHE_SCHEMA,
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                    adapters: fingerprints.clone().unwrap_or_default(),
+                    by_codec: std::collections::BTreeMap::new(),
+                    software_av1: None,
+                });
+                for (codec, id) in missing_codecs {
+                    let mut codec_caps = Vec::new();
+                    for chroma in [1, 3] {
+                        for depth in [8, 10] {
+                            for &(width, height) in QUALITY_DIMENSIONS[1..].iter().rev() {
+                                anyhow::ensure!(
+                                    !stop.is_cancelled(),
+                                    "native capability probe cancelled"
+                                );
+                                if writers.iter().any(|writer| {
+                                    !stop.is_cancelled()
+                                        && WindowsVideoDecoder::probe_format(
+                                            writer.device_handle(),
+                                            codec,
+                                            width as u32,
+                                            height as u32,
+                                            depth,
+                                            chroma,
+                                        )
+                                }) {
+                                    codec_caps.push(CodecCapability {
+                                        video_codec: id,
+                                        width,
+                                        height,
+                                        chroma_sampling: chroma,
+                                        bit_depth: depth,
+                                        codec_impl: 32,
+                                    });
+                                    break;
+                                }
                             }
                         }
                     }
+                    anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
+                    updated.by_codec.insert(id, codec_caps);
                 }
+                if fingerprints
+                    .as_ref()
+                    .is_some_and(|fps| writers.len() != fps.len())
+                {
+                    // One or more GPUs failed to open transiently; do not poison disk
+                    // cache under the full multi-GPU fingerprint.
+                    can_persist_cache = false;
+                }
+                cache_dirty = true;
+                for (_, id) in &requested_codecs {
+                    if let Some(caps) = updated.by_codec.get(id) {
+                        capabilities.extend(caps.iter().cloned());
+                    }
+                }
+                opened_writers = Some(writers);
             }
         }
         // Software decoders support the full set of product quality tiers.
@@ -524,29 +714,62 @@ pub(crate) fn detect_native_decoder_support(
             }
         }
         if profile.decoder.mode.software() && profile.codec.accepts(VideoCodec::Av1) {
-            if let Ok(writer) = windows_surface::D3D11SurfaceWriter::new() {
-                for chroma in [1, 3] {
-                    for depth in [8, 10] {
-                        anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
-                        // Advertise support independently of other codecs. Only
-                        // the common capabilities can establish a usable hardware
-                        // alternative; DualCapability selects that after negotiation.
-                        if writer.supports_software_av1(depth, chroma) {
-                            capabilities.push(CodecCapability {
-                                video_codec: 5,
-                                width: software_width,
-                                height: software_height,
-                                chroma_sampling: chroma,
-                                bit_depth: depth,
-                                codec_impl: 37,
-                            });
+            let sw_av1_pairs = if let Some(cached) = cache.as_ref().and_then(|c| c.software_av1.clone()) {
+                Some(cached)
+            } else {
+                let primary_writer = opened_writers
+                    .as_ref()
+                    .and_then(|w| w.first())
+                    .map(Ok)
+                    .unwrap_or_else(|| Err(()));
+                let owned_writer = if primary_writer.is_err() {
+                    windows_surface::D3D11SurfaceWriter::new().ok()
+                } else {
+                    None
+                };
+                let writer_ref = primary_writer.ok().or(owned_writer.as_ref());
+                if let Some(writer) = writer_ref {
+                    let mut pairs = Vec::new();
+                    for chroma in [1, 3] {
+                        for depth in [8, 10] {
+                            anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
+                            if writer.supports_software_av1(depth, chroma) {
+                                pairs.push((chroma, depth));
+                            }
                         }
                     }
+                    anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
+                    if let Some(c) = cache.as_mut() {
+                        c.software_av1 = Some(pairs.clone());
+                        cache_dirty = true;
+                    }
+                    Some(pairs)
+                } else {
+                    None
+                }
+            };
+            if let Some(pairs) = sw_av1_pairs {
+                for (chroma, depth) in pairs {
+                    capabilities.push(CodecCapability {
+                        video_codec: 5,
+                        width: software_width,
+                        height: software_height,
+                        chroma_sampling: chroma,
+                        bit_depth: depth,
+                        codec_impl: 37,
+                    });
                 }
             }
         }
-
         anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
+        if cache_dirty
+            && can_persist_cache
+            && let Some(path) = &cache_path
+            && let Some(c) = &cache
+            && !c.adapters.is_empty()
+        {
+            save_decoder_probe_cache(path, c);
+        }
         if capabilities.is_empty() {
             bail!("no decoder supports the selected codec and decoding mode");
         }
@@ -701,4 +924,71 @@ enum FrameReader {
     Cpu,
 
     Windows(windows_surface::D3D11SurfaceWriter),
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn decoder_probe_cache_validates_fingerprint_and_skips_empty_hw() {
+        let dir = std::env::temp_dir().join(format!(
+            "openuuyc_decoder_cache_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("decoder_probe_cache.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let adapters = vec![CachedDecoderAdapter {
+            vendor_id: 0x10DE,
+            device_id: 0x2C05,
+            description: "Test GPU".to_string(),
+            driver_umd_version: 0x0020_0000_000F_1234,
+        }];
+
+        // Empty hardware capabilities must NOT be written to disk (4.51 rule).
+        let empty_cache = DecoderProbeCache {
+            schema: DECODER_PROBE_CACHE_SCHEMA,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            adapters: adapters.clone(),
+            by_codec: std::collections::BTreeMap::from([(1, vec![])]),
+            software_av1: None,
+        };
+        save_decoder_probe_cache(&path, &empty_cache);
+        assert!(!path.exists(), "empty HW decoder probe must not write cache");
+
+        // Non-empty hardware capabilities roundtrip cleanly.
+        let mut by_codec = std::collections::BTreeMap::new();
+        by_codec.insert(
+            2,
+            vec![CodecCapability {
+                video_codec: 2,
+                width: 3840,
+                height: 2160,
+                chroma_sampling: 1,
+                bit_depth: 10,
+                codec_impl: 32,
+            }],
+        );
+        let cache = DecoderProbeCache {
+            schema: DECODER_PROBE_CACHE_SCHEMA,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            adapters: adapters.clone(),
+            by_codec,
+            software_av1: Some(vec![(1, 8), (1, 10), (3, 8), (3, 10)]),
+        };
+        save_decoder_probe_cache(&path, &cache);
+        let loaded = load_decoder_probe_cache(&path, &adapters).expect("cache should hit");
+        assert_eq!(loaded.by_codec.get(&2).unwrap().len(), 1);
+
+        // Driver UMD version change invalidates cache.
+        let mut changed = adapters.clone();
+        changed[0].driver_umd_version += 1;
+        assert!(
+            load_decoder_probe_cache(&path, &changed).is_none(),
+            "driver version bump must invalidate decoder probe cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -398,13 +398,50 @@ impl Negotiated {
         source_gpu: u64,
         failed: &std::collections::HashSet<(u64, Backend, Format)>,
     ) -> Option<&Choice> {
+        // Official 4.51 (`0x180c32e30`): when automatic GPU selection is active and
+        // the capture adapter supports same-adapter H.264 but not H.265, skip
+        // cross-adapter H.265 so zero-copy same-adapter H.264 wins over PCIe copies.
+        let skip_cross_gpu_h265 = self.preferred_gpu.is_none()
+            && source_gpu != 0
+            && wanted.format.codec == Codec::H265
+            && self.choices.iter().any(|c| {
+                c.capability.backend != Backend::Software
+                    && c.capability.adapter == source_gpu
+                    && c.capability.format.codec == Codec::H264
+                    && c.capability.format.chroma == wanted.format.chroma
+                    && c.capability.format.depth == wanted.format.depth
+                    && self.permits_format(c.capability.format)
+                    && !failed.contains(&(
+                        c.capability.adapter,
+                        c.capability.backend,
+                        c.capability.format,
+                    ))
+            })
+            && !self.choices.iter().any(|c| {
+                c.capability.backend != Backend::Software
+                    && c.capability.adapter == source_gpu
+                    && c.capability.format.codec == Codec::H265
+                    && c.capability.format.chroma == wanted.format.chroma
+                    && c.capability.format.depth == wanted.format.depth
+                    && self.permits_format(c.capability.format)
+                    && !failed.contains(&(
+                        c.capability.adapter,
+                        c.capability.backend,
+                        c.capability.format,
+                    ))
+            });
         self.choices
             .iter()
             .filter(|c| {
                 self.permits_format(c.capability.format)
-                    && c.capability.format.chroma == wanted.format.chroma
+                    && (c.capability.format.chroma == wanted.format.chroma
+                        || (wanted.format.chroma == 3 && c.capability.format.chroma == 1))
                     && (c.capability.format.depth == wanted.format.depth
                         || (wanted.format.depth == 10 && c.capability.format.depth == 8))
+                    && !(skip_cross_gpu_h265
+                        && c.capability.backend != Backend::Software
+                        && c.capability.format.codec == Codec::H265
+                        && c.capability.adapter != source_gpu)
                     && !failed.contains(&(
                         c.capability.adapter,
                         c.capability.backend,
@@ -416,16 +453,19 @@ impl Negotiated {
                 let desired =
                     crate::media::geometry::output_size(source.0, source.1, wanted.quality);
                 let fitted = crate::media::geometry::fit_size(desired.0, desired.1, maximum);
-                crate::media::selection::candidate_rank(
-                    fitted,
-                    c.capability.backend != Backend::Software && c.hardware_decode,
-                    c.capability.format == wanted.format,
-                    c.fps.min(wanted.maximum_fps),
-                    c.capability.adapter,
-                    self.preferred_gpu,
-                    source_gpu,
-                    c.capability.format.codec.wire(),
-                    c.capability.format.depth,
+                (
+                    c.capability.format.chroma == wanted.format.chroma,
+                    crate::media::selection::candidate_rank(
+                        fitted,
+                        c.capability.backend != Backend::Software && c.hardware_decode,
+                        c.capability.format == wanted.format,
+                        c.fps.min(wanted.maximum_fps),
+                        c.capability.adapter,
+                        self.preferred_gpu,
+                        source_gpu,
+                        c.capability.format.codec.wire(),
+                        c.capability.format.depth,
+                    ),
                 )
             })
     }

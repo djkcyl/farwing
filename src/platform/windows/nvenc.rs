@@ -21,7 +21,7 @@ struct Api {
 }
 
 impl Api {
-    fn load() -> Result<Self> {
+    fn load(codec: Codec) -> Result<Self> {
         unsafe {
             // Driver installation is the only DLL source; never search the working directory.
             let library =
@@ -36,7 +36,10 @@ impl Api {
                 "查询 NVENC API 失败"
             );
             ensure!(supported >= 0x80, "NVIDIA 驱动不支持NVENC API 8.0");
-            let level = supported.min(0xc1);
+            // Official 4.51 supports API 8.0..=13.0 (0xd0) for H.264/HEVC.
+            // AV1 stays on verified 12.1 (0xc1) bindings until 12.2+ AV1 fields are added.
+            let cap = if codec == Codec::Av1 { 0xc1 } else { 0xd0 };
+            let level = supported.min(cap);
             let version = (level >> 4) | ((level & 15) << 24);
             let create = library.get::<unsafe extern "C" fn(
                 *mut nv::NV_ENCODE_API_FUNCTION_LIST,
@@ -80,22 +83,70 @@ impl Api {
     fn structure(&self, revision: u32, high: bool) -> u32 {
         self.version | 0x70000000 | (revision << 16) | if high { 1 << 31 } else { 0 }
     }
+    fn preset_config_version(&self) -> u32 {
+        if self.level >= 0xc2 {
+            self.structure(5, true)
+        } else {
+            self.structure(4, true)
+        }
+    }
     fn config_version(&self) -> u32 {
         self.structure(
             if self.level == 0x80 {
                 6
             } else if self.level < 0xc0 {
                 7
-            } else {
+            } else if self.level < 0xc2 {
                 8
+            } else {
+                9
             },
             true,
         )
     }
     fn init_version(&self) -> u32 {
-        self.structure(if self.level < 0xc1 { 5 } else { 6 }, true)
+        self.structure(
+            if self.level < 0xc1 {
+                5
+            } else if self.level < 0xc2 {
+                6
+            } else {
+                7
+            },
+            true,
+        )
     }
-    fn preset(&self, codec: Codec) -> (nv::GUID, nv::NV_ENC_TUNING_INFO) {
+    fn reconfig_version(&self) -> u32 {
+        self.structure(if self.level >= 0xc2 { 2 } else { 1 }, true)
+    }
+    fn register_resource_version(&self) -> u32 {
+        self.structure(
+            if self.level < 0xc0 {
+                3
+            } else if self.level < 0xc2 {
+                4
+            } else {
+                5
+            },
+            false,
+        )
+    }
+    fn pic_params_version(&self) -> u32 {
+        self.structure(
+            if self.level < 0xc0 {
+                4
+            } else if self.level < 0xc2 {
+                6
+            } else {
+                7
+            },
+            true,
+        )
+    }
+    fn lock_bitstream_version(&self) -> u32 {
+        lock_bitstream_version_for(self.level, self.version)
+    }
+    fn preset_for(&self, codec: Codec, quality: i32) -> (nv::GUID, nv::NV_ENC_TUNING_INFO) {
         if self.level < 0xa0 {
             (
                 nv::GUID {
@@ -106,15 +157,22 @@ impl Api {
                 },
                 nv::NV_ENC_TUNING_INFO(0),
             )
-        } else {
-            // AV1 benefits from P3; AVC/HEVC retain P1's lower encode cost.
-            // Quality tiers change rate/size, never switch to latency-tolerant HQ.
+        } else if codec == Codec::Av1 {
+            // AV1 benefits from P3 while keeping ultra-low-latency tuning.
             (
-                if codec == Codec::Av1 {
-                    nv::NV_ENC_PRESET_P3_GUID
-                } else {
-                    nv::NV_ENC_PRESET_P1_GUID
-                },
+                nv::NV_ENC_PRESET_P3_GUID,
+                nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            )
+        } else if quality == 4 {
+            // Official 4.51 policy (`0x180c247f0`): Original/Lossless tier (quality==4)
+            // dynamically switches to P4 + HIGH_QUALITY for sharper detail.
+            (
+                nv::NV_ENC_PRESET_P4_GUID,
+                nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_HIGH_QUALITY,
+            )
+        } else {
+            (
+                nv::NV_ENC_PRESET_P1_GUID,
                 nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             )
         }
@@ -151,6 +209,7 @@ pub(crate) struct Encoder {
     cuda: Option<cuda_input::Input>,
     index: u32,
     quality: i32,
+    force_next_idr: bool,
     maximum: (u32, u32),
     format: Format,
 }
@@ -220,14 +279,14 @@ impl Encoder {
             (1..=144).contains(&fps) && bitrate > 0,
             "NVENC 编码参数无效"
         );
-        let api = Api::load()?;
+        let api = Api::load(format.codec)?;
         ensure!(
             format.codec != Codec::Av1 || api.level >= 0xc0,
             "AV1需要NVENC API 12及支持的显卡驱动"
         );
         // Query the actual codec-specific preset; changing only its GUID on
         // reconfigure would leave the old preset configuration in place.
-        let (preset_guid, tuning) = api.preset(format.codec);
+        let (preset_guid, tuning) = api.preset_for(format.codec, rate.quality);
         let cuda = if format.chroma == 3 && format.depth == 10 {
             Some(cuda_input::Input::new(
                 device,
@@ -239,7 +298,7 @@ impl Encoder {
         };
         let mut encoder = Self {
             diagnostics: timing::Diagnostics::default(),
-            rate_control: super::encoder_rate::Controller::new(Rate { quality: 0, ..rate }),
+            rate_control: super::encoder_rate::Controller::new(rate),
             api,
             session: ptr::null_mut(),
             bitstream: ptr::null_mut(),
@@ -249,8 +308,9 @@ impl Encoder {
             conversion,
             cuda,
             index: 0,
-            quality: 0,
+            quality: rate.quality,
             maximum: (0, 0),
+            force_next_idr: false,
             format,
         };
         let _current = encoder
@@ -303,123 +363,29 @@ impl Encoder {
                 width <= encoder.maximum.0 && height <= encoder.maximum.1,
                 "所选画面超出 NVENC 尺寸能力"
             );
-            let mut preset = nv::NV_ENC_PRESET_CONFIG::default();
-            preset.version = encoder.api.structure(4, true);
-            preset.presetCfg.version = encoder.api.config_version();
-            let status = if encoder.api.level >= 0xa0 {
-                f.nvEncGetEncodePresetConfigEx.unwrap()(
+            let engines = {
+                let mut query = nv::NV_ENC_CAPS_PARAM::default();
+                query.version = encoder.api.structure(1, false);
+                query.capsToQuery = nv::NV_ENC_CAPS::NV_ENC_CAPS_NUM_ENCODER_ENGINES;
+                let mut value = 0;
+                (f.nvEncGetEncodeCaps.unwrap()(
                     encoder.session,
                     codec_guid(format),
-                    preset_guid,
-                    tuning,
-                    &mut preset,
-                )
-            } else {
-                f.nvEncGetEncodePresetConfig.unwrap()(
-                    encoder.session,
-                    codec_guid(format),
-                    preset_guid,
-                    &mut preset,
-                )
+                    &mut query,
+                    &mut value,
+                ) == nv::NVENCSTATUS::NV_ENC_SUCCESS)
+                    .then_some(value)
             };
-            encoder
-                .api
-                .check(encoder.session, status, "GetEncodePresetConfigEx")?;
-            let mut config = preset.presetCfg;
-            config.version = encoder.api.config_version();
-            // Retain the queried driver preset's profile for ordinary H264.
-            // Chroma/depth use explicit profiles only where the codec requires it.
-            if format.chroma == 3 {
-                config.profileGUID = if format.codec == Codec::H264 {
-                    nv::NV_ENC_H264_PROFILE_HIGH_444_GUID
-                } else {
-                    nv::NV_ENC_HEVC_PROFILE_FREXT_GUID
-                };
-            } else if format.codec == Codec::H265 {
-                config.profileGUID = if format.depth == 10 {
-                    nv::NV_ENC_HEVC_PROFILE_MAIN10_GUID
-                } else {
-                    nv::NV_ENC_HEVC_PROFILE_MAIN_GUID
-                };
-            }
-            config.gopLength = u32::MAX;
-            config.frameIntervalP = 1;
-            config.frameFieldMode =
-                nv::NV_ENC_PARAMS_FRAME_FIELD_MODE::NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
-            config.mvPrecision = nv::NV_ENC_MV_PRECISION::NV_ENC_MV_PRECISION_QUARTER_PEL;
-            config.rcParams.rateControlMode = nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_VBR;
-            config.rcParams.set_enableAQ(1);
-            config.rcParams.set_enableTemporalAQ(0);
-            config.rcParams.set_enableLookahead(0);
-            config.rcParams.set_disableIadapt(1);
-            config.rcParams.set_zeroReorderDelay(1);
-            config.rcParams.lookaheadDepth = 0;
-            config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
-            config.rcParams.lowDelayKeyFrameScale = u8::from(encoder.api.level >= 0xa0);
-            set_rate(&mut config, format.codec, rate, (width, height));
-            if format.codec == Codec::Av1 {
-                config.profileGUID = nv::NV_ENC_AV1_PROFILE_MAIN_GUID;
-                let av1 = &mut config.encodeCodecConfig.av1Config;
-                av1.idrPeriod = u32::MAX;
-                av1.maxNumRefFramesInDPB = 1;
-                av1.numFwdRefs = nv::NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_1;
-                av1.numBwdRefs = nv::NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_1;
-                av1.set_chromaFormatIDC(1);
-                av1.set_inputPixelBitDepthMinus8(u32::from(format.depth - 8));
-                av1.set_pixelBitDepthMinus8(u32::from(format.depth - 8));
-                av1.set_repeatSeqHdr(1);
-                av1.set_outputAnnexBFormat(0);
-                av1.set_enableBitstreamPadding(0);
-                // Captured desktop pixels are coded directly; synthetic grain
-                // is outside the low-delay stream contract, including presets.
-                av1.set_enableFilmGrainParams(0);
-                av1.filmGrainParams = ptr::null_mut();
-                av1.maxTemporalLayersMinus1 = 0;
-                let color = encoder.conversion.color.space(None);
-                av1.colorPrimaries = nv::NV_ENC_VUI_COLOR_PRIMARIES(color.primaries.into());
-                av1.transferCharacteristics =
-                    nv::NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer.into());
-                av1.matrixCoefficients = nv::NV_ENC_VUI_MATRIX_COEFFS(color.matrix.into());
-                av1.colorRange = u32::from(color.range == 2);
-            } else {
-                let vui = if format.codec == Codec::H264 {
-                    let h264 = &mut config.encodeCodecConfig.h264Config;
-                    h264.idrPeriod = u32::MAX;
-                    h264.maxNumRefFrames = 1;
-                    h264.chromaFormatIDC = u32::from(format.chroma);
-                    h264.sliceMode = 3;
-                    h264.sliceModeData = 1;
-                    h264.set_repeatSPSPPS(0);
-                    h264.set_outputAUD(0);
-                    h264.set_enableFillerDataInsertion(0);
-                    // Without this, decoders may infer a full DPB of reorder
-                    // delay even though frameIntervalP=1 disables B frames.
-                    h264.h264VUIParameters.bitstreamRestrictionFlag = 1;
-                    &mut h264.h264VUIParameters
-                } else {
-                    let hevc = &mut config.encodeCodecConfig.hevcConfig;
-                    hevc.idrPeriod = u32::MAX;
-                    hevc.maxNumRefFramesInDPB = 1;
-                    hevc.set_chromaFormatIDC(u32::from(format.chroma));
-                    hevc.set_pixelBitDepthMinus8(u32::from(format.depth - 8));
-                    hevc.sliceMode = 3;
-                    hevc.sliceModeData = 1;
-                    hevc.set_repeatSPSPPS(0);
-                    hevc.set_outputAUD(0);
-                    hevc.set_enableFillerDataInsertion(0);
-                    &mut hevc.hevcVUIParameters
-                };
-                let color = encoder.conversion.color.space(None);
-                vui.videoSignalTypePresentFlag = 1;
-                vui.videoFormat = nv::NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-                vui.videoFullRangeFlag = u32::from(color.range == 2);
-                vui.colourDescriptionPresentFlag = 1;
-                vui.colourPrimaries = nv::NV_ENC_VUI_COLOR_PRIMARIES(color.primaries.into());
-                vui.transferCharacteristics =
-                    nv::NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer.into());
-                vui.colourMatrix = nv::NV_ENC_VUI_MATRIX_COEFFS(color.matrix.into());
-            }
-            encoder.config = config;
+            encoder.config = build_codec_config(
+                encoder.session,
+                &encoder.api,
+                format,
+                encoder.conversion.color,
+                preset_guid,
+                tuning,
+                rate,
+                (width, height),
+            )?;
             let mut init = nv::NV_ENC_INITIALIZE_PARAMS::default();
             init.version = encoder.api.init_version();
             init.encodeGUID = codec_guid(format);
@@ -432,6 +398,8 @@ impl Encoder {
             init.frameRateDen = 1;
             init.enablePTD = 1;
             init.enableEncodeAsync = 0;
+            init.set_enableOutputInVidmem(0);
+            init.set_splitEncodeMode(0);
             init.maxEncodeWidth = width;
             init.maxEncodeHeight = height;
             init.tuningInfo = tuning;
@@ -453,9 +421,7 @@ impl Encoder {
             encoder.bitstream = buffer.bitstreamBuffer;
             ensure!(!encoder.bitstream.is_null(), "NVENC未返回码流缓冲");
             let mut resource = nv::NV_ENC_REGISTER_RESOURCE::default();
-            resource.version = encoder
-                .api
-                .structure(if encoder.api.level < 0xc0 { 3 } else { 4 }, false);
+            resource.version = encoder.api.register_resource_version();
             resource.resourceType =
                 nv::NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
             resource.width = width;
@@ -486,17 +452,19 @@ impl Encoder {
             if encoder.registered.is_null() {
                 return Err(InputRejected("驱动未返回注册资源".into()).into());
             }
+            tracing::info!(
+                width,
+                height,
+                fps,
+                bitrate,
+                quality = rate.quality,
+                ?engines,
+                backend = "NVENC",
+                ?format,
+                api = format_args!("{}.{}", encoder.api.level >> 4, encoder.api.level & 15),
+                "host hardware encoder initialized"
+            );
         }
-        tracing::info!(
-            width,
-            height,
-            fps,
-            bitrate,
-            backend = "NVENC",
-            ?format,
-            api = encoder.api.level,
-            "host hardware encoder initialized"
-        );
         Ok(encoder)
     }
     pub(crate) fn maximum_size(&self) -> (u32, u32) {
@@ -514,27 +482,45 @@ impl Encoder {
         };
         let fps = update.rate.fps;
         let quality = update.rate.quality;
-        let changed_quality = self.quality != quality;
-        let mut config = self.config;
-        set_rate(
-            &mut config,
-            self.format.codec,
-            update.rate,
-            (self.init.encodeWidth, self.init.encodeHeight),
-        );
+        let changed_quality = update.quality_changed || self.quality != quality;
+        let (preset_guid, tuning) = self.api.preset_for(self.format.codec, quality);
+        let preset_changed =
+            preset_guid != self.init.presetGUID || tuning != self.init.tuningInfo;
+        let size = (self.init.encodeWidth, self.init.encodeHeight);
+        let mut config = if preset_changed {
+            unsafe {
+                build_codec_config(
+                    self.session,
+                    &self.api,
+                    self.format,
+                    self.conversion.color,
+                    preset_guid,
+                    tuning,
+                    update.rate,
+                    size,
+                )?
+            }
+        } else {
+            let mut config = self.config;
+            set_rate(&mut config, self.format.codec, update.rate, size);
+            config
+        };
         let mut params = nv::NV_ENC_RECONFIGURE_PARAMS::default();
-        params.version = self.api.structure(1, true);
+        params.version = self.api.reconfig_version();
         params.reInitEncodeParams = self.init;
+        params.reInitEncodeParams.presetGUID = preset_guid;
+        params.reInitEncodeParams.tuningInfo = tuning;
         params.reInitEncodeParams.frameRateNum = fps;
         params.reInitEncodeParams.encodeConfig = &mut config;
+        if preset_changed {
+            params.set_resetEncoder(1);
+            params.set_forceIDR(1);
+        }
         let status = unsafe {
             self.api.functions.nvEncReconfigureEncoder.unwrap()(self.session, &mut params)
         };
         let result = self.api.check(self.session, status, "ReconfigureEncoder");
         if let Err(error) = result {
-            if update.control_changed {
-                return Err(error);
-            }
             let busy = matches!(
                 status,
                 nv::NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY | nv::NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY
@@ -542,6 +528,21 @@ impl Encoder {
             if busy && self.rate_control.retry_later() {
                 tracing::warn!(%error, reason = update.reason(), "NVENC rate update busy; retry deferred");
                 return Ok(false);
+            }
+            if preset_changed
+                && matches!(
+                    status,
+                    nv::NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM
+                        | nv::NVENCSTATUS::NV_ENC_ERR_UNSUPPORTED_PARAM
+                )
+            {
+                return Err(super::encoder::ReconfigureRequired(format!(
+                    "NVENC 预设切换需要重建：{error:#}"
+                ))
+                .into());
+            }
+            if update.control_changed {
+                return Err(error);
             }
             return Err(
                 super::encoder::SwitchCandidate(format!("NVENC调参失败：{error:#}")).into(),
@@ -551,17 +552,23 @@ impl Encoder {
         self.init = params.reInitEncodeParams;
         self.init.encodeConfig = ptr::null_mut();
         self.quality = quality;
+        if changed_quality || preset_changed {
+            self.force_next_idr = true;
+        }
         self.rate_control.commit(update);
         tracing::debug!(
             reason = update.reason(),
+            preset_changed,
+            quality,
             requested_fps = rate.fps,
             configured_fps = self.init.frameRateNum,
+            buffer_fps = update.rate.buffer_fps(),
             target_bps = self.config.rcParams.averageBitRate,
             peak_bps = self.config.rcParams.maxBitRate,
             vbv_bits = self.config.rcParams.vbvBufferSize,
             "NVENC rate parameters applied"
         );
-        Ok(changed_quality)
+        Ok(changed_quality || preset_changed)
     }
 
     pub(crate) fn encode(
@@ -604,9 +611,7 @@ impl Encoder {
                 input: map.mappedResource,
             };
             let mut picture = nv::NV_ENC_PIC_PARAMS::default();
-            picture.version = self
-                .api
-                .structure(if self.api.level < 0xc0 { 4 } else { 6 }, true);
+            picture.version = self.api.pic_params_version();
             picture.inputWidth = self.init.encodeWidth;
             picture.inputHeight = self.init.encodeHeight;
             if let Some(input) = &self.cuda {
@@ -620,6 +625,7 @@ impl Encoder {
             picture.inputDuration = 10_000_000 / u64::from(self.init.frameRateNum);
             picture.frameIdx = self.index;
             self.index = self.index.wrapping_add(1);
+            let keyframe = keyframe || std::mem::take(&mut self.force_next_idr);
             if keyframe {
                 picture.encodePicFlags = 6;
             }
@@ -630,10 +636,7 @@ impl Encoder {
             }
             self.api.check(self.session, status, "EncodePicture")?;
             let mut bitstream = nv::NV_ENC_LOCK_BITSTREAM::default();
-            bitstream.version = self.api.structure(
-                if self.api.level == 0xc0 { 2 } else { 1 },
-                self.api.level >= 0xc1,
-            );
+            bitstream.version = self.api.lock_bitstream_version();
             bitstream.outputBitstream = self.bitstream;
             let locked = f.nvEncLockBitstream.unwrap()(self.session, &mut bitstream);
             timing.stage(4);
@@ -654,11 +657,19 @@ impl Encoder {
                 bitstream.bitstreamSizeInBytes as usize,
             )
             .to_vec();
+            let is_idr = bitstream.pictureType == nv::NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
+            if is_idr {
+                tracing::debug!(
+                    bytes = bytes.len(),
+                    avg_qp = bitstream.frameAvgQP,
+                    "NVENC IDR frame locked"
+                );
+            }
             Ok(vec![super::encoder::Encoded {
                 format: self.format,
                 color: self.conversion.color.space(None),
                 data: bytes,
-                keyframe: bitstream.pictureType == nv::NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR,
+                keyframe: is_idr,
                 is_new: true,
                 timing: None,
                 timestamp_100ns: bitstream
@@ -668,6 +679,156 @@ impl Encoder {
             }])
         }
     }
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_codec_config(
+    session: *mut c_void,
+    api: &Api,
+    format: Format,
+    color_mode: super::format::Color,
+    preset_guid: nv::GUID,
+    tuning: nv::NV_ENC_TUNING_INFO,
+    rate: Rate,
+    size: (u32, u32),
+) -> Result<nv::NV_ENC_CONFIG> {
+    let f = &api.functions;
+    let mut preset = nv::NV_ENC_PRESET_CONFIG::default();
+    preset.version = api.preset_config_version();
+    preset.presetCfg.version = api.config_version();
+    let status = if api.level >= 0xa0 {
+        unsafe {
+            f.nvEncGetEncodePresetConfigEx.unwrap()(
+                session,
+                codec_guid(format),
+                preset_guid,
+                tuning,
+                &mut preset,
+            )
+        }
+    } else {
+        unsafe {
+            f.nvEncGetEncodePresetConfig.unwrap()(
+                session,
+                codec_guid(format),
+                preset_guid,
+                &mut preset,
+            )
+        }
+    };
+    api.check(session, status, "GetEncodePresetConfigEx")?;
+    let mut config = preset.presetCfg;
+    config.version = api.config_version();
+    // Retain the queried driver preset's profile for ordinary H264.
+    // Chroma/depth use explicit profiles only where the codec requires it.
+    if format.chroma == 3 {
+        config.profileGUID = if format.codec == Codec::H264 {
+            nv::NV_ENC_H264_PROFILE_HIGH_444_GUID
+        } else {
+            nv::NV_ENC_HEVC_PROFILE_FREXT_GUID
+        };
+    } else if format.codec == Codec::H265 {
+        config.profileGUID = if format.depth == 10 {
+            nv::NV_ENC_HEVC_PROFILE_MAIN10_GUID
+        } else {
+            nv::NV_ENC_HEVC_PROFILE_MAIN_GUID
+        };
+    }
+    config.gopLength = u32::MAX;
+    config.frameIntervalP = 1;
+    config.frameFieldMode =
+        nv::NV_ENC_PARAMS_FRAME_FIELD_MODE::NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
+    config.mvPrecision = nv::NV_ENC_MV_PRECISION::NV_ENC_MV_PRECISION_QUARTER_PEL;
+    config.rcParams.rateControlMode = nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_VBR;
+    config.rcParams.set_enableAQ(1);
+    config.rcParams.set_enableTemporalAQ(0);
+    config.rcParams.set_enableLookahead(0);
+    config.rcParams.set_disableIadapt(1);
+    config.rcParams.set_zeroReorderDelay(1);
+    config.rcParams.lookaheadDepth = 0;
+    config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+    config.rcParams.lowDelayKeyFrameScale = u8::from(api.level >= 0xa0);
+    set_rate(&mut config, format.codec, rate, size);
+    let color = color_mode.space(None);
+    if format.codec == Codec::Av1 {
+        config.profileGUID = nv::NV_ENC_AV1_PROFILE_MAIN_GUID;
+        let av1 = unsafe { &mut config.encodeCodecConfig.av1Config };
+        av1.idrPeriod = u32::MAX;
+        av1.maxNumRefFramesInDPB = 1;
+        av1.numFwdRefs = nv::NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_1;
+        av1.numBwdRefs = nv::NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_1;
+        av1.set_chromaFormatIDC(1);
+        av1.set_inputPixelBitDepthMinus8(u32::from(format.depth - 8));
+        av1.set_pixelBitDepthMinus8(u32::from(format.depth - 8));
+        av1.set_repeatSeqHdr(1);
+        av1.set_outputAnnexBFormat(0);
+        av1.set_enableBitstreamPadding(0);
+        av1.set_enableFilmGrainParams(0);
+        av1.filmGrainParams = ptr::null_mut();
+        av1.maxTemporalLayersMinus1 = 0;
+        av1.colorPrimaries = nv::NV_ENC_VUI_COLOR_PRIMARIES(color.primaries.into());
+        av1.transferCharacteristics =
+            nv::NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer.into());
+        av1.matrixCoefficients = nv::NV_ENC_VUI_MATRIX_COEFFS(color.matrix.into());
+        av1.colorRange = u32::from(color.range == 2);
+    } else {
+        let vui = if format.codec == Codec::H264 {
+            let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
+            h264.level = 0;
+            h264.idrPeriod = u32::MAX;
+            h264.maxNumRefFrames = 1;
+            h264.chromaFormatIDC = u32::from(format.chroma);
+            h264.sliceMode = 3;
+            h264.sliceModeData = 1;
+            // Official 4.51 bit clear mask (`0xFFF5FC8F`): disable all redundant SEI/AUD/Filler.
+            h264.set_repeatSPSPPS(0);
+            h264.set_outputBufferingPeriodSEI(0);
+            h264.set_outputPictureTimingSEI(0);
+            h264.set_outputAUD(0);
+            h264.set_outputFramePackingSEI(0);
+            h264.set_outputRecoveryPointSEI(0);
+            h264.set_enableFillerDataInsertion(0);
+            h264.set_enableScalabilityInfoSEI(0);
+            // Without this, decoders may infer a full DPB of reorder
+            // delay even though frameIntervalP=1 disables B frames.
+            h264.h264VUIParameters.bitstreamRestrictionFlag = 1;
+            &mut h264.h264VUIParameters
+        } else {
+            let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
+            hevc.level = 0;
+            hevc.idrPeriod = u32::MAX;
+            hevc.maxNumRefFramesInDPB = 1;
+            hevc.set_chromaFormatIDC(u32::from(format.chroma));
+            // Official 4.51 (`nvenc_451_init.c:1442-1455`): API >= 12.2 replaces
+            // pixelBitDepthMinus8 with inputBitDepth / outputBitDepth at offset 0xC8 (reserved1[2..=3]).
+            if api.level >= 0xc2 {
+                hevc.set_pixelBitDepthMinus8(0);
+                hevc.reserved1[2] = u32::from(format.depth);
+                hevc.reserved1[3] = u32::from(format.depth);
+            } else {
+                hevc.set_pixelBitDepthMinus8(u32::from(format.depth - 8));
+                hevc.reserved1[2] = 0;
+                hevc.reserved1[3] = 0;
+            }
+            hevc.sliceMode = 3;
+            hevc.sliceModeData = 1;
+            // Official 4.51 bit clear mask (`0xFFFEBFE3`): disable all redundant SEI/AUD/Filler.
+            hevc.set_repeatSPSPPS(0);
+            hevc.set_outputBufferingPeriodSEI(0);
+            hevc.set_outputPictureTimingSEI(0);
+            hevc.set_outputAUD(0);
+            hevc.set_enableFillerDataInsertion(0);
+            &mut hevc.hevcVUIParameters
+        };
+        vui.videoSignalTypePresentFlag = 1;
+        vui.videoFormat = nv::NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+        vui.videoFullRangeFlag = u32::from(color.range == 2);
+        vui.colourDescriptionPresentFlag = 1;
+        vui.colourPrimaries = nv::NV_ENC_VUI_COLOR_PRIMARIES(color.primaries.into());
+        vui.transferCharacteristics =
+            nv::NV_ENC_VUI_TRANSFER_CHARACTERISTIC(color.transfer.into());
+        vui.colourMatrix = nv::NV_ENC_VUI_MATRIX_COEFFS(color.matrix.into());
+    }
+    Ok(config)
 }
 fn codec_guid(format: Format) -> nv::GUID {
     match format.codec {
@@ -679,13 +840,13 @@ fn codec_guid(format: Format) -> nv::GUID {
 fn set_rate(config: &mut nv::NV_ENC_CONFIG, codec: Codec, rate: Rate, size: (u32, u32)) {
     config.rcParams.averageBitRate = rate.target;
     config.rcParams.maxBitRate = rate.peak.max(rate.target);
-    // VBV is a bit allocation window, not queued input frames. A time floor
-    // preserves detail during IDR recovery at high FPS; retain the existing
-    // larger allowance at a low configured FPS. No startup buffering is added.
-    let frames = if codec == Codec::Av1 { 1 } else { 5 };
-    config.rcParams.vbvBufferSize = (u64::from(rate.target) * frames / u64::from(rate.fps.max(1)))
-        .max(u64::from(rate.target) / 8)
-        .min(u64::from(u32::MAX)) as u32;
+    let buffer_fps = rate.buffer_fps();
+    let vbv = if codec == Codec::Av1 {
+        (u64::from(rate.target) / u64::from(buffer_fps)).clamp(1, u64::from(u32::MAX)) as u32
+    } else {
+        Rate::vbv_bits(rate.target, buffer_fps)
+    };
+    config.rcParams.vbvBufferSize = vbv.max(1);
     config.rcParams.vbvInitialDelay = 0;
     if codec == Codec::Av1 {
         let qp = av1_minimum_qp(rate.quality_target.bitrate, size, rate.quality_target.fps);
@@ -747,5 +908,40 @@ impl Drop for Encoder {
                 f.nvEncDestroyEncoder.unwrap()(self.session);
             }
         }
+    }
+}
+
+fn lock_bitstream_version_for(level: u32, version: u32) -> u32 {
+    let (ver, high_bit) = if level >= 0xc2 {
+        (2, true)
+    } else if level == 0xc0 {
+        (2, false)
+    } else {
+        (1, level >= 0xc1)
+    };
+    version | (ver << 16) | (0x7 << 28) | if high_bit { 1 << 31 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvenc_lock_bitstream_version_matches_api_table() {
+        let api_ver = |level: u32| (level >> 4) | ((level & 15) << 24);
+        // API 12.0 (0xc0): struct version 2, high bit = 0 (NV_ENC_LOCK_BITSTREAM_VER in n12.0.16.2.h).
+        let v120 = lock_bitstream_version_for(0xc0, api_ver(0xc0));
+        assert_eq!((v120 >> 16) & 0xFF, 2);
+        assert_eq!(v120 & (1 << 31), 0);
+
+        // API 12.1 (0xc1): struct version 1, high bit = 1.
+        let v121 = lock_bitstream_version_for(0xc1, api_ver(0xc1));
+        assert_eq!((v121 >> 16) & 0xFF, 1);
+        assert_ne!(v121 & (1 << 31), 0);
+
+        // API 12.2 / 13.0: struct version 2, high bit = 1.
+        let v130 = lock_bitstream_version_for(0xd0, api_ver(0xd0));
+        assert_eq!((v130 >> 16) & 0xFF, 2);
+        assert_ne!(v130 & (1 << 31), 0);
     }
 }

@@ -102,7 +102,6 @@ pub(crate) struct RenderColor {
 
 impl RenderColor {
     /// Affine YUV->RGB rows, for normalized NV12 or high-aligned P010 samples.
-
     pub(crate) fn transform(self, bit_depth: u8) -> [[f32; 4]; 3] {
         let (sample_scale, black, luma_span, center, chroma_span) =
             match (bit_depth, self.full_range) {
@@ -144,24 +143,43 @@ pub(crate) struct VideoColorHistory {
 }
 
 impl VideoColorHistory {
-    /// Only the frame's last packet carries color. A valid extension replaces
-    /// the cache; a keyframe without one clears it; deltas inherit it.
-    pub(crate) fn receive(
+    /// Resolve color space after full-frame assembly in PacketBuffer, so multi-packet
+    /// AV1/H.264/H.265 keyframes clear stale HDR metadata reliably and out-of-order
+    /// packets cannot corrupt the history.
+    pub(crate) fn resolve_frame(
         &mut self,
-        last_packet: bool,
         keyframe: bool,
-        extension: Option<&[u8]>,
+        explicit: Option<VideoColorSpace>,
     ) -> Option<VideoColorSpace> {
-        if !last_packet {
-            return None;
-        }
-        let parsed = extension.and_then(VideoColorSpace::parse);
-        if parsed.is_some() || keyframe {
-            if self.last != parsed {
-                tracing::debug!(previous = ?self.last, current = ?parsed, keyframe, "received video color-space change");
+        if explicit.is_some() || keyframe {
+            if self.last != explicit {
+                tracing::debug!(previous = ?self.last, current = ?explicit, keyframe, "received video color-space change");
             }
-            self.last = parsed;
+            self.last = explicit;
         }
         self.last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_history_clears_hdr_on_keyframe_without_extension() {
+        let mut history = VideoColorHistory::default();
+        let hdr = VideoColorSpace {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            range: 2,
+            hdr_metadata: None,
+        };
+        assert_eq!(history.resolve_frame(true, Some(hdr)), Some(hdr));
+        // Delta frame without extension inherits HDR.
+        assert_eq!(history.resolve_frame(false, None), Some(hdr));
+        // Assembled SDR keyframe (even multi-packet AV1) without extension clears HDR.
+        assert_eq!(history.resolve_frame(true, None), None);
+        assert_eq!(history.resolve_frame(false, None), None);
     }
 }

@@ -171,7 +171,15 @@ pub(super) async fn observe_remote_ntp(
     estimator: Arc<StdMutex<RemoteNtpEstimator>>,
     rtcp_timing: RtcpTiming,
 ) {
-    while receiver.read_rtcp().await.is_ok() {
+    loop {
+        match receiver.read_rtcp().await {
+            Ok(_) => {}
+            Err(webrtc::Error::Interceptor(webrtc::interceptor::Error::Rtcp(error))) => {
+                tracing::debug!(%error, media_ssrc, "discarded malformed remote RTCP packet");
+                continue;
+            }
+            Err(_) => break,
+        }
         if let Some((report, rtt)) = rtcp_timing.fresh_sender_clock(media_ssrc) {
             let mapping_established = estimator
                 .lock()

@@ -137,6 +137,7 @@ pub(crate) struct OfficialVideoReceiver {
     has_decoded_frame: bool,
     last_decode_keyframe_request: Option<Instant>,
     last_sequence_by_frame: BTreeMap<i64, u16>,
+    last_reported_continuous_id: Option<i64>,
     pending_continuous_sequence: Option<u16>,
     pending_predecode_drops: usize,
     timing: VideoPlayoutTiming,
@@ -144,6 +145,7 @@ pub(crate) struct OfficialVideoReceiver {
     decode_timeout: ReceiveDecodeTimeout,
     extensions: VideoHeaderExtensions,
     color_history: VideoColorHistory,
+    h264_fmtp: String,
     current_codec: Option<VideoCodecKind>,
     last_assembled_timestamp: Option<u32>,
     last_completed_picture_id: i64,
@@ -167,7 +169,8 @@ impl OfficialVideoReceiver {
         let anchor = self
             .last_completed_picture_id
             .saturating_add(i64::from(u16::MAX));
-        let mut next = Self::new(codec, self.extensions.clone(), "").expect("known video codec");
+        let mut next =
+            Self::new(codec, self.extensions.clone(), &self.h264_fmtp).expect("known video codec");
         next.reference_finder = SeqNumOnlyRefFinder::with_unwrap_anchor(anchor);
         next.last_completed_picture_id = anchor;
         *self = next;
@@ -189,9 +192,12 @@ impl OfficialVideoReceiver {
             anyhow::bail!("unsupported official receiver codec {mime_type}");
         };
         let mut packet_buffer = PacketBuffer::new();
-        if matches!(codec, VideoCodecKind::H264) {
+        let h264_fmtp = if matches!(codec, VideoCodecKind::H264) {
             packet_buffer.install_h264_sprop(codec_fmtp);
-        }
+            codec_fmtp.to_owned()
+        } else {
+            String::new()
+        };
         Ok(Self {
             packet_buffer,
             reference_finder: SeqNumOnlyRefFinder::new(),
@@ -201,6 +207,7 @@ impl OfficialVideoReceiver {
             has_decoded_frame: false,
             last_decode_keyframe_request: None,
             last_sequence_by_frame: BTreeMap::new(),
+            last_reported_continuous_id: None,
             pending_continuous_sequence: None,
             pending_predecode_drops: 0,
             timing: VideoPlayoutTiming::new(Instant::now()),
@@ -208,6 +215,7 @@ impl OfficialVideoReceiver {
             decode_timeout: ReceiveDecodeTimeout::new(Instant::now()),
             extensions,
             color_history: VideoColorHistory::default(),
+            h264_fmtp,
             current_codec: None,
             last_assembled_timestamp: None,
             last_completed_picture_id: -1,
@@ -217,6 +225,7 @@ impl OfficialVideoReceiver {
 
     pub(crate) fn configure_codec(&mut self, codec: VideoCodecKind, fmtp: &str) {
         if matches!(codec, VideoCodecKind::H264) {
+            self.h264_fmtp = fmtp.to_owned();
             self.packet_buffer.install_h264_sprop(fmtp);
         }
     }
@@ -242,11 +251,11 @@ impl OfficialVideoReceiver {
             .extensions
             .color_space
             .and_then(|id| packet.header.get_extension(id));
-        parsed.color_space = self.color_history.receive(
-            packet.header.marker,
-            parsed.packet_keyframe,
-            color_extension.as_deref(),
-        );
+        parsed.color_space = if packet.header.marker {
+            color_extension.as_deref().and_then(VideoColorSpace::parse)
+        } else {
+            None
+        };
         // UU 的发送端在写 CVO 之前会把角度做一次 90↔270 互换（libstreamer 的
         // streamer::capture::ReverseRotation），它自己的客户端按相反的约定解释，两边自洽。
         // 我们按 WebRTC 的顺时针方向渲染，照抄上报值会让转过 90° 或 270° 的被控屏画面
@@ -297,9 +306,10 @@ impl OfficialVideoReceiver {
         Some(parsed)
     }
 
-    /// Parameter tracking precedes the per-packet RTCP flush in the official receiver.
-    pub(crate) fn prepare_video_packet(&mut self, parsed: &mut ParsedVideoPacket) -> bool {
-        self.packet_buffer.prepare_parameters(parsed)
+    /// Parameter tracking runs in sequence order inside `PacketBuffer::find_frames`
+    /// so reordered SPS/PPS + IDR packets do not discard the IDR slice prematurely.
+    pub(crate) fn prepare_video_packet(&mut self, _parsed: &mut ParsedVideoPacket) -> bool {
+        true
     }
 
     pub(crate) fn receive_prepared(&mut self, parsed: ParsedVideoPacket) -> ReceiverResult {
@@ -334,7 +344,7 @@ impl OfficialVideoReceiver {
         };
         let accepted = result.accepted();
         let request_keyframe = if accepted {
-            result == VideoDecodeResult::RequestKeyframe
+            result == VideoDecodeResult::DecodedRequestKeyframe
         } else {
             frame.request_due || !self.has_decoded_frame || !frame.previously_required_keyframe
         };
@@ -428,9 +438,12 @@ impl OfficialVideoReceiver {
         }
     }
 
-    fn insert_assembled_frame(&mut self, frame: EncodedFrame) -> bool {
+    fn insert_assembled_frame(&mut self, mut frame: EncodedFrame) -> bool {
         let request_keyframe = !self.has_received_frame && !frame.keyframe;
         self.has_received_frame = true;
+        frame.color_space = self
+            .color_history
+            .resolve_frame(frame.keyframe, frame.color_space);
 
         if let Some(current_codec) = self.current_codec {
             if current_codec != frame.codec {
@@ -470,13 +483,24 @@ impl OfficialVideoReceiver {
             let received_at = frame.last_received_at;
             let nack_delayed = frame.nack_count > 0;
             let was_present = self.frame_buffer.frames.contains_key(&frame_id);
-            self.last_completed_picture_id = self.last_completed_picture_id.max(frame_id);
+            let last_sequence_number = frame.last_sequence_number;
+            let (continuous_id, reset) = self.frame_buffer.insert(frame);
+            if reset {
+                self.last_reported_continuous_id = None;
+                self.last_completed_picture_id = frame_id;
+            } else {
+                self.last_completed_picture_id = self.last_completed_picture_id.max(frame_id);
+            }
             self.last_sequence_by_frame
-                .insert(frame_id, frame.last_sequence_number);
-            if let Some(continuous_id) = self.frame_buffer.insert(frame)
+                .insert(frame_id, last_sequence_number);
+            if let Some(continuous_id) = continuous_id
+                && self
+                    .last_reported_continuous_id
+                    .is_none_or(|prev| continuous_id > prev)
                 && let Some(sequence_number) =
                     self.last_sequence_by_frame.get(&continuous_id).copied()
             {
+                self.last_reported_continuous_id = Some(continuous_id);
                 self.pending_continuous_sequence = Some(sequence_number);
             }
             if !was_present && self.frame_buffer.frames.contains_key(&frame_id) && !nack_delayed {
@@ -532,11 +556,11 @@ impl OfficialVideoReceiver {
                     self.pending_predecode_drops += self.frame_buffer.drop_next_decodable();
                     continue;
                 };
-                self.scheduled = Some((timestamp, schedule));
-                // 3304B0 posts even a zero-delay callback. Do not decode inline
-                // during packet insertion, or replace this timestamp's task
-                // just because another independently decodable frame arrives.
-                break;
+                if schedule.deadline > now {
+                    self.scheduled = Some((timestamp, schedule));
+                    break;
+                }
+                schedule
             };
             self.scheduled = None;
             let Some(frame) = self.frame_buffer.extract_next_decodable() else {

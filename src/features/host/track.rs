@@ -13,14 +13,76 @@ use webrtc::{
     Error,
     rtp::packet::Packet,
     rtp_transceiver::rtp_codec::{RTCRtpCodecParameters, RTPCodecType},
-    track::track_local::{TrackLocal, TrackLocalContext},
+    track::track_local::{TrackLocal, TrackLocalContext, TrackLocalWriter},
 };
+
+struct BoundSnapshot {
+    id: String,
+    ssrc: u32,
+    codecs: Vec<RTCRtpCodecParameters>,
+    h264_pt: Option<u8>,
+    h265_pt: Option<u8>,
+    av1_420_pt: Option<u8>,
+    av1_444_pt: Option<u8>,
+    mid_ext: Option<(u8, Bytes)>,
+    write_stream: Arc<dyn TrackLocalWriter + Send + Sync>,
+}
+
+impl BoundSnapshot {
+    fn from_context(context: &TrackLocalContext) -> Self {
+        let codecs = context.codec_parameters().to_vec();
+        let resolve = |codec: Codec, chroma_444: bool| -> Option<u8> {
+            codecs
+                .iter()
+                .filter(|p| p.capability.mime_type.eq_ignore_ascii_case(codec.mime()))
+                .filter(|p| {
+                    codec != Codec::Av1
+                        || crate::media::av1::rtp_profile(&p.capability.sdp_fmtp_line)
+                            .is_some_and(|profile| profile >= u8::from(chroma_444))
+                })
+                .min_by_key(|p| {
+                    if codec == Codec::Av1 {
+                        crate::media::av1::rtp_profile(&p.capability.sdp_fmtp_line).unwrap_or(255)
+                    } else {
+                        0
+                    }
+                })
+                .map(|p| p.payload_type)
+        };
+        let mid_ext = context.mid().and_then(|mid| {
+            context
+                .header_extensions()
+                .iter()
+                .find(|e| e.uri == "urn:ietf:params:rtp-hdrext:sdes:mid")
+                .map(|ext| (ext.id as u8, Bytes::copy_from_slice(mid.as_bytes())))
+        });
+        Self {
+            id: context.id(),
+            ssrc: context.ssrc(),
+            h264_pt: resolve(Codec::H264, false),
+            h265_pt: resolve(Codec::H265, false),
+            av1_420_pt: resolve(Codec::Av1, false),
+            av1_444_pt: resolve(Codec::Av1, true),
+            mid_ext,
+            write_stream: context.write_stream(),
+            codecs,
+        }
+    }
+    fn payload_type(&self, format: Format) -> Option<u8> {
+        match format.codec {
+            Codec::H264 => self.h264_pt,
+            Codec::H265 => self.h265_pt,
+            Codec::Av1 if format.chroma == 3 => self.av1_444_pt,
+            Codec::Av1 => self.av1_420_pt,
+        }
+    }
+}
 
 pub(crate) struct VideoTrack {
     id: String,
     preferred: Codec,
     negotiated: Mutex<Arc<super::format::Negotiated>>,
-    binding: Mutex<Option<TrackLocalContext>>,
+    binding: Mutex<Option<Arc<BoundSnapshot>>>,
 }
 impl VideoTrack {
     pub fn new(index: usize, preferred: Codec, negotiated: Arc<super::format::Negotiated>) -> Self {
@@ -34,57 +96,29 @@ impl VideoTrack {
     pub fn mid_len(&self) -> usize {
         lock(&self.binding)
             .as_ref()
-            .and_then(|b| b.mid())
-            .map_or(0, |v| v.len())
+            .and_then(|b| b.mid_ext.as_ref())
+            .map_or(0, |(_, v)| v.len())
     }
     pub fn configure(&self, negotiated: Arc<super::format::Negotiated>) {
         let mut current = lock(&self.negotiated);
         if let Some(binding) = lock(&self.binding).as_ref() {
-            negotiated.bind_codecs(binding.codec_parameters());
+            negotiated.bind_codecs(&binding.codecs);
         }
         *current = negotiated;
     }
-    pub async fn write(&self, format: Format, packet: &Packet) -> webrtc::error::Result<usize> {
+    pub async fn write(&self, format: Format, mut packet: Packet) -> webrtc::error::Result<usize> {
         let Some(binding) = lock(&self.binding).clone() else {
             return Ok(0);
         };
         let payload = binding
-            .codec_parameters()
-            .iter()
-            .filter(|p| {
-                p.capability
-                    .mime_type
-                    .eq_ignore_ascii_case(format.codec.mime())
-            })
-            .filter(|p| {
-                format.codec != Codec::Av1
-                    || crate::media::av1::rtp_profile(&p.capability.sdp_fmtp_line)
-                        .is_some_and(|profile| profile >= u8::from(format.chroma == 3))
-            })
-            .min_by_key(|p| {
-                if format.codec == Codec::Av1 {
-                    crate::media::av1::rtp_profile(&p.capability.sdp_fmtp_line).unwrap_or(255)
-                } else {
-                    0
-                }
-            })
-            .ok_or(Error::ErrUnsupportedCodec)?
-            .payload_type;
-        let mut packet = packet.clone();
-        packet.header.ssrc = binding.ssrc();
+            .payload_type(format)
+            .ok_or(Error::ErrUnsupportedCodec)?;
+        packet.header.ssrc = binding.ssrc;
         packet.header.payload_type = payload;
-        if let Some(mid) = binding.mid() {
-            if let Some(ext) = binding
-                .header_extensions()
-                .iter()
-                .find(|e| e.uri == "urn:ietf:params:rtp-hdrext:sdes:mid")
-            {
-                packet
-                    .header
-                    .set_extension(ext.id as u8, Bytes::copy_from_slice(mid.as_bytes()))?;
-            }
+        if let Some((ext_id, mid)) = &binding.mid_ext {
+            packet.header.set_extension(*ext_id, mid.clone())?;
         }
-        binding.write_stream().write_rtp(&packet).await
+        binding.write_stream.write_rtp(&packet).await
     }
 }
 #[async_trait]
@@ -113,12 +147,12 @@ impl TrackLocal for VideoTrack {
             .cloned()
             .ok_or(Error::ErrUnsupportedCodec)?;
         lock(&self.negotiated).bind_codecs(context.codec_parameters());
-        *lock(&self.binding) = Some(context.clone());
+        *lock(&self.binding) = Some(Arc::new(BoundSnapshot::from_context(context)));
         Ok(selected)
     }
     async fn unbind(&self, context: &TrackLocalContext) -> webrtc::error::Result<()> {
         let mut binding = lock(&self.binding);
-        if binding.as_ref().is_some_and(|b| b.id() == context.id()) {
+        if binding.as_ref().is_some_and(|b| b.id == context.id()) {
             *binding = None;
             Ok(())
         } else {

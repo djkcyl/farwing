@@ -296,7 +296,29 @@ impl ThreadedWindowsApp {
                 crate::application::viewer_shortcuts::set_text_owner(hwnd.0 as u64, false);
             }
         }
-        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+        let pure_video_cursor_move = matches!(
+            event,
+            WindowEvent::CursorMoved { position, .. }
+                if !self.stream_control_ui.open
+                    && !self.plugin_menu_open
+                    && !self.stream_control.annotation_snapshot().enabled
+                    && !self.stream_control.drag_drop().interactive()
+                    && !self.display_transition_visible
+                    && !self.screen_tabs.is_pending()
+                    && !self.egui_context.is_pointer_over_egui()
+                    && {
+                        let size = window.inner_size();
+                        let top = f64::from(super::title_bar_height_pixels(window)).max(12.0);
+                        position.y > top
+                            && position.x > 12.0
+                            && position.x + 12.0 < f64::from(size.width)
+                            && position.y + 12.0 < f64::from(size.height)
+                    }
+        );
+        if response.repaint
+            && !matches!(event, WindowEvent::RedrawRequested)
+            && !pure_video_cursor_move
+        {
             window.request_redraw();
         }
         match event {
@@ -724,9 +746,12 @@ impl ThreadedWindowsApp {
         self.egui_winit
             .handle_platform_output(window, platform_output);
         let layout_elapsed = started.elapsed();
-        let presented = self
-            .ui_presenter
-            .render(&self.egui_context, renderer_output, true)?;
+        let presented = self.ui_presenter.render_or_recover(
+            window,
+            &self.egui_context,
+            renderer_output,
+            true,
+        )?;
         if let Some(audit) = UiTimingAudit::active(&mut self.timing_audit, started) {
             audit.record(
                 started,

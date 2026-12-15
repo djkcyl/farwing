@@ -1,16 +1,24 @@
 //! Process GPU scheduling shared by active host capture/encoding owners.
 //! Sunshine defaults to REALTIME; a High compatibility lease takes precedence.
 //! Device-relative 7 alone cannot outrank a focused game.
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{Direct3D11::ID3D11Device, Dxgi::IDXGIDevice},
+        Graphics::{
+            Direct3D11::ID3D11Device,
+            Dxgi::{IDXGIDevice, IDXGIDevice1},
+        },
         Security::*,
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
+        System::{
+            Registry::{HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
     },
-    core::Interface,
+    core::{Interface, w},
 };
+
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
 
 const HIGH: i32 = 4;
 const REALTIME: i32 = 5;
@@ -25,6 +33,7 @@ unsafe extern "system" {
 struct State {
     users: usize,
     compatible_users: usize,
+    auto_hags_compatible: bool,
     original: Option<i32>,
     requested: Option<i32>,
     applied: Option<i32>,
@@ -32,10 +41,75 @@ struct State {
 static PROCESS: Mutex<State> = Mutex::new(State {
     users: 0,
     compatible_users: 0,
+    auto_hags_compatible: false,
     original: None,
     requested: None,
     applied: None,
 });
+
+/// Read Windows HAGS state (`HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode == 2`),
+/// matching official 4.51 `sub_180ABBC70`.
+pub(super) fn hags_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| unsafe {
+        let mut key = windows::Win32::System::Registry::HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut value = 0u32;
+        let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
+        let mut len = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            key,
+            w!("HwSchMode"),
+            None,
+            Some(&mut kind),
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut len),
+        )
+        .is_ok()
+            && kind == REG_DWORD;
+        let _ = RegCloseKey(key);
+        let enabled = ok && value == 2;
+        tracing::info!(
+            hw_sch_mode = if ok { Some(value) } else { None },
+            hags_enabled = enabled,
+            "queried Windows HAGS scheduling mode"
+        );
+        enabled
+    })
+}
+
+/// True when Windows HAGS (`HwSchMode == 2`) is active AND the machine has an NVIDIA GPU.
+/// Pre-evaluated before creating a scheduling lease to avoid a REALTIME -> HIGH bounce.
+pub(crate) fn nvidia_hags_active() -> bool {
+    static ACTIVE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+    let cell = ACTIVE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = *guard {
+        return cached;
+    }
+    if !hags_enabled() {
+        *guard = Some(false);
+        return false;
+    }
+    match super::capture::encoding_adapters() {
+        Ok(list) => {
+            let has_nvidia = list.iter().any(|a| a.vendor == NVIDIA_VENDOR_ID);
+            *guard = Some(has_nvidia);
+            has_nvidia
+        }
+        Err(_) => false,
+    }
+}
 
 // Enable only a privilege already held by our current token, with no elevation.
 // PROCESS serializes users so restoring this privilege cannot race another
@@ -111,9 +185,25 @@ fn query() -> Result<i32, i32> {
 }
 
 pub(super) fn configure_device(device: &ID3D11Device) {
-    let _state = super::lock(&PROCESS);
+    let mut state = super::lock(&PROCESS);
     let _privilege = PriorityPrivilege::enable().ok();
-    let result = device.cast::<IDXGIDevice>().and_then(|device| unsafe {
+    let dxgi = device.cast::<IDXGIDevice>();
+    if let Ok(dxgi_device) = &dxgi {
+        if let Ok(vendor) = unsafe { dxgi_device.GetAdapter().and_then(|a| a.GetDesc()) }
+            .map(|desc| desc.VendorId)
+        {
+            if vendor == NVIDIA_VENDOR_ID && hags_enabled() && !state.auto_hags_compatible {
+                tracing::info!(
+                    "NVIDIA GPU with Windows HAGS enabled detected; using High GPU scheduling priority"
+                );
+                state.auto_hags_compatible = true;
+                if state.users > 0 {
+                    state.update();
+                }
+            }
+        }
+    }
+    let result = dxgi.and_then(|device| unsafe {
         device.SetGPUThreadPriority(7)?;
         device.GetGPUThreadPriority()
     });
@@ -126,11 +216,16 @@ pub(super) fn configure_device(device: &ID3D11Device) {
         ),
         Err(error) => tracing::warn!(%error, "host D3D11 GPU scheduling unavailable"),
     }
+    if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
+        if let Err(error) = unsafe { dxgi1.SetMaximumFrameLatency(1) } {
+            tracing::debug!(%error, "host D3D11 SetMaximumFrameLatency(1) unavailable");
+        }
+    }
 }
 
 impl State {
     fn update(&mut self) {
-        let requested = if self.compatible_users > 0 {
+        let requested = if self.compatible_users > 0 || self.auto_hags_compatible {
             HIGH
         } else {
             REALTIME
@@ -192,6 +287,7 @@ impl State {
 
     fn restore(&mut self) {
         self.requested = None;
+        self.auto_hags_compatible = false;
         if let (Some(original), Some(applied)) = (self.original, self.applied) {
             if original != applied {
                 if let Ok(actual) = query() {
@@ -247,6 +343,7 @@ impl State {
         }
         self.original = None;
         self.applied = None;
+        self.auto_hags_compatible = false;
     }
 }
 
@@ -267,6 +364,12 @@ impl Lease {
         }
         state.users += 1;
         state.compatible_users += usize::from(compatible);
+        if !state.auto_hags_compatible && nvidia_hags_active() {
+            tracing::info!(
+                "NVIDIA GPU with Windows HAGS enabled detected; defaulting to High GPU scheduling priority"
+            );
+            state.auto_hags_compatible = true;
+        }
         state.update();
         Self { compatible }
     }

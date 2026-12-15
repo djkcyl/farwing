@@ -563,7 +563,7 @@ impl Inner {
             Outbound::Packets(_, v) => v.iter().map(Message::encoded_len).sum(),
         };
         SEND_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(size)
                     .filter(|n| *n <= MAX_DATA + 4 * 1024 * 1024)
             })

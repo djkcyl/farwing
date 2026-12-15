@@ -48,9 +48,7 @@ impl Wake {
         };
         let result = unsafe { WaitForMultipleObjects(handles, false, 10) };
         ensure!(
-            result == WAIT_TIMEOUT
-                || (result.0 >= WAIT_OBJECT_0.0
-                    && result.0 < WAIT_OBJECT_0.0 + handles.len() as u32),
+            result == WAIT_TIMEOUT || result.0 < WAIT_OBJECT_0.0 + handles.len() as u32,
             "剪贴板队列等待失败"
         );
         Ok(())

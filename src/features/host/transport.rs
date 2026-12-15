@@ -273,7 +273,13 @@ impl SendRate {
         if self.samples.is_empty() {
             self.started = Some(now);
         }
-        self.samples.push_back((now, bytes));
+        if let Some((last_at, last_bytes)) = self.samples.back_mut()
+            && now.saturating_duration_since(*last_at) < Duration::from_millis(1)
+        {
+            *last_bytes += bytes;
+        } else {
+            self.samples.push_back((now, bytes));
+        }
         self.bytes += bytes;
     }
     fn limit(&mut self, target: u32) -> u64 {
@@ -299,10 +305,12 @@ impl SendRate {
 struct Network {
     pacer: tokio::sync::Mutex<Pacer>,
     rtt_us: AtomicU64,
+    twcc_rtt_us: AtomicU64,
     closed: AtomicBool,
     cancel: CancellationToken,
     lease: Lease,
     feedback_wake: tokio::sync::Notify,
+    probe_wake: tokio::sync::Notify,
     controller: Mutex<super::congestion::Controller>,
     queued: AtomicU64,
     network: AtomicBool,
@@ -327,7 +335,7 @@ struct Shared {
     repairs: Mutex<(VecDeque<(u32, u16)>, HashSet<(u32, u16)>)>,
     wake: tokio::sync::Notify,
     tcc_id: AtomicU64,
-    timing_ids: Mutex<[u8; 4]>,
+    timing_ids: std::sync::atomic::AtomicU32,
     queued_at: Mutex<Option<Instant>>,
     budget: Mutex<Budget>,
     fec: Mutex<Option<super::fec::Sender>>,
@@ -387,10 +395,12 @@ impl Transport {
                 rate: f64::from(rate) * 1.6 / 8.0,
             }),
             rtt_us: AtomicU64::new(0),
+            twcc_rtt_us: AtomicU64::new(50_000),
             closed: AtomicBool::new(false),
             cancel,
             lease,
             feedback_wake: tokio::sync::Notify::new(),
+            probe_wake: tokio::sync::Notify::new(),
             controller: Mutex::new(super::congestion::Controller::new(bounds)),
             queued: AtomicU64::new(0),
             network: AtomicBool::new(false),
@@ -438,7 +448,7 @@ impl Transport {
             repairs: Mutex::new((VecDeque::new(), HashSet::new())),
             wake: tokio::sync::Notify::new(),
             tcc_id: AtomicU64::new(0),
-            timing_ids: Mutex::new([0; 4]),
+            timing_ids: std::sync::atomic::AtomicU32::new(0),
             queued_at: Mutex::new(None),
             budget: Mutex::new(Budget::default()),
             fec: Mutex::new(None),
@@ -555,12 +565,17 @@ impl Transport {
         lock(&self.0.budget).media_rate(total)
     }
     pub(crate) fn automatic_rates(&self) -> super::parameters::NetworkSample {
-        let (target, lower, loss, generation) = lock(&self.0.controller).estimates();
+        let (target, lower, loss, generation, congested) = {
+            let c = lock(&self.0.controller);
+            let (target, lower, loss, generation) = c.estimates();
+            (target, lower, loss, generation, c.congested())
+        };
         super::parameters::NetworkSample {
             probe: self.allocation(target, super::allocation::View::Probe),
             lower: self.allocation(lower, super::allocation::View::Probe),
             loss,
             generation,
+            congested,
         }
     }
     pub(crate) fn cwnd_ratio(&self) -> f64 {
@@ -627,12 +642,18 @@ impl Transport {
         self.0.network_overhead.load(Ordering::Relaxed) as usize
     }
     pub(crate) fn packet_limit(&self) -> usize {
-        1460.min(1500usize.saturating_sub(self.overhead()))
+        // Reserve SRTP authentication tag overhead so the encrypted UDP datagram
+        // (including full-size RS-FEC repair packets) never exceeds Ethernet/PPPoE
+        // MTU or WebRTC's default 1460-byte receive buffer.
+        let srtp = (self.0.srtp_overhead.load(Ordering::Relaxed) as usize).max(16);
+        let max_udp = 1440usize.min(1500usize.saturating_sub(self.network_overhead()));
+        max_udp.saturating_sub(srtp)
     }
     pub(crate) fn wire_size(&self, rtp: usize) -> usize {
         rtp + self.overhead()
     }
     pub(crate) fn payload_limit(&self, header: usize, repair_header: usize) -> usize {
+        let repair_header = repair_header.max(24);
         self.0
             .repair_header
             .store(repair_header as u64, Ordering::Relaxed);
@@ -659,6 +680,10 @@ impl Transport {
         self.0.feedback_wake.notify_waiters();
     }
     pub(crate) fn route_changed(&self) {
+        self.0.rtt_us.store(0, Ordering::Relaxed);
+        // Keep a 50ms conservative fallback RTT until first new-route feedback arrives
+        // so RTX NACK cooldown is not disabled across route handovers.
+        self.0.twcc_rtt_us.store(50_000, Ordering::Relaxed);
         lock(&self.0.controller).route_changed();
         lock(&self.0.automatic).reset_samples();
         for stream in self.streams() {
@@ -671,7 +696,20 @@ impl Transport {
         self.0.feedback_wake.notify_waiters();
     }
     pub(crate) fn feedback(&self, feedback: &TransportLayerCc) {
-        lock(&self.0.controller).feedback(feedback);
+        let (rtt_us, has_probes) = {
+            let mut c = lock(&self.0.controller);
+            c.feedback(feedback);
+            (
+                (c.rtt.is_finite() && c.rtt.us() > 0).then_some(c.rtt.us() as u64),
+                !c.probes.is_empty(),
+            )
+        };
+        if let Some(rtt_us) = rtt_us {
+            self.0.twcc_rtt_us.store(rtt_us, Ordering::Relaxed);
+        }
+        if has_probes {
+            self.0.probe_wake.notify_one();
+        }
         self.0.feedback_wake.notify_waiters();
     }
     pub(crate) async fn control(&self) {
@@ -683,6 +721,14 @@ impl Transport {
             tokio::select! { _=self.0.cancel.cancelled()=>break, _=interval.tick()=>{} }
             let mut controller = lock(&self.0.controller);
             controller.tick(self.0.queued.load(Ordering::Relaxed) as usize);
+            if !controller.probes.is_empty() {
+                self.0.probe_wake.notify_one();
+            }
+            if controller.rtt.is_finite() && controller.rtt.us() > 0 {
+                self.0
+                    .twcc_rtt_us
+                    .store(controller.rtt.us() as u64, Ordering::Relaxed);
+            }
             for stream in self.streams() {
                 // Probe headroom is only an observation for automatic quality.
                 // Repair budgets must use the same ordinary share as media.
@@ -803,6 +849,15 @@ impl Transport {
             Ordering::Relaxed,
         );
     }
+    fn effective_rtt_us(&self) -> u64 {
+        let rr = self.0.rtt_us.load(Ordering::Relaxed);
+        let twcc = self.0.twcc_rtt_us.load(Ordering::Relaxed);
+        match (rr, twcc) {
+            (0, t) => t,
+            (r, 0) => r,
+            (r, t) => r.max(t),
+        }
+    }
     fn active(&self) -> bool {
         !self.0.closed.load(Ordering::Acquire)
             && !self.0.cancel.is_cancelled()
@@ -866,16 +921,19 @@ impl Transport {
                 pacer.draining = false;
                 pacer.group = pacer.group.wrapping_add(1);
             }
-            // T381470: default DrainQueue is enabled. Screenshare gives a
-            // 6ms queue limit; drain using remaining time, with a 1ms floor.
+            // Drain queued media within a WAN-safe 250ms budget, capped at 2.5x
+            // base pacing rate so large keyframes on constrained WAN links do
+            // not bypass GoogCC pacing and overflow shallow ISP/Wi-Fi queues.
             let queued = self.0.queued.load(Ordering::Relaxed) as f64;
-            let oldest = lock(&self.0.waiting).values().map(|v| v.0).min();
+            let oldest = lock(&self.0.waiting)
+                .iter()
+                .filter(|((prio, _), _)| *prio != 0)
+                .map(|(_, v)| v.0)
+                .min();
             let oldest = oldest.into_iter().chain(*lock(&self.0.queued_at)).min();
             let age = oldest.map_or(0., |at| now.saturating_duration_since(at).as_secs_f64());
-            let required = queued / (0.006 - age).max(0.001);
-            let rate = base_rate
-                .max(required)
-                .max(if pacer.debt > 0.0 { pacer.rate } else { 0.0 });
+            let required = (queued / (0.250 - age).max(0.010)).min(base_rate * 2.5);
+            let rate = base_rate.max(required);
             pacer.rate = rate;
             // T38197A: send a burst, then repay the full media debt. Idle
             // time cannot accumulate credit for a later oversized burst.
@@ -933,7 +991,10 @@ impl Transport {
         pacing: PacedPacketInfo,
         burst: Option<u64>,
     ) -> Result<usize> {
-        let ticket = self.ticket(7, packet.marshal_size() + self.overhead());
+        // Probe packets get highest ticket priority (0, matching WebRTC PacedSender)
+        // and extra = 0 so they are neither starved behind media nor counted into
+        // DrainQueue's media queue depth / oldest timestamp.
+        let ticket = self.ticket(0, 0);
         loop {
             let notified = self.0.feedback_wake.notified();
             tokio::pin!(notified);
@@ -955,9 +1016,15 @@ impl Transport {
     }
     fn ticket(&self, priority: u8, extra: usize) -> Ticket {
         let key = (priority, self.0.next_ticket.fetch_add(1, Ordering::Relaxed));
-        lock(&self.0.waiting).insert(key, (Instant::now(), extra as u64));
+        let notify = {
+            let mut waiting = lock(&self.0.waiting);
+            waiting.insert(key, (Instant::now(), extra as u64));
+            waiting.len() > 1 && waiting.first_key_value().is_some_and(|(k, _)| *k == key)
+        };
         self.0.queued.fetch_add(extra as u64, Ordering::Relaxed);
-        self.0.feedback_wake.notify_waiters();
+        if notify {
+            self.0.feedback_wake.notify_waiters();
+        }
         Ticket {
             transport: self.clone(),
             key,
@@ -982,7 +1049,8 @@ impl Transport {
         }
         let id = self.0.tcc_id.load(Ordering::Relaxed) as u8;
         let mut packet = packet.clone();
-        let [absolute, timing, sending_delay, offset] = *lock(&self.0.timing_ids);
+        let [absolute, timing, sending_delay, offset] =
+            self.0.timing_ids.load(Ordering::Relaxed).to_le_bytes();
         let now = Instant::now();
         let (capture, delay) = {
             let mut h = lock(&self.0.history);
@@ -1076,7 +1144,6 @@ impl Transport {
         };
         if size > 0 {
             let wire = size + self.network_overhead();
-            lock(&self.0.send_rate).record(wire);
             if let Some(sequence) = sequence {
                 lock(&self.0.controller).sent(sequence, wire, pacing, burst, false);
             }
@@ -1099,6 +1166,9 @@ impl Transport {
             } else {
                 Kind::Rtx
             };
+            if kind == Kind::Media {
+                lock(&self.0.send_rate).record(wire);
+            }
             self.0.counts[match kind {
                 Kind::Media => 0,
                 Kind::Rtx => 1,
@@ -1121,20 +1191,31 @@ impl Transport {
             }
             return;
         }
-        let (bound, key) = {
+        let (loss, rtt, target) = {
+            let c = lock(&self.0.controller);
+            (c.loss, c.rtt.ms().max(0) as u64, c.target)
+        };
+        // Fast path at 0% loss: both FEC tables emit zero repairs, so skip
+        // StreamInfo cloning and per-packet RTP marshaling/normalization.
+        if (loss.clamp(0.0, 1.0) * 255.0).round() == 0.0 {
+            if let Some(f) = lock(&self.0.fec).as_mut() {
+                f.clear();
+            }
+            lock(&self.0.budget).fec_demand(0.0);
+            return;
+        }
+        let (has_fec, key) = {
             let h = lock(&self.0.history);
             (
-                h.fec.clone(),
+                h.fec.is_some(),
                 h.frame
                     .as_ref()
                     .is_some_and(|f| f.timestamp == packet.header.timestamp && f.keyframe),
             )
         };
-        let Some(bound) = bound else { return };
-        let (loss, rtt, target) = {
-            let c = lock(&self.0.controller);
-            (c.loss, c.rtt.ms().max(0) as u64, c.target)
-        };
+        if !has_fec {
+            return;
+        }
         let result = {
             let mut f = lock(&self.0.fec);
             let Some(f) = f.as_mut() else { return };
@@ -1148,6 +1229,9 @@ impl Transport {
         };
         match result {
             Ok(Some(block)) => {
+                let Some(bound) = lock(&self.0.history).fec.clone() else {
+                    return;
+                };
                 lock(&self.0.budget).fec_demand(f64::from(target) * loss.clamp(0.05, 0.35));
                 let mut queue = lock(&self.0.fec_blocks);
                 if queue.len() < 8 {
@@ -1161,7 +1245,11 @@ impl Transport {
                     self.0.fec_wake.notify_one();
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if loss < 0.05 || rtt < 20 {
+                    lock(&self.0.budget).fec_demand(0.0);
+                }
+            }
             Err(error) => tracing::warn!(%error,"host FEC source rejected"),
         }
     }
@@ -1284,22 +1372,35 @@ impl Transport {
                     *started + Duration::from_micros(*sent as u64 * 8_000_000 / rate as u64)
                 })
             });
+            let has_owner = self.streams().into_iter().any(|stream| {
+                stream.0.tcc_id.load(Ordering::Relaxed) != 0
+                    && lock(&self.0.allocations).contains_key(&stream.0.index)
+                    && !lock(&stream.0.history).packets.is_empty()
+            });
             if let Some(deadline) = deadline {
                 tokio::select! {
                     _ = self.0.cancel.cancelled() => break,
                     _ = timer.sleep_until(deadline) => {}
                 }
-            } else if !lock(&self.0.controller).probes.is_empty() {
+            } else if has_owner && !lock(&self.0.controller).probes.is_empty() {
                 let next = Instant::now() + Duration::from_millis(2);
                 tokio::select! {
                     _ = self.0.cancel.cancelled() => break,
                     _ = timer.sleep_until(next) => {}
                 }
             } else {
+                if !has_owner {
+                    let mut c = lock(&self.0.controller);
+                    let pending = std::mem::take(&mut c.probes);
+                    c.probes = pending
+                        .into_iter()
+                        .filter(|cluster| c.probe_is_current(cluster))
+                        .collect();
+                }
                 tokio::select! {
                     _ = self.0.cancel.cancelled() => break,
-                    _ = self.0.feedback_wake.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+                    _ = self.0.probe_wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                 }
             }
             let owner = self.streams().into_iter().find(|stream| {
@@ -1342,8 +1443,8 @@ impl Transport {
                 active = retire_probe(active.take(), "cluster target rate is zero");
                 continue;
             }
-            let minimum =
-                ((rate as u128 * cluster.target_duration.us().max(0) as u128) / 8_000_000) as usize;
+            let minimum = ((rate as u128 * cluster.target_duration.us().max(0) as u128) / 8_000_000)
+                .max(1) as usize;
             let schedule_us = *sent as u64 * 8_000_000 / rate;
             if *bursts > 0 && started.elapsed().as_micros() > u128::from(schedule_us + 10_000) {
                 active = retire_probe(active.take(), "burst clock fell behind the schedule");
@@ -1414,6 +1515,7 @@ impl Transport {
             return;
         }
         let mut history = lock(&self.0.history);
+        let was_empty = history.packets.is_empty();
         history.next_serial = history.next_serial.wrapping_add(1);
         let serial = history.next_serial;
         let seq = packet.header.sequence_number;
@@ -1445,12 +1547,14 @@ impl Transport {
         );
         history.order.push_back((seq, serial));
         self.prune_history(&mut history);
+        drop(history);
+        if was_empty {
+            self.0.probe_wake.notify_one();
+        }
     }
     fn prune_history(&self, history: &mut History) {
         let minimum = Duration::from_micros(
-            self.0
-                .rtt_us
-                .load(Ordering::Relaxed)
+            self.effective_rtt_us()
                 .saturating_mul(3)
                 .max(1_000_000),
         );
@@ -1461,16 +1565,16 @@ impl Transport {
             };
             let age = packet.repair_at.unwrap_or(packet.sent_at).elapsed();
             let hard = history.packets.len() >= 38400 || history.bytes > 64 * 1024 * 1024;
+            let expired = age >= minimum
+                && (history.packets.len() >= 24000 || age >= minimum.saturating_mul(3));
+            if !hard && !expired {
+                break;
+            }
             if !hard
                 && history
                     .primary
                     .is_some_and(|ssrc| lock(&self.0.repairs).1.contains(&(ssrc, seq)))
             {
-                break;
-            }
-            let expired = age >= minimum
-                && (history.packets.len() >= 24000 || age >= minimum.saturating_mul(3));
-            if !hard && !expired {
                 break;
             }
             history.order.pop_front();
@@ -1543,7 +1647,7 @@ impl Transport {
             let Some(stored) = history.packets.get_mut(&seq) else {
                 return Ok(());
             };
-            let rtt = self.0.rtt_us.load(Ordering::Relaxed);
+            let rtt = self.effective_rtt_us();
             if stored
                 .repair_at
                 .is_some_and(|at| rtt > 0 && at.elapsed() < Duration::from_micros(rtt))
@@ -1572,7 +1676,9 @@ impl Transport {
             {
                 return Ok(());
             }
-            let Some(reservation) = lock(&self.0.budget).reserve_rtx(bytes, stored.repairs) else {
+            let Some(reservation) =
+                lock(&self.0.budget).reserve_rtx(bytes, stored.repairs, stored.keyframe)
+            else {
                 return Ok(());
             };
             let serial = stored.serial;
@@ -1626,10 +1732,16 @@ impl Ticket {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if let Some((_, extra)) = lock(&self.transport.0.waiting).remove(&self.key) {
-            self.transport.0.queued.fetch_sub(extra, Ordering::Relaxed);
+        let notify = {
+            let mut waiting = lock(&self.transport.0.waiting);
+            if let Some((_, extra)) = waiting.remove(&self.key) {
+                self.transport.0.queued.fetch_sub(extra, Ordering::Relaxed);
+            }
+            !waiting.is_empty()
+        };
+        if notify {
+            self.transport.0.feedback_wake.notify_waiters();
         }
-        self.transport.0.feedback_wake.notify_waiters();
     }
 }
 pub(crate) struct QueuedFrame {
@@ -1760,6 +1872,7 @@ impl Interceptor for Transport {
 }
 impl Transport {
     async fn bind_stream(&self, info: &StreamInfo, writer: Writer) -> Writer {
+        let mut packed = self.0.timing_ids.load(Ordering::Relaxed).to_le_bytes();
         for ext in &info.rtp_header_extensions {
             let index = match ext.uri.as_str() {
                 "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time" => 0,
@@ -1769,9 +1882,12 @@ impl Transport {
                 _ => continue,
             };
             if (1..=255).contains(&ext.id) {
-                lock(&self.0.timing_ids)[index] = ext.id as u8;
+                packed[index] = ext.id as u8;
             }
         }
+        self.0
+            .timing_ids
+            .store(u32::from_le_bytes(packed), Ordering::Relaxed);
         if let Some(extension) = info.rtp_header_extensions.iter().find(|e| {
             e.uri == "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
         }) {
@@ -1868,6 +1984,17 @@ impl RTPWriter for AudioWriter {
         let _egress = tokio::select! { _=shared.cancel.cancelled()=>return Err(Error::ErrIoEOF), guard=shared.egress.lock()=>guard };
         let mut packet = packet.clone();
         let seq = if self.tcc != 0 {
+            if self.tcc > 14 && packet.header.extension_profile != 0x1000 {
+                packet.header.extension = true;
+                packet.header.extension_profile = 0x1000;
+                let length: usize = packet
+                    .header
+                    .extensions
+                    .iter()
+                    .map(|e| e.payload.len() + 2)
+                    .sum();
+                packet.header.extensions_padding = (4 - length % 4) % 4;
+            }
             let seq = lock(&shared.controller).next_sequence();
             packet.header.set_extension(
                 self.tcc,
@@ -1882,7 +2009,7 @@ impl RTPWriter for AudioWriter {
             if let Some(seq) = seq {
                 lock(&shared.controller).sent(
                     seq,
-                    self.transport.wire_size(size),
+                    size + self.transport.network_overhead(),
                     PacedPacketInfo::default(),
                     None,
                     true,

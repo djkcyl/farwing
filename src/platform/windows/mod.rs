@@ -20,7 +20,7 @@ pub(crate) mod gdi;
 pub(crate) mod gpu_conversion;
 pub(crate) mod gpu_diagnostics;
 mod gpu_readback;
-mod gpu_scheduling;
+pub(crate) mod gpu_scheduling;
 pub(crate) mod host_service;
 pub(crate) mod input;
 pub(crate) mod loopback;

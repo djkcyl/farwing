@@ -4,10 +4,13 @@ use super::screens::{Inventory, ModeList};
 use super::{ReportRoutes, ReportTarget};
 use anyhow::Result;
 use bytes::Bytes;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 
 pub(super) async fn bind_channel(
     channel: Arc<RTCDataChannel>,
@@ -49,6 +52,19 @@ pub(super) async fn bind_channel(
     } else {
         None
     };
+    let text_generation = if text {
+        let mut generation = 0u64;
+        report_target.send_modify(|routes| {
+            routes.text_generation = routes.text_generation.wrapping_add(1);
+            generation = routes.text_generation;
+        });
+        Some(generation)
+    } else {
+        None
+    };
+    let text_closed = Arc::new(AtomicBool::new(false));
+    let closing_text_closed = text_closed.clone();
+    let opening_text_closed = text_closed;
     let input_generation = if control {
         report_target.send_modify(|routes| {
             routes.control = None;
@@ -78,6 +94,9 @@ pub(super) async fn bind_channel(
     let closing_ports = ports.clone();
     let closing_annotation = annotation.clone();
     channel.on_close(Box::new(move || {
+        if text {
+            closing_text_closed.store(true, Ordering::Release);
+        }
         if let Some(channel) = close_channel.upgrade() {
             closing_files.close(&channel);
             if text {
@@ -121,6 +140,26 @@ pub(super) async fn bind_channel(
         });
         Box::pin(async {})
     }));
+    if text
+        && !opening_text_closed.load(Ordering::Acquire)
+        && channel.ready_state() == RTCDataChannelState::Open
+    {
+        // Register routes.text after on_close is armed so early on_message
+        // callbacks do not race the async on_open task and a close before
+        // registration cannot leave routes.text stale.
+        let my_gen = text_generation.unwrap_or(0);
+        report_target.send_if_modified(|routes| {
+            if routes.text_generation != my_gen
+                || opening_text_closed.load(Ordering::Acquire)
+                || channel.ready_state() != RTCDataChannelState::Open
+            {
+                return false;
+            }
+            routes.text = Some(Arc::downgrade(&channel));
+            routes.revision = routes.revision.wrapping_add(1);
+            true
+        });
+    }
     let opening_target = report_target.clone();
     let opening_annotation = annotation.clone();
     let opening_input = input.clone();
@@ -135,17 +174,46 @@ pub(super) async fn bind_channel(
             if control && opening_input.generation(channel.id()) != input_generation {
                 return;
             }
+            if text
+                && (opening_text_closed.load(Ordering::Acquire)
+                    || channel.ready_state() != RTCDataChannelState::Open)
+            {
+                return;
+            }
             if file {
                 return;
             }
-            opening_target.send_modify(|routes| {
-                if control {
+            if control {
+                opening_target.send_modify(|routes| {
                     routes.control = Some(Arc::downgrade(&channel));
-                } else {
+                    routes.revision = routes.revision.wrapping_add(1);
+                });
+            } else {
+                let my_gen = text_generation.unwrap_or(0);
+                let mut active = false;
+                opening_target.send_if_modified(|routes| {
+                    if routes.text_generation != my_gen
+                        || opening_text_closed.load(Ordering::Acquire)
+                        || channel.ready_state() != RTCDataChannelState::Open
+                    {
+                        return false;
+                    }
+                    active = true;
+                    if routes
+                        .text
+                        .as_ref()
+                        .is_some_and(|current| current.ptr_eq(&weak))
+                    {
+                        return false;
+                    }
                     routes.text = Some(Arc::downgrade(&channel));
+                    routes.revision = routes.revision.wrapping_add(1);
+                    true
+                });
+                if !active {
+                    return;
                 }
-                routes.revision = routes.revision.wrapping_add(1);
-            });
+            }
             // KCP can beat DCEP/on_open. Release its queued first message only
             // after this channel's handshake state and response route exist.
             if control {

@@ -74,6 +74,20 @@ pub struct ProbeControllerConfig {
     // Scale factor of the max allocated bitrate. Used when deciding if a probe
     // can be skiped due to that the estimate is already high enough.
     pub skip_max_allocated_scale: f64,
+    /// UU 4.51: `WebRTC-Bwe-SkipInitialProbing`
+    pub skip_initial_probing: bool,
+    /// UU 4.51: `WebRTC-Bwe-SkipMidCallProbing`
+    pub skip_mid_call_probing: bool,
+    /// When `skip_initial_probing` is enabled alongside a low startup bitrate cap,
+    /// run a single allocation-capped probe on first feedback so LAN/high-bandwidth
+    /// links discover full tier capacity before `TierPolicy`'s 5s downgrade window.
+    pub probe_initial_allocation: bool,
+    /// Controlled non-ALR recovery probing interval (plus_infinity disables).
+    pub recovery_probe_interval: TimeDelta,
+    /// Controlled non-ALR recovery probe multiplier (e.g. 1.6x).
+    pub recovery_probe_scale: f64,
+    /// Stop recovery probing once estimate reaches this fraction of ceiling.
+    pub recovery_probe_max_fraction: f64,
 }
 
 impl Default for ProbeControllerConfig {
@@ -105,6 +119,12 @@ impl Default for ProbeControllerConfig {
             loss_limited_scale: 1.5,
             skip_if_est_larger_than_fraction_of_max: 0.0,
             skip_max_allocated_scale: 1.0,
+            skip_initial_probing: false,
+            skip_mid_call_probing: false,
+            probe_initial_allocation: false,
+            recovery_probe_interval: TimeDelta::plus_infinity(),
+            recovery_probe_scale: 1.6,
+            recovery_probe_max_fraction: 0.75,
         }
     }
 }
@@ -154,6 +174,9 @@ pub struct ProbeController {
     max_total_allocated_bitrate: DataRate,
 
     in_rapid_recovery_experiment: bool,
+    recovery_probe_allowed: bool,
+    last_recovery_probe_id: Option<i32>,
+    startup_allocation_probe_pending: bool,
     next_probe_cluster_id: i32,
 
     config: ProbeControllerConfig,
@@ -178,6 +201,9 @@ impl Default for ProbeController {
             bitrate_before_last_large_drop: DataRate::zero(),
             max_total_allocated_bitrate: DataRate::zero(),
             in_rapid_recovery_experiment: false,
+            recovery_probe_allowed: true,
+            last_recovery_probe_id: None,
+            startup_allocation_probe_pending: true,
             next_probe_cluster_id: 1,
             config: ProbeControllerConfig::default(),
             repeated_initial_probing_enabled: false,
@@ -225,6 +251,11 @@ impl ProbeController {
         }
     }
 
+    pub fn with_rapid_recovery(mut self, enabled: bool) -> Self {
+        self.in_rapid_recovery_experiment = enabled;
+        self
+    }
+
     pub fn set_bitrates(
         &mut self,
         min_bitrate: DataRate,
@@ -251,6 +282,10 @@ impl ProbeController {
         match self.state {
             State::Init => {
                 if self.network_available {
+                    if self.config.skip_initial_probing {
+                        self.update_state(State::ProbingComplete);
+                        return vec![];
+                    }
                     return self.initiate_exponential_probing(at_time);
                 }
             }
@@ -258,7 +293,8 @@ impl ProbeController {
             State::ProbingComplete => {
                 // If the new max bitrate is higher than both the old max bitrate and the
                 // estimate then initiate probing.
-                if !self.estimated_bitrate.is_zero()
+                if !self.config.skip_mid_call_probing
+                    && !self.estimated_bitrate.is_zero()
                     && old_max_bitrate < self.max_bitrate
                     && self.estimated_bitrate < self.max_bitrate
                 {
@@ -318,6 +354,12 @@ impl ProbeController {
             return self.initiate_probing(at_time, &probes, allow_further_probing);
         }
         if !max_total_allocated_bitrate.is_zero() {
+            if self.max_total_allocated_bitrate.is_zero()
+                && self.config.probe_initial_allocation
+                && self.estimated_bitrate < max_total_allocated_bitrate
+            {
+                self.startup_allocation_probe_pending = true;
+            }
             self.last_allowed_repeated_initial_probe = at_time;
         }
 
@@ -337,6 +379,10 @@ impl ProbeController {
             && matches!(self.state, State::Init)
             && !self.start_bitrate.is_zero()
         {
+            if self.config.skip_initial_probing {
+                self.update_state(State::ProbingComplete);
+                return vec![];
+            }
             return self.initiate_exponential_probing(msg.at_time);
         }
         vec![]
@@ -393,6 +439,43 @@ impl ProbeController {
 
     pub fn enable_periodic_alr_probing(&mut self, enable: bool) {
         self.enable_periodic_alr_probing = enable;
+    }
+
+    pub fn set_recovery_probe_allowed(&mut self, allowed: bool) {
+        self.recovery_probe_allowed = allowed;
+    }
+
+    pub fn is_recovery_probe_id(&self, cluster_id: i32) -> bool {
+        self.last_recovery_probe_id == Some(cluster_id)
+    }
+
+    pub fn on_first_feedback(&mut self, at_time: Timestamp) -> Vec<ProbeClusterConfig> {
+        if !self.config.probe_initial_allocation
+            || !self.startup_allocation_probe_pending
+            || !self.network_available
+            || !matches!(self.state, State::ProbingComplete)
+            || self.estimated_bitrate.is_zero()
+        {
+            return vec![];
+        }
+        self.startup_allocation_probe_pending = false;
+        if self.bandwidth_limited_cause != BandwidthLimitedCause::DelayBasedLimited {
+            return vec![];
+        }
+        let upper = if self.max_total_allocated_bitrate > DataRate::zero() {
+            std::cmp::min(self.max_bitrate, self.max_total_allocated_bitrate)
+        } else {
+            self.max_bitrate
+        };
+        if !upper.is_finite() || self.estimated_bitrate >= upper {
+            return vec![];
+        }
+        let first_probe = std::cmp::min(upper, self.estimated_bitrate * self.config.p1);
+        if first_probe <= self.estimated_bitrate {
+            return vec![];
+        }
+        let probe_further = first_probe < upper;
+        self.initiate_probing(at_time, &[first_probe], probe_further)
     }
 
     /// 观测用：当前限制估计值的原因决定这次探测发不发得出去
@@ -474,6 +557,8 @@ impl ProbeController {
         self.alr_end_time.take();
         self.time_of_last_large_drop = now;
         self.bitrate_before_last_large_drop = DataRate::zero();
+        self.last_recovery_probe_id = None;
+        self.startup_allocation_probe_pending = true;
     }
 
     pub fn process(&mut self, at_time: Timestamp) -> Vec<ProbeClusterConfig> {
@@ -499,6 +584,17 @@ impl ProbeController {
                 &[self.estimated_bitrate * self.config.alr_scale],
                 true,
             );
+        }
+        if let Some(target) = self.recovery_probe_target(at_time) {
+            let mut probes = self.initiate_probing(at_time, &[target], false);
+            for probe in &mut probes {
+                // Use a 30ms window so +/-5ms cross-ISP / Wi-Fi jitter does not
+                // distort a 15ms burst measurement downward.
+                probe.target_duration =
+                    std::cmp::max(probe.target_duration, TimeDelta::from_millis(30));
+                self.last_recovery_probe_id = Some(probe.id);
+            }
+            return probes;
         }
         vec![]
     }
@@ -638,6 +734,40 @@ impl ProbeController {
         }
         pending_probes
     }
+    fn recovery_probe_target(&self, at_time: Timestamp) -> Option<DataRate> {
+        if !self.config.recovery_probe_interval.is_finite()
+            || !self.network_available
+            || !self.recovery_probe_allowed
+            || self.alr_start_time.is_some()
+            || self.bandwidth_limited_cause != BandwidthLimitedCause::DelayBasedLimited
+            || self.config.recovery_probe_scale <= 1.0
+        {
+            return None;
+        }
+        let upper = if self.max_total_allocated_bitrate > DataRate::zero() {
+            std::cmp::min(self.max_bitrate, self.max_total_allocated_bitrate)
+        } else {
+            self.max_bitrate
+        };
+        if !upper.is_finite()
+            || self.estimated_bitrate >= upper * self.config.recovery_probe_max_fraction
+        {
+            return None;
+        }
+        let next_probe_time = std::cmp::max(
+            self.time_last_probing_initiated,
+            self.time_of_last_large_drop,
+        ) + self.config.recovery_probe_interval;
+        if at_time < next_probe_time {
+            return None;
+        }
+        let candidate = std::cmp::min(
+            self.estimated_bitrate * self.config.recovery_probe_scale,
+            upper,
+        );
+        (candidate > self.estimated_bitrate).then_some(candidate)
+    }
+
     fn time_for_alr_probe(&self, at_time: Timestamp) -> bool {
         if let Some(alr_start_time) = self.alr_start_time {
             if self.enable_periodic_alr_probing {
@@ -2581,5 +2711,140 @@ mod test {
         clock += TimeDelta::from_seconds(5);
         let probes = probe_controller.process(clock);
         assert!(probes.is_empty());
+    }
+
+    #[test]
+    fn controlled_recovery_probe_fires_only_when_clean_and_below_ceiling() {
+        let mut clock = Timestamp::from_seconds(10);
+        let mut probe_controller = ProbeController::new(ProbeControllerConfig {
+            skip_initial_probing: true,
+            skip_mid_call_probing: true,
+            recovery_probe_interval: TimeDelta::from_seconds(4),
+            recovery_probe_scale: 1.6,
+            recovery_probe_max_fraction: 0.75,
+            ..Default::default()
+        });
+        assert!(probe_controller
+            .on_network_availability(NetworkAvailability {
+                network_available: true,
+                at_time: clock,
+            })
+            .is_empty());
+        assert!(probe_controller
+            .set_bitrates(
+                DataRate::from_kilobits_per_sec(300),
+                DataRate::from_kilobits_per_sec(500),
+                DataRate::from_kilobits_per_sec(8000),
+                clock,
+            )
+            .is_empty());
+        probe_controller.on_max_total_allocated_bitrate(
+            DataRate::from_kilobits_per_sec(8000),
+            clock,
+        );
+
+        // Blocked while recovery_probe_allowed is false (congested/high-loss/pressure).
+        probe_controller.set_recovery_probe_allowed(false);
+        clock += TimeDelta::from_seconds(5);
+        assert!(probe_controller.process(clock).is_empty());
+
+        // Allowed and clean below 75% of 8Mbps -> emits a single 1.6x (800kbps) probe.
+        probe_controller.set_recovery_probe_allowed(true);
+        let probes = probe_controller.process(clock);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].target_data_rate, DataRate::from_kilobits_per_sec(800));
+
+        // Cooldown prevents another probe before 4s.
+        clock += TimeDelta::from_seconds(2);
+        assert!(probe_controller.process(clock).is_empty());
+
+        // Once estimate reaches >= 75% of 8Mbps (6Mbps), no further recovery probes fire.
+        probe_controller.set_estimated_bitrate(
+            DataRate::from_kilobits_per_sec(6500),
+            BandwidthLimitedCause::DelayBasedLimited,
+            clock,
+        );
+        clock += TimeDelta::from_seconds(6);
+        assert!(probe_controller.process(clock).is_empty());
+    }
+
+    #[test]
+    fn startup_allocation_probe_discovers_lan_ceiling_on_first_feedback() {
+        let mut clock = Timestamp::from_seconds(1);
+        let mut probe_controller = ProbeController::new(ProbeControllerConfig {
+            skip_initial_probing: true,
+            skip_mid_call_probing: true,
+            probe_initial_allocation: true,
+            ..Default::default()
+        });
+        assert!(probe_controller
+            .on_network_availability(NetworkAvailability {
+                network_available: true,
+                at_time: clock,
+            })
+            .is_empty());
+        assert!(probe_controller
+            .set_bitrates(
+                DataRate::from_kilobits_per_sec(300),
+                DataRate::from_kilobits_per_sec(8_000),
+                DataRate::from_kilobits_per_sec(32_000),
+                clock,
+            )
+            .is_empty());
+        assert!(probe_controller
+            .on_max_total_allocated_bitrate(DataRate::from_kilobits_per_sec(32_000), clock)
+            .is_empty());
+
+        // First TWCC feedback fires an allocation-capped startup probe (3x 8M = 24M)
+        // with probe_further enabled so LAN reaches 32M immediately without a 45 FPS drop.
+        clock += TimeDelta::from_millis(20);
+        let probes = probe_controller.on_first_feedback(clock);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].target_data_rate, DataRate::from_kilobits_per_sec(24_000));
+
+        // Second feedback does not re-fire the one-shot startup probe.
+        assert!(probe_controller.on_first_feedback(clock + TimeDelta::from_millis(20)).is_empty());
+
+        // Succeeding at 24M steps straight up to the 32M ceiling.
+        clock += TimeDelta::from_millis(30);
+        let follow_up = probe_controller.set_estimated_bitrate(
+            DataRate::from_kilobits_per_sec(24_000),
+            BandwidthLimitedCause::DelayBasedLimited,
+            clock,
+        );
+        assert_eq!(follow_up.len(), 1);
+        assert_eq!(follow_up[0].target_data_rate, DataRate::from_kilobits_per_sec(32_000));
+    }
+
+    #[test]
+    fn startup_allocation_probe_skips_when_first_frame_is_already_congested() {
+        let mut clock = Timestamp::from_seconds(1);
+        let mut probe_controller = ProbeController::new(ProbeControllerConfig {
+            skip_initial_probing: true,
+            skip_mid_call_probing: true,
+            probe_initial_allocation: true,
+            ..Default::default()
+        });
+        probe_controller.on_network_availability(NetworkAvailability {
+            network_available: true,
+            at_time: clock,
+        });
+        probe_controller.set_bitrates(
+            DataRate::from_kilobits_per_sec(300),
+            DataRate::from_kilobits_per_sec(8_000),
+            DataRate::from_kilobits_per_sec(32_000),
+            clock,
+        );
+        probe_controller.on_max_total_allocated_bitrate(
+            DataRate::from_kilobits_per_sec(32_000),
+            clock,
+        );
+        probe_controller.set_estimated_bitrate(
+            DataRate::from_kilobits_per_sec(4_000),
+            BandwidthLimitedCause::DelayBasedLimitedDelayIncreased,
+            clock,
+        );
+        clock += TimeDelta::from_millis(20);
+        assert!(probe_controller.on_first_feedback(clock).is_empty());
     }
 }

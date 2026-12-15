@@ -18,11 +18,13 @@ PixelInput vs_main(VertexInput input) {
 #ifdef VIDEO_ARRAY
 Texture2DArray<float4> input_plane_0 : register(t0);
 Texture2DArray<float4> input_plane_1 : register(t1);
-#define VIDEO_COORD float3(input.texcoord, 0.0f)
+#define SAMPLE_PLANE_0(uv) input_plane_0.Sample(video_sampler, float3(uv, 0.0f))
+#define SAMPLE_PLANE_1(uv) input_plane_1.Sample(video_sampler, float3(uv, 0.0f))
 #else
 Texture2D<float4> input_plane_0 : register(t0);
 Texture2D<float4> input_plane_1 : register(t1);
-#define VIDEO_COORD input.texcoord
+#define SAMPLE_PLANE_0(uv) input_plane_0.Sample(video_sampler, uv)
+#define SAMPLE_PLANE_1(uv) input_plane_1.Sample(video_sampler, uv)
 #endif
 
 
@@ -34,6 +36,10 @@ cbuffer ColorTransform : register(b0) {
     float4 color_row_2;
     // x: SDR(0), scRGB HDR(1), HDR -> SDR(2); y: source mastering peak nits.
     float4 hdr_parameters;
+    // xy: min UV, zw: max UV for plane 0 (luma / packed / RGBA).
+    float4 uv_bounds_0;
+    // xy: min UV, zw: max UV for plane 1 (4:2:0 chroma).
+    float4 uv_bounds_1;
 };
 
 float3 pq_to_scrgb(float3 rgb) {
@@ -49,15 +55,16 @@ float filmic(float x) {
 }
 
 float3 hdr_to_sdr(float3 rgb_linear) {
+    rgb_linear = max(rgb_linear, 0.0f);
     float peak = hdr_parameters.y;
     float white = peak > 0.0f && peak <= 10000.0f ? max(peak / 80.0f, 1.0f) : 12.5f;
     float maximum = max(rgb_linear.r, max(rgb_linear.g, rgb_linear.b));
     rgb_linear = maximum > 0.0f ? rgb_linear * (filmic(maximum) / max(filmic(white), 0.000001f) / maximum) : 0.0f;
     // Same filmic curve and rgb_linear-to-sRGB approximation as current UU shaders.
     float3 nonlinear = 1.13005f*sqrt(max(rgb_linear-0.00228f,0.0f))-0.13448f*rgb_linear+0.005719f;
-    return float3(rgb_linear.r < 0.0031308f ? rgb_linear.r*12.92f : nonlinear.r,
-                  rgb_linear.g < 0.0031308f ? rgb_linear.g*12.92f : nonlinear.g,
-                  rgb_linear.b < 0.0031308f ? rgb_linear.b*12.92f : nonlinear.b);
+    return saturate(float3(rgb_linear.r < 0.0031308f ? rgb_linear.r*12.92f : nonlinear.r,
+                           rgb_linear.g < 0.0031308f ? rgb_linear.g*12.92f : nonlinear.g,
+                           rgb_linear.b < 0.0031308f ? rgb_linear.b*12.92f : nonlinear.b));
 }
 
 float4 finish_yuv(float3 rgb) {
@@ -67,8 +74,10 @@ float4 finish_yuv(float3 rgb) {
 }
 
 float4 ps_yuv(PixelInput input) : SV_TARGET {
-    float y = input_plane_0.Sample(video_sampler, VIDEO_COORD).r;
-    float2 uv = input_plane_1.Sample(video_sampler, VIDEO_COORD).rg;
+    float2 uv0 = clamp(input.texcoord, uv_bounds_0.xy, uv_bounds_0.zw);
+    float2 uv1 = clamp(input.texcoord, uv_bounds_1.xy, uv_bounds_1.zw);
+    float y = SAMPLE_PLANE_0(uv0).r;
+    float2 uv = SAMPLE_PLANE_1(uv1).rg;
     float4 yuv = float4(y, uv.x, uv.y, 1.0f);
     return finish_yuv(float3(
         dot(color_row_0, yuv),
@@ -78,7 +87,8 @@ float4 ps_yuv(PixelInput input) : SV_TARGET {
 }
 
 float4 ps_rgba(PixelInput input) : SV_TARGET {
-    float4 rgb=input_plane_0.Sample(video_sampler, VIDEO_COORD);
+    float2 uv0 = clamp(input.texcoord, uv_bounds_0.xy, uv_bounds_0.zw);
+    float4 rgb=SAMPLE_PLANE_0(uv0);
     // HDR RGBA effect targets already contain rgb_linear scRGB values.
     if (hdr_parameters.x > 1.5f) rgb.rgb=hdr_to_sdr(rgb.rgb);
     return rgb;
@@ -87,7 +97,8 @@ float4 ps_rgba(PixelInput input) : SV_TARGET {
 
 
 float4 ps_packed_yuv(PixelInput input) : SV_TARGET {
-    float4 packed = input_plane_0.Sample(video_sampler, VIDEO_COORD);
+    float2 uv0 = clamp(input.texcoord, uv_bounds_0.xy, uv_bounds_0.zw);
+    float4 packed = SAMPLE_PLANE_0(uv0);
 #ifdef VIDEO_Y410
     // Y410 -> R10G10B10A2 is U,Y,V,A. Convert UNORM10 to high-aligned UNORM16
     // so it uses the same 10-bit color transform as P010.

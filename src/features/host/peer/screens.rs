@@ -141,6 +141,8 @@ pub(crate) struct Slot {
     pub sender: Arc<RTCRtpSender>,
     track: Arc<VideoTrack>,
     clock: Arc<media::Timeline>,
+    keyframe: Arc<AtomicBool>,
+    rtcp_reader: Option<tokio::task::JoinHandle<()>>,
     worker: Option<media::Worker>,
     observer: Option<tokio::task::JoinHandle<()>>,
     lease: Option<Lease>,
@@ -333,6 +335,15 @@ impl Screens {
             for encoding in parameters.encodings {
                 transport.register_ssrc(encoding.ssrc);
             }
+            let clock = media::Timeline::new();
+            let keyframe = Arc::new(AtomicBool::new(true));
+            let rtcp_reader = Some(media::spawn_rtcp_reader(
+                sender.clone(),
+                transport.clone(),
+                clock.clone(),
+                keyframe.clone(),
+                cancel.clone(),
+            ));
             slots.push(Slot {
                 screen: None,
                 suspended: None,
@@ -341,7 +352,9 @@ impl Screens {
                 transport,
                 sender,
                 track,
-                clock: media::Timeline::new(),
+                clock,
+                keyframe,
+                rtcp_reader,
                 worker: None,
                 observer: None,
                 lease: None,
@@ -646,6 +659,7 @@ impl Screens {
             slot.transport.clone(),
             tx,
             self.reports.pointers[index].clone(),
+            slot.keyframe.clone(),
         )?;
         *lock(&self.reports.publications[index]) = Some(rx.clone());
         let reports = self.reports.clone();
@@ -759,7 +773,16 @@ impl Screens {
                         // attach an unrelated monitor which inherited DISPLAYn.
                         if info.screen.identity == old.identity && old.identity.is_some() {
                             let config = *lock(&self.slots[index].config);
-                            self.start_at(index, info.screen, config).await?;
+                            if let Err(error) = self.start_at(index, info.screen, config).await {
+                                tracing::warn!(
+                                    slot = index,
+                                    screen = old.id,
+                                    error = %format!("{error:#}"),
+                                    "restarting returned display failed; retaining slot for retry"
+                                );
+                                self.slots[index].awaiting_source = true;
+                                self.slots[index].suspended = Some(old);
+                            }
                         }
                     }
                 }
@@ -784,9 +807,13 @@ impl Screens {
         Ok(())
     }
     pub(super) async fn close(&mut self) {
+        self.cancel.cancel();
         self.headless.close().await;
         for index in 0..self.slots.len() {
             self.stop_at(index).await;
+            if let Some(rtcp_reader) = self.slots[index].rtcp_reader.take() {
+                let _ = rtcp_reader.await;
+            }
         }
         if let Err(error) = self.displays.close().await {
             self.lease
@@ -804,6 +831,9 @@ impl Drop for Screens {
             slot.worker.take();
             if let Some(observer) = slot.observer.take() {
                 observer.abort();
+            }
+            if let Some(rtcp_reader) = slot.rtcp_reader.take() {
+                rtcp_reader.abort();
             }
             slot.transport.pause();
         }

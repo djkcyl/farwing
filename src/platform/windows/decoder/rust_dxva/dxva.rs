@@ -3,12 +3,16 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use windows::{
-    Win32::Graphics::{
-        Direct3D11::*,
-        Dxgi::{Common::*, *},
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT},
+        Graphics::{
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        System::Threading::{CreateEventW, WaitForSingleObject},
     },
     core::{GUID, HRESULT, Interface},
 };
@@ -110,6 +114,91 @@ struct Texture {
     view: Option<ID3D11VideoDecoderOutputView>,
     sync: Option<IDXGIKeyedMutex>,
     busy: AtomicBool,
+    fence_value: AtomicU64,
+}
+/// Official 4.51 (`0x180CFF9E0` / `0x180CFF300`) D3D11.4 low-latency decode surface fence.
+struct DecodeFence {
+    fence: ID3D11Fence,
+    context4: ID3D11DeviceContext4,
+    event: HANDLE,
+    next_value: AtomicU64,
+}
+impl DecodeFence {
+    fn try_new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Option<Self> {
+        let device5: ID3D11Device5 = device.cast().ok()?;
+        let context4: ID3D11DeviceContext4 = context.cast().ok()?;
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe {
+            device5
+                .CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence)
+                .ok()?;
+        }
+        let fence = fence?;
+        let event = unsafe { CreateEventW(None, false, false, None).ok()? };
+        if event.is_invalid() {
+            return None;
+        }
+        tracing::debug!("D3D11.4 fence initialized for low-latency decode surface wait");
+        Some(Self {
+            fence,
+            context4,
+            event,
+            next_value: AtomicU64::new(0),
+        })
+    }
+
+    fn wait_for(&self, target: u64) {
+        if target == 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        unsafe {
+            loop {
+                let completed = self.fence.GetCompletedValue();
+                if completed >= target || completed == u64::MAX {
+                    return;
+                }
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u32;
+                if remaining == 0 {
+                    tracing::debug!(
+                        target,
+                        completed,
+                        "D3D11.4 decode fence wait timed out (50ms), falling back to polling"
+                    );
+                    return;
+                }
+                let _ = windows::Win32::System::Threading::ResetEvent(self.event);
+                if self.fence.SetEventOnCompletion(target, self.event).is_err() {
+                    return;
+                }
+                let status = WaitForSingleObject(self.event, remaining);
+                if status == WAIT_TIMEOUT {
+                    tracing::debug!(
+                        target,
+                        "D3D11.4 decode fence wait timed out (50ms), falling back to polling"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    fn signal(&self) -> Option<u64> {
+        let value = self.next_value.fetch_add(1, Ordering::Relaxed) + 1;
+        unsafe { self.context4.Signal(&self.fence, value).ok()? };
+        Some(value)
+    }
+}
+impl Drop for DecodeFence {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
 }
 pub struct Pool {
     _device: ID3D11Device,
@@ -117,6 +206,7 @@ pub struct Pool {
     video: ID3D11VideoContext,
     multithread: ID3D11Multithread,
     decoder: ID3D11VideoDecoder,
+    fence: Option<DecodeFence>,
     decode: Vec<Texture>,
     display: Vec<Texture>,
     single: bool,
@@ -314,7 +404,10 @@ impl Pool {
             shared = false;
         }
         let single = cfg.ConfigDecoderSpecific & 0x4000 != 0;
-        let count = (dpb + 5).max(cfg.ConfigMinRenderTargetBuffCount as usize);
+        let headroom = if single { 8 } else { 5 };
+        let count = (dpb + headroom)
+            .min(127)
+            .max(cfg.ConfigMinRenderTargetBuffCount as usize);
         ensure!(
             count <= 127,
             "driver requires too many indexed decode surfaces"
@@ -374,6 +467,7 @@ impl Pool {
                 view: Some(view.context("missing decoder view")?),
                 sync,
                 busy: AtomicBool::new(false),
+                fence_value: AtomicU64::new(0),
             });
         }
         td.ArraySize = 1;
@@ -392,15 +486,18 @@ impl Pool {
                     view: None,
                     sync,
                     busy: AtomicBool::new(false),
+                    fence_value: AtomicU64::new(0),
                 });
             }
         }
+        let fence = DecodeFence::try_new(&device, &context);
         Ok(Arc::new(Self {
             _device: device,
             context,
             video,
             multithread,
             decoder,
+            fence,
             decode,
             display,
             single,
@@ -508,12 +605,24 @@ impl Pool {
             "empty AV1 picture"
         );
         self.submit_with(current, cancel, || {
-            let mut padded = bitstream.to_vec();
-            padded.resize(padded.len().div_ceil(128) * 128, 0);
+            let padded_len = bitstream.len().div_ceil(128) * 128;
+            let pic_desc = self.commit(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, picture)?;
+            let tile_desc = self.commit(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, tiles)?;
+            let mut bits = Buffer::new(self, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM)?;
+            ensure!(bits.len >= padded_len, "DXVA AV1 bitstream buffer too small");
+            bits.bytes()[..bitstream.len()].copy_from_slice(bitstream);
+            if padded_len > bitstream.len() {
+                bits.bytes()[bitstream.len()..padded_len].fill(0);
+            }
+            bits.release()?;
             let desc = [
-                self.commit(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, picture)?,
-                self.commit(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, tiles)?,
-                self.commit(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &padded)?,
+                pic_desc,
+                tile_desc,
+                D3D11_VIDEO_DECODER_BUFFER_DESC {
+                    BufferType: D3D11_VIDEO_DECODER_BUFFER_BITSTREAM,
+                    DataSize: padded_len as u32,
+                    ..Default::default()
+                },
             ];
             unsafe {
                 self.video.SubmitDecoderBuffers(&self.decoder, &desc)?;
@@ -528,9 +637,14 @@ impl Pool {
         submit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let sync = SyncGuard::acquire(&current.item().sync)?;
+        if let Some(fence) = &self.fence {
+            let pending = current.item().fence_value.load(Ordering::Acquire);
+            fence.wait_for(pending);
+        }
+        let max_attempts = 200;
         let mut began = false;
         let mut guard = None;
-        for attempt in 0..200 {
+        for attempt in 0..max_attempts {
             ensure!(!cancel.load(Ordering::Acquire), "decode cancelled");
             let lock = self.lock();
             match unsafe {
@@ -564,7 +678,13 @@ impl Pool {
         ensure!(began, "DecoderBeginFrame busy timeout");
         let submitted = submit();
         let ended = unsafe { self.video.DecoderEndFrame(&self.decoder) };
-        if self.shared {
+        if ended.is_ok()
+            && let Some(fence) = &self.fence
+            && let Some(value) = fence.signal()
+        {
+            current.item().fence_value.store(value, Ordering::Release);
+        }
+        if self.shared || self.fence.is_some() {
             unsafe {
                 self.context.Flush();
             }

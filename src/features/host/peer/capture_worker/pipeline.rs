@@ -99,11 +99,14 @@ mod real {
         thread: Option<JoinHandle<()>>,
         stats: Arc<Shared>,
         error: Arc<Mutex<Option<String>>>,
+        blacklist_candidate: Arc<AtomicBool>,
+        reconfigure_required: Arc<AtomicBool>,
         maximum_size: (u32, u32),
         implementation: i32,
     }
 
     impl Pipeline {
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn new(
             source: &ID3D11Device,
             destination: ID3D11Device,
@@ -112,6 +115,7 @@ mod real {
             format: Format,
             rate: Rate,
             color: Color,
+            av1_visible_size: bool,
             sender: tokio::sync::mpsc::Sender<encoder::Encoded>,
             keyframe: Arc<AtomicBool>,
             cancel: Arc<AtomicBool>,
@@ -135,8 +139,12 @@ mod real {
             let (ready_tx, ready_rx) = sync_channel(1);
             let stats = Shared::new();
             let error = Arc::new(Mutex::new(None));
+            let blacklist_candidate = Arc::new(AtomicBool::new(false));
+            let reconfigure_required = Arc::new(AtomicBool::new(false));
             let thread_stats = stats.clone();
             let thread_error = error.clone();
+            let thread_blacklist = blacklist_candidate.clone();
+            let thread_reconfigure = reconfigure_required.clone();
             let output = sender.clone();
             let keyframe_request = keyframe.clone();
             let thread = std::thread::Builder::new()
@@ -151,13 +159,20 @@ mod real {
                         cancel,
                         started,
                         thread_stats.clone(),
+                        thread_blacklist.clone(),
                         size,
                         format,
                         rate,
                         color,
+                        av1_visible_size,
                     );
                     if let Err(error) = result {
                         thread_stats.submitted.store(0, Ordering::Release);
+                        if error.is::<encoder::ReconfigureRequired>() {
+                            thread_reconfigure.store(true, Ordering::Release);
+                        } else if error.is::<encoder::SwitchCandidate>() {
+                            thread_blacklist.store(true, Ordering::Release);
+                        }
                         tracing::warn!(%error, "host encode pipeline thread stopped");
                         let mut slot = thread_error
                             .lock()
@@ -176,6 +191,8 @@ mod real {
                     thread: Some(thread),
                     stats,
                     error,
+                    blacklist_candidate,
+                    reconfigure_required,
                     maximum_size: ready.maximum_size,
                     implementation: ready.implementation,
                 }),
@@ -270,11 +287,23 @@ mod real {
             }
         }
 
-        pub(crate) fn error(&self) -> Option<String> {
-            self.error
+        /// Join the encode thread before reading exit status so `error`,
+        /// `should_blacklist`, and `reconfigure_required` never race `rx` drop.
+        pub(crate) fn finish(mut self) -> (Option<String>, bool, bool) {
+            self.tx.take();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let detail = self
+                .error
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .clone()
+                .clone();
+            (
+                detail,
+                self.blacklist_candidate.load(Ordering::Acquire),
+                self.reconfigure_required.load(Ordering::Acquire),
+            )
         }
 
         pub(crate) fn maximum_size(&self) -> (u32, u32) {
@@ -305,11 +334,20 @@ mod real {
         cancel: Arc<AtomicBool>,
         started: Instant,
         stats: Arc<Shared>,
+        blacklist: Arc<AtomicBool>,
         size: (u32, u32),
         format: Format,
         rate: Rate,
         color: Color,
+        av1_visible_size: bool,
     ) -> Result<()> {
+        let _encode_priority = match crate::platform::windows::mmcss::CapturePriority::enter() {
+            Ok(priority) => Some(priority),
+            Err(error) => {
+                tracing::debug!(%error, "host encode MMCSS registration unavailable");
+                None
+            }
+        };
         let mut encoder =
             match encoder::Encoder::hardware_format(&device, size, format, rate, color) {
                 Ok(encoder) => encoder,
@@ -330,6 +368,7 @@ mod real {
         let context = unsafe { device.GetImmediateContext()? };
         let mut converter = crate::platform::windows::preprocess::Converter::new(&device)?;
         let mut metadata = BTreeMap::new();
+        let mut consecutive_errors = 0u32;
         while let Ok(mut job) = rx.recv() {
             if cancel.load(Ordering::Acquire) {
                 break;
@@ -356,7 +395,27 @@ mod real {
                 break;
             }
             job.capture.lease.wait()?;
-            let reconfigured = encoder.configure_rate(job.rate, &cancel)?;
+            let reconfigured = match encoder.configure_rate(job.rate, &cancel) {
+                Ok(reconfigured) => reconfigured,
+                Err(error) => {
+                    keyframe.store(true, Ordering::Release);
+                    stats.retry(job.capture.revision);
+                    if error.is::<encoder::ReconfigureRequired>() {
+                        // Clean encoder rebuild without blacklisting this HW candidate.
+                        return Err(error);
+                    }
+                    consecutive_errors += 1;
+                    if error.is::<encoder::SwitchCandidate>()
+                        || consecutive_errors >= 10
+                        || unsafe { device.GetDeviceRemovedReason() }.is_err()
+                    {
+                        blacklist.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, consecutive = consecutive_errors, "host encode pipeline rate update failed; retrying next frame");
+                    continue;
+                }
+            };
             if reconfigured {
                 keyframe.store(true, Ordering::Release);
             }
@@ -365,7 +424,7 @@ mod real {
             unsafe {
                 job.capture.lease.texture().GetDesc(&mut desc);
             }
-            let converted = converter.convert(
+            let converted = converter.convert_borrowed(
                 &device,
                 &context,
                 job.capture.lease.texture(),
@@ -374,7 +433,6 @@ mod real {
                 job.capture.white,
                 job.capture.source_hdr,
                 job.capture.request,
-                None,
             )?;
             let timestamp_100ns =
                 (job.capture.captured.duration_since(started).as_nanos() / 100) as i64;
@@ -402,12 +460,56 @@ mod real {
                 .encode_max_ns
                 .fetch_max(elapsed.as_nanos() as u64, Ordering::Relaxed);
             let encoded = match encoded {
-                Ok(encoded) => encoded,
+                Ok(encoded) => {
+                    consecutive_errors = 0;
+                    encoded
+                }
                 Err(error) => {
                     keyframe.store(true, Ordering::Release);
-                    return Err(error);
+                    stats.retry(job.capture.revision);
+                    consecutive_errors += 1;
+                    if error.is::<encoder::SwitchCandidate>()
+                        || consecutive_errors >= 10
+                        || unsafe { device.GetDeviceRemovedReason() }.is_err()
+                    {
+                        blacklist.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, consecutive = consecutive_errors, "host encode pipeline frame failed; retrying next frame");
+                    continue;
                 }
             };
+            for output in &encoded {
+                if !output.keyframe {
+                    continue;
+                }
+                if let Some(actual) = crate::media::video_format::parse_stream_format(
+                    output.format.codec.media(),
+                    &output.data,
+                ) {
+                    if actual.chroma_format_idc != output.format.chroma
+                        || actual.bit_depth_luma != output.format.depth
+                        || actual.bit_depth_chroma != output.format.depth
+                        || (actual.visible_width, actual.visible_height) != size
+                    {
+                        blacklist.store(true, Ordering::Release);
+                        return Err(
+                            encoder::SwitchCandidate("编码器实际输出偏离协商格式".into()).into(),
+                        );
+                    }
+                    if output.format.codec == crate::features::host::format::Codec::Av1
+                        && !av1_visible_size
+                        && (actual.coded_width, actual.coded_height) != size
+                    {
+                        blacklist.store(true, Ordering::Release);
+                        return Err(encoder::SwitchCandidate(format!(
+                            "对端不支持裁剪 AV1 对齐补边（编码 {}×{}，画面 {}×{}）",
+                            actual.coded_width, actual.coded_height, size.0, size.1
+                        ))
+                        .into());
+                    }
+                }
+            }
             stats
                 .encoded
                 .fetch_add(encoded.len() as u64, Ordering::Relaxed);
@@ -416,6 +518,9 @@ mod real {
                 .any(|frame| frame.timestamp_100ns == timestamp_100ns)
             {
                 stats.retry(job.capture.revision);
+            }
+            if force && !encoded.iter().any(|frame| frame.keyframe) {
+                keyframe.store(true, Ordering::Release);
             }
             let encode_finished = Instant::now();
             for mut frame in encoded {

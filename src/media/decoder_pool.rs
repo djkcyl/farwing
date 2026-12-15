@@ -42,6 +42,7 @@ impl DecoderPool {
     pub(crate) fn new(
         decoder: NativeVideoDecoder,
         codec: VideoCodec,
+        format: Option<VideoFormatSignature>,
         width: u32,
         height: u32,
         frame_rate: u32,
@@ -66,7 +67,7 @@ impl DecoderPool {
             candidates,
             active,
             codec,
-            format: None,
+            format,
             width,
             height,
             frame_rate,
@@ -122,8 +123,8 @@ impl DecoderPool {
         );
     }
 
-    pub(crate) fn callback_result(&self) -> Option<VideoDecodeResult> {
-        self.callback_result
+    pub(crate) fn take_callback_result(&mut self) -> Option<VideoDecodeResult> {
+        self.callback_result.take()
     }
 
     pub(crate) fn prepare(

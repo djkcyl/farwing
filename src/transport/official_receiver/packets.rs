@@ -124,16 +124,6 @@ impl PacketBuffer {
         }
 
         let mut index = sequence_number as usize % self.buffer.len();
-        // UU's collision cleanup precedes duplicate detection and compares
-        // raw uint16_t values (4F850B cmp/jnb), not AheadOf. Preserve that
-        // branch even across sequence wrap; other sequence gates still use
-        // their independently verified modular ordering.
-        if self.buffer[index].as_ref().is_some_and(|stored| {
-            self.last_keyframe_first_sequence
-                .is_some_and(|keyframe| stored.packet.sequence_number < keyframe)
-        }) {
-            self.buffer[index] = None;
-        }
         if self.buffer[index]
             .as_ref()
             .is_some_and(|stored| stored.packet.sequence_number == sequence_number)
@@ -141,6 +131,13 @@ impl PacketBuffer {
             let mut result = PacketInsertResult::empty();
             result.duplicate = true;
             return result;
+        }
+        // Evict stale pre-keyframe slot collisions using wraparound-safe modular order.
+        if self.buffer[index].as_ref().is_some_and(|stored| {
+            self.last_keyframe_first_sequence
+                .is_some_and(|keyframe| ahead_of(keyframe, stored.packet.sequence_number))
+        }) {
+            self.buffer[index] = None;
         }
         while self.buffer[index].is_some() {
             let collided_sequence = self.buffer[index]
@@ -186,10 +183,12 @@ impl PacketBuffer {
             continuous: false,
         });
         self.update_missing(sequence_number);
-        let padding_age = (self.buffer.len() / 4).min(usize::from(u16::MAX)) as u16;
-        let oldest_padding = sequence_number.wrapping_sub(padding_age);
-        self.received_padding
-            .retain(|padding| sequence_at_or_ahead(*padding, oldest_padding));
+        if !self.received_padding.is_empty() {
+            let padding_age = (self.buffer.len() / 4).min(usize::from(u16::MAX)) as u16;
+            let oldest_padding = sequence_number.wrapping_sub(padding_age);
+            self.received_padding
+                .retain(|padding| sequence_at_or_ahead(*padding, oldest_padding));
+        }
         PacketInsertResult {
             frames: self.find_frames(sequence_number),
             duplicate: false,
@@ -333,21 +332,42 @@ impl PacketBuffer {
                 }
                 let end = sequence_number.wrapping_add(1);
                 let mut validate = start;
+                let mut nalu_overflow = false;
+                let mut total_payload_len = 0usize;
                 while validate != end {
-                    if self.buffer[validate as usize % self.buffer.len()]
-                        .as_ref()
-                        .is_some_and(|entry| entry.packet.nalus.len() > 9)
+                    if let Some(entry) =
+                        self.buffer[validate as usize % self.buffer.len()].as_ref()
                     {
-                        return frames;
+                        if entry.packet.nalus.len() > 10 {
+                            nalu_overflow = true;
+                            break;
+                        }
+                        total_payload_len = total_payload_len.saturating_add(entry.packet.payload.len());
                     }
                     validate = validate.wrapping_add(1);
                 }
+                if nalu_overflow {
+                    let buf_len = self.buffer.len();
+                    let mut drop_cursor = start;
+                    while drop_cursor != end {
+                        self.buffer[drop_cursor as usize % buf_len] = None;
+                        self.received_padding.remove(&drop_cursor);
+                        drop_cursor = drop_cursor.wrapping_add(1);
+                    }
+                    if !self.missing_packets.is_empty() {
+                        self.missing_packets
+                            .retain(|missing| ahead_of(*missing, sequence_number));
+                    }
+                    sequence_number = sequence_number.wrapping_add(1);
+                    continue;
+                }
                 let mut cursor = start;
-                let mut data = Vec::new();
+                let mut data = Vec::with_capacity(total_payload_len);
                 let mut sps = false;
                 let mut pps = false;
                 let mut idr = false;
                 let mut parameter_format = None;
+                let mut parameter_failed = false;
                 let mut color_space = None;
                 let mut rotation = None;
                 let mut content_type = None;
@@ -375,9 +395,15 @@ impl PacketBuffer {
                         continue;
                     }
                     let slot = cursor as usize % self.buffer.len();
-                    let Some(packet) = self.buffer[slot].take() else {
+                    let Some(mut packet) = self.buffer[slot].take() else {
                         break;
                     };
+                    // Validate/inject SPS/PPS in strict sequence order after frame
+                    // reassembly so a single reordered SPS/PPS+IDR pair does not drop
+                    // the IDR slice before its parameter set arrives.
+                    if !self.prepare_parameters(&mut packet.packet) {
+                        parameter_failed = true;
+                    }
                     if cursor == start {
                         playout_delay = packet.packet.playout_delay;
                     }
@@ -408,6 +434,11 @@ impl PacketBuffer {
                     );
                     data.extend_from_slice(&packet.packet.payload);
                     cursor = cursor.wrapping_add(1);
+                }
+                if parameter_failed {
+                    self.malformed_av1 = true;
+                    sequence_number = sequence_number.wrapping_add(1);
+                    continue;
                 }
                 if codec == VideoCodecKind::Av1 {
                     match crate::media::av1::assemble(&data) {
@@ -455,8 +486,10 @@ impl PacketBuffer {
                     data,
                     parameter_format,
                 });
-                self.missing_packets
-                    .retain(|missing| *missing > sequence_number);
+                if !self.missing_packets.is_empty() {
+                    self.missing_packets
+                        .retain(|missing| ahead_of(*missing, sequence_number));
+                }
             }
             sequence_number = sequence_number.wrapping_add(1);
         }
@@ -470,8 +503,10 @@ impl PacketBuffer {
         };
         if ahead_of(sequence_number, newest) {
             let old = sequence_number.wrapping_sub(10_000);
-            self.missing_packets
-                .retain(|value| sequence_at_or_ahead(*value, old));
+            if !self.missing_packets.is_empty() {
+                self.missing_packets
+                    .retain(|value| sequence_at_or_ahead(*value, old));
+            }
             if ahead_of(old, newest) {
                 newest = old;
             }

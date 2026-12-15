@@ -178,9 +178,16 @@ impl UuKcpControl {
         }
         let (sender, receiver) = mpsc::unbounded_channel();
         let (cancel, mut canceled) = oneshot::channel();
+        let input_window = Arc::new(InputWindow {
+            active: AtomicBool::new(true),
+            pending: AtomicUsize::new(0),
+            changed: tokio::sync::Notify::new(),
+        });
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         state.version = version;
+        state.sender = Some(sender);
+        state.input_window = Some(input_window.clone());
         state.cancel = Some(cancel);
         let shared_state = Arc::clone(&self.state);
         let control_streams = Arc::clone(&self.control_streams);
@@ -199,19 +206,9 @@ impl UuKcpControl {
                 })) => endpoint,
             };
             let result = if let Some(endpoint) = endpoint {
-                let input_window = Arc::new(InputWindow {
-                    active: AtomicBool::new(true),
-                    pending: AtomicUsize::new(0),
-                    changed: tokio::sync::Notify::new(),
-                });
                 let current = {
-                    let mut state = lock(&shared_state);
-                    let current = state.generation == generation && state.version == version;
-                    if current {
-                        state.sender = Some(sender);
-                        state.input_window = Some(input_window.clone());
-                    }
-                    current
+                    let state = lock(&shared_state);
+                    state.generation == generation && state.version == version
                 };
                 let result = if current {
                     tokio::select! {
@@ -227,6 +224,7 @@ impl UuKcpControl {
                 let _ = Endpoint::close(&endpoint).await;
                 result
             } else {
+                input_window.close();
                 Ok(())
             };
             let mut state = lock(&shared_state);
@@ -490,7 +488,7 @@ async fn run_worker(
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut receive_buffer = vec![0_u8; 65_536];
-    let mut pending = None;
+    let mut pending = VecDeque::new();
     let mut pending_since = Instant::now();
     let mut wait_reported = false;
     let mut drains: Vec<oneshot::Sender<()>> = Vec::new();
@@ -505,14 +503,17 @@ async fn run_worker(
         worker
             .progress
             .store(Progress::Idle as u8, Ordering::Relaxed);
-        if let Some(WorkerCommand::Send {
-            stream_id,
-            payload,
-            guard,
-            release,
-            result,
-        }) = pending.take()
-        {
+        while let Some(command) = pending.pop_front() {
+            let WorkerCommand::Send {
+                stream_id,
+                payload,
+                guard,
+                release,
+                result,
+            } = command
+            else {
+                continue;
+            };
             // Check cancellation before assigning reliable sequence numbers.
             // The input-only byte watermark applies before assigning reliable
             // sequence numbers. General CONTROL RPC and finite releases retain
@@ -537,13 +538,14 @@ async fn run_worker(
                     );
                     wait_reported = true;
                 }
-                pending = Some(WorkerCommand::Send {
+                pending.push_front(WorkerCommand::Send {
                     stream_id,
                     payload,
                     guard,
                     release,
                     result,
                 });
+                break;
             } else {
                 worker
                     .progress
@@ -557,14 +559,49 @@ async fn run_worker(
             }
         }
         tokio::select! {
-            command = commands.recv(), if pending.is_none() => {
+            command = commands.recv() => {
                 let Some(command) = command else { break; };
                 match command {
                     WorkerCommand::Drain { result } => drains.push(result),
-                    command => pending = Some(command),
+                    WorkerCommand::Send {
+                        stream_id,
+                        payload,
+                        guard,
+                        release,
+                        result,
+                    } => {
+                        if result.is_closed()
+                            || guard.as_ref().is_some_and(|valid: &SendGuard| !valid())
+                        {
+                            let _ = result
+                                .send(Err("control request cancelled before transmission".into()));
+                        } else if guard.is_none() || release {
+                            // Never head-of-line block general CONTROL RPCs or
+                            // finite key/mouse releases behind rate-limited input.
+                            worker
+                                .progress
+                                .store(Progress::Processing as u8, Ordering::Relaxed);
+                            let outcome = match worker.send_message(stream_id, &payload) {
+                                Ok(bytes) => worker.flush_output(&endpoint).await.map(|()| bytes),
+                                Err(error) => Err(error),
+                            };
+                            input_window.publish(worker.pending_input_bytes());
+                            let _ = result.send(outcome.map_err(|error| error.to_string()));
+                        } else {
+                            if pending.is_empty() {
+                                pending_since = Instant::now();
+                                wait_reported = false;
+                            }
+                            pending.push_back(WorkerCommand::Send {
+                                stream_id,
+                                payload,
+                                guard,
+                                release,
+                                result,
+                            });
+                        }
+                    }
                 }
-                pending_since = Instant::now();
-                wait_reported = false;
             }
             received = endpoint.recv(&mut receive_buffer) => {
                 let size = received.context("receive UU mixed-KCP datagram")?;
@@ -801,26 +838,51 @@ impl Worker {
             ensure!(end <= datagram.len(), "truncated UU mixed-KCP segment");
             let segment = &datagram[cursor..end];
             match command {
-                CMD_FEC => {
-                    let recovered = self.fec_receiver.receive_repair(segment, Instant::now())?;
-                    for packet in recovered {
-                        self.input_data_segment(&packet, true, stream_control)?;
+                CMD_FEC => match self.fec_receiver.receive_repair(segment, Instant::now()) {
+                    Ok(recovered) => {
+                        for packet in recovered {
+                            if let Err(error) =
+                                self.input_data_segment(&packet, true, stream_control)
+                            {
+                                tracing::debug!(%error, "discarded malformed FEC-recovered KCP segment");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "discarded invalid UU mixed-KCP FEC repair segment");
+                    }
+                },
+                CMD_RECOVERY_INFO => {
+                    if let Err(error) = self.recovery.receive_info(segment) {
+                        tracing::debug!(%error, "discarded invalid UU mixed-KCP recovery info");
                     }
                 }
-                CMD_RECOVERY_INFO => {
-                    self.recovery.receive_info(segment)?;
-                }
                 _ => {
-                    self.input_data_segment(segment, false, stream_control)?;
-                    if matches!(command, CMD_PUSH | CMD_RESEND_PUSH) {
-                        let sequence = read_u32(segment, 16)?;
-                        let recovered = self.fec_receiver.remember_original(
-                            sequence,
-                            canonical_fec_packet(segment.to_vec())?,
-                            Instant::now(),
-                        )?;
-                        for packet in recovered {
-                            self.input_data_segment(&packet, true, stream_control)?;
+                    if let Err(error) = self.input_data_segment(segment, false, stream_control) {
+                        tracing::debug!(%error, command, "discarded invalid UU mixed-KCP data segment");
+                    } else if matches!(command, CMD_PUSH | CMD_RESEND_PUSH) {
+                        if let (Ok(sequence), Ok(canonical)) = (
+                            read_u32(segment, 16),
+                            canonical_fec_packet(segment.to_vec()),
+                        ) {
+                            match self.fec_receiver.remember_original(
+                                sequence,
+                                canonical,
+                                Instant::now(),
+                            ) {
+                                Ok(recovered) => {
+                                    for packet in recovered {
+                                        if let Err(error) =
+                                            self.input_data_segment(&packet, true, stream_control)
+                                        {
+                                            tracing::debug!(%error, "discarded malformed FEC-recovered KCP segment");
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "discarded UU mixed-KCP FEC recovery error");
+                                }
+                            }
                         }
                     }
                 }
@@ -1631,5 +1693,50 @@ impl RecoveryState {
         self.remote_fec = fec;
         self.remote_fec_duplicate = fec_duplicate;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kcp_allows_max_control_message_and_handles_255_fragment_peeksize_without_overflow() {
+        let mut tx = kcp::Kcp::new(KCP_CONVERSATION, Vec::<u8>::new());
+        tx.set_mtu(KCP_WIRE_MTU).unwrap();
+        tx.set_wndsize(CONTROL_SEND_WINDOW, CONTROL_RECEIVE_WINDOW);
+        // 262,272 bytes exceeds the old hardcoded KCP_WND_RCV=128 limit (~147.7 KB).
+        let payload = vec![0x5Au8; MAX_CONTROL_MESSAGE];
+        assert_eq!(tx.send(&payload).unwrap(), MAX_CONTROL_MESSAGE);
+
+        // Verify a single incoming fragment with frg == 255 does not overflow u8 in peeksize().
+        let mut rx = kcp::Kcp::new(KCP_CONVERSATION, Vec::<u8>::new());
+        rx.set_mtu(KCP_WIRE_MTU).unwrap();
+        rx.set_wndsize(CONTROL_SEND_WINDOW, CONTROL_RECEIVE_WINDOW);
+        let mut seg = vec![0u8; 25];
+        seg[0..4].copy_from_slice(&KCP_CONVERSATION.to_le_bytes());
+        seg[4] = CMD_PUSH;
+        seg[5] = 255; // frg == 255 (256-fragment message)
+        seg[6..8].copy_from_slice(&256u16.to_le_bytes());
+        seg[8..12].copy_from_slice(&1u32.to_le_bytes()); // ts
+        seg[12..16].copy_from_slice(&0u32.to_le_bytes()); // sn = 0
+        seg[16..20].copy_from_slice(&0u32.to_le_bytes()); // una = 0
+        seg[20..24].copy_from_slice(&1u32.to_le_bytes()); // len = 1
+        seg[24] = 0xAB;
+        rx.input(&seg).unwrap();
+        assert!(matches!(rx.peeksize(), Err(kcp::Error::ExpectingFragment)));
+    }
+
+    #[test]
+    fn open_control_stream_bypasses_pre_open_queue_bound() {
+        let mut s = streams::Streams::default();
+        s.bind(1, true);
+        s.bind(2, true);
+        s.set_open(2, true);
+        assert!(s.push(1, vec![1u8; 16]).unwrap());
+        assert!(s.push(2, vec![2u8; MAX_CONTROL_MESSAGE]).unwrap());
+        let (id, bytes) = s.pop_ready().expect("open stream message ready");
+        assert_eq!(id, 2);
+        assert_eq!(bytes.len(), MAX_CONTROL_MESSAGE);
     }
 }

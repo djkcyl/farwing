@@ -7,6 +7,7 @@ use windows::{
 
 mod probe;
 pub(crate) use probe::ProbeCache;
+pub(crate) use probe::run_worker as run_probe_worker;
 
 // Driver busy paths use the SDK's bounded spin/yield/backoff schedule.
 pub(super) fn retry_pause(attempt: usize) {

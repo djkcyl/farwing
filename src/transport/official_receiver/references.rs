@@ -166,17 +166,14 @@ impl SeqNumOnlyRefFinder {
             }
             self.gops[gop_index].last_with_padding = next;
         }
-        if sequence_number.wrapping_sub(self.gops[gop_index].key_sequence) > 10_000
-            && !ahead_of(self.gops[gop_index].key_sequence, sequence_number)
+        let last_with_padding = self.gops[gop_index].last_with_padding;
+        let key_sequence = self.gops[gop_index].key_sequence;
+        if last_with_padding.wrapping_sub(key_sequence) > 10_000
+            && !ahead_of(key_sequence, last_with_padding)
         {
-            let last_picture_sequence = self.gops[gop_index].last_picture_sequence;
-            let last_with_padding = self.gops[gop_index].last_with_padding;
-            self.gops.clear();
-            self.gops.push(GoP {
-                key_sequence: sequence_number,
-                last_picture_sequence,
-                last_with_padding,
-            });
+            // Advance this GoP's key_sequence in-place to last_with_padding (never
+            // clearing newer GoPs and never jumping ahead to out-of-order padding).
+            self.gops[gop_index].key_sequence = last_with_padding;
         }
     }
 
@@ -221,7 +218,7 @@ impl FrameBuffer {
         }
     }
 
-    pub(super) fn insert(&mut self, frame: EncodedFrame) -> Option<i64> {
+    pub(super) fn insert(&mut self, frame: EncodedFrame) -> (Option<i64>, bool) {
         let mut references = HashSet::with_capacity(frame.references.len());
         if frame
             .references
@@ -229,8 +226,9 @@ impl FrameBuffer {
             .any(|reference| *reference >= frame.id || !references.insert(*reference))
         {
             self.dropped += 1;
-            return self.last_continuous_frame_id;
+            return (self.last_continuous_frame_id, false);
         }
+        let mut reset = false;
         if self.last_decoded_id.is_some_and(|last| frame.id <= last) {
             let newer_keyframe = frame.keyframe
                 && self
@@ -238,28 +236,30 @@ impl FrameBuffer {
                     .is_some_and(|last| rtp_timestamp_ahead_of(frame.timestamp, last));
             if newer_keyframe {
                 self.clear();
+                reset = true;
             } else {
                 self.dropped += 1;
-                return self.last_continuous_frame_id;
+                return (self.last_continuous_frame_id, false);
             }
         }
         if self.frames.contains_key(&frame.id) {
-            return self.last_continuous_frame_id;
+            return (self.last_continuous_frame_id, reset);
         }
         if self.frames.len() == FRAME_BUFFER_MAX_SIZE {
             if frame.keyframe {
                 self.dropped += self.frames.len() as u64;
                 self.clear();
+                reset = true;
             } else {
                 self.dropped += 1;
-                return self.last_continuous_frame_id;
+                return (self.last_continuous_frame_id, reset);
             }
         }
         let continuous = self.references_continuous(&frame);
         let id = frame.id;
         self.frames.insert(id, FrameInfo { frame, continuous });
         self.propagate_continuity(id);
-        self.last_continuous_frame_id
+        (self.last_continuous_frame_id, reset)
     }
 
     pub(super) fn references_continuous(&self, frame: &EncodedFrame) -> bool {

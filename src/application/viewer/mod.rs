@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use connection_tabs::ConnectionTabs;
 use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
 pub(super) use hud::{PerformancePanelMode, show_performance_overlay};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::JoinHandle;
@@ -238,17 +239,33 @@ struct DecodedVideoFrame {
 
 const OFFICIAL_DECODER_INFLIGHT_LIMIT: usize = 100;
 
-// Presentation owns at most one pending decoded picture. Replacing that
-// picture releases its display lease; the decoder retains its own references.
-type FrameQueue = Arc<Mutex<Option<DecodedVideoFrame>>>;
+/// Bounded 2-slot presentation FIFO (matching official 4.51's Asio render strand
+/// for 2-frame arrival bursts while capping worst-case stall latency to 1 frame).
+pub(super) const PRESENTATION_QUEUE_CAPACITY: usize = 2;
+type FrameQueue = Arc<Mutex<VecDeque<DecodedVideoFrame>>>;
+
+/// Enqueue a decoded picture without blocking the decoder. Returns an evicted
+/// oldest picture only when more than `PRESENTATION_QUEUE_CAPACITY` frames back up.
+fn push_decoded_frame(
+    queue: &mut VecDeque<DecodedVideoFrame>,
+    frame: DecodedVideoFrame,
+    performance: &PerformanceMonitor,
+) -> Option<DecodedVideoFrame> {
+    let evicted = (queue.len() >= PRESENTATION_QUEUE_CAPACITY)
+        .then(|| queue.pop_front())
+        .flatten();
+    queue.push_back(frame);
+    performance.set_presentation_queue_frames(queue.len());
+    evicted
+}
 
 /// The presentation clock must not throttle decoding of reference pictures.
 fn take_next_frame(
-    queue: &mut Option<DecodedVideoFrame>,
+    queue: &mut VecDeque<DecodedVideoFrame>,
     performance: &PerformanceMonitor,
 ) -> Option<DecodedVideoFrame> {
-    let frame = queue.take();
-    performance.set_presentation_queue_frames(0);
+    let frame = queue.pop_front();
+    performance.set_presentation_queue_frames(queue.len());
     frame
 }
 
@@ -272,6 +289,34 @@ impl FrameWake {
     }
 }
 
+struct TimerResolutionGuard {
+    active: bool,
+}
+
+impl TimerResolutionGuard {
+    fn acquire_1ms() -> Self {
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        Self {
+            active: unsafe { timeBeginPeriod(1) } == 0,
+        }
+    }
+}
+
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe extern "system" {
+                fn timeEndPeriod(period: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub struct NativeViewerSession {
     // A negotiated track may be reassigned after a display topology change.
     screen_binding: std::sync::atomic::AtomicU64,
@@ -289,6 +334,7 @@ pub struct NativeViewerSession {
     manager_wake: std::thread::Thread,
     fatal_error: Arc<Mutex<Option<String>>>,
     decode_activity: Box<DecodeActivity>,
+    _timer_resolution: TimerResolutionGuard,
 }
 
 #[derive(Clone)]
@@ -340,7 +386,9 @@ impl NativeViewerSession {
             display,
         } = config;
         let (video_sink, video_source) = mpsc::unbounded_channel();
-        let frame_queue = Arc::new(Mutex::new(None));
+        let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(
+            PRESENTATION_QUEUE_CAPACITY,
+        )));
         let frame_wake = FrameWake::default();
         let shutdown = Arc::new(AtomicBool::new(false));
         let fatal_error = Arc::new(Mutex::new(None));
@@ -357,31 +405,40 @@ impl NativeViewerSession {
         let manager_performance = performance.clone();
         let manager_frame_queue = Arc::clone(&frame_queue);
         let manager_frame_wake = frame_wake.clone();
-        let manager_thread = std::thread::spawn(move || {
-            decoder_manager(
-                DecoderConfig {
-                    codec,
-                    width: initial_width,
-                    height: initial_height,
-                    frame_rate,
-                    decoder,
-                    software_decode: manager_software,
-                    decode_enabled: manager_enabled,
-                    decode_idle: decode_idle_sender,
-                    pause_epoch: manager_pause_epoch,
+        let manager_thread = std::thread::Builder::new()
+            .name("Video Decode".to_owned())
+            .spawn(move || {
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                decoder_manager(
+                    DecoderConfig {
+                        codec,
+                        width: initial_width,
+                        height: initial_height,
+                        frame_rate,
+                        decoder,
+                        software_decode: manager_software,
+                        decode_enabled: manager_enabled,
+                        decode_idle: decode_idle_sender,
+                        pause_epoch: manager_pause_epoch,
 
-                    surface_writer: display.surface_writer,
-                },
-                video_source,
-                manager_frame_queue,
-                manager_frame_wake,
-                manager_performance,
-                manager_shutdown,
-                manager_fatal_error,
-                receiver_feedback,
-                Some(startup_sender),
-            );
-        });
+                        surface_writer: display.surface_writer,
+                    },
+                    video_source,
+                    manager_frame_queue,
+                    manager_frame_wake,
+                    manager_performance,
+                    manager_shutdown,
+                    manager_fatal_error,
+                    receiver_feedback,
+                    Some(startup_sender),
+                );
+            })
+            .expect("spawn Video Decode thread");
         let manager_wake = manager_thread.thread().clone();
         // Establish the owner before awaiting initialization. Dropping this
         // future (close/account cancellation) must also stop and join its worker.
@@ -406,6 +463,7 @@ impl NativeViewerSession {
                 pause_epoch,
                 idle: decode_idle,
             }),
+            _timer_resolution: TimerResolutionGuard::acquire_1ms(),
         };
         Ok(session)
     }
@@ -510,7 +568,8 @@ impl NativeViewerSession {
             (screen.id as u32 as u64) | ((screen.display.screen_type as u32 as u64) << 32);
         let changed = self.screen_binding.swap(binding, Ordering::AcqRel) != binding;
         if changed {
-            mutex_lock(&self.frame_queue).take();
+            mutex_lock(&self.frame_queue).clear();
+            self.performance.set_presentation_queue_frames(0);
             self.manager_wake.unpark();
         }
         changed
@@ -595,7 +654,7 @@ impl Drop for NativeViewerSession {
         self.frame_wake.notify();
         // Return queued GPU samples before joining: the closing window will
         // no longer consume them. Never hold the queue mutex across join.
-        mutex_lock(&self.frame_queue).take();
+        mutex_lock(&self.frame_queue).clear();
         if let Some(thread) = self.manager_thread.take() {
             let started = Instant::now();
             if thread.join().is_err() {
@@ -608,7 +667,7 @@ impl Drop for NativeViewerSession {
         }
         // A poll already in progress when shutdown was set can publish its last
         // completed output. The joined worker cannot add any further surfaces.
-        mutex_lock(&self.frame_queue).take();
+        mutex_lock(&self.frame_queue).clear();
     }
 }
 
@@ -623,3 +682,46 @@ fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 mod decode_pipeline;
 mod hud;
+
+#[cfg(test)]
+mod presentation_queue_tests {
+    use super::*;
+
+    fn dummy_frame(width: u32) -> DecodedVideoFrame {
+        let now = Instant::now();
+        DecodedVideoFrame {
+            is_new_picture: Some(true),
+            width,
+            height: 1080,
+            surface: RenderSurface::CpuRgba8(Vec::new()),
+            color: RenderColor::default(),
+            received_at: now,
+            decoded_at: now,
+            assembly_delay: Duration::ZERO,
+            input_queue_delay: Duration::ZERO,
+            decode_pipeline_delay: Duration::ZERO,
+            rotation: 0,
+            sender_timing: FrameSenderTiming::default(),
+        }
+    }
+
+    #[test]
+    fn two_slot_fifo_absorbs_back_to_back_burst_and_caps_stall_latency() {
+        let perf = PerformanceMonitor::new("超清");
+        let mut queue = VecDeque::with_capacity(PRESENTATION_QUEUE_CAPACITY);
+
+        assert!(push_decoded_frame(&mut queue, dummy_frame(1), &perf).is_none());
+        // A 2-frame arrival burst must not drop frame 1.
+        assert!(push_decoded_frame(&mut queue, dummy_frame(2), &perf).is_none());
+        assert_eq!(queue.len(), 2);
+
+        // A 3rd frame arriving during a stall evicts the oldest (frame 1), keeping [2, 3].
+        let evicted = push_decoded_frame(&mut queue, dummy_frame(3), &perf);
+        assert_eq!(evicted.map(|f| f.width), Some(1));
+        assert_eq!(queue.len(), 2);
+
+        assert_eq!(take_next_frame(&mut queue, &perf).map(|f| f.width), Some(2));
+        assert_eq!(take_next_frame(&mut queue, &perf).map(|f| f.width), Some(3));
+        assert!(take_next_frame(&mut queue, &perf).is_none());
+    }
+}

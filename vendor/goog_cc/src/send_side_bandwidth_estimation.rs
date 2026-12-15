@@ -217,8 +217,180 @@ pub struct SendSideBandwidthEstimation {
     loss_based_bandwidth_estimator_v2: LossBasedBweV2,
     loss_based_state: LossBasedState,
     disable_receiver_limit_caps_only: bool,
-    // UU 4.41: supplied by the separately evaluated link-pressure detector.
+    // UU 4.41 / 4.51: supplied by the separately evaluated link-pressure detector.
     random_loss_no_backoff: bool,
+    // UU 4.51 `LossObservationBand` (`loss_observation_band.cc` `0x18074DCBA`).
+    loss_observation_band: LossObservationBand,
+    last_loss_band_decision: LossBandDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LossBandAction {
+    Hold,
+    Normal,
+    Overuse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LossBandDecision {
+    action: LossBandAction,
+    force_backoff: bool,
+}
+
+impl Default for LossBandDecision {
+    fn default() -> Self {
+        Self {
+            action: LossBandAction::Normal,
+            force_backoff: false,
+        }
+    }
+}
+
+/// Official UUYC 4.51 `LossObservationBand` (`0x18074DCBA`):
+/// distinguishes steady random packet loss within `[center - 3%, center + 5%]`
+/// from congestion surges (`>= center + 5%` & `>= 8%`, `>= 3` consecutive safety-
+/// threshold hits, or `>= 70%` catastrophic loss).
+#[derive(Debug, Clone)]
+struct LossObservationBand {
+    center: Option<f64>,
+    episode_start: Timestamp,
+    episode_action: LossBandAction,
+    clear_start: Timestamp,
+    clear_count: u32,
+    consecutive_above_safety: u32,
+}
+
+impl Default for LossObservationBand {
+    fn default() -> Self {
+        Self {
+            center: None,
+            episode_start: Timestamp::minus_infinity(),
+            episode_action: LossBandAction::Hold,
+            clear_start: Timestamp::minus_infinity(),
+            clear_count: 0,
+            consecutive_above_safety: 0,
+        }
+    }
+}
+
+impl LossObservationBand {
+    const CATASTROPHIC_LOSS: f64 = 0.70;
+    const REARM_DELTA: f64 = 0.05;
+    const REARM_SURGE_THRESHOLD: f64 = 0.08;
+    const CLEAR_DELTA: f64 = 0.03;
+    const EPISODE_HOLD_WINDOW: TimeDelta = TimeDelta::from_seconds(1);
+    const CLEAR_TICK_INTERVAL: TimeDelta = TimeDelta::from_seconds(1);
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(
+        &mut self,
+        loss_ratio: f64,
+        low_loss_threshold: f64,
+        safety_threshold: f64,
+        allow_random_loss_normal: bool,
+        at_time: Timestamp,
+    ) -> LossBandDecision {
+        if loss_ratio >= safety_threshold {
+            let prev = self.consecutive_above_safety;
+            self.consecutive_above_safety = prev.saturating_add(1);
+            self.episode_start = at_time;
+            self.center = Some(loss_ratio.clamp(0.0, 1.0));
+            self.clear_start = Timestamp::minus_infinity();
+            self.clear_count = 0;
+            self.episode_action = LossBandAction::Overuse;
+            return LossBandDecision {
+                action: LossBandAction::Overuse,
+                force_backoff: loss_ratio >= Self::CATASTROPHIC_LOSS || prev >= 2,
+            };
+        }
+
+        self.consecutive_above_safety = 0;
+        let force_backoff = loss_ratio >= Self::CATASTROPHIC_LOSS;
+
+        if !self.episode_start.is_finite() {
+            if loss_ratio > 0.0 {
+                self.episode_start = at_time;
+                self.center = Some(loss_ratio.clamp(0.0, 1.0));
+                self.clear_start = Timestamp::minus_infinity();
+                self.clear_count = 0;
+                self.episode_action = LossBandAction::Hold;
+                return LossBandDecision {
+                    action: self.episode_action,
+                    force_backoff,
+                };
+            }
+            return LossBandDecision {
+                action: LossBandAction::Normal,
+                force_backoff,
+            };
+        }
+
+        if let Some(center) = self.center {
+            if loss_ratio >= center + Self::REARM_DELTA {
+                self.episode_start = at_time;
+                self.center = Some(loss_ratio.clamp(0.0, 1.0));
+                self.clear_start = Timestamp::minus_infinity();
+                self.clear_count = 0;
+                self.episode_action = if loss_ratio >= Self::REARM_SURGE_THRESHOLD {
+                    LossBandAction::Overuse
+                } else {
+                    LossBandAction::Hold
+                };
+                return LossBandDecision {
+                    action: self.episode_action,
+                    force_backoff,
+                };
+            }
+
+            if loss_ratio > (center - Self::CLEAR_DELTA).max(0.0) {
+                self.clear_start = Timestamp::minus_infinity();
+                self.clear_count = 0;
+            } else if !self.clear_start.is_finite() {
+                self.clear_start = at_time;
+            } else if at_time - self.clear_start >= Self::CLEAR_TICK_INTERVAL {
+                let prev = self.clear_count;
+                self.clear_count = prev.saturating_add(1);
+                self.clear_start = at_time;
+                if prev >= 2 {
+                    self.episode_start = Timestamp::minus_infinity();
+                    self.center = None;
+                    self.clear_start = Timestamp::minus_infinity();
+                    self.clear_count = 0;
+                    return LossBandDecision {
+                        action: if loss_ratio > low_loss_threshold && !allow_random_loss_normal {
+                            LossBandAction::Hold
+                        } else {
+                            LossBandAction::Normal
+                        },
+                        force_backoff,
+                    };
+                }
+            }
+        } else {
+            self.clear_start = Timestamp::minus_infinity();
+            self.clear_count = 0;
+        }
+
+        let action = if at_time - self.episode_start < Self::EPISODE_HOLD_WINDOW {
+            self.episode_action
+        } else if self.episode_action == LossBandAction::Overuse
+            || loss_ratio >= Self::REARM_SURGE_THRESHOLD
+            || (loss_ratio > low_loss_threshold && !allow_random_loss_normal)
+        {
+            // Do not ramp bitrate +8%/s directly into unresolved Overuse, >= 8% loss,
+            // or steady congested loss (> 2%) when uncongested random loss is inactive.
+            LossBandAction::Hold
+        } else {
+            LossBandAction::Normal
+        };
+        LossBandDecision {
+            action,
+            force_backoff,
+        }
+    }
 }
 
 impl Default for SendSideBandwidthEstimation {
@@ -304,6 +476,8 @@ impl SendSideBandwidthEstimation {
             loss_based_state: LossBasedState::DelayBasedEstimate,
             disable_receiver_limit_caps_only: field_trials.receiver_limit_caps_only,
             random_loss_no_backoff: false,
+            loss_observation_band: LossObservationBand::default(),
+            last_loss_band_decision: LossBandDecision::default(),
             acknowledged_rate: None,
             field_trials,
         }
@@ -311,6 +485,8 @@ impl SendSideBandwidthEstimation {
 
     pub fn on_route_change(&mut self) {
         self.random_loss_no_backoff = false;
+        self.loss_observation_band.reset();
+        self.last_loss_band_decision = LossBandDecision::default();
         self.lost_packets_since_last_loss_update = 0;
         self.expected_packets_since_last_loss_update = 0;
         self.current_target = DataRate::zero();
@@ -330,6 +506,7 @@ impl SendSideBandwidthEstimation {
         self.initially_lost_packets = 0;
         self.bitrate_at_2_seconds = DataRate::zero();
         self.last_rtc_event_log = Timestamp::minus_infinity();
+        self.rtt_backoff = RttBasedBackoff::new(&self.field_trials.max_rtt_limit);
         if self.loss_based_bandwidth_estimator_v2_enabled()
             && self.loss_based_bandwidth_estimator_v2.use_in_start_phase()
         {
@@ -456,20 +633,42 @@ impl SendSideBandwidthEstimation {
         if time_since_loss_packet_report < 1.2 * Self::MAX_RTCP_FEEDBACK_INTERVAL {
             // We only care about loss above a given bitrate threshold.
             let loss: f32 = self.last_fraction_loss as f32 / 256.0;
-            // We only make decisions based on loss when the bitrate is above a
-            // threshold. This is a crude way of handling loss which is uncorrelated
-            // to congestion.
-            if self.current_target < self.bitrate_threshold || loss <= self.low_loss_threshold {
-                // Loss < 2%: Increase rate by 8% of the min bitrate in the last
-                // BweIncreaseInterval.
-                // Note that by remembering the bitrate over the last second one can
-                // rampup up one second faster than if only allowed to start ramping
-                // at 8% per second rate now. E.g.:
-                //   If sending a constant 100kbps it can rampup immediately to 108kbps
-                //   whenever a receiver report is received with lower packet loss.
-                //   If instead one would do: self.current_bitrate *= 1.08^(delta time),
-                //   it would take over one second since the lower packet loss to achieve
-                //   108kbps.
+            if self.field_trials.loss_observation_band && self.current_target >= self.bitrate_threshold
+            {
+                let decision = self.last_loss_band_decision;
+                match decision.action {
+                    LossBandAction::Normal => {
+                        let mut new_bitrate: DataRate = DataRate::from_bits_per_sec_float(
+                            self.min_bitrate_history.front().unwrap().1.bps_float() * 1.08 + 0.5,
+                        );
+                        new_bitrate += DataRate::from_bits_per_sec(1000);
+                        self.update_target_bitrate(new_bitrate, at_time);
+                        return;
+                    }
+                    LossBandAction::Hold => {
+                        // Hold inside observation window without collapsing bitrate.
+                    }
+                    LossBandAction::Overuse => {
+                        let cooldown_elapsed = (at_time - self.time_last_decrease)
+                            >= (Self::BWE_DECREASE_INTERVAL + self.last_round_trip_time);
+                        if !self.has_decreased_since_last_fraction_loss
+                            && (cooldown_elapsed || decision.force_backoff)
+                        {
+                            self.time_last_decrease = at_time;
+                            let new_bitrate: DataRate = DataRate::from_bits_per_sec_float(
+                                (self.current_target.bps_float()
+                                    * (512.0 - self.last_fraction_loss as f64))
+                                    / 512.0,
+                            );
+                            self.has_decreased_since_last_fraction_loss = true;
+                            self.update_target_bitrate(new_bitrate, at_time);
+                            return;
+                        }
+                    }
+                }
+            } else if self.current_target < self.bitrate_threshold
+                || loss <= self.low_loss_threshold
+            {
                 let mut new_bitrate: DataRate = DataRate::from_bits_per_sec_float(
                     self.min_bitrate_history.front().unwrap().1.bps_float() * 1.08 + 0.5,
                 );
@@ -571,6 +770,21 @@ impl SendSideBandwidthEstimation {
             let lost_q8: i64 =
                 std::cmp::max(self.lost_packets_since_last_loss_update + packets_lost, 0) << 8;
             self.last_fraction_loss = (lost_q8 / expected).min(255) as u8;
+            if self.field_trials.loss_observation_band {
+                let loss_ratio = f64::from(self.last_fraction_loss) / 256.0;
+                let safety_threshold = if self.random_loss_no_backoff {
+                    0.20
+                } else {
+                    f64::from(self.high_loss_threshold)
+                };
+                self.last_loss_band_decision = self.loss_observation_band.observe(
+                    loss_ratio,
+                    f64::from(self.low_loss_threshold),
+                    safety_threshold,
+                    self.random_loss_no_backoff,
+                    at_time,
+                );
+            }
 
             // Reset accumulators.
             self.lost_packets_since_last_loss_update = 0;
@@ -1009,5 +1223,77 @@ mod test {
             /*propagation_rtt=*/ TimeDelta::from_millis(1000),
         );
         assert!(!bwe.is_rtt_above_limit());
+    }
+
+    #[test]
+    fn loss_observation_band_tolerates_steady_random_loss_and_catches_surge() {
+        let mut band = LossObservationBand::default();
+        // First 4% random loss opens episode with Hold (no immediate backoff).
+        let d1 = band.observe(0.04, 0.02, 0.20, true, Timestamp::from_millis(1000));
+        assert_eq!(d1.action, LossBandAction::Hold);
+        assert!(!d1.force_backoff);
+
+        // Steady 4.5% within [center-3%, center+5%] after 1s returns Normal when random-loss is active.
+        let d2 = band.observe(0.045, 0.02, 0.20, true, Timestamp::from_millis(2100));
+        assert_eq!(d2.action, LossBandAction::Normal);
+
+        // Sudden surge +5% to 10% (>= 8%) triggers rearm-surge Overuse!
+        let d3 = band.observe(0.10, 0.02, 0.20, true, Timestamp::from_millis(2500));
+        assert_eq!(d3.action, LossBandAction::Overuse);
+
+        // Dropping back below center-3% for 3 ticks >= 1s apart clears episode.
+        let _ = band.observe(0.0, 0.02, 0.20, true, Timestamp::from_millis(4000));
+        let _ = band.observe(0.0, 0.02, 0.20, true, Timestamp::from_millis(5000));
+        let _ = band.observe(0.0, 0.02, 0.20, true, Timestamp::from_millis(6000));
+        let d_clear = band.observe(0.0, 0.02, 0.20, true, Timestamp::from_millis(7000));
+        assert_eq!(d_clear.action, LossBandAction::Normal);
+        assert!(band.center.is_none());
+
+        // 3 consecutive hits above safety_threshold force backoff.
+        assert!(!band.observe(0.25, 0.02, 0.20, true, Timestamp::from_millis(8000)).force_backoff);
+        assert!(!band.observe(0.25, 0.02, 0.20, true, Timestamp::from_millis(8500)).force_backoff);
+        let d_force = band.observe(0.25, 0.02, 0.20, true, Timestamp::from_millis(9000));
+        assert_eq!(d_force.action, LossBandAction::Overuse);
+        assert!(d_force.force_backoff);
+
+        // Exiting safety threshold (25% -> 9.5%) must NOT jump to Normal (+8%/s ramp).
+        let d_exit = band.observe(0.095, 0.02, 0.10, false, Timestamp::from_millis(10_500));
+        assert_eq!(d_exit.action, LossBandAction::Hold);
+
+        // Steady 5% congested loss (random_loss_no_backoff == false) must Hold even after 1s.
+        let mut band_congested = LossObservationBand::default();
+        assert_eq!(
+            band_congested
+                .observe(0.05, 0.02, 0.10, false, Timestamp::from_millis(1000))
+                .action,
+            LossBandAction::Hold
+        );
+        assert_eq!(
+            band_congested
+                .observe(0.05, 0.02, 0.10, false, Timestamp::from_millis(2500))
+                .action,
+            LossBandAction::Hold
+        );
+
+        // Rearm-surge Overuse at 9.5% must hold (not ramp +8%/s) after 1s while loss persists.
+        let mut band2 = LossObservationBand::default();
+        assert_eq!(
+            band2
+                .observe(0.04, 0.02, 0.10, false, Timestamp::from_millis(1000))
+                .action,
+            LossBandAction::Hold
+        );
+        assert_eq!(
+            band2
+                .observe(0.095, 0.02, 0.10, false, Timestamp::from_millis(1500))
+                .action,
+            LossBandAction::Overuse
+        );
+        assert_eq!(
+            band2
+                .observe(0.095, 0.02, 0.10, false, Timestamp::from_millis(3000))
+                .action,
+            LossBandAction::Hold
+        );
     }
 }

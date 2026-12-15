@@ -48,6 +48,8 @@ pub(crate) struct Peer {
     audio: super::audio::Audio,
     microphone: super::microphone::Session,
     microphone_tracks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    runtime: tokio::runtime::Handle,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -72,6 +74,7 @@ struct Published {
 #[derive(Clone, Default)]
 pub(super) struct ReportRoutes {
     pub(super) text: Option<std::sync::Weak<RTCDataChannel>>,
+    pub(super) text_generation: u64,
     pub(super) clipboard: i32,
     control: Option<std::sync::Weak<RTCDataChannel>>,
     control_screens: bool,
@@ -210,7 +213,6 @@ impl Peer {
                         typ: "transport-cc".into(),
                         parameter: String::new(),
                     }],
-                    ..Default::default()
                 },
                 payload_type: 111,
                 ..Default::default()
@@ -934,6 +936,8 @@ impl Peer {
             audio,
             microphone,
             microphone_tracks,
+            runtime: tokio::runtime::Handle::current(),
+            closed: false,
         })
     }
 
@@ -954,6 +958,15 @@ impl Peer {
             }
             servers.retain(|server| !server.urls.is_empty());
             anyhow::ensure!(!servers.is_empty(), "当前会话未提供TURNS服务器");
+        } else if relay {
+            for server in &mut servers {
+                server.urls.retain(|url| {
+                    let lower = url.to_ascii_lowercase();
+                    lower.contains("turn:") || lower.contains("turns:")
+                });
+            }
+            servers.retain(|server| !server.urls.is_empty());
+            anyhow::ensure!(!servers.is_empty(), "当前会话未提供TURN服务器");
         }
         let policy = if relay {
             RTCIceTransportPolicy::Relay
@@ -1121,6 +1134,7 @@ impl Peer {
         }
     }
     pub(crate) async fn close(mut self) {
+        self.closed = true;
         let started = std::time::Instant::now();
         self.cancel.cancel();
         self.input.close();
@@ -1161,6 +1175,9 @@ impl Peer {
 }
 impl Drop for Peer {
     fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
         self.cancel.cancel();
         self.input.close();
         self.microphone.close();
@@ -1175,7 +1192,7 @@ impl Drop for Peer {
         let closing = self.core.close_detached();
         let screens = self.screens.clone();
         let activity = self.activity.take();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             if let Some(closing) = closing {
                 let _ = closing.await;
             }

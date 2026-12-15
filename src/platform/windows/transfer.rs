@@ -41,16 +41,17 @@ impl Drop for Delivery {
         drop(self.local.take());
         if let Some((slot, value)) = self.retire.take() {
             unsafe {
-                slot.retired.store(value, Ordering::Release);
                 if slot
                     .destination
                     .context
                     .Signal(&slot.consumed, value)
-                    .is_err()
+                    .is_ok()
                 {
+                    slot.retired.store(value, Ordering::Release);
+                    slot.destination.context.Flush();
+                } else {
                     slot.failed.store(true, Ordering::Release);
                 }
-                slot.destination.context.Flush();
                 slot.leased.store(false, Ordering::Release);
             }
         }
@@ -279,10 +280,22 @@ impl Slot {
     fn idle(&self) -> bool {
         unsafe {
             let value = self.value.load(Ordering::Acquire);
-            value == 0
-                || (!self.failed.load(Ordering::Acquire)
-                    && self.retired.load(Ordering::Acquire) == value
-                    && self.consumed.GetCompletedValue() >= value)
+            if value == 0 {
+                return true;
+            }
+            let completed = self.consumed.GetCompletedValue();
+            !self.failed.load(Ordering::Acquire)
+                && self.retired.load(Ordering::Acquire) == value
+                && completed != u64::MAX
+                && completed >= value
+        }
+    }
+    fn device_removed(&self) -> bool {
+        unsafe {
+            self.source_fence.GetCompletedValue() == u64::MAX
+                || self.cross_fence.GetCompletedValue() == u64::MAX
+                || self.destination_fence.GetCompletedValue() == u64::MAX
+                || self.consumed.GetCompletedValue() == u64::MAX
         }
     }
     fn quiescent(&self) -> bool {
@@ -531,6 +544,9 @@ impl Gpu {
                 !self.slots.iter().any(|s| s.failed.load(Ordering::Acquire)),
                 "跨卡读取完成fence失效"
             );
+            if self.slots.iter().any(|s| s.device_removed()) {
+                anyhow::bail!("跨显卡共享围栏设备已移除");
+            }
             let Some(index) = (0..self.slots.len())
                 .map(|i| (self.next + i) % self.slots.len())
                 .find(|&i| self.slots[i].idle())
@@ -543,25 +559,25 @@ impl Gpu {
             slot.source
                 .context
                 .CopyResource(&slot.source_texture, &frame.texture);
-            slot.source_issued.store(value, Ordering::Release);
             slot.source.context.Signal(&slot.source_fence11, value)?;
+            slot.source_issued.store(value, Ordering::Release);
             slot.source.context.Flush();
             slot.source.queue.Wait(&slot.source_fence, value)?;
-            slot.cross_issued.store(value, Ordering::Release);
             slot.source
                 .queue
                 .ExecuteCommandLists(&[Some(slot.source_commands.clone())]);
             slot.source.queue.Signal(&slot.cross_fence, value)?;
+            slot.cross_issued.store(value, Ordering::Release);
             slot.destination
                 .queue
                 .Wait(&slot.remote_cross_fence, value)?;
-            slot.destination_issued.store(value, Ordering::Release);
             slot.destination
                 .queue
                 .ExecuteCommandLists(&[Some(slot.destination_commands.clone())]);
             slot.destination
                 .queue
                 .Signal(&slot.destination_fence, value)?;
+            slot.destination_issued.store(value, Ordering::Release);
             slot.destination
                 .context
                 .Wait(&slot.destination_fence11, value)?;
@@ -595,7 +611,15 @@ impl Drop for Gpu {
     }
 }
 fn retire(slots: &[Arc<Slot>]) {
-    while slots.iter().any(|s| !s.quiescent()) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while slots
+        .iter()
+        .any(|s| !s.quiescent() && !s.device_removed())
+    {
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!("host-gpu-retire timed out waiting for cross-adapter fences");
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

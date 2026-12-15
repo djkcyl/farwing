@@ -474,8 +474,12 @@ impl Worker {
                                 EnginePacket::Message(SocketPacket::ConnectError { data, .. }) => return Ok(SocketEnd::Terminal(SignalFailure::Rejected(data.to_string()))),
                                 EnginePacket::Message(SocketPacket::BinaryEvent { namespace, id, event, args, attachments }) => {
                                     if attachments == 0 {
-                                        let packet = resolve_binary_event(namespace, id, event, args, &[])?;
-                                        if let Some(failure) = self.dispatch_event(packet, writer) { return Ok(SocketEnd::Terminal(failure)); }
+                                        match resolve_binary_event(namespace, id, event, args, &[]) {
+                                            Ok(packet) => {
+                                                if let Some(failure) = self.dispatch_event(packet, writer) { return Ok(SocketEnd::Terminal(failure)); }
+                                            }
+                                            Err(error) => tracing::warn!(%error, "discarded invalid zero-attachment signaling binary event"),
+                                        }
                                     } else {
                                         binary = Some(PendingBinaryEvent { namespace, id, event, args, expected_attachments: attachments, attachments: Vec::new() });
                                     }

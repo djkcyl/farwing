@@ -74,3 +74,18 @@ pub fn purge_machine_data() -> anyhow::Result<()> {
 pub fn display_recovery(token: &str) -> anyhow::Result<()> {
     crate::features::host::displays::recovery::watch(token)
 }
+
+/// Process-isolated encoder capability probe worker (`probe-encoders`).
+pub fn probe_encoders(
+    adapter: u64,
+    vendor: u32,
+    gpu_compatibility: bool,
+    software: bool,
+) -> anyhow::Result<()> {
+    crate::platform::windows::encoder::run_probe_worker(
+        adapter,
+        vendor,
+        gpu_compatibility,
+        software,
+    )
+}

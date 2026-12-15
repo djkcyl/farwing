@@ -31,6 +31,25 @@ impl UiFrame {
     }
 }
 
+struct UiComposition {
+    // Keep the entire composition tree alive until its swap chain is released.
+    composition: IDCompositionDevice,
+    composition_target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+}
+
+impl Drop for UiComposition {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
+            let _ = self
+                .composition_target
+                .SetRoot(None::<&IDCompositionVisual>);
+            let _ = self.composition.Commit();
+        }
+    }
+}
+
 pub(crate) struct UiPresenter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -42,10 +61,7 @@ pub(crate) struct UiPresenter {
     requested_size: PhysicalSize<u32>,
     window: HWND,
     deferred: bool,
-    // Keep the entire composition tree alive until its swap chain is released.
-    composition: IDCompositionDevice,
-    composition_target: IDCompositionTarget,
-    visual: IDCompositionVisual,
+    composition: Option<UiComposition>,
     pending_output: Option<egui_directx11::RendererOutput>,
     pending_present: bool,
     attached: bool,
@@ -103,9 +119,11 @@ impl UiPresenter {
             requested_size: size,
             window: window_hwnd(window)?,
             deferred: false,
-            composition,
-            composition_target,
-            visual,
+            composition: Some(UiComposition {
+                composition,
+                composition_target,
+                visual,
+            }),
             pending_output: None,
             pending_present: false,
             attached: false,
@@ -163,7 +181,7 @@ impl UiPresenter {
         if deferred {
             return Ok(UiFrame::Deferred);
         }
-        let resized = self.requested_size != self.size;
+        let resized = self.requested_size != self.size || self.target.is_none();
         if resized {
             // A frame not yet submitted at the old size is obsolete. Keep the
             // acquired readiness permit and every pending texture delta.
@@ -225,6 +243,49 @@ impl UiPresenter {
         })
     }
 
+    pub(crate) fn render_or_recover(
+        &mut self,
+        window: &Window,
+        context: &egui::Context,
+        output: egui_directx11::RendererOutput,
+        transparent: bool,
+    ) -> Result<UiFrame> {
+        match self.render(context, output, transparent) {
+            Ok(frame) => Ok(frame),
+            Err(error)
+                if crate::platform::swapchain::is_device_lost(&error)
+                    || unsafe { self.device.GetDeviceRemovedReason().is_err() } =>
+            {
+                tracing::warn!(%error, "UI D3D11 device lost; recreating UI presenter");
+                self.recreate(window, context)?;
+                Ok(UiFrame::Pending)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn recreate(&mut self, window: &Window, context: &egui::Context) -> Result<()> {
+        if let Some(mut pending) = self.pending_output.take() {
+            pending.textures_delta.clear();
+        }
+        // Release the existing DComp target BEFORE creating a replacement on the same HWND.
+        self.composition = None;
+        self.target = None;
+        self.backbuffer = None;
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        let (device, device_context) =
+            crate::platform::surface::D3D11SurfaceWriter::new()?.create_renderer_device()?;
+        let replacement = Self::new(window, device, device_context)?;
+        *self = replacement;
+        crate::ui::fonts::install(context);
+        context.forget_all_images();
+        context.request_repaint();
+        Ok(())
+    }
+
     pub(crate) fn defer_output(&mut self, output: egui_directx11::RendererOutput) {
         // Same merge rule as egui::FullOutput::append: only the newest shapes,
         // but all required texture/font changes. This is UI output, not a
@@ -256,9 +317,13 @@ impl UiPresenter {
         status.ok().context("present player UI layer")?;
         if !self.attached {
             // Do not expose an uninitialized swap chain during startup or replacement.
+            let comp = self
+                .composition
+                .as_ref()
+                .context("UI composition tree unavailable")?;
             unsafe {
-                self.composition_target.SetRoot(&self.visual)?;
-                self.composition.Commit()?;
+                comp.composition_target.SetRoot(&comp.visual)?;
+                comp.composition.Commit()?;
             }
             self.attached = true;
         }
@@ -273,12 +338,8 @@ impl Drop for UiPresenter {
         if let Some(mut pending) = self.pending_output.take() {
             pending.textures_delta.clear();
         }
+        self.composition = None;
         unsafe {
-            let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
-            let _ = self
-                .composition_target
-                .SetRoot(None::<&IDCompositionVisual>);
-            let _ = self.composition.Commit();
             self.context.ClearState();
             self.context.Flush();
         }

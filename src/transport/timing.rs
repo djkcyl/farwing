@@ -248,11 +248,7 @@ impl TimestampUnwrapper {
         if raw == previous_raw {
             return previous;
         }
-        if previous + forward <= i64::from(u32::MAX) {
-            previous + forward
-        } else {
-            previous + forward - (1_i64 << 32)
-        }
+        previous + forward - (1_i64 << 32)
     }
 
     fn unwrap(&mut self, raw: u32) -> i64 {
@@ -303,7 +299,9 @@ impl TimestampExtrapolator {
         self.count = 0;
         self.positive = 0.0;
         self.negative = 0.0;
-        // 350D5C deliberately leaves last_accepted (+112/+120) unchanged.
+        // Clear last_accepted alongside unwrapper so a 32-bit RTP timestamp wrap
+        // followed by a 10s static-desktop reset does not reject packets for 13.25h.
+        self.last_accepted = None;
     }
 
     fn update(&mut self, now_us: i64, timestamp: u32) {
@@ -379,8 +377,9 @@ struct InterFrameDelay {
 
 impl InterFrameDelay {
     fn update(&mut self, timestamp: u32, arrived_us: i64) -> Option<i64> {
-        let unwrapped = self.unwrapper.unwrap(timestamp);
+        let unwrapped = self.unwrapper.peek(timestamp);
         let Some((last, last_arrival)) = self.previous else {
+            let unwrapped = self.unwrapper.unwrap(timestamp);
             self.previous = Some((unwrapped, arrived_us));
             return Some(0);
         };
@@ -393,6 +392,7 @@ impl InterFrameDelay {
         if unwrapped < last || !ahead {
             return None;
         }
+        let unwrapped = self.unwrapper.unwrap(timestamp);
         self.previous = Some((unwrapped, arrived_us));
         Some(arrived_us - last_arrival - (unwrapped - last) * 1000 / 90)
     }
@@ -661,5 +661,30 @@ impl JitterEstimator {
             _ => estimate,
         }
         .max(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_unwrapper_and_extrapolator_survive_32bit_wrap_and_idle_reset() {
+        // Out-of-order backward timestamp near 0 must unwrap negative, not +2^32.
+        let mut unwrapper = TimestampUnwrapper::default();
+        assert_eq!(unwrapper.unwrap(400), 400);
+        assert_eq!(unwrapper.peek(4_294_967_000), -296);
+
+        // Extrapolator across 32-bit wrap followed by >10s static-desktop reset
+        // must accept post-reset timestamps instead of rejecting for 13.25 hours.
+        let mut ex = TimestampExtrapolator::new(1_000_000);
+        ex.update(1_000_000, u32::MAX - 900);
+        ex.update(1_033_000, 2_070);
+        assert!(ex.last_accepted.unwrap() >= (1_i64 << 32));
+        // 12 seconds static-desktop idle triggers reset(); next frame must be accepted.
+        ex.update(13_033_000, 1_082_070);
+        assert_eq!(ex.count, 1);
+        let est = ex.extrapolate(1_085_070).expect("valid estimate after reset");
+        assert!(est >= 13_033_000 && est < 13_200_000, "unexpected estimate {est}");
     }
 }

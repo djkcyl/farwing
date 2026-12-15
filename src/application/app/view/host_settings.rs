@@ -330,11 +330,14 @@ impl DeviceCenterApp {
                     }
                 },
             );
+            let hags_auto = crate::platform::windows::gpu_scheduling::nvidia_hags_active();
             form_row(
                 ui,
                 "GPU 调度",
                 if selected.gpu_compatibility {
                     "遇到显卡驱动冻结时使用；重连后生效"
+                } else if hags_auto {
+                    "检测到 NVIDIA + Windows HAGS，将自动使用兼容调度避免驱动抢占；重连后生效"
                 } else {
                     "改善游戏满载时的串流流畅度；重连后生效"
                 },

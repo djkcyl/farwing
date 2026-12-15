@@ -47,11 +47,15 @@ impl Streams {
     }
 
     pub fn push(&mut self, id: u16, bytes: Vec<u8>) -> Result<bool, &'static str> {
-        if self.bindings.get(&id) == Some(&Binding::Rejected) {
+        let binding = self.bindings.get(&id).copied();
+        if binding == Some(Binding::Rejected) {
             return Ok(false);
         }
-        if self.pending.len() >= 64
-            || bytes.len() > super::MAX_CONTROL_MESSAGE.saturating_sub(self.bytes)
+        // Only apply the pre-open queue bound to channels that are not yet open;
+        // an already-open CONTROL stream is drained immediately after push().
+        if binding != Some(Binding::Open)
+            && (self.pending.len() >= 64
+                || bytes.len() > super::MAX_CONTROL_MESSAGE.saturating_sub(self.bytes))
         {
             return Err("mixed-KCP pre-open CONTROL queue exceeded its bound");
         }

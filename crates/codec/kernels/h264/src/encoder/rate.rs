@@ -15,8 +15,8 @@ fn round(n: i64, d: i64) -> i64 {
 fn frame_budget(cfg: Config) -> i64 {
     // The public encoder accepts up to 144fps. Capping this divisor at 60
     // silently doubles the allowed bitrate when configured for 120fps.
-    let fps = cfg.fps as f32;
-    ((cfg.bitrate as f32 + 0.5 * fps) / fps) as i64
+    let fps = cfg.fps.max(1) as f32;
+    (((cfg.bitrate as f32 + 0.5 * fps) / fps) as i64).max(1)
 }
 fn qp(step: i64) -> i32 {
     if step <= 63 {

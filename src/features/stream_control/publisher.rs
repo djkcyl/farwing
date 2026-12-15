@@ -454,7 +454,7 @@ pub(crate) fn config(params: Option<&CaptureParams>) -> VideoConfig {
     };
     VideoConfig {
         fps: fps(p.fps, p.fps_count),
-        requested_fps: fps(p.fps, 0),
+        requested_fps: fps(p.fps, if p.fps == 0 { p.fps_count } else { 0 }),
         fps_limit: if p.fps_count > 0 {
             p.fps_count as u32
         } else {
@@ -481,6 +481,9 @@ fn fps(level: i32, count: i32) -> u32 {
         2 => 60,
         3 => 90,
         4 => 144,
+        // Official 4.51 signaling sends `fps: 0, fps_count: 60` before the first
+        // CaptureSetting RPC arrives; honor `fps_count` instead of starting at 30 FPS.
+        0 if count > 0 => (count as u32).clamp(1, 144),
         _ => 30,
     };
     if count > 0 {
@@ -710,7 +713,8 @@ pub(crate) fn receive(
                             setting.max_scale_height as u32,
                         ));
                     next.fps = fps(setting.fps, setting.fps_count);
-                    next.requested_fps = fps(setting.fps, 0);
+                    next.requested_fps =
+                        fps(setting.fps, if setting.fps == 0 { setting.fps_count } else { 0 });
                     next.fps_limit = if setting.fps_count > 0 {
                         setting.fps_count as u32
                     } else {

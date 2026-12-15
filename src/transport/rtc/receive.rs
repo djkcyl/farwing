@@ -315,8 +315,10 @@ pub(super) async fn forward_official_video_track(
     .collect::<Vec<_>>();
     let mut fec_receiver = rsfec_config
         .map(|config| RsFecReceiver::new(track.ssrc(), config.max_k, mutable_extensions.clone()));
-    let mut flexfec_receiver = FlexFecReceiver::new(track.ssrc(), mutable_extensions.clone());
-    let mut ulpfec_receiver = UlpfecReceiver::new(track.ssrc(), mutable_extensions.clone());
+    let mut flexfec_receiver = (!flexfec_payload_types.is_empty())
+        .then(|| FlexFecReceiver::new(track.ssrc(), mutable_extensions.clone()));
+    let mut ulpfec_receiver = (!ulpfec_payload_types.is_empty() && !red_payload_types.is_empty())
+        .then(|| UlpfecReceiver::new(track.ssrc(), mutable_extensions.clone()));
     let mut pending_media = VecDeque::<PendingMediaPacket>::new();
     let mut configured_payload_type = track.payload_type();
     let mut rtcp_feedback = RtcpFeedbackBuffer::default();
@@ -330,6 +332,7 @@ pub(super) async fn forward_official_video_track(
     let mut last_packet_received_at = None;
     let mut last_keyframe_packet_at = None;
     let mut last_keyframe_timestamp = None;
+    let mut rtp_jitter = crate::diagnostics::performance::RtpJitterTracker::default();
 
     loop {
         if !*forwarding_ready.borrow() {
@@ -338,12 +341,15 @@ pub(super) async fn forward_official_video_track(
             nack_requester.reset_after_pause();
             fec_receiver = rsfec_config
                 .map(|c| RsFecReceiver::new(track.ssrc(), c.max_k, mutable_extensions.clone()));
-            flexfec_receiver = FlexFecReceiver::new(track.ssrc(), mutable_extensions.clone());
-            ulpfec_receiver = UlpfecReceiver::new(track.ssrc(), mutable_extensions.clone());
+            flexfec_receiver = (!flexfec_payload_types.is_empty())
+                .then(|| FlexFecReceiver::new(track.ssrc(), mutable_extensions.clone()));
+            ulpfec_receiver = (!ulpfec_payload_types.is_empty() && !red_payload_types.is_empty())
+                .then(|| UlpfecReceiver::new(track.ssrc(), mutable_extensions.clone()));
             rtcp_feedback = RtcpFeedbackBuffer::default();
             last_packet_received_at = None;
             last_keyframe_packet_at = None;
             last_keyframe_timestamp = None;
+            rtp_jitter = crate::diagnostics::performance::RtpJitterTracker::default();
             performance.set_frame_buffer_frames(0);
             performance.set_nack_state(0, nack_requester.final_lost_packets());
             while !*forwarding_ready.borrow() {
@@ -503,6 +509,9 @@ pub(super) async fn forward_official_video_track(
             Event::Fec(packet, received_at) => {
                 performance.record_fec_packet_received();
                 if flexfec_payload_types.contains(&packet.header.payload_type) {
+                    let Some(flexfec_receiver) = flexfec_receiver.as_mut() else {
+                        continue;
+                    };
                     match flexfec_receiver.receive_repair(
                         packet.header.ssrc,
                         packet.header.sequence_number,
@@ -577,7 +586,23 @@ pub(super) async fn forward_official_video_track(
                 if red_payload_types.contains(&media.packet.header.payload_type) {
                     match unwrap_red_packet(media.packet, &ulpfec_payload_types) {
                         Ok(RedPacket::Media(packet)) => {
-                            media.rsfec_source = packet.marshal().ok();
+                            media.rsfec_source = if media.flags.recovered_from_rtx {
+                                if rsfec_config.is_some_and(|config| config.rtx_as_source) {
+                                    normalize_rtx_source(
+                                        &packet,
+                                        rid_extension_id,
+                                        repaired_rid_extension_id,
+                                        extmap_allow_mixed,
+                                    )
+                                    .ok()
+                                } else {
+                                    None
+                                }
+                            } else if media.flags.recovered_by_fec {
+                                None
+                            } else {
+                                packet.marshal().ok()
+                            };
                             media.packet = packet;
                         }
                         Ok(RedPacket::Ulpfec {
@@ -590,6 +615,9 @@ pub(super) async fn forward_official_video_track(
                                 // packet back into the ULPFEC erasure decoder.
                                 continue;
                             }
+                            let Some(ulpfec_receiver) = ulpfec_receiver.as_mut() else {
+                                continue;
+                            };
                             match ulpfec_receiver.receive_repair(sequence_number, &payload) {
                                 Ok(recovery) => {
                                     performance.record_fec_recovered(recovery.len());
@@ -613,7 +641,10 @@ pub(super) async fn forward_official_video_track(
 
                 let recovered = media.flags.recovered_from_rtx || media.flags.recovered_by_fec;
                 if !recovered {
-                    performance.record_video_rtp_arrival(media.packet.header.timestamp);
+                    let jitter_micros =
+                        rtp_jitter.record(media.packet.header.timestamp, media.received_at);
+                    performance
+                        .record_video_rtp_arrival_stats(media.received_at, jitter_micros);
                 }
                 let sequence_number = media.packet.header.sequence_number;
                 let payload_type = media.packet.header.payload_type;
@@ -630,8 +661,9 @@ pub(super) async fn forward_official_video_track(
                     nack_requester.set_rtt(Duration::from_micros(
                         nack_rtt_micros.load(Ordering::Relaxed),
                     ));
-                    let nack = nack_requester.on_received(sequence_number, false, false);
+                    let nack = nack_requester.on_received(sequence_number, false, recovered);
                     rtcp_feedback.buffer(nack.batch);
+                    rtcp_feedback.flush(&connection, track.ssrc()).await;
                 } else {
                     let Some((mime, fmtp)) = video_payload_codecs.get(&payload_type) else {
                         tracing::debug!(payload_type, "ignoring unrecognized video payload type");

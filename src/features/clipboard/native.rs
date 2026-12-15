@@ -2056,7 +2056,7 @@ struct ReadCache {
 impl ReadCache {
     fn reserve(offset: u64) -> Option<Self> {
         READ_CACHE_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(FILE_BLOCK).filter(|n| *n <= 16 * 1024 * 1024)
             })
             .ok()?;

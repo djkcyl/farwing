@@ -202,6 +202,7 @@ impl Audio {
         let mut current = lock(&self.0.encoding);
         if *current != encoding {
             self.0.recover.store(false, Ordering::Release);
+            self.0.transmitter.reset_loss();
             self.invalidate();
             *current = encoding;
             tracing::info!(?encoding, "host desktop audio negotiated");
@@ -226,6 +227,7 @@ impl Audio {
         self.0.report_wake.notify_one();
     }
     pub fn transport_lost(&self) {
+        self.0.transmitter.reset_loss();
         self.invalidate();
     }
     pub fn transmitter(&self) -> &Transmitter {
@@ -249,12 +251,23 @@ impl Audio {
                 let mut clock = lock(&clock);
                 let timestamp = match *clock {
                     Some((last, tick))
-                        if at.saturating_duration_since(last) < Duration::from_millis(50)
-                            && at >= last =>
+                        if at
+                            .saturating_duration_since(last)
+                            .max(last.saturating_duration_since(at))
+                            < Duration::from_millis(50) =>
                     {
                         tick.wrapping_add(480)
                     }
-                    _ => {
+                    Some((last, tick)) => {
+                        // Advance monotonically relative to the hardware sample
+                        // clock across >50ms silence pauses so multi-hour crystal
+                        // drift never snaps timestamps backward into NetEq.
+                        let delta_samples =
+                            (at.saturating_duration_since(last).as_secs_f64() * f64::from(RATE))
+                                .round() as u64;
+                        tick.wrapping_add(delta_samples.max(480) as u32)
+                    }
+                    None => {
                         (at.saturating_duration_since(origin).as_secs_f64() * f64::from(RATE))
                             as u64 as u32
                     }

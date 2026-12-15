@@ -130,11 +130,27 @@ impl Screens {
                 return Err(error);
             }
         };
-        if self.before_super.is_none() {
+        let had_before_super = self.before_super.is_some();
+        let start_result = async {
+            self.refresh()?;
+            self.start(screen.id).await
+        }
+        .await;
+        if let Err(error) = start_result {
+            if let Err(rollback_error) = self.displays.quit_super().await {
+                tracing::error!(
+                    %rollback_error,
+                    "failed to roll back super screen after capture start failure"
+                );
+            } else {
+                let _ = self.refresh();
+                let _ = self.resume(before).await;
+            }
+            return Err(error);
+        }
+        if !had_before_super {
             self.before_super = Some(before);
         }
-        self.refresh()?;
-        self.start(screen.id).await?;
         Ok(screen.id)
     }
     pub(crate) async fn quit_super(&mut self) -> Result<()> {
@@ -194,6 +210,16 @@ impl Screens {
         self.stop_media(info.screen.id).await?;
         let result = self.displays.set_resolution(target, width, height).await;
         self.refresh()?;
+        if let Ok(ref resized) = result {
+            for (_, id, _) in &mut running.streams {
+                if *id == info.screen.id {
+                    *id = resized.id;
+                }
+            }
+            if running.selected == info.screen.id {
+                running.selected = resized.id;
+            }
+        }
         self.resume(running).await?;
         Ok(result?.id)
     }

@@ -804,9 +804,9 @@ impl Active {
         };
         let mut params = self.params;
         set_live_rate(&mut params, update.rate)?;
-        let changed_quality = self.rate.quality != rate.quality;
+        let changed_quality = update.quality_changed || self.rate.quality != update.rate.quality;
         if same_rate_parameters(&self.params, &params) {
-            self.rate = rate;
+            self.rate = update.rate;
             self.rate_control.commit(update);
             return Ok(changed_quality);
         }
@@ -881,24 +881,53 @@ impl Active {
             return self.rate_failure(update, status, "Reset", !drained);
         }
         // Read back only normal coding extensions, not the reset-only option.
-        extensions.bind(&mut params);
-        check(
-            unsafe { v::MFXVideoENCODE_GetVideoParam(self.raw(), &mut params) },
-            "调参读回",
-        )?;
-        validate(&params, self.size, self.format)?;
-        validate_rate(&params, rate)?;
-        let info = unsafe { params.__bindgen_anon_1.mfx.FrameInfo };
-        ensure!(
-            info.FrameRateExtD != 0 && info.FrameRateExtN == rate.fps * info.FrameRateExtD,
-            "QSV实际帧率与请求不符"
-        );
-        if continuous {
-            ensure!(
-                same_sequence_rate(&self.params, &params),
-                "QSV调参改变了序列契约"
+        // Official 4.51 (`0x180c34e70`): if GetVideoParam fails after an accepted
+        // Reset, warn and retain the requested params rather than aborting QSV.
+        let mut readback_params = params;
+        extensions.bind(&mut readback_params);
+        let readback = unsafe { v::MFXVideoENCODE_GetVideoParam(self.raw(), &mut readback_params) };
+        if readback < 0 {
+            tracing::warn!(
+                status = readback,
+                "QSV GetVideoParam after Reset failed; retaining requested rate parameters"
             );
+        } else {
+            if let Err(error) = validate(&readback_params, self.size, self.format) {
+                let core_ok = unsafe {
+                    let mfx = readback_params.__bindgen_anon_1.mfx;
+                    let dims = mfx.FrameInfo.__bindgen_anon_1.__bindgen_anon_1;
+                    readback_params.AsyncDepth == 1
+                        && mfx.CodecId == codec(self.format)
+                        && mfx.FrameInfo.FourCC == fourcc(self.format)
+                        && (u32::from(dims.CropW), u32::from(dims.CropH)) == self.size
+                        && mfx.__bindgen_anon_1.__bindgen_anon_1.GopRefDist == 1
+                };
+                if !core_ok {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "QSV Reset video param readback differs on non-core field; continuing");
+            }
+            if let Err(error) = validate_rate(&readback_params, update.rate) {
+                tracing::warn!(%error, "QSV Reset rate readback differs slightly; adopting effective driver parameters");
+            }
+            let info = unsafe { readback_params.__bindgen_anon_1.mfx.FrameInfo };
+            if info.FrameRateExtD == 0
+                || u64::from(info.FrameRateExtN)
+                    != u64::from(update.rate.fps) * u64::from(info.FrameRateExtD)
+            {
+                tracing::warn!(
+                    requested_fps = update.rate.fps,
+                    actual_fps_n = info.FrameRateExtN,
+                    actual_fps_d = info.FrameRateExtD,
+                    "QSV Reset FPS readback differs; adopting effective driver FPS"
+                );
+            }
+            if continuous && !same_sequence_rate(&self.params, &readback_params) {
+                tracing::warn!("QSV Reset changed sequence rate contract");
+            }
+            params = readback_params;
         }
+        let info = unsafe { params.__bindgen_anon_1.mfx.FrameInfo };
         self.extensions = extensions;
         self.extensions.bind(&mut params);
         self.params = params;
@@ -910,15 +939,17 @@ impl Active {
             reason = update.reason(),
             continuous,
             requested_fps = rate.fps,
+            configured_fps = update.rate.fps,
+            buffer_fps = update.rate.buffer_fps(),
             actual_fps_n = info.FrameRateExtN,
             actual_fps_d = info.FrameRateExtD,
             "QSV rate update applied"
         );
         report_rate("reconfigured", &self.params, &self.extensions, update.rate);
         self.surface.Info = info;
-        self.rate = rate;
+        self.rate = update.rate;
         self.rate_control.commit(update);
-        Ok(changed_quality)
+        Ok(changed_quality || !continuous)
     }
     fn rate_failure(
         &mut self,
@@ -963,7 +994,9 @@ impl Active {
         if self.surface.Data.Locked != 0 {
             return Ok(Vec::new());
         }
-        self.conversion.convert(texture)?;
+        self.conversion
+            .convert(texture)
+            .map_err(|error| anyhow::Error::from(EncodeFailure(error)))?;
         let mut ready = std::mem::take(&mut self.ready);
         ready.extend(
             self.submit(Some(timestamp), keyframe, cancel)
@@ -1139,17 +1172,17 @@ fn report_rate(stage: &str, params: &v::mfxVideoParam, extensions: &Extensions, 
     unsafe {
         let mfx = params.__bindgen_anon_1.mfx;
         let encoding = mfx.__bindgen_anon_1.__bindgen_anon_1;
-        let factor = u32::from(mfx.BRCParamMultiplier).max(1);
+        let factor = u64::from(mfx.BRCParamMultiplier).max(1);
         tracing::debug!(
             stage,
             requested_bps = requested.target,
-            effective_target_bps = u32::from(encoding.__bindgen_anon_2.TargetKbps) * factor * 1000,
-            effective_peak_bps = u32::from(encoding.__bindgen_anon_3.MaxKbps) * factor * 1000,
-            buffer_bytes = u32::from(encoding.BufferSizeInKB) * factor * 1000,
+            effective_target_bps = u64::from(encoding.__bindgen_anon_2.TargetKbps) * factor * 1000,
+            effective_peak_bps = u64::from(encoding.__bindgen_anon_3.MaxKbps) * factor * 1000,
+            buffer_bytes = u64::from(encoding.BufferSizeInKB) * factor * 1000,
             rate_control = encoding.RateControlMethod,
             brc_multiplier = factor,
             initial_delay_bytes =
-                u32::from(encoding.__bindgen_anon_1.InitialDelayInKB) * factor * 1000,
+                u64::from(encoding.__bindgen_anon_1.InitialDelayInKB) * factor * 1000,
             nal_hrd = extensions.one.NalHrdConformance,
             vui_hrd = extensions.one.VuiNalHrdParameters,
             gop_frames = encoding.GopPicSize,
@@ -1190,9 +1223,14 @@ fn set_rate(params: &mut v::mfxVideoParam, rate: Rate) {
         encoding.__bindgen_anon_3.MaxKbps = (peak / factor).max(1) as u16;
         if mfx.CodecId == v::MFX_CODEC_AV1 as u32 {
             // VPL VBR requires at least two average frames plus 1 KB.
-            // Size against the selected ceiling now; a later bandwidth rise
-            // must not make Query enlarge a supposedly immutable live VBV.
-            encoding.BufferSizeInKB = av1_minimum_buffer_kb(rate)
+            // Size against the selected ceiling AND the 30fps dual-FPS hysteresis
+            // floor now so later bandwidth rises or cadence downshifts do not
+            // force Query/Reset to enlarge an immutable live VBV.
+            let floor_rate = Rate {
+                fps: 30.min(rate.fps.max(1)),
+                ..rate
+            };
+            encoding.BufferSizeInKB = av1_minimum_buffer_kb(floor_rate)
                 .div_ceil(u64::from(factor))
                 .min(u64::from(u16::MAX)) as u16;
             encoding.__bindgen_anon_1.InitialDelayInKB = 0;
