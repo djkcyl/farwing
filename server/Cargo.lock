@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "farwing-server"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
