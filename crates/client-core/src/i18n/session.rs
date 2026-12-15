@@ -216,8 +216,10 @@ pub struct Session {
     pub direct_frame_length_invalid: fn(usize) -> String,
     pub direct_not_utf8: &'static str,
     pub direct_data_invalid: &'static str,
-    /// Version
-    pub peer_protocol_unsupported: fn(&str) -> String,
+    /// The other device speaks a newer protocol version.
+    pub peer_newer: &'static str,
+    /// The other device speaks an older protocol version.
+    pub peer_older: &'static str,
     pub direct_frame_too_large: &'static str,
     pub direct_send_failed: &'static str,
     pub direct_certificate_failed: &'static str,
@@ -265,6 +267,11 @@ pub struct Session {
     /// Reason
     pub local_init_failed: fn(&str) -> String,
     pub no_server_set: &'static str,
+    /// What a server does not offer, by name.
+    pub server_lacks: fn(&[&str]) -> String,
+    pub server_relay: &'static str,
+    pub server_forwarding: &'static str,
+    pub server_guests: &'static str,
     pub cannot_remove_own_login: &'static str,
     pub device_not_in_account: &'static str,
     pub rename_rejected: &'static str,
@@ -872,7 +879,8 @@ pub const ZH_CN: Session = Session {
     direct_frame_length_invalid: |length| format!("直连数据帧长度无效（{length}）"),
     direct_not_utf8: "直连数据不是 UTF-8",
     direct_data_invalid: "直连数据格式无效",
-    peer_protocol_unsupported: |version| format!("不支持对方的协议版本 {version}"),
+    peer_newer: "对方版本较新，请更新本机客户端",
+    peer_older: "对方版本较旧，需要对方更新客户端",
     direct_frame_too_large: "直连数据帧过大",
     direct_send_failed: "发送直连数据失败",
     direct_certificate_failed: "生成直连证书失败",
@@ -910,6 +918,10 @@ pub const ZH_CN: Session = Session {
     not_signed_in_to_server: "未登录当前 Farwing 服务器",
     local_init_failed: |reason| format!("本机初始化失败：{reason}"),
     no_server_set: "未设置服务器",
+    server_lacks: |names| format!("服务器未开启：{}", names.join("、")),
+    server_relay: "中转",
+    server_forwarding: "多人转发",
+    server_guests: "游客访问",
     cannot_remove_own_login: "不能移除本机的登录",
     device_not_in_account: "设备已不在本账号中",
     rename_rejected: "服务器拒绝了改名",
@@ -1492,9 +1504,8 @@ pub const EN: Session = Session {
     },
     direct_not_utf8: "Direct connection data isn't UTF-8",
     direct_data_invalid: "Invalid direct connection data",
-    peer_protocol_unsupported: |version| {
-        format!("The remote device's protocol version {version} isn't supported")
-    },
+    peer_newer: "The other device runs a newer version; update this client",
+    peer_older: "The other device runs an older version; it needs to be updated",
     direct_frame_too_large: "Direct connection frame too large",
     direct_send_failed: "Couldn't send direct connection data",
     direct_certificate_failed: "Couldn't create the direct connection certificate",
@@ -1532,6 +1543,10 @@ pub const EN: Session = Session {
     not_signed_in_to_server: "Not signed in to this Farwing server",
     local_init_failed: |reason| format!("Local initialization failed: {reason}"),
     no_server_set: "No server set",
+    server_lacks: |names| format!("Off on this server: {}", names.join(", ")),
+    server_relay: "relay",
+    server_forwarding: "forwarding to multiple viewers",
+    server_guests: "guest access",
     cannot_remove_own_login: "Can't remove this device's sign-in",
     device_not_in_account: "The device is no longer in this account",
     rename_rejected: "The server rejected the new name",

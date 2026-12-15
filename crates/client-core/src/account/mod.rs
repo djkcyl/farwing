@@ -3,6 +3,7 @@ pub mod api;
 pub mod assist;
 pub mod auth;
 pub mod client;
+pub mod compat;
 pub mod device_change;
 pub mod feature_ability;
 mod http;

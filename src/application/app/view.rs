@@ -1379,11 +1379,14 @@ impl DeviceCenterApp {
             || self.has_viewers()
             || self.mutation_pending;
         self.login_form.poll_probe();
+        if let Some(checked) = self.login_form.poll_check() {
+            self.server_checked(checked);
+        }
         // A finished certificate check continues once the certificate is
         // trusted; otherwise the step shows it for the user to decide.
         if self.login_form.advance && !self.login_form.probing() {
             if self.login_form.certificate_trusted() {
-                self.use_server();
+                self.use_server(root.ctx());
             } else if self.login_form.probe.is_some() {
                 self.login_form.advance = false;
             }
@@ -1412,12 +1415,12 @@ impl DeviceCenterApp {
             if let Some(Ok(probe)) = &self.login_form.probe {
                 self.login_form.pin = probe.sha256.clone();
             }
-            self.use_server();
+            self.use_server(root.ctx());
         } else if action.next {
             // A typed fingerprint is checked when connecting; otherwise
             // the certificate is checked first.
             if self.login_form.certificate_trusted() || !self.login_form.pin.trim().is_empty() {
-                self.use_server();
+                self.use_server(root.ctx());
             } else {
                 self.login_form.advance = true;
                 self.login_form.start_probe(root.ctx());
@@ -1425,6 +1428,7 @@ impl DeviceCenterApp {
         } else if action.change_server {
             self.login_form.step = LoginStep::Server;
             self.login_form.error = None;
+            self.login_form.server_warning = None;
         } else if action.submit {
             self.submit_login();
         } else if action.guest {
@@ -1587,6 +1591,13 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
     {
         ui.add_space(4.0);
         ui.colored_label(AMBER, error);
+        if let Some((version, url)) = &form.newer_client
+            && ui
+                .add(egui::Link::new(format!("{} v{version}", t().settings.download)))
+                .clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
     }
     divider(ui, text.or);
     action.direct |= ui
@@ -1617,6 +1628,9 @@ fn account_step(
             action.change_server |= ui.add_enabled(!busy, egui::Link::new(text.change)).clicked();
         });
     });
+    if let Some(warning) = &form.server_warning {
+        ui.label(RichText::new(warning).size(theme::COMPACT_TEXT).color(AMBER));
+    }
     ui.add_space(8.0);
     ui.label(RichText::new(text.username).color(MUTED));
     ui.add_enabled_ui(!busy, |ui| {

@@ -2,12 +2,12 @@
 
 Farwing Server 的设置与管理都在网页端完成；同样的操作也可以不用浏览器，用 HTTP 接口（例如 curl）完成。本文是这些接口的说明。设计背景见 [protocol/deployment-design.md](protocol/deployment-design.md) §2–3，网页端见 [web-console.md](web-console.md)，部署见 `server/README.md`。
 
-所有 `/api/...` 请求都要带协议头 `X-Farwing-Protocol: 2`（`GET /api/v2/server` 除外）。下面的例子假设：
+所有 `/api/...` 请求都要带协议头 `X-Farwing-Protocol: 3`（`GET /api/v2/server` 除外）。下面的例子假设：
 
 ```sh
 S=https://farwing.example.com:8443      # 公开地址
 T=fwa_...                                # API 令牌（见第 2 节）
-H=(-H "X-Farwing-Protocol: 2" -H "Authorization: Bearer $T")
+H=(-H "X-Farwing-Protocol: 3" -H "Authorization: Bearer $T")
 # 自签证书：加 -k，或 --cacert data/tls/cert.pem
 ```
 
@@ -50,10 +50,10 @@ DELETE /api/v2/admin/tokens/{id}     # 吊销
 新服务器（还没有管理员）启动时在控制台打印初始化码，此时只有 `GET /api/v2/server` 与 `/api/v2/setup*` 应答，其他接口返回 `503 setup_required`。
 
 ```sh
-curl -k -H "X-Farwing-Protocol: 2" $S/api/v2/setup
+curl -k -H "X-Farwing-Protocol: 3" $S/api/v2/setup
 # {"state": "setup", "current": {…设置视图，见第 4 节…}}
 
-curl -k -H "X-Farwing-Protocol: 2" -H "content-type: application/json" $S/api/v2/setup -d '{
+curl -k -H "X-Farwing-Protocol: 3" -H "content-type: application/json" $S/api/v2/setup -d '{
   "code": "ABCD-EFGH-JKLM",
   "admin": {"username": "admin", "password": "…"},
   "settings": {"public_url": "https://farwing.example.com:8443", "turn": {"public_ip": "203.0.113.10"}}
@@ -68,7 +68,7 @@ curl -k -H "X-Farwing-Protocol: 2" -H "content-type: application/json" $S/api/v2
 恢复管理员（忘记密码、丢失二次验证、管理员被删光）：服务器上运行 `farwing-server setup-code`，然后
 
 ```sh
-curl -k -H "X-Farwing-Protocol: 2" -H "content-type: application/json" $S/api/v2/setup/recover \
+curl -k -H "X-Farwing-Protocol: 3" -H "content-type: application/json" $S/api/v2/setup/recover \
   -d '{"code": "…", "username": "admin", "password": "新密码"}'
 ```
 

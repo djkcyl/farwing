@@ -46,9 +46,24 @@ pub async fn server_info(State(app): State<App>) -> Json<ServerInfo> {
                 }
             }),
             e2ee: app.cfg().e2ee,
+            capabilities: Some(capabilities(&app.cfg())),
         },
         time_ms: crate::db::now_ms(),
     })
+}
+
+/// What this server offers under its current settings.
+fn capabilities(cfg: &crate::config::Config) -> Vec<String> {
+    use farwing_protocol::server_capability as name;
+    let relay = cfg.turn.mode == crate::config::TurnMode::External || cfg.turn.relay;
+    [
+        (name::RELAY, relay),
+        (name::FORWARDING, cfg.sfu.enabled),
+        (name::GUESTS, cfg.guest.enabled),
+    ]
+    .into_iter()
+    .filter_map(|(name, offered)| offered.then(|| name.to_owned()))
+    .collect()
 }
 
 #[derive(Deserialize)]

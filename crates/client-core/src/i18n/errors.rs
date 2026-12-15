@@ -144,6 +144,11 @@ pub struct Errors {
     pub timed_out: &'static str,
     pub connection_lost: &'static str,
     pub server_certificate_changed: &'static str,
+    /// The server speaks only newer protocol versions.
+    pub client_outdated: &'static str,
+    /// The server speaks only older protocol versions.
+    pub server_outdated: &'static str,
+    pub not_farwing_server: &'static str,
 }
 
 impl Errors {
@@ -279,11 +284,33 @@ impl Errors {
         }
     }
 
+    /// Which side has to be updated, of a server speaking `min..=max`;
+    /// `None` when both speak a common version.
+    pub fn outdated(&self, min: u32, max: u32) -> Option<&'static str> {
+        use farwing_protocol::Compatibility;
+        match farwing_protocol::compatibility(min, max) {
+            Compatibility::Compatible => None,
+            Compatibility::Newer => Some(self.client_outdated),
+            Compatibility::Older => Some(self.server_outdated),
+        }
+    }
+
     /// The text of a failure: its reason's when this build knows it, else
     /// its code's. The server's own message is never shown.
     pub fn text(&self, code: ErrorCode, reason: Option<&str>, details: &Value) -> String {
+        // A refused protocol version says which versions the server speaks.
+        let version = |name: &str| {
+            let n = details.get(name)?.as_u64()?;
+            u32::try_from(n).ok()
+        };
+        let outdated = || {
+            (code == ErrorCode::ProtocolUnsupported)
+                .then(|| self.outdated(version("min")?, version("max")?))
+                .flatten()
+        };
         reason
             .and_then(|key| self.reason(key, details))
+            .or_else(|| outdated().map(str::to_owned))
             .unwrap_or_else(|| self.code(code).to_owned())
     }
 }
@@ -410,6 +437,9 @@ pub const ZH_CN: Errors = Errors {
     timed_out: "连接服务器超时",
     connection_lost: "与服务器的连接已中断",
     server_certificate_changed: "服务器证书与固定的指纹不一致",
+    client_outdated: "客户端版本过旧，请更新客户端",
+    server_outdated: "服务器版本过旧，请升级服务器",
+    not_farwing_server: "该地址不是 Farwing 服务器",
 };
 
 pub const EN: Errors = Errors {
@@ -534,6 +564,9 @@ pub const EN: Errors = Errors {
     timed_out: "Connection to the server timed out",
     connection_lost: "Connection to the server was lost",
     server_certificate_changed: "The server's certificate doesn't match the pinned fingerprint",
+    client_outdated: "This client is too old for the server; update the client",
+    server_outdated: "The server is too old for this client; update the server",
+    not_farwing_server: "This address isn't a Farwing server",
 };
 
 #[cfg(test)]
@@ -573,5 +606,36 @@ mod tests {
             &Value::Null,
         );
         assert_eq!(text, EN.bad_request);
+    }
+
+    #[test]
+    fn a_refused_version_names_the_side_to_update() {
+        use farwing_protocol::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+        let refused = |min: u32, max: u32| {
+            ZH_CN.text(
+                ErrorCode::ProtocolUnsupported,
+                None,
+                &serde_json::json!({ "min": min, "max": max }),
+            )
+        };
+        assert_eq!(
+            refused(PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 2),
+            ZH_CN.client_outdated
+        );
+        assert_eq!(refused(1, MIN_PROTOCOL_VERSION - 1), ZH_CN.server_outdated);
+        // Nothing said, or nothing that explains the refusal: the code's text.
+        assert_eq!(
+            refused(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
+            ZH_CN.protocol_unsupported
+        );
+        let text = ZH_CN.text(ErrorCode::ProtocolUnsupported, None, &Value::Null);
+        assert_eq!(text, ZH_CN.protocol_unsupported);
+        // Only a refused version is read this way.
+        let text = ZH_CN.text(
+            ErrorCode::BadRequest,
+            None,
+            &serde_json::json!({ "min": 9, "max": 9 }),
+        );
+        assert_eq!(text, ZH_CN.bad_request);
     }
 }

@@ -2,6 +2,7 @@
 //! account credentials.
 use crate::account::server::ProfileServer as _;
 use super::*;
+use crate::account::compat::{CheckError, ServerCheck};
 use crate::account::server::{CertificateProbe, ServerConfig};
 use crate::i18n::t;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -53,7 +54,15 @@ pub(super) struct LoginForm {
     pub password: String,
     pub probe: Option<std::result::Result<CertificateProbe, String>>,
     probe_rx: Option<Receiver<std::result::Result<CertificateProbe, String>>>,
+    /// What the chosen server does not offer, said on the account step.
+    pub server_warning: Option<String>,
+    /// The newer client (version, link) of a server this one is too old for.
+    pub newer_client: Option<(String, String)>,
+    check_rx: Option<Receiver<ServerChecked>>,
 }
+
+/// A server and what it answered when asked what it speaks.
+type ServerChecked = (ServerConfig, std::result::Result<ServerCheck, CheckError>);
 
 impl Default for LoginForm {
     fn default() -> Self {
@@ -82,6 +91,9 @@ impl Default for LoginForm {
             password: String::new(),
             probe: None,
             probe_rx: None,
+            server_warning: None,
+            newer_client: None,
+            check_rx: None,
         }
     }
 }
@@ -167,6 +179,44 @@ impl LoginForm {
         }
     }
 
+    /// Ask the server, in the background, what it speaks and offers.
+    fn start_check(&mut self, server: ServerConfig, ctx: &egui::Context) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let started = std::thread::Builder::new()
+            .name("server-check".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let check = runtime.block_on(crate::account::compat::check(&server));
+                let _ = tx.send((server, check));
+                ctx.request_repaint();
+            });
+        self.check_rx = started.is_ok().then_some(rx);
+        started.is_ok()
+    }
+
+    /// The answer of the server being saved, once.
+    pub fn poll_check(&mut self) -> Option<ServerChecked> {
+        match self.check_rx.as_ref()?.try_recv() {
+            Ok(checked) => {
+                self.check_rx = None;
+                Some(checked)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.check_rx = None;
+                self.saving_server = false;
+                self.error = Some(t().app.server_check_incomplete.into());
+                None
+            }
+        }
+    }
+
     pub fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.submitting = false;
@@ -237,20 +287,49 @@ impl DeviceCenterApp {
         }
     }
 
-    /// Save the server of the first step (closing a guest presence on the
-    /// previous server); the account step follows.
-    pub(super) fn use_server(&mut self) {
-        self.login_form.advance = false;
-        let server = match self.login_form.server_config() {
+    /// Take the server of the first step: it is asked what it speaks, and
+    /// saved when this build can use it.
+    pub(super) fn use_server(&mut self, ctx: &egui::Context) {
+        let form = &mut self.login_form;
+        form.advance = false;
+        let server = match form.server_config() {
             Ok(server) => server,
             Err(error) => {
-                self.login_form.error = Some(format!("{error:#}"));
-                self.login_form.status = format!("{error:#}");
+                form.error = Some(format!("{error:#}"));
+                form.status = format!("{error:#}");
                 return;
             }
         };
-        self.login_form.saving_server = true;
-        self.login_form.error = None;
+        form.error = None;
+        form.server_warning = None;
+        form.newer_client = None;
+        form.saving_server = form.start_check(server, ctx);
+        if !form.saving_server {
+            form.error = Some(t().app.server_check_incomplete.into());
+        }
+    }
+
+    /// The server answered, or did not. One this build cannot use is not
+    /// saved; one that did not answer is, as before, with that said. Saving
+    /// closes a guest presence on the previous server; the account step
+    /// follows.
+    pub(super) fn server_checked(&mut self, (server, check): ServerChecked) {
+        let form = &mut self.login_form;
+        match crate::account::compat::admit(&check) {
+            Ok(warning) => form.server_warning = warning,
+            Err(refusal) => {
+                form.saving_server = false;
+                form.error = Some(refusal);
+                // A version, and only an absolute HTTPS link may be opened.
+                form.newer_client = check.ok().and_then(|check| check.newer_client).and_then(|release| {
+                    let version = release.version.strip_prefix('v').unwrap_or(&release.version);
+                    let version = semver::Version::parse(version).ok()?;
+                    let url = url::Url::parse(&release.url).ok()?;
+                    (url.scheme() == "https").then(|| (version.to_string(), url.into()))
+                });
+                return;
+            }
+        }
         if self
             .worker
             .commands

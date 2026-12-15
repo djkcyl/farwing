@@ -15,16 +15,30 @@ use crate::session::device_session::DeviceRuntime;
 #[cfg(feature = "host")]
 use crate::session::presence::{ActivePresence, PresenceEvent, PresenceMode, PresenceState};
 
-/// `server set`: save the Farwing Server of this profile.
-pub fn server_set(address: &str, pin: Option<&str>, ca_file: Option<&std::path::Path>) -> Result<()> {
+/// `server set`: save the Farwing Server of this profile, unless it answers
+/// that this build cannot use it.
+pub async fn server_set(address: &str, pin: Option<&str>, ca_file: Option<&std::path::Path>) -> Result<()> {
     let ca = ca_file
         .map(|path| std::fs::read_to_string(path).with_context(|| format!("读取 CA 文件 {}", path.display())))
         .transpose()?;
     let config = ServerConfig::new(address, pin, ca)?;
+    let check = crate::account::compat::check(&config).await;
+    let warning = match crate::account::compat::admit(&check) {
+        Ok(warning) => warning,
+        Err(refusal) => {
+            if let Some(release) = check.ok().and_then(|check| check.newer_client) {
+                println!("最新客户端：{} {}", release.version, release.url);
+            }
+            anyhow::bail!("{refusal}");
+        }
+    };
     config.save()?;
     println!("服务器已设置为 {}", config.origin());
     if let Some(pin) = config.pinned_fingerprint() {
         println!("已固定证书指纹 {pin}");
+    }
+    if let Some(warning) = warning {
+        println!("{warning}");
     }
     Ok(())
 }
@@ -57,14 +71,29 @@ pub async fn server_probe(address: &str) -> Result<()> {
         if probe.trusted_by_system { "是" } else { "否（如确认无误，可用 --pin 固定此指纹）" }
     );
     let config = ServerConfig::new(address, Some(&probe.sha256), None)?;
-    let api = crate::account::api::ServerApi::new(&config)?;
-    let info = api.server_info().await?;
+    let check = crate::account::compat::check(&config).await?;
+    if !check.name.is_empty() {
+        println!("服务器：{} {}", check.name, check.version);
+    }
+    if !check.instance_name.is_empty() {
+        println!("实例：{}", check.instance_name);
+    }
     println!(
-        "服务器：{} {}（协议 {} v{}..=v{}）",
-        info.server.name, info.server.version, info.protocol.name, info.protocol.min, info.protocol.max
+        "协议：v{}..=v{}（本机 v{}..=v{}）",
+        check.min,
+        check.max,
+        farwing_protocol::MIN_PROTOCOL_VERSION,
+        farwing_protocol::PROTOCOL_VERSION
     );
-    if !info.server.instance_name.is_empty() {
-        println!("实例：{}", info.server.instance_name);
+    match check.problem() {
+        Some(problem) => println!("兼容：否，{problem}"),
+        None => println!("兼容：是"),
+    }
+    if let Some(warning) = check.warning() {
+        println!("{warning}");
+    }
+    if let Some(release) = &check.newer_client {
+        println!("最新客户端：{} {}", release.version, release.url);
     }
     Ok(())
 }

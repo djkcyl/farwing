@@ -33,6 +33,10 @@ async fn server_info_health_and_headers() {
     );
     assert_eq!(v["server"]["name"], "Farwing Server");
     assert_eq!(v["server"]["instance_name"], "test");
+    assert_eq!(
+        v["features"]["capabilities"],
+        json!(["relay", "forwarding", "guests"])
+    );
     assert!(v["time_ms"].as_i64().unwrap() > 1_700_000_000_000);
     assert_eq!(r.headers[headers::PROTOCOL], V.to_string());
     assert_eq!(
@@ -69,6 +73,15 @@ async fn protocol_header_and_version_errors() {
     assert_eq!(r.body["error"]["details"]["min"], V);
     assert_eq!(r.body["error"]["details"]["max"], V);
     assert_eq!(r.body["error"]["retryable"], false);
+    // A client of another version still reads where a newer one is.
+    let r = srv
+        .send(
+            srv.http
+                .get(srv.url("/api/v2/updates/windows"))
+                .header(headers::PROTOCOL, "1"),
+        )
+        .await;
+    assert!(r.ok()["latest"].is_null());
 
     // Realtime handshake with a bad ticket.
     let err = srv

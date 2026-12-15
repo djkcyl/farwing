@@ -986,6 +986,13 @@ impl ServerApi {
         Ok(info)
     }
 
+    /// What the server says of itself, as sent: a server of another
+    /// protocol version answers this too (`crate::account::compat`).
+    pub(crate) async fn describe(&self, timeout: Duration) -> Result<serde_json::Value> {
+        self.call(Method::GET, path::SERVER, Body::None, timeout, Auth::None)
+            .await
+    }
+
     /// Register this installation (or update its registration) with a proof
     /// of possession of the device key.
     pub(crate) async fn init_device(

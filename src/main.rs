@@ -849,9 +849,9 @@ fn main() -> Result<()> {
             })
         }
         Commands::Server { action } => match action {
-            ServerAction::Set { address, pin, ca } => {
-                farwing::application::cli::server_set(&address, pin.as_deref(), ca.as_deref())
-            }
+            ServerAction::Set { address, pin, ca } => tokio::runtime::Runtime::new()?.block_on(
+                farwing::application::cli::server_set(&address, pin.as_deref(), ca.as_deref()),
+            ),
             ServerAction::Show => farwing::application::cli::server_show(),
             ServerAction::Probe { address } => tokio::runtime::Runtime::new()?
                 .block_on(farwing::application::cli::server_probe(&address)),

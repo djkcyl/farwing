@@ -309,7 +309,10 @@ async fn common_layer(State(app): State<App>, mut req: Request, next: Next) -> R
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
             .any(|p| p.trim() == crate::ws::BROWSER_PROTOCOL);
-    let version_error = if path.starts_with("/api/") && path != path::SERVER && !browser_ws {
+    // A client of another protocol version still learns what the server
+    // speaks and where a newer client is.
+    let any_version = path == path::SERVER || path.starts_with(&format!("{}/", path::UPDATES));
+    let version_error = if path.starts_with("/api/") && !any_version && !browser_ws {
         check_protocol(req.headers()).err()
     } else {
         None

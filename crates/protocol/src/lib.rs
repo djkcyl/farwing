@@ -37,6 +37,29 @@ pub const PROTOCOL_NAME: &str = "farwing";
 pub const PROTOCOL_VERSION: u32 = 3;
 /// Oldest major version this build can speak; no other version interoperates.
 pub const MIN_PROTOCOL_VERSION: u32 = 3;
+
+/// How the versions another side speaks relate to this build's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compatibility {
+    /// Both speak a common version.
+    Compatible,
+    /// The other side speaks only newer versions: this build is the one to update.
+    Newer,
+    /// The other side speaks only older versions: it is the one to update.
+    Older,
+}
+
+/// Where the versions `min..=max` of another side stand against this build's.
+pub fn compatibility(min: u32, max: u32) -> Compatibility {
+    if min > PROTOCOL_VERSION {
+        Compatibility::Newer
+    } else if max < MIN_PROTOCOL_VERSION {
+        Compatibility::Older
+    } else {
+        Compatibility::Compatible
+    }
+}
+
 /// URL prefix of every HTTPS endpoint.
 pub const API_PREFIX: &str = "/api/v2";
 /// Path of the realtime WebSocket endpoint.
@@ -169,6 +192,18 @@ pub mod capability {
     pub const WAKE_ON_LAN: &str = "wake_on_lan";
     /// Accepts remote assistance by connect ID.
     pub const ASSIST: &str = "assist";
+}
+
+/// What a server offers its clients right now, by version or by setting
+/// (`ServerInfo.features.capabilities`). What every server of a protocol
+/// version does needs no name here.
+pub mod server_capability {
+    /// Sessions may go through the server's relays.
+    pub const RELAY: &str = "relay";
+    /// Hosts and voice channels may send through the server's forwarder.
+    pub const FORWARDING: &str = "forwarding";
+    /// Devices without an account may host and connect.
+    pub const GUESTS: &str = "guests";
 }
 
 /// Session capabilities granted to a participant (`docs/protocol/v2-design.md` §3.2).

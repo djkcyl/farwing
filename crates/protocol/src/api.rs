@@ -154,6 +154,10 @@ pub struct ServerFeatures {
     pub forwarding: Option<Forwarding>,
     /// End-to-end encryption of the media the server forwards.
     pub e2ee: E2ee,
+    /// What the server offers right now ([`crate::server_capability`]);
+    /// absent from a server that does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 /// The server's end-to-end encryption setting for the media it forwards

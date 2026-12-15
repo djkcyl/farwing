@@ -85,9 +85,15 @@ pub fn frame_error(error: farwing_net::framing::FrameError) -> anyhow::Error {
         FrameError::Length(n) => anyhow::anyhow!("{}", (text.direct_frame_length_invalid)(n)),
         FrameError::Utf8(e) => anyhow::Error::new(e).context(text.direct_not_utf8),
         FrameError::Envelope(e) => anyhow::Error::new(e).context(text.direct_data_invalid),
-        FrameError::Version(v) => {
-            anyhow::anyhow!("{}", (text.peer_protocol_unsupported)(&v.to_string()))
-        }
+        // Which of the two devices has to be updated.
+        FrameError::Version(v) => anyhow::anyhow!(
+            "{}",
+            if v > farwing_protocol::PROTOCOL_VERSION {
+                text.peer_newer
+            } else {
+                text.peer_older
+            }
+        ),
         FrameError::TooLarge => anyhow::anyhow!("{}", text.direct_frame_too_large),
         FrameError::Write(e) => anyhow::Error::new(e).context(text.direct_send_failed),
     }

@@ -21,17 +21,32 @@ Farwing Protocol 是 Farwing Client 与 Farwing Server 之间、以及两个 Far
 
 ### 1.1 版本
 
-协议名 `farwing`，主版本 `2`（`PROTOCOL_VERSION = MIN_PROTOCOL_VERSION = 2`）。
+协议名 `farwing`，主版本 `3`（`PROTOCOL_VERSION = MIN_PROTOCOL_VERSION = 3`）。
 
 | 层 | 版本标识 | 不符时 |
 |----|----------|--------|
-| HTTPS | 请求头 `X-Farwing-Protocol: 2`；服务端在每个响应中回写 | 缺少该头：`400 bad_request`；版本不在支持区间：`426 protocol_unsupported`，`details: {min, max}` |
-| WSS | 升级请求同样带 `X-Farwing-Protocol: 2`（同上检查）；每个 JSON 帧 `"v": 2` | 帧版本不符以关闭码 `4009` 结束，缺少 `v` 以 `4008` 结束 |
+| HTTPS | 请求头 `X-Farwing-Protocol: 3`；服务端在每个响应中回写 | 缺少该头：`400 bad_request`；版本不在支持区间：`426 protocol_unsupported`，`details: {min, max}` |
+| WSS | 升级请求同样带 `X-Farwing-Protocol: 3`（同上检查）；每个 JSON 帧 `"v": 3` | 帧版本不符以关闭码 `4009` 结束，缺少 `v` 以 `4008` 结束 |
 | FPP | 帧头版本字节 `2`；HELLO 交换 `protocol_version` / `min_protocol_version` | 帧被丢弃；HELLO 不兼容时握手失败 |
-| 直连 | TLS ALPN `farwing-direct/2`；`Envelope.v = 2` | 握手失败 |
+| 直连 | TLS ALPN `farwing-direct/2`；`Envelope.v = 3` | 握手失败，提示哪一端需要更新 |
 | 局域网发现 | 报文 `"v": 2` | 忽略 |
 
-`GET /api/v2/server` 返回服务端支持的版本区间，不需要协议头与认证。`GET /healthz` 不属于 `/api/` 前缀，不检查协议头。
+两个接口对任何协议版本的客户端都应答，不检查协议头，也不需要认证：
+
+- `GET /api/v2/server`：服务端支持的版本区间与当前提供的能力（§3.5）。跨版本时只有 `protocol` 的 `name`、`min`、`max` 保证不变，其余字段按“有则读”处理。
+- `GET /api/v2/updates/{platform}`：服务端公布的最新客户端。
+
+客户端在保存服务器地址之前先请求 `GET /api/v2/server`，把服务端的 `min..=max` 与自己的区间比较：
+
+| 结果 | 处理 |
+|------|------|
+| 有共同版本 | 保存；服务端未提供本客户端会用到的能力时给出提示 |
+| 服务端只支持更新的版本 | 不保存，提示更新客户端，并给出服务端公布的最新客户端 |
+| 服务端只支持更旧的版本 | 不保存，提示升级服务器 |
+| 回答不是 Farwing 服务器的格式 | 不保存 |
+| 连不上或服务端暂时出错 | 照常保存，并说明未能连接 |
+
+`426 protocol_unsupported` 的 `details: {min, max}` 按同样的比较给出“更新客户端”或“升级服务器”的文案。`GET /healthz` 不属于 `/api/` 前缀，不检查协议头。
 
 ### 1.2 平台
 
@@ -135,7 +150,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 
 | 头 | 说明 |
 |----|------|
-| `X-Farwing-Protocol: 2` | 必需（`/api/v2/server` 除外） |
+| `X-Farwing-Protocol: 3` | 必需（`/api/v2/server` 与 `/api/v2/updates/{platform}` 除外，§1.1） |
 | `X-Farwing-Request-Id` | 可选，1–64 个 `[A-Za-z0-9_-]`；服务端在响应中回写（无效或缺省时自行生成） |
 | `X-Farwing-Device-Id` / `X-Farwing-Timestamp` / `X-Farwing-Signature` | 设备签名（§3.2） |
 | `Authorization: Bearer <access_token 或 guest_token>` | 账号或游客凭据 |
@@ -264,14 +279,25 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 
 ```json
 {
-  "protocol": {"name": "farwing", "min": 2, "max": 2},
-  "server": {"name": "Farwing Server", "version": "0.1.0", "instance_name": "home"},
-  "features": {"nat_discovery": ["stun:203.0.113.10:3479", "stun:203.0.113.10:3480"]},
+  "protocol": {"name": "farwing", "min": 3, "max": 3},
+  "server": {"name": "Farwing Server", "version": "0.2.0", "instance_name": "home"},
+  "features": {
+    "nat_discovery": ["stun:203.0.113.10:3479", "stun:203.0.113.10:3480"],
+    "capabilities": ["relay", "forwarding", "guests"]
+  },
   "time_ms": 1760000000000
 }
 ```
 
 `nat_discovery` 为 RFC 5780 行为探测端点（§7.1），未配置时省略。
+
+`capabilities` 列出服务端当前提供的可选能力，随设置变化；同一协议版本下所有服务端都有的功能不在其中。缺少该字段表示服务端没有说明，客户端不据此提示。客户端忽略不认识的名字。
+
+| 名字 | 含义 | 对应设置 |
+|------|------|----------|
+| `relay` | 会话可经服务端的中转 | 外部 TURN，或内置中转开启 |
+| `forwarding` | 被控与语音频道可经服务端转发 | 多人转发开启 |
+| `guests` | 没有账号的设备可被控与连接 | 游客访问开启 |
 
 ### 3.6 设备登记
 
@@ -410,7 +436,7 @@ SPAKE2（`spake2` crate，Ed25519 群，对称模式），口令为访问码的 
 
 ### 4.1 建立连接
 
-升级请求头：`X-Farwing-Protocol: 2`，以及二选一：
+升级请求头：`X-Farwing-Protocol: 3`，以及二选一：
 
 - `X-Farwing-Ticket: fwt_…`：首次连接（单次有效，60 秒）。被控入场券对应在线连接（`role: host`），会话入场券对应该会话的主控连接（`role: controller`）。
 - `X-Farwing-Resume: fwr_…`：断线恢复。
