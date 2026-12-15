@@ -220,7 +220,7 @@ export async function registerDevice(): Promise<{ device_id: string; alias: stri
       name: browserName(),
       platform: 'web',
       os: navigator.platform || '',
-      version: '0.2.0',
+      version: '0.2.1',
       public_key: key.publicKey,
       timestamp,
       proof,
