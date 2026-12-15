@@ -1,9 +1,13 @@
 //! Controller view of the other participants (`docs/protocol/v2-design.md`
 //! §4.2–4.3): the list and control turn the host reports in `PARTICIPANTS`,
 //! their pointers forwarded in `CURSOR`, and this participant's own pointer
-//! sent to the host as `POINTER`.
+//! sent to the host as `POINTER`. While its pointer is shown to the host and
+//! the others, this participant sees its own name tag and click rings too:
+//! they tell it that it is being shown.
 
-use crate::protocol::participants::{self as wire, Click, ParticipantPointer, Participants};
+use crate::protocol::participants::{
+    self as wire, Click, Participant, ParticipantPointer, Participants,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -15,6 +19,8 @@ const FADE_OUT: Duration = Duration::from_millis(800);
 pub const CLICK_RING: Duration = Duration::from_millis(600);
 /// Moves are sent at most this often; clicks and visibility changes at once.
 const MOVE_INTERVAL: Duration = Duration::from_millis(16);
+/// Click rings kept at once.
+const MAX_RINGS: usize = 32;
 
 #[derive(Clone, Default)]
 pub struct ParticipantsState(Arc<Mutex<State>>);
@@ -27,6 +33,16 @@ struct State {
     outgoing: Outgoing,
     /// Woken when the list or the other pointers change.
     listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
+}
+
+impl State {
+    /// Start a click ring; only the latest ones are kept.
+    fn ring(&mut self, ring: Ring) {
+        if self.clicks.len() >= MAX_RINGS {
+            self.clicks.remove(0);
+        }
+        self.clicks.push(ring);
+    }
 }
 
 struct Remote {
@@ -49,6 +65,42 @@ struct Outgoing {
     last: Option<(Instant, i32, f32, f32, bool)>,
     /// A move was held back by the rate limit and is still owed.
     held: bool,
+    /// Where this participant's pointer is now, whether sent yet or not.
+    own: Option<Own>,
+}
+
+#[derive(Clone, Copy)]
+struct Own {
+    screen_id: i32,
+    x: f32,
+    y: f32,
+    /// When it last moved or clicked.
+    moved: Instant,
+}
+
+/// This participant in the host's list.
+fn me(list: Option<&Participants>) -> Option<&Participant> {
+    list?.participants.iter().find(|p| p.you)
+}
+
+/// Whether participant `id` holds the control token.
+fn holds(list: Option<&Participants>, id: u64) -> bool {
+    list.is_some_and(|list| list.controlling != 0 && list.controlling == id)
+}
+
+/// How visible a pointer is after resting for `idle`: full until
+/// [`IDLE_FADE`], then fading out.
+fn opacity(idle: Duration) -> f32 {
+    match idle.checked_sub(IDLE_FADE) {
+        None => 1.0,
+        Some(over) => (1.0 - over.as_secs_f32() / FADE_OUT.as_secs_f32()).max(0.0),
+    }
+}
+
+/// When a pointer resting for `idle` needs its next frame: when its fade
+/// begins, at once while it fades, and not at all once it is gone.
+fn fade_frame(idle: Duration) -> Option<Duration> {
+    (idle < IDLE_FADE + FADE_OUT).then(|| IDLE_FADE.saturating_sub(idle))
 }
 
 /// One participant in the panel.
@@ -68,7 +120,7 @@ pub struct Member {
     pub you: bool,
 }
 
-/// Another participant's pointer to draw over the picture.
+/// A participant's pointer to draw over the picture.
 #[derive(Clone, Debug)]
 pub struct PointerView {
     pub id: u64,
@@ -82,6 +134,8 @@ pub struct PointerView {
     pub opacity: f32,
     /// This participant holds the control turn.
     pub controlling: bool,
+    /// This participant's own pointer, where its local cursor already is.
+    pub you: bool,
 }
 
 /// A click feedback ring: blue for the left button, orange for the right.
@@ -140,13 +194,8 @@ impl ParticipantsState {
     /// This participant holds the control token.
     pub fn holds_control(&self) -> bool {
         let state = self.lock();
-        state.list.as_ref().is_some_and(|list| {
-            list.controlling != 0
-                && list
-                    .participants
-                    .iter()
-                    .any(|p| p.you && p.id == list.controlling)
-        })
+        let list = state.list.as_ref();
+        me(list).is_some_and(|me| holds(list, me.id))
     }
 
     /// This participant watches the shared viewer stream (1080p, 60 fps,
@@ -163,38 +212,41 @@ impl ParticipantsState {
         })
     }
 
-    /// The other participants' visible pointers, by id so that overlapping
-    /// pointers keep their stacking from frame to frame.
+    /// The visible pointers to draw: the other participants', and this
+    /// participant's own while it is shown to them (pointing or holding the
+    /// control token). By id, so that overlapping pointers keep their
+    /// stacking from frame to frame.
     pub fn pointers(&self) -> Vec<PointerView> {
         let state = self.lock();
         let now = Instant::now();
-        let (members, controlling) = state
-            .list
-            .as_ref()
-            .map_or((&[][..], 0), |l| (&l.participants[..], l.controlling));
+        let list = state.list.as_ref();
+        let members = list.map_or(&[][..], |list| &list.participants[..]);
         let mut views = state
             .pointers
             .values()
             .filter(|remote| remote.pointer.visible)
             .filter_map(|remote| {
-                let member = members
-                    .iter()
-                    .find(|m| m.id == remote.pointer.id && !m.you)?;
-                let idle = now.saturating_duration_since(remote.moved);
-                let opacity = if idle <= IDLE_FADE {
-                    1.0
-                } else {
-                    1.0 - (idle - IDLE_FADE).as_secs_f32() / FADE_OUT.as_secs_f32()
-                };
+                let pointer = &remote.pointer;
+                let member = members.iter().find(|m| m.id == pointer.id && !m.you)?;
+                Some((member, pointer.screen_id, pointer.x, pointer.y, remote.moved))
+            })
+            .chain(
+                me(list)
+                    .zip(state.outgoing.own)
+                    .map(|(me, own)| (me, own.screen_id, own.x, own.y, own.moved)),
+            )
+            .filter_map(|(member, screen_id, x, y, moved)| {
+                let opacity = opacity(now.saturating_duration_since(moved));
                 (opacity > 0.0).then(|| PointerView {
                     id: member.id,
                     nickname: member.nickname.clone(),
                     color: member.color,
-                    screen_id: remote.pointer.screen_id,
-                    x: remote.pointer.x,
-                    y: remote.pointer.y,
-                    opacity: opacity.clamp(0.0, 1.0),
-                    controlling: controlling == member.id,
+                    screen_id,
+                    x,
+                    y,
+                    opacity,
+                    controlling: holds(list, member.id),
+                    you: member.you,
                 })
             })
             .collect::<Vec<_>>();
@@ -202,7 +254,8 @@ impl ParticipantsState {
         views
     }
 
-    /// Click rings of the other participants still animating.
+    /// Click rings still animating: the other participants', and this
+    /// participant's own that were shown to them.
     pub fn clicks(&self) -> Vec<ClickView> {
         let mut state = self.lock();
         let now = Instant::now();
@@ -237,14 +290,16 @@ impl ParticipantsState {
         {
             return Some(Duration::ZERO);
         }
+        let own = me(state.list.as_ref())
+            .and(state.outgoing.own)
+            .map(|own| own.moved);
         state
             .pointers
             .values()
             .filter(|remote| remote.pointer.visible)
-            .filter_map(|remote| {
-                let idle = now.saturating_duration_since(remote.moved);
-                (idle < IDLE_FADE + FADE_OUT).then(|| IDLE_FADE.saturating_sub(idle))
-            })
+            .map(|remote| remote.moved)
+            .chain(own)
+            .filter_map(|moved| fade_frame(now.saturating_duration_since(moved)))
             .min()
     }
 
@@ -322,7 +377,7 @@ impl ParticipantsState {
                     && previous.is_none_or(|p| p.pointer.click_seq != pointer.click_seq)
             });
             if let Some(click) = new_click {
-                state.clicks.push(Ring {
+                state.ring(Ring {
                     screen_id: pointer.screen_id,
                     x: pointer.x,
                     y: pointer.y,
@@ -336,10 +391,6 @@ impl ParticipantsState {
             seen.insert(pointer.id, Remote { pointer, moved });
         }
         state.pointers = seen;
-        if state.clicks.len() > 32 {
-            let excess = state.clicks.len() - 32;
-            state.clicks.drain(..excess);
-        }
     }
 
     /// Encode this participant's pointer for the host, or `None` when it
@@ -362,6 +413,29 @@ impl ParticipantsState {
                 0.0
             }
         });
+        // What this participant sees of itself follows every call, not the
+        // rate limit of what is sent.
+        let rested = state.outgoing.own.filter(|own| {
+            click.is_none() && (own.screen_id, own.x, own.y) == (screen_id, x, y)
+        });
+        state.outgoing.own = visible.then(|| Own {
+            screen_id,
+            x,
+            y,
+            moved: rested.map_or(now, |own| own.moved),
+        });
+        if visible
+            && let Some(click) = click.filter(|click| click.phase == wire::phase::DOWN)
+            && me(state.list.as_ref()).is_some()
+        {
+            state.ring(Ring {
+                screen_id,
+                x,
+                y,
+                button: click.button,
+                at: now,
+            });
+        }
         if click.is_none()
             && let Some((at, last_screen, last_x, last_y, last_visible)) = state.outgoing.last
         {
@@ -468,6 +542,59 @@ mod tests {
         assert!(views[0].controlling);
         assert_eq!(state.clicks().len(), 1);
         assert_eq!(state.controlled_by_other().map(|m| m.id), Some(2));
+    }
+
+    #[test]
+    fn a_shown_pointer_is_shown_to_its_owner_too() {
+        let state = ParticipantsState::default();
+        let press = |phase| {
+            Some(Click {
+                button: button::LEFT,
+                phase,
+            })
+        };
+        // Before the host's list says who this participant is: nothing.
+        state.pointer_frame(3, Some([0.125, 0.5]), press(phase::DOWN));
+        assert!(state.pointers().is_empty() && state.clicks().is_empty());
+        let mut alone = Participants {
+            participants: vec![Participant {
+                id: 1,
+                nickname: "me".into(),
+                color: 0x22C55E,
+                you: true,
+                ..Default::default()
+            }],
+            controlling: 0,
+        };
+        state.receive_list(alone.clone());
+        // Pointing, alone in the session: its name tag and its clicks.
+        state.pointer_frame(3, Some([0.25, 0.75]), press(phase::DOWN));
+        let views = state.pointers();
+        assert_eq!(views.len(), 1);
+        assert!(views[0].you && !views[0].controlling && views[0].nickname == "me");
+        assert_eq!(
+            (views[0].screen_id, views[0].x, views[0].y, views[0].color),
+            (3, 0.25, 0.75, 0x22C55E)
+        );
+        // One ring per press, where it happened.
+        state.pointer_frame(3, Some([0.25, 0.75]), press(phase::UP));
+        let clicks = state.clicks();
+        assert_eq!(clicks.len(), 1);
+        assert_eq!((clicks[0].x, clicks[0].button), (0.25, button::LEFT));
+        assert_eq!(state.next_frame(), Some(Duration::ZERO));
+        // Holding the token: the same tag, beside the cursor it now moves.
+        alone.controlling = 1;
+        state.receive_list(alone);
+        let views = state.pointers();
+        assert!(views.len() == 1 && views[0].you && views[0].controlling);
+        // The tag follows a move the rate limit holds back.
+        state.pointer_frame(3, Some([0.5, 0.5]), press(phase::DOWN));
+        assert!(state.pointer_frame(3, Some([0.625, 0.5]), None).is_none());
+        assert_eq!(state.pointers()[0].x, 0.625);
+        assert_eq!(state.clicks().len(), 2);
+        // Off the picture, or no longer shown to the others: no tag.
+        state.pointer_frame(3, None, None);
+        assert!(state.pointers().is_empty());
     }
 
     #[test]

@@ -1,7 +1,9 @@
-//! The other participants of a multi-participant session
-//! (`docs/protocol/v2-design.md` §4.2–4.3). This participant's pointer is
-//! reported to the host; the others' pointers, clicks and the keyboard and
-//! mouse turn are shown over the picture and in the toolbar list.
+//! The participants of a session (`docs/protocol/v2-design.md` §4.2–4.3).
+//! This participant's pointer is reported to the host; the others' pointers,
+//! clicks and the keyboard and mouse turn are shown over the picture and in
+//! the toolbar list. While this participant's pointer is shown to the host
+//! and the others (pointing or holding the turn, alone in the session or
+//! not), its own name tag and clicks are shown too: they say that it is.
 use crate::features::participants::{Member, PointerView};
 use crate::features::remote_input::MouseMode;
 use crate::features::stream_control::StreamControlHandle;
@@ -119,8 +121,10 @@ impl Presence {
     }
 }
 
-/// Paint the other participants' pointers and click rings on `screen`,
-/// shown at `picture`. Paint only: no area, response or hit region.
+/// Paint the participants' pointers and click rings on `screen`, shown at
+/// `picture`: the others', and this participant's own name tag and clicks
+/// while its pointer is shown to them. Paint only: no area, response or hit
+/// region.
 pub(super) fn paint_pointers(
     ctx: &egui::Context,
     control: &StreamControlHandle,
@@ -340,8 +344,9 @@ fn paint_pointer(painter: &egui::Painter, picture: Rect, pointer: &PointerView) 
     let tip = on_picture(picture, [pointer.x, pointer.y]);
     let color = participant_color(pointer.color).gamma_multiply(opacity);
     // The turn holder's pointer is the host's own cursor, already in the
-    // video: only its name tag is added.
-    if !pointer.controlling {
+    // video, and this participant's own is its local cursor: only the name
+    // tag is added.
+    if !pointer.controlling && !pointer.you {
         let points: Vec<Pos2> = ARROW.iter().map(|&(x, y)| tip + vec2(x, y)).collect();
         painter.add(egui::Shape::closed_line(
             points.iter().map(|p| *p + vec2(0.0, 1.0)).collect(),
