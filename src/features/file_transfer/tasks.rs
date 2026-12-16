@@ -355,14 +355,21 @@ async fn upload(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()> 
     if r.started && files.is_empty() {
         return Ok(());
     }
-    let list = storage::compress(&FileList {
-        files: files.clone(),
-    })?;
+    let (inline_files, list) = if rpc.wire.compressed() {
+        (
+            vec![],
+            storage::compress(&FileList {
+                files: files.clone(),
+            })?,
+        )
+    } else {
+        (files.clone(), vec![])
+    };
     rpc.req(
         Req::ReceiveRequest(FileTransferReceiveRequest {
             id: rpc.task(-1),
             path: r.destination.clone(),
-            files: vec![],
+            files: inline_files,
             file_op_strategy: if r.started { 4 } else { r.policy },
             folder_name: r.folder.clone(),
             list_data: list,
@@ -447,10 +454,11 @@ async fn upload(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()> 
             .await?;
         let mut pos = confirm.resume_point;
         let mut accepted = confirm.resume_point;
+        let window = if rpc.wire.speedy() { 16 } else { 1 };
         let mut block = 0i32;
         let mut pending = contract::PendingBlocks::default();
         while pos < info.size || !pending.is_empty() {
-            if pos < info.size && pending.len() < 16 {
+            if pos < info.size && pending.len() < window {
                 let size = BLOCK.min((info.size - pos) as usize);
                 let mut data = vec![0; size];
                 tokio::select! {biased;_=rpc.stop.cancelled()=>anyhow::bail!("任务已暂停"),v=file.read_exact(&mut data)=>{v.context("源文件读取失败")?;}}
@@ -461,12 +469,12 @@ async fn upload(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()> 
                         block_id: block,
                         data,
                     }),
-                    true,
+                    rpc.wire.speedy(),
                 )
                 .await?;
                 pending.insert(block, size)?;
                 pos += size as u64;
-                if pending.len() < 16 && pos < info.size {
+                if pending.len() < window && pos < info.size {
                     continue;
                 }
             }
@@ -529,7 +537,7 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
     if r.started && remaining.is_empty() {
         return Ok(());
     }
-    let list_data = if r.initialized {
+    let list_data = if r.initialized && rpc.wire.compressed() {
         storage::compress(&FileList {
             files: remaining.clone(),
         })?
@@ -562,14 +570,42 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
     } else {
         storage::decompress::<FileList>(&response.list_data)?.files
     };
-    r.total = storage::validate_manifest(&files)?
-        .checked_add(r.completed_bytes())
-        .context("任务大小溢出")?;
-    if r.initialized {
+    if r.initialized && !rpc.wire.compressed() {
+        // Legacy ftp=1 hosts cannot receive a compressed remaining list, so they
+        // return the full source manifest and issue 1-based FileAsk indices against
+        // it. Verify completed/skipped items are still present unchanged, keep the
+        // full manifest in `r.files` so index alignment holds, validate the
+        // uncompleted subset, and let `storage::prepare` skip completed items.
+        for p in r.partial.iter().filter(|p| p.done || p.skipped) {
+            ensure!(
+                files.iter().any(|f| *f == p.info),
+                "源文件清单已变化，不能续传原任务"
+            );
+        }
+        let uncompleted: Vec<_> = files
+            .iter()
+            .filter(|f| {
+                !r.partial
+                    .iter()
+                    .any(|p| p.info.rel_path == f.rel_path && (p.done || p.skipped))
+            })
+            .cloned()
+            .collect();
         ensure!(
-            remaining == files && r.folder == response.folder_name,
+            remaining == uncompleted && r.folder == response.folder_name,
             "源文件清单已变化，不能续传原任务"
         );
+        r.total = storage::validate_manifest(&files)?;
+    } else {
+        r.total = storage::validate_manifest(&files)?
+            .checked_add(r.completed_bytes())
+            .context("任务大小溢出")?;
+        if r.initialized {
+            ensure!(
+                remaining == files && r.folder == response.folder_name,
+                "源文件清单已变化，不能续传原任务"
+            );
+        }
     }
     r.files = files;
     r.folder = response.folder_name;

@@ -238,9 +238,6 @@ fn run(
                 return Ok(Event::Resumed(original));
             }
             if !held {
-                if dropped.get() {
-                    return Ok(Event::Released);
-                }
                 ensure!(!left.get(), "原文件拖动已取消");
                 // The hardware UP can precede OLE's cross-thread Drop call.
                 // Keep the NONE target until that call or its bounded timeout.

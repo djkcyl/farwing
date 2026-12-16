@@ -51,7 +51,9 @@ mod display_settings;
 mod display_topology;
 mod microphone;
 mod preferences;
+mod privacy;
 pub(crate) mod publisher;
+pub use privacy::{PrivacyScreenMode, PrivacyScreenSnapshot};
 
 const VIDEO_QUALITY_FAST: i32 = 1;
 const VIDEO_QUALITY_GENERAL: i32 = 2;
@@ -330,6 +332,8 @@ pub struct StreamControlSnapshot {
     pub protocol: StreamControlProtocol,
     pub custom_bitrate_supported: bool,
     pub mouse_modes_supported: bool,
+    pub clipboard_supported: bool,
+    pub clipboard_files_supported: bool,
     pub control_channel_open: bool,
     pub text_channel_open: bool,
     pub pb_connected: bool,
@@ -341,8 +345,55 @@ pub struct StreamControlSnapshot {
     pub last_error: Option<String>,
     pub last_notice: Option<String>,
     pub remote_notice: Option<&'static str>,
+    pub remote_support_touch: Option<bool>,
+    pub remote_mute_system: bool,
+    pub remote_mute_permanent: bool,
+    pub remote_auto_lock: bool,
+    pub privacy: PrivacyScreenSnapshot,
     pub persistence_error: Option<String>,
     pub network: NetworkControlSnapshot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ClipboardStatus {
+    Disabled { control_active: bool },
+    Active,
+    RemoteUnsupported,
+    PausedByAnnotation,
+    WaitingForControl,
+    WaitingForChannel,
+    Error { active: bool, message: String },
+}
+
+fn classify_clipboard_status(
+    clip: &crate::features::clipboard::Snapshot,
+    control_active: bool,
+    annotation_paused: bool,
+    pb_connected: bool,
+    peer_clipboard: i32,
+) -> ClipboardStatus {
+    if !clip.enabled {
+        return ClipboardStatus::Disabled { control_active };
+    }
+    if let Some(message) = clip.error.clone() {
+        return ClipboardStatus::Error {
+            active: clip.active,
+            message,
+        };
+    }
+    if clip.active {
+        return ClipboardStatus::Active;
+    }
+    if pb_connected && peer_clipboard < 1 {
+        return ClipboardStatus::RemoteUnsupported;
+    }
+    if annotation_paused {
+        return ClipboardStatus::PausedByAnnotation;
+    }
+    if !control_active {
+        return ClipboardStatus::WaitingForControl;
+    }
+    ClipboardStatus::WaitingForChannel
 }
 
 #[derive(Clone)]
@@ -426,6 +477,14 @@ struct PendingCapturePreferences {
     persist: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct ScreensaverContext {
+    pub client: Arc<crate::account::client::AuthenticatedClient>,
+    pub device_id: String,
+    pub runtime: tokio::runtime::Handle,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
 struct StreamControlState {
     entitlements:
         Option<tokio::sync::watch::Receiver<Option<Arc<crate::account::api::Entitlements>>>>,
@@ -438,6 +497,14 @@ struct StreamControlState {
     custom_bitrate_limit: u32,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, &'static str)>,
+    remote_support_touch: Option<bool>,
+    remote_mute_system: bool,
+    remote_mute_permanent: bool,
+    remote_auto_lock: bool,
+    peer_system_metrics: i32,
+    peer_private_screen: i32,
+    privacy: privacy::PrivacyState,
+    screensaver_context: Option<ScreensaverContext>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
     device_preferences_loaded: bool,
     device_preference_updates:
@@ -476,6 +543,7 @@ struct StreamControlState {
     pb_connected: bool,
     peer_capture_setting: u32,
     initial_capture_sync_sent: bool,
+    system_metrics_queried: bool,
     viewing_enabled: bool,
     next_sequence: i64,
     pending_sequences: VecDeque<i64>,
@@ -526,6 +594,14 @@ impl StreamControlHandle {
             device_persistence_error: None,
             restore_input_pending: false,
             remote_notice: None,
+            remote_support_touch: None,
+            remote_mute_system: false,
+            remote_mute_permanent: false,
+            remote_auto_lock: false,
+            peer_system_metrics: 0,
+            peer_private_screen: 0,
+            privacy: Default::default(),
+            screensaver_context: None,
             remote_cursor: cursor.clone(),
             peer_mouse_relative: None,
             cursor_sync_needed: false,
@@ -582,6 +658,7 @@ impl StreamControlHandle {
             pb_connected: false,
             peer_capture_setting: 0,
             initial_capture_sync_sent: false,
+            system_metrics_queried: false,
             viewing_enabled: true,
             entitlements: None,
             entitlement_sync: None,
@@ -659,6 +736,18 @@ impl StreamControlHandle {
 
     pub(crate) fn clipboard(&self) -> &crate::features::clipboard::Clipboard {
         &self.clipboard
+    }
+
+    pub(crate) fn clipboard_status(&self) -> ClipboardStatus {
+        let clip = self.clipboard.snapshot();
+        let state = lock(&self.shared);
+        classify_clipboard_status(
+            &clip,
+            state.mouse.policy_mode() != MouseMode::View,
+            state.annotation.enabled || state.annotation.toggling(),
+            state.pb_connected,
+            state.peer_clipboard,
+        )
     }
     pub(crate) fn official_file_drop_available(&self) -> bool {
         feature_supported(
@@ -775,6 +864,8 @@ impl StreamControlHandle {
                 &state,
                 crate::account::feature_ability::Feature::SmartMouse,
             ),
+            clipboard_supported: state.peer_clipboard >= 1,
+            clipboard_files_supported: state.peer_clipboard >= 2 && state.clipboard_files_allowed,
             control_channel_open: state.control_channel_open,
             text_channel_open: state.text_channel_open,
             pb_connected: state.pb_connected,
@@ -790,6 +881,11 @@ impl StreamControlHandle {
                 .remote_notice
                 .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3))
                 .map(|(_, notice)| notice),
+            remote_support_touch: state.remote_support_touch,
+            remote_mute_system: state.remote_mute_system,
+            remote_mute_permanent: state.remote_mute_permanent,
+            remote_auto_lock: state.remote_auto_lock,
+            privacy: privacy::snapshot(&state),
             persistence_error: state
                 .persistence_error
                 .clone()
@@ -844,8 +940,11 @@ impl StreamControlHandle {
         &self,
         policy: crate::account::feature_ability::FeaturePolicy,
     ) {
-        self.clipboard
-            .platform(if policy.is_windows() { 1 } else { 4 });
+        self.clipboard.platform(match policy.platform() {
+            1 => 1,
+            4 => 4,
+            _ => 0,
+        });
         lock(&self.shared).features = Some(policy);
     }
 
@@ -856,8 +955,45 @@ impl StreamControlHandle {
         lock(&self.shared).remote_upgrade = Some(upgrade);
     }
 
+    pub(crate) fn clear_remote_upgrade(&self) {
+        lock(&self.shared).remote_upgrade = None;
+    }
+
     pub(crate) fn remote_upgrade(&self) -> Option<crate::features::remote_upgrade::RemoteUpgrade> {
         lock(&self.shared).remote_upgrade.clone()
+    }
+
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub(crate) fn set_screensaver_context(
+        &self,
+        client: Arc<crate::account::client::AuthenticatedClient>,
+        device_id: String,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        let prev = lock(&self.shared)
+            .screensaver_context
+            .replace(ScreensaverContext {
+                client,
+                device_id,
+                runtime: tokio::runtime::Handle::current(),
+                cancel: cancel.child_token(),
+            });
+        if let Some(prev) = prev {
+            prev.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn clear_screensaver_context(&self) {
+        if let Some(prev) = lock(&self.shared).screensaver_context.take() {
+            prev.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn screensaver_context(&self) -> Option<ScreensaverContext> {
+        lock(&self.shared).screensaver_context.clone()
     }
 
     pub(crate) fn preference_updates(
@@ -992,3 +1128,61 @@ mod input;
 mod settings;
 mod tracks;
 mod wire;
+
+#[cfg(test)]
+mod clipboard_status_tests {
+    use super::{ClipboardStatus, classify_clipboard_status};
+    use crate::features::clipboard::Snapshot;
+
+    fn snap(enabled: bool, active: bool, error: Option<&str>) -> Snapshot {
+        Snapshot {
+            enabled,
+            files: false,
+            active,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn classifies_clipboard_states_against_control_and_remote_capability() {
+        assert_eq!(
+            classify_clipboard_status(&snap(false, false, None), false, false, true, 2),
+            ClipboardStatus::Disabled {
+                control_active: false
+            }
+        );
+        assert_eq!(
+            classify_clipboard_status(&snap(false, false, None), true, false, true, 2),
+            ClipboardStatus::Disabled {
+                control_active: true
+            }
+        );
+        assert_eq!(
+            classify_clipboard_status(&snap(true, true, None), true, false, true, 2),
+            ClipboardStatus::Active
+        );
+        assert_eq!(
+            classify_clipboard_status(&snap(true, false, None), false, false, true, 2),
+            ClipboardStatus::WaitingForControl
+        );
+        assert_eq!(
+            classify_clipboard_status(&snap(true, false, None), false, true, true, 2),
+            ClipboardStatus::PausedByAnnotation
+        );
+        assert_eq!(
+            classify_clipboard_status(&snap(true, false, None), false, false, true, 0),
+            ClipboardStatus::RemoteUnsupported
+        );
+        assert_eq!(
+            classify_clipboard_status(&snap(true, false, None), true, false, false, 0),
+            ClipboardStatus::WaitingForChannel
+        );
+        assert_eq!(
+            classify_clipboard_status(&snap(true, false, Some("boom")), true, false, true, 2),
+            ClipboardStatus::Error {
+                active: false,
+                message: "boom".to_owned(),
+            }
+        );
+    }
+}

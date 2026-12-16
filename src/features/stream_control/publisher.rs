@@ -6,7 +6,7 @@ use crate::features::host::capture::Screen;
 use anyhow::Context as _;
 
 mod displays;
-pub(crate) use displays::{receive_session, screen_states};
+pub(crate) use displays::{DeferredCaptureSetting, receive_session, screen_states};
 
 pub(crate) struct DrawRequest {
     pub command: super::annotation::wire::PbDrawRequestKind,
@@ -71,14 +71,152 @@ pub(crate) fn session_request(bytes: &[u8]) -> Result<Option<&'static str>> {
     Ok(match PbRpcRequest::decode(bytes.as_slice())?.payload {
         Some(PbRpcRequestPayload::UserEntitlementSync(_)) => Some("UserEntitlementSync"),
         Some(PbRpcRequestPayload::CaptureSetting(_)) => Some("CaptureSetting"),
+        Some(PbRpcRequestPayload::PrivateScreenSetting(_)) => Some("PrivateScreenSetting"),
         Some(PbRpcRequestPayload::CreateVirtualDisplay(_)) => Some("CreateVirtualDisplay"),
         Some(PbRpcRequestPayload::RemoveVirtualDisplay(_)) => Some("RemoveVirtualDisplay"),
         Some(PbRpcRequestPayload::EnterSuperScreen(_)) => Some("EnterSuperScreen"),
         Some(PbRpcRequestPayload::QuitSuperScreen(_)) => Some("QuitSuperScreen"),
         Some(PbRpcRequestPayload::SendVideoTrack(_)) => Some("SendVideoTrack"),
         Some(PbRpcRequestPayload::MouseSwitch(_)) => Some("MouseSwitch"),
+        Some(PbRpcRequestPayload::FlipScreen(_)) => Some("FlipScreen"),
+        Some(PbRpcRequestPayload::UpdateScreenSaver(_)) => Some("UpdateScreenSaver"),
         _ => None,
     })
+}
+
+pub(crate) struct PrivateScreenRequest {
+    pub privacy_type: i32,
+    pub setting_source: String,
+    sequence: i64,
+    timestamp: i64,
+    request: i64,
+}
+pub(crate) fn private_screen_request(bytes: &[u8]) -> Result<Option<PrivateScreenRequest>> {
+    if bytes.first() == Some(&b'{') {
+        return Ok(None);
+    }
+    let message = PbControlMessage::decode(bytes)?;
+    let Some(PbPayload::RpcRequest(bytes)) = message.payload else {
+        return Ok(None);
+    };
+    let request = PbRpcRequest::decode(bytes.as_slice())?;
+    let Some(PbRpcRequestPayload::PrivateScreenSetting(setting)) = request.payload else {
+        return Ok(None);
+    };
+    let header = request.request_header.context("隐私屏请求缺少标识")?;
+    // Official fallback: legacy controllers with ff_private_screen < 2 set only `enable`.
+    let privacy_type = if setting.privacy_type == 0 {
+        if setting.enable { 2 } else { 1 }
+    } else {
+        setting.privacy_type
+    };
+    Ok(Some(PrivateScreenRequest {
+        privacy_type,
+        setting_source: setting.setting_source,
+        sequence: message.seq,
+        timestamp: message.timestamp,
+        request: header.request_id,
+    }))
+}
+impl PrivateScreenRequest {
+    pub fn response(&self, error_code: i32, req_privacy_type: i32, cur_privacy_type: i32) -> Vec<u8> {
+        PbControlMessage {
+            seq: self.sequence,
+            timestamp: self.timestamp,
+            payload: Some(PbPayload::RpcResponse(PbRpcResponse {
+                response_header: Some(PbResponseHeader {
+                    request_id: self.request,
+                }),
+                payload: Some(PbRpcResponsePayload::PrivateScreenSetting(
+                    super::wire::PbPrivateScreenSettingResponse {
+                        error_code,
+                        req_privacy_type,
+                        cur_privacy_type,
+                    },
+                )),
+            })),
+        }
+        .encode_to_vec()
+    }
+}
+
+pub(crate) struct UpdateScreenSaverRequest {
+    sequence: i64,
+    timestamp: i64,
+    request: i64,
+}
+pub(crate) fn is_quit_capture(bytes: &[u8]) -> bool {
+    if bytes.first() == Some(&b'{') {
+        return false;
+    }
+    let Ok(message) = PbControlMessage::decode(bytes) else {
+        return false;
+    };
+    matches!(
+        message.payload,
+        Some(PbPayload::SimpleAction(action)) if action.action == 21
+    )
+}
+
+pub(crate) fn update_screen_saver_request(
+    bytes: &[u8],
+) -> Result<Option<UpdateScreenSaverRequest>> {
+    if bytes.first() == Some(&b'{') {
+        return Ok(None);
+    }
+    let message = PbControlMessage::decode(bytes)?;
+    let Some(PbPayload::RpcRequest(bytes)) = message.payload else {
+        return Ok(None);
+    };
+    let request = PbRpcRequest::decode(bytes.as_slice())?;
+    let Some(PbRpcRequestPayload::UpdateScreenSaver(_)) = request.payload else {
+        return Ok(None);
+    };
+    let header = request.request_header.context("刷新屏保请求缺少标识")?;
+    Ok(Some(UpdateScreenSaverRequest {
+        sequence: message.seq,
+        timestamp: message.timestamp,
+        request: header.request_id,
+    }))
+}
+impl UpdateScreenSaverRequest {
+    pub fn response(&self, error_code: i32) -> Vec<u8> {
+        PbControlMessage {
+            seq: self.sequence,
+            timestamp: self.timestamp,
+            payload: Some(PbPayload::RpcResponse(PbRpcResponse {
+                response_header: Some(PbResponseHeader {
+                    request_id: self.request,
+                }),
+                payload: Some(PbRpcResponsePayload::UpdateScreenSaverRsp(
+                    super::wire::PbUpdateScreenSaverResponse { error_code },
+                )),
+            })),
+        }
+        .encode_to_vec()
+    }
+}
+
+pub(crate) fn private_screen_state(
+    error_code: i32,
+    req_privacy_type: i32,
+    cur_privacy_type: i32,
+) -> Vec<u8> {
+    PbControlMessage {
+        payload: Some(PbPayload::SystemStateChange(
+            super::wire::PbSystemStateChange {
+                private_screen_state: Some(super::wire::PbPrivateScreenState {
+                    error_code,
+                    req_privacy_type,
+                    cur_privacy_type,
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )),
+        ..Default::default()
+    }
+    .encode_to_vec()
 }
 
 pub(crate) struct MicrophonePolicy {
@@ -88,6 +226,9 @@ pub(crate) struct MicrophonePolicy {
     request: i64,
 }
 pub(crate) fn microphone_policy(bytes: &[u8]) -> Result<Option<MicrophonePolicy>> {
+    if bytes.first() == Some(&b'{') {
+        return Ok(None);
+    }
     let message = PbControlMessage::decode(bytes)?;
     let Some(PbPayload::RpcRequest(bytes)) = message.payload else {
         return Ok(None);
@@ -212,6 +353,9 @@ impl ConnectOptions {
             .as_ref()
             .is_some_and(|f| f.capture_setting >= 1)
     }
+    pub fn private_screen_level(&self) -> i32 {
+        self.features.as_ref().map_or(0, |f| f.private_screen)
+    }
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct DecoderCapability {
@@ -276,15 +420,47 @@ pub(crate) struct CaptureParams {
 fn flags() -> PbFeatureFlag {
     PbFeatureFlag {
         capture_setting: 6,
+        simple_action: 3,
+        system_metrics: 3,
+        private_screen: 2,
+        update_acquire: 1,
         clipboard: 3,
-        system_metrics: 1,
         file_transfer_ftp: 2,
         file_transfer_ftp2: 2,
         qos_stat: 1,
+        mumu_control: 0,
         // Current Windows input protocol generation, not an installed/active
         // driver assertion. RpcRequest 11 retains its no-install support reply.
         virtual_mouse_device: 1,
+    }
+}
+
+/// Official 4.51 `GeneralMetric.win_os_ver` integer mapping (`sub_14068DE70`):
+/// 5=Win11 (10.0.22000+), 4=Win10, 3=Win8.1, 2=Win8, 1=Win7, -1=unknown.
+pub(crate) fn windows_os_version_code() -> i32 {
+    let mut info = windows::Win32::System::SystemInformation::OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<
+            windows::Win32::System::SystemInformation::OSVERSIONINFOW,
+        >() as u32,
         ..Default::default()
+    };
+    #[allow(deprecated)]
+    let ok = unsafe { windows::Win32::System::SystemInformation::GetVersionExW(&mut info) }.is_ok();
+    if !ok {
+        return -1;
+    }
+    match (info.dwMajorVersion, info.dwMinorVersion) {
+        (10, 0) => {
+            if info.dwBuildNumber >= 22_000 {
+                5
+            } else {
+                4
+            }
+        }
+        (6, 3) => 3,
+        (6, 2) => 2,
+        (6, 1) => 1,
+        _ => -1,
     }
 }
 
@@ -311,18 +487,16 @@ pub(crate) fn stamp_report(bytes: &[u8], sequence: i64) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn capture_change(screen: &Screen, capturing: bool) -> Vec<u8> {
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct Change {
-        #[prost(int32, tag = "1")]
-        kind: i32,
-        #[prost(int32, tag = "2")]
-        value: i32,
-    }
     PbControlMessage {
         payload: Some(PbPayload::CaptureChange(
-            Change {
+            super::wire::PbCaptureChange {
                 kind: if capturing { 0 } else { 99 },
                 value: if capturing { screen.id } else { 0 },
+                desc: if capturing {
+                    screen.display_name.clone()
+                } else {
+                    String::new()
+                },
             }
             .encode_to_vec(),
         )),
@@ -331,28 +505,17 @@ pub(crate) fn capture_change(screen: &Screen, capturing: bool) -> Vec<u8> {
     .encode_to_vec()
 }
 pub(crate) fn permissions(visible: bool, audio: bool) -> Vec<u8> {
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct Permission {
-        #[prost(bool, tag = "2")]
-        video: bool,
-        #[prost(bool, tag = "3")]
-        visible: bool,
-        #[prost(bool, tag = "4")]
-        audio: bool,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct State {
-        #[prost(message, optional, tag = "3")]
-        permission: Option<Permission>,
-    }
     PbControlMessage {
         payload: Some(PbPayload::SystemStateChange(
-            State {
-                permission: Some(Permission {
+            super::wire::PbSystemStateChange {
+                permission: Some(super::wire::PbPermissionState {
+                    assistant: true,
                     video: true,
                     visible,
                     audio,
+                    floating_ball: false,
                 }),
+                ..Default::default()
             }
             .encode_to_vec(),
         )),
@@ -362,31 +525,18 @@ pub(crate) fn permissions(visible: bool, audio: bool) -> Vec<u8> {
 }
 
 pub(crate) fn secure_desktop(locked: bool) -> Vec<u8> {
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct SecureDesktop {
-        #[prost(bool, tag = "1")]
-        locked: bool,
-        #[prost(int32, tag = "3")]
-        x: i32,
-        #[prost(int32, tag = "4")]
-        y: i32,
-        #[prost(bool, optional, tag = "6")]
-        ui_ready: Option<bool>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct State {
-        #[prost(message, optional, tag = "1")]
-        secure: Option<SecureDesktop>,
-    }
     PbControlMessage {
         payload: Some(PbPayload::SystemStateChange(
-            State {
-                secure: Some(SecureDesktop {
+            super::wire::PbSystemStateChange {
+                secure: Some(super::wire::PbSecureDesktopState {
                     locked,
+                    is_sas_shown: false,
                     x: -1,
                     y: -1,
+                    is_support_auto_logon: false,
                     ui_ready: Some(true),
                 }),
+                ..Default::default()
             }
             .encode_to_vec(),
         )),
@@ -404,8 +554,11 @@ pub(crate) struct Received {
     pub refresh_state: bool,
     pub refresh_secure: bool,
     pub clipboard: Option<i32>,
+    pub private_screen_level: Option<i32>,
     pub files: Option<crate::features::file_transfer::host::Capabilities>,
     pub media_active: Option<bool>,
+    pub video_paused: bool,
+    pub quit_capture: bool,
 }
 impl From<Vec<Vec<u8>>> for Received {
     fn from(messages: Vec<Vec<u8>>) -> Self {
@@ -564,19 +717,30 @@ pub(crate) fn input_action(
     }))
 }
 
-pub(crate) fn receive(
-    bytes: &[u8],
-    control: bool,
-    screen: Option<&Screen>,
-    config: &mut VideoConfig,
-    negotiated: &crate::features::host::format::Negotiated,
-) -> Result<Received> {
+pub(crate) fn system_control_action(bytes: &[u8]) -> Result<Option<(i32, Option<u32>)>> {
+    if bytes.first() == Some(&b'{') {
+        return Ok(None);
+    }
+    let Some(PbPayload::SimpleAction(action)) = PbControlMessage::decode(bytes)?.payload else {
+        return Ok(None);
+    };
+    if !matches!(action.action, 14 | 16 | 17 | 18 | 19) {
+        return Ok(None);
+    }
+    let value = match action.params {
+        Some(PbSimpleActionParams::Value(v)) => Some(v),
+        _ => None,
+    };
+    Ok(Some((action.action, value)))
+}
+
+pub(crate) fn receive_control(bytes: &[u8]) -> Result<Received> {
     if bytes.first() == Some(&b'{') {
         return Ok(Received::default());
     }
     let msg = PbControlMessage::decode(bytes)?;
     match msg.payload {
-        Some(PbPayload::SimpleAction(action)) if control && matches!(action.action, 0 | 1) => {
+        Some(PbPayload::SimpleAction(action)) if matches!(action.action, 0 | 1) => {
             tracing::debug!(
                 action = action.action,
                 sequence = msg.seq,
@@ -592,6 +756,10 @@ pub(crate) fn receive(
                 },
                 clipboard: match &action.params {
                     Some(PbSimpleActionParams::FeatureFlag(flags)) => Some(flags.clipboard),
+                    _ => None,
+                },
+                private_screen_level: match &action.params {
+                    Some(PbSimpleActionParams::FeatureFlag(flags)) => Some(flags.private_screen),
                     _ => None,
                 },
                 files: match &action.params {
@@ -613,7 +781,37 @@ pub(crate) fn receive(
                 ..Default::default()
             })
         }
-        Some(PbPayload::SimpleAction(action)) if !control && action.action == 22 => {
+        Some(PbPayload::QuerySystemState(bytes)) => {
+            #[derive(Clone, PartialEq, prost::Message)]
+            struct Query {
+                #[prost(int32, tag = "1")]
+                id: i32,
+            }
+            Ok(Received {
+                refresh_secure: Query::decode(bytes.as_slice())?.id == 1,
+                ..Default::default()
+            })
+        }
+        _ => Ok(Received::default()),
+    }
+}
+
+pub(crate) fn receive(
+    bytes: &[u8],
+    control: bool,
+    screen: Option<&Screen>,
+    config: &mut VideoConfig,
+    negotiated: &crate::features::host::format::Negotiated,
+) -> Result<Received> {
+    if control {
+        return receive_control(bytes);
+    }
+    if bytes.first() == Some(&b'{') {
+        return Ok(Received::default());
+    }
+    let msg = PbControlMessage::decode(bytes)?;
+    match msg.payload {
+        Some(PbPayload::SimpleAction(action)) if action.action == 22 => {
             // S560F60 -> S44BD40: refresh current information, never replay
             // the official implementation's display-management side effects.
             Ok(Received {
@@ -633,35 +831,7 @@ pub(crate) fn receive(
                 ..Default::default()
             })
         }
-        Some(PbPayload::SimpleAction(action)) if !control && matches!(action.action, 7 | 8) => {
-            let screen = screen.context("尚未启动画面")?;
-            let args: serde_json::Value = if action.args.is_empty() {
-                serde_json::Value::Null
-            } else {
-                serde_json::from_str(&action.args)?
-            };
-            // The current server also has a silent-upgrade variant of action 8.
-            // Only the explicitly selected existing screen is in our scope.
-            anyhow::ensure!(
-                action.action == 7 || args.get("scene").is_none_or(|v| v.as_str() == Some("")),
-                "不支持的采集重启场景"
-            );
-            anyhow::ensure!(
-                args.get("screen_id")
-                    .and_then(serde_json::Value::as_i64)
-                    .or_else(|| args.get("screen_id").is_none().then_some(-1))
-                    .is_some_and(|id| id == -1 || id == i64::from(screen.id)),
-                "只能启停已选择的屏幕"
-            );
-            config.capturing = action.action == 8;
-            tracing::info!(
-                capturing = config.capturing,
-                "host capture selection applied"
-            );
-            // CaptureChange/ScreenSources follow the capture owner's actual transition.
-            Ok(Received::default())
-        }
-        Some(PbPayload::RpcRequest(bytes)) if !control => {
+        Some(PbPayload::RpcRequest(bytes)) => {
             let request = PbRpcRequest::decode(bytes.as_slice())?;
             let header = request.request_header.map(|h| PbResponseHeader {
                 request_id: h.request_id,
@@ -671,30 +841,7 @@ pub(crate) fn receive(
             {
                 let mut errors = Vec::new();
                 let screen = screen.context("尚未启动画面")?;
-                if (setting.resolution_width > 0 && setting.resolution_width as u32 != screen.width)
-                    || (setting.resolution_height > 0
-                        && setting.resolution_height as u32 != screen.height)
-                    || (setting.resolution_pixel_width > 0
-                        && setting.resolution_pixel_width as u32 != screen.width)
-                    || (setting.resolution_pixel_height > 0
-                        && setting.resolution_pixel_height as u32 != screen.height)
-                    || (setting.dpi_scale > 0 && screen.dpi_scale != Some(setting.dpi_scale as u32))
-                    || !matches!(setting.resolution_type, 0 | 1)
-                {
-                    errors.push(PbError {
-                        error_code: -1,
-                        error_message: "不支持所请求的显示设置".into(),
-                        ..Default::default()
-                    });
-                } else if setting.screen_id != EXISTING_SESSION_TRACKS
-                    && setting.screen_id != screen.id
-                {
-                    errors.push(PbError {
-                        error_code: -1,
-                        error_message: "只能操作当前连接的显示器".into(),
-                        ..Default::default()
-                    });
-                } else if setting.max_scale_width != 0
+                if setting.max_scale_width != 0
                     && setting.max_scale_height != 0
                     && (setting.max_scale_width < 2 || setting.max_scale_height < 2)
                 {
@@ -801,20 +948,6 @@ pub(crate) fn receive(
                 Some(PbRpcResponsePayload::CaptureSetting(
                     PbCaptureSettingResponse { errors },
                 ))
-            } else if let Some(PbRpcRequestPayload::SendVideoTrack(tracks)) = request.payload {
-                let valid = tracks.video_track_index.iter().all(|index| *index == 0);
-                if valid {
-                    config.sending = tracks.video_track_index.contains(&0);
-                    tracing::info!(
-                        sending = config.sending,
-                        "host video track selection applied"
-                    );
-                }
-                Some(PbRpcResponsePayload::SendVideoTrackRsp(
-                    PbSendVideoTrackResponse {
-                        error_code: if valid { 0 } else { -1 },
-                    },
-                ))
             } else {
                 None
             };
@@ -860,4 +993,36 @@ pub(crate) fn clipboard_permission(enabled: bool) -> Vec<u8> {
         ..Default::default()
     }
     .encode_to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microphone_policy_ignores_json_and_actions_match_451_wire_schema() {
+        assert!(microphone_policy(br#"{"action":"audio_quality"}"#).unwrap().is_none());
+
+        let action_bytes = PbControlMessage {
+            seq: 1,
+            timestamp: 100,
+            payload: Some(PbPayload::SimpleAction(PbSimpleAction {
+                action: 19,
+                args: String::new(),
+                params: Some(PbSimpleActionParams::Value(2)),
+            })),
+        }
+        .encode_to_vec();
+        assert_eq!(system_control_action(&action_bytes).unwrap(), Some((19, Some(2))));
+
+        let secure_bytes = secure_desktop(true);
+        let msg = PbControlMessage::decode(secure_bytes.as_slice()).unwrap();
+        let Some(PbPayload::SystemStateChange(inner)) = msg.payload else {
+            panic!("expected SystemStateChange");
+        };
+        let state = super::wire::PbSystemStateChange::decode(inner.as_slice()).unwrap();
+        let secure = state.secure.expect("secure desktop state");
+        assert!(secure.locked);
+        assert_eq!(secure.ui_ready, Some(true));
+    }
 }

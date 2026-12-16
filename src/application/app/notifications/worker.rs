@@ -109,10 +109,9 @@ impl Worker {
                         let _ = tx.send(Event::Mode(mode, revision));
                     }
                     if !mode.windows() {
-                        if let Some(n) = native.as_mut() {
-                            n.clear()?;
+                        if let Some(mut n) = native.take() {
+                            let _ = n.clear();
                         }
-                        native = None;
                         previous.clear();
                         return Ok(());
                     }

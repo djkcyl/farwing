@@ -29,7 +29,6 @@ pub(super) struct EncodedFrame {
     pub(super) video_capture_index: Option<u16>,
     pub(super) is_new_picture: Option<bool>,
     pub(super) video_timing: Option<VideoSendTiming>,
-    pub(super) frame_sending_delay_ms: Option<u16>,
     pub(super) playout_delay: Option<PlayoutDelay>,
     pub(super) nack_count: u8,
     pub(super) received_at: Instant,
@@ -332,34 +331,14 @@ impl PacketBuffer {
                 }
                 let end = sequence_number.wrapping_add(1);
                 let mut validate = start;
-                let mut nalu_overflow = false;
                 let mut total_payload_len = 0usize;
                 while validate != end {
                     if let Some(entry) =
                         self.buffer[validate as usize % self.buffer.len()].as_ref()
                     {
-                        if entry.packet.nalus.len() > 10 {
-                            nalu_overflow = true;
-                            break;
-                        }
                         total_payload_len = total_payload_len.saturating_add(entry.packet.payload.len());
                     }
                     validate = validate.wrapping_add(1);
-                }
-                if nalu_overflow {
-                    let buf_len = self.buffer.len();
-                    let mut drop_cursor = start;
-                    while drop_cursor != end {
-                        self.buffer[drop_cursor as usize % buf_len] = None;
-                        self.received_padding.remove(&drop_cursor);
-                        drop_cursor = drop_cursor.wrapping_add(1);
-                    }
-                    if !self.missing_packets.is_empty() {
-                        self.missing_packets
-                            .retain(|missing| ahead_of(*missing, sequence_number));
-                    }
-                    sequence_number = sequence_number.wrapping_add(1);
-                    continue;
                 }
                 let mut cursor = start;
                 let mut data = Vec::with_capacity(total_payload_len);
@@ -374,7 +353,6 @@ impl PacketBuffer {
                 let mut video_capture_index = None;
                 let mut is_new_picture = None;
                 let mut video_timing = None;
-                let mut frame_sending_delay_ms = None;
                 let mut playout_delay = None;
                 let mut nack_count = 0;
                 let mut received_at: Option<Instant> = None;
@@ -422,8 +400,6 @@ impl PacketBuffer {
                     // value; never inherit the previous frame's marker.
                     is_new_picture = is_new_picture.or(packet.packet.is_new_picture);
                     video_timing = video_timing.or(packet.packet.video_timing);
-                    frame_sending_delay_ms =
-                        frame_sending_delay_ms.or(packet.packet.frame_sending_delay_ms);
                     received_at = Some(received_at.map_or(packet.packet.received_at, |current| {
                         current.min(packet.packet.received_at)
                     }));
@@ -476,7 +452,6 @@ impl PacketBuffer {
                     video_capture_index,
                     is_new_picture,
                     video_timing,
-                    frame_sending_delay_ms,
                     playout_delay,
                     nack_count,
                     received_at: received_at.expect("complete frame has at least one packet"),

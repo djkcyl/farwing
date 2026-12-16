@@ -138,36 +138,63 @@ impl Model {
                 entry.points.extend_from_slice(&stroke.points);
                 self.dirty.insert(screen);
             }
-            PbDrawRequestKind::Clear(clear) => match clear.clear_type {
-                1 => {
-                    self.dirty.extend(self.strokes.keys().map(|(id, _)| *id));
-                    self.strokes.clear();
-                    self.dirty.extend(self.boards.keys().copied());
-                    self.boards.clear();
-                    self.transient.clear();
-                    self.animations.clear();
-                } // ALL is session-wide, even with an optional screen.
-                2 if clear.stroke_id != 0 => {
-                    self.dirty.extend(
-                        self.strokes
-                            .keys()
-                            .filter(|(screen, id)| {
-                                *id == clear.stroke_id
-                                    && clear.screen_id.is_none_or(|s| s == *screen)
-                            })
-                            .map(|(screen, _)| *screen),
-                    );
-                    self.strokes.retain(|(screen, id), _| {
-                        *id != clear.stroke_id || clear.screen_id.is_some_and(|s| s != *screen)
-                    });
-                    self.transient.retain(|key| self.strokes.contains_key(key));
-                    self.animations
-                        .retain(|key, _| self.transient.contains(key));
+            PbDrawRequestKind::Clear(clear) => {
+                if !self.enabled {
+                    return 4;
                 }
-                _ => return 4,
-            },
+                match clear.clear_type {
+                    1 => {
+                        self.dirty.extend(self.strokes.keys().map(|(id, _)| *id));
+                        self.strokes.clear();
+                        self.dirty.extend(self.boards.keys().copied());
+                        self.boards.clear();
+                        self.transient.clear();
+                        self.animations.clear();
+                    } // ALL is session-wide, even with an optional screen.
+                    2 if clear.stroke_id != 0 => {
+                        self.dirty.extend(
+                            self.strokes
+                                .keys()
+                                .filter(|(screen, id)| {
+                                    *id == clear.stroke_id
+                                        && clear.screen_id.is_none_or(|s| s == *screen)
+                                })
+                                .map(|(screen, _)| *screen),
+                        );
+                        self.strokes.retain(|(screen, id), _| {
+                            *id != clear.stroke_id || clear.screen_id.is_some_and(|s| s != *screen)
+                        });
+                        self.transient.retain(|key| self.strokes.contains_key(key));
+                        self.animations
+                            .retain(|key, _| self.transient.contains(key));
+                    }
+                    _ => return 4,
+                }
+            }
         }
         self.changed();
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::stream_control::annotation::wire::PbDrawClear;
+
+    #[test]
+    fn clear_is_rejected_when_annotation_disabled() {
+        let mut model = Model::default();
+        assert!(!model.enabled);
+        let code = model.apply(
+            &Context::default(),
+            &PbDrawRequestKind::Clear(PbDrawClear {
+                clear_type: 1,
+                stroke_id: 0,
+                screen_id: None,
+            }),
+            0,
+        );
+        assert_eq!(code, 4);
     }
 }

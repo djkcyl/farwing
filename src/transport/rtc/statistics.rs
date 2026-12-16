@@ -141,14 +141,6 @@ pub(super) fn build_official_streamer_statistics(
         for (field, value) in [
             ("max_assembly_ms_interval", stats.assembly.map(|v| v.max_ms)),
             ("max_decode_ms_interval", stats.decode.map(|v| v.max_ms)),
-            (
-                "streamer_avg_sending_delay_interval",
-                stats.sending.map(|v| v.average_ms),
-            ),
-            (
-                "streamer_max_sending_delay_interval",
-                stats.sending.map(|v| v.max_ms),
-            ),
             // frame_total_delay is processing + sending + measured RTT, NOT
             // the clock-correlated E2E sample. Do not fabricate its period
             // percentiles from a different distribution.

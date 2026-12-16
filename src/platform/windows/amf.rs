@@ -1007,14 +1007,12 @@ impl Encoder {
                     accepted = true;
                     break;
                 }
-                if (status as u32) <= 44 && (0x100000002042u64 >> status as u32) & 1 != 0 {
+                if status != a::AMF_RESULT_AMF_INPUT_FULL && status != a::AMF_RESULT_AMF_REPEAT {
                     check(status, "SubmitInput")?;
                 }
                 super::encoder::retry_pause(attempt);
             }
-            if !accepted {
-                return Ok(Vec::new());
-            }
+            ensure!(accepted, "AMF提交输入超过500次尝试");
             self.pending_keyframe = Some(keyframe);
         }
         self.output(cancel)
@@ -1034,6 +1032,7 @@ impl Encoder {
                     &mut data,
                 );
                 if status != a::AMF_RESULT_AMF_OK && status != a::AMF_RESULT_AMF_REPEAT {
+                    self.pending_keyframe = None;
                     // Keep the outstanding surface alive until the encoder is closed.
                     if !data.is_null() {
                         drop(Owned::<a::AMFData>::take(data)?);
@@ -1046,6 +1045,7 @@ impl Encoder {
                 super::encoder::retry_pause(attempt);
             }
             ensure!(!data.is_null(), "AMF拉取输出超过500次尝试");
+            let requested_keyframe = self.pending_keyframe.take().unwrap_or(false);
             let data = Owned::<a::AMFData>::take(data)?;
             let iid = a::AMFGuid {
                 data1: 0xb04b7248,
@@ -1097,7 +1097,7 @@ impl Encoder {
                     status,
                     "AMF frame type unavailable; preserving requested type"
                 );
-                self.pending_keyframe.unwrap_or(false)
+                requested_keyframe
             };
             let data = std::slice::from_raw_parts(bytes, size).to_vec();
             let frame = Encoded {
@@ -1117,7 +1117,6 @@ impl Encoder {
                 format: self.format,
                 color: self.conversion.color.space(None),
             };
-            self.pending_keyframe = None;
             Ok(vec![frame])
         }
     }

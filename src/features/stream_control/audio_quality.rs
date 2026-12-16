@@ -115,6 +115,7 @@ impl StreamControlHandle {
             return Ok(());
         };
         if state.confirmed == Some(quality) {
+            state.error = None;
             return Ok(());
         }
         let id = state.next;
@@ -175,6 +176,7 @@ impl StreamControlHandle {
                 state.revision = revision;
                 state.confirmed = Some(quality);
                 state.effective_bps = effective_bps;
+                state.error = None;
                 if state.pending.is_none() {
                     if first {
                         self.send_audio_quality(&mut state)?;

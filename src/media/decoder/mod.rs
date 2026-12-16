@@ -259,8 +259,12 @@ impl NativeVideoDecoder {
                 );
                 let decoder = WindowsVideoDecoder::open(&config)?;
                 let frame_reader = if codec == VideoCodec::Av1 {
+                    let healthy_writer = surface_writer.filter(|writer| unsafe {
+                        writer.device_handle().GetDeviceRemovedReason().is_ok()
+                    });
                     FrameReader::Windows(
-                        surface_writer.map_or_else(windows_surface::D3D11SurfaceWriter::new, Ok)?,
+                        healthy_writer
+                            .map_or_else(windows_surface::D3D11SurfaceWriter::new, Ok)?,
                     )
                 } else {
                     FrameReader::Cpu

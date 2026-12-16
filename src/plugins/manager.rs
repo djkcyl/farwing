@@ -538,8 +538,9 @@ impl Manager {
     fn edit_ui(&mut self, ui: &mut egui::Ui) {
         let edit = self.edit.as_mut().expect("editing");
         let mut save = false;
-        let mut cancel =
-            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let mut cancel = false;
+        let capturing_before = super::parameters::capturing(ui.ctx());
+        let popup_before = ui.ctx().any_popup_open();
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(
@@ -591,6 +592,15 @@ impl Manager {
                     }
                 });
         });
+        if !capturing_before
+            && !popup_before
+            && !super::parameters::capturing(ui.ctx())
+            && !ui.ctx().any_popup_open()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            cancel = true;
+        }
         if save {
             let result =
                 super::settings::write(&edit.path, &edit.original, &edit.document["config"]);

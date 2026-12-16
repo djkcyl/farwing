@@ -60,11 +60,6 @@ pub(super) fn parse_forward_setting(
             if ice_id != expected.ice_id {
                 return Ok(None);
             }
-            // Current sender reports carry one entry per video track.
-            let entries = payload
-                .get("sender_media_infos")
-                .and_then(Value::as_array)
-                .context("sender_para_info omitted sender_media_infos")?;
             let parse = |entry: &Value| RemoteSenderInfo {
                 video_track_index: entry
                     .get("video_track_index")
@@ -81,7 +76,19 @@ pub(super) fn parse_forward_setting(
                     .unwrap_or_default()
                     .to_owned(),
             };
-            let infos = entries.iter().map(parse).collect();
+            // Current sender reports carry one entry per video track; fall back
+            // to top-level fields when sender_media_infos is absent or empty.
+            let infos = match payload.get("sender_media_infos").and_then(Value::as_array) {
+                Some(entries) if !entries.is_empty() => entries.iter().map(parse).collect(),
+                _ => {
+                    let top = parse(payload);
+                    if !top.capture_impl.is_empty() || !top.encoder_impl.is_empty() {
+                        vec![top]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
             Ok(Some(ForwardSettingEvent::SenderParaInfo {
                 ice_id: ice_id.to_owned(),
                 infos,
@@ -279,16 +286,16 @@ pub(super) fn signaling_request(
     let mut auth =
         HeaderValue::from_str(token).context("room token is not a valid header value")?;
     auth.set_sensitive(true);
-    headers.insert(HeaderName::from_static("x-nrd-auth"), auth);
+    headers.insert(HeaderName::from_static("x-param-auth"), auth);
     headers.insert(
-        HeaderName::from_static("x-nrd-controlling"),
+        HeaderName::from_static("x-param-controlling"),
         HeaderValue::from_static(if controlling { "1" } else { "0" }),
     );
     if let Some(reconnect_key) = reconnect_key.filter(|value| !value.is_empty()) {
         let mut value = HeaderValue::from_str(reconnect_key)
             .context("reconnect key is not a valid header value")?;
         value.set_sensitive(true);
-        headers.insert(HeaderName::from_static("x-nrd-reconn-key"), value);
+        headers.insert(HeaderName::from_static("x-param-reconn-key"), value);
     }
     headers.insert(
         HeaderName::from_static(STREAMER_VERSION_HEADER),
@@ -299,4 +306,49 @@ pub(super) fn signaling_request(
         HeaderValue::from_static(STREAMER_FLAG),
     );
     Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signaling_headers_use_x_param_prefix() {
+        let req = signaling_request("signal.example.com", "tok", true, Some("rk")).unwrap();
+        assert_eq!(req.headers().get("x-param-auth").unwrap(), "tok");
+        assert_eq!(req.headers().get("x-param-controlling").unwrap(), "1");
+        assert_eq!(req.headers().get("x-param-reconn-key").unwrap(), "rk");
+        assert!(req.headers().get("auth").is_none());
+    }
+
+    #[test]
+    fn sender_para_info_falls_back_to_top_level_fields() {
+        let session: ControlSessionInfo = serde_json::from_value(serde_json::json!({
+            "code": 0,
+            "client_id": "cid",
+            "ice_id": "ice1"
+        }))
+        .unwrap();
+        let args = vec![serde_json::json!({
+            "client_id": "cid",
+            "data": {
+                "type": "sender_para_info",
+                "sender_para_info": {
+                    "ice_id": "ice1",
+                    "capture_impl": "dxgi",
+                    "encoder_impl": "nvenc"
+                }
+            }
+        })];
+        let parsed = parse_forward_setting(&args, &session).unwrap();
+        match parsed {
+            Some(ForwardSettingEvent::SenderParaInfo { ice_id, infos }) => {
+                assert_eq!(ice_id, "ice1");
+                assert_eq!(infos.len(), 1);
+                assert_eq!(infos[0].capture_impl, "dxgi");
+                assert_eq!(infos[0].encoder_impl, "nvenc");
+            }
+            _ => panic!("expected SenderParaInfo"),
+        }
+    }
 }

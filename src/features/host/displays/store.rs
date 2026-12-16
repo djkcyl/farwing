@@ -34,9 +34,6 @@ pub(super) struct Preference {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Physical {
     pub identity: String,
-    pub width: u32,
-    pub height: u32,
-    pub dpi: u32,
     pub resolution_type: i32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +52,12 @@ pub(super) struct Journal {
     pub owned: Vec<Virtual>,
     pub super_baseline: Option<SavedTopology>,
     pub super_dpi: Vec<(String, u32)>,
+    #[serde(default)]
+    pub enhanced_privacy_active: bool,
+    #[serde(default)]
+    pub privacy_baseline: Option<SavedTopology>,
+    #[serde(default)]
+    pub privacy_dpi: Vec<(String, u32)>,
     pub applied: Option<SavedTopology>,
     pub desired: Option<SavedTopology>,
     pub applied_dpi: Vec<(String, u32)>,

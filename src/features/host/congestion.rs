@@ -399,18 +399,38 @@ impl Controller {
         if delta_count != feedback.recv_deltas.len() {
             return;
         }
+        let base = unwrap(feedback.base_sequence_number.into(), 16, self.sequence - 1);
+        let has_match = statuses.iter().enumerate().any(|(index, status)| {
+            let received = *status != SymbolTypeTcc::PacketNotReceived;
+            self.history.get(&(base + index as i64)).is_some_and(|stored| {
+                stored.reported != Some(true) && stored.reported != Some(received)
+            })
+        });
+        if !has_match {
+            return;
+        }
         let reference = unwrap(
             feedback.reference_time as i64,
             24,
             self.reference.unwrap_or(feedback.reference_time as i64),
         );
         self.reference = Some(reference);
-        let delta_sum: i64 = feedback.recv_deltas.iter().map(|d| d.delta).sum();
-        let offset = *self
-            .remote_offset
-            .get_or_insert(now.us() - reference * 64_000 - delta_sum);
-        let mut received_at = reference * 64_000 + offset;
-        let base = unwrap(feedback.base_sequence_number.into(), 16, self.sequence - 1);
+        let mut delta_sum: i64 = 0;
+        let mut min_delta: i64 = 0;
+        for d in &feedback.recv_deltas {
+            delta_sum = delta_sum.saturating_add(d.delta);
+            min_delta = min_delta.min(delta_sum);
+        }
+        let min_offset = 0i64.saturating_sub(reference.saturating_mul(64_000).saturating_add(min_delta));
+        let anchor = (now.us() - reference.saturating_mul(64_000) - delta_sum).max(min_offset);
+        let offset = match self.remote_offset {
+            Some(existing) if existing >= min_offset => existing,
+            _ => {
+                self.remote_offset = Some(anchor);
+                anchor
+            }
+        };
+        let mut received_at = reference.saturating_mul(64_000).saturating_add(offset);
         let mut deltas = feedback.recv_deltas.iter();
         let mut packets = Vec::new();
         for (index, status) in statuses.into_iter().enumerate() {
@@ -797,5 +817,67 @@ mod tests {
             64 * 1200,
             "packets older than base-64 from a lost TWCC report must expire from in-flight accounting"
         );
+    }
+
+    #[test]
+    fn unmatched_twcc_does_not_poison_remote_offset_and_large_deltas_stay_non_negative() {
+        use webrtc::rtcp::transport_feedbacks::transport_layer_cc::{
+            RecvDelta, RunLengthChunk, StatusChunkTypeTcc,
+        };
+        let mut ctrl = Controller::new(super::super::parameters::Bounds {
+            initial: 4_000_000,
+            maximum: 20_000_000,
+            reservation: 0,
+            probe: 0,
+        });
+        let seq = ctrl.next_sequence();
+        ctrl.sent(seq, 1200, PacedPacketInfo::default(), None, false);
+
+        // Unmatched TWCC sequence must not initialize reference or remote_offset.
+        let unmatched = TransportLayerCc {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+            base_sequence_number: seq.wrapping_add(500) as u16,
+            packet_status_count: 1,
+            reference_time: 50_000,
+            fb_pkt_count: 1,
+            packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
+                run_length: 1,
+            })],
+            recv_deltas: vec![RecvDelta {
+                type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
+                delta: 250,
+            }],
+        };
+        ctrl.feedback(&unmatched);
+        assert!(ctrl.reference.is_none());
+        assert!(ctrl.remote_offset.is_none());
+
+        // Matched TWCC with a large delta exceeding initial clock (> 1s) must clamp offset
+        // so receive_time stays non-negative.
+        let large_delta = TransportLayerCc {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+            base_sequence_number: seq as u16,
+            packet_status_count: 1,
+            reference_time: 100,
+            fb_pkt_count: 2,
+            packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                packet_status_symbol: SymbolTypeTcc::PacketReceivedLargeDelta,
+                run_length: 1,
+            })],
+            recv_deltas: vec![RecvDelta {
+                type_tcc_packet: SymbolTypeTcc::PacketReceivedLargeDelta,
+                delta: 5_000_000,
+            }],
+        };
+        ctrl.feedback(&large_delta);
+        assert!(ctrl.remote_offset.is_some());
+        let received_at =
+            ctrl.reference.unwrap() * 64_000 + ctrl.remote_offset.unwrap() + 5_000_000;
+        assert!(received_at >= 0);
     }
 }

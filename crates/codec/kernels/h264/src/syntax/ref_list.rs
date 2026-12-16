@@ -412,8 +412,14 @@ pub fn apply_mmco(
     for op in ops {
         match *op {
             MmcoOp::MarkShortTermUnused(diff) => {
-                // §8.2.5.4.1 eq. 8-39.
-                let pic_num_x = curr_pic_num - (diff as i32 + 1);
+                // §8.2.5.4.1 eq. 8-39. Compute in i64 so untrusted diff values
+                // cannot overflow or alias an unrelated short-term PicNum.
+                let Some(pic_num_x) = i64::from(curr_pic_num)
+                    .checked_sub(i64::from(diff) + 1)
+                    .and_then(|v| i32::try_from(v).ok())
+                else {
+                    continue;
+                };
                 if current_is_field {
                     // Field form — only the named FIELD is marked
                     // "unused for reference"; the frame-level marking
@@ -465,7 +471,12 @@ pub fn apply_mmco(
             }
             MmcoOp::AssignLongTerm(diff, ltfi) => {
                 // §8.2.5.4.3.
-                let pic_num_x = curr_pic_num - (diff as i32 + 1);
+                let Some(pic_num_x) = i64::from(curr_pic_num)
+                    .checked_sub(i64::from(diff) + 1)
+                    .and_then(|v| i32::try_from(v).ok())
+                else {
+                    continue;
+                };
                 if current_is_field {
                     let target = find_st_field(dpb, pic_num_x);
                     let spare_frame_num = target.map(|(i, _)| dpb[i].frame_num);

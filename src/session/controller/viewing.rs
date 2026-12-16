@@ -6,8 +6,7 @@ use super::{
 };
 use crate::account::client::AuthenticatedClient;
 use crate::application::viewer::{
-    ConnectionProgress, NativeViewerSession, ViewerDisplayHandle, ViewerWindowEvent,
-    run_connecting_viewer_window,
+    ConnectionProgress, ViewerDisplayHandle, ViewerWindowEvent, run_connecting_viewer_window,
 };
 use crate::media::ConnectionMediaOptions;
 use anyhow::{Context as _, Result, anyhow};
@@ -72,6 +71,10 @@ pub(super) async fn run_viewer_window(
         .as_ref()
         .map(|h| (h.monitor.clone(), h.monitor.subscribe()))
         .unwrap_or_else(|| tokio::sync::watch::channel(None));
+    let (stream_control_sender, _stream_control_receiver) = hosted
+        .as_ref()
+        .map(|h| (h.stream_control.clone(), h.stream_control.subscribe()))
+        .unwrap_or_else(|| tokio::sync::watch::channel(None));
     let (target_sender, _target_receiver) = hosted
         .as_ref()
         .map(|h| (h.target.clone(), h.target.subscribe()))
@@ -103,6 +106,7 @@ pub(super) async fn run_viewer_window(
                 display: display_receiver,
                 owns_presence,
                 monitor: monitor_sender,
+                stream_control: stream_control_sender,
                 target: target_sender,
                 target_id,
                 assist,
@@ -169,6 +173,8 @@ pub(super) struct ViewerConnectionWindow {
     pub(super) owns_presence: bool,
     pub(super) monitor:
         tokio::sync::watch::Sender<Option<crate::diagnostics::performance::PerformanceMonitor>>,
+    pub(super) stream_control:
+        tokio::sync::watch::Sender<Option<crate::features::stream_control::StreamControlHandle>>,
     pub(super) target: tokio::sync::watch::Sender<Option<windows::ViewerTarget>>,
     pub(super) target_id: Option<String>,
     pub(super) assist: Option<crate::account::assist::AssistRequest>,
@@ -187,6 +193,7 @@ pub(super) async fn run_viewer_connection_owner(
         display: display_receiver,
         owns_presence,
         monitor,
+        stream_control,
         target,
         target_id,
         assist,
@@ -244,6 +251,7 @@ pub(super) async fn run_viewer_connection_owner(
         let mut update_started = None;
         loop {
             monitor.send_replace(None);
+            stream_control.send_replace(None);
             target.send_replace(Some(windows::ViewerTarget {
                 device_id: resolved.target_device_id.clone(), alias: resolved.summary.alias.clone(),
             }));
@@ -263,6 +271,7 @@ pub(super) async fn run_viewer_connection_owner(
             };
             // F94230 resets the full-session retry budget on peer connected.
             monitor.send_replace(Some(controller.performance_monitor()));
+            stream_control.send_replace(Some(controller.stream_control_handle()));
             // During an update, a connected peer is not enough: retain the
             // retry budget until media startup succeeds, otherwise repeated
             // disconnects before the first frame could reset it indefinitely.
@@ -285,6 +294,7 @@ pub(super) async fn run_viewer_connection_owner(
             let mut close=match startup {
                 Ok(close)=>close,
                 Err(error)=>{
+                    session_control.clear_screensaver_context();
                     let error=controller.close_after_startup_error(error).await;
                     if update_attempt && !cancel.is_cancelled() && retry_session_failure(&error) && retries<5 {
                         retries+=1;
@@ -310,8 +320,17 @@ pub(super) async fn run_viewer_connection_owner(
             };
             if audio_only {
                 reporter(ConnectionProgress::ready("仅音频连接已建立"));
-                viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), None)))
-                    .map_err(|_| anyhow!("音频窗口已关闭"))?;
+                if let Err(error) = viewer_sender
+                    .send(ViewerWindowEvent::Listening(
+                        crate::application::viewer::AudioView::new(session_control.clone(), None),
+                    ))
+                    .map_err(|_| anyhow!("音频窗口已关闭"))
+                {
+                    drop(power_request);
+                    session_control.clear_screensaver_context();
+                    let _ = controller.close().await;
+                    return Err(error);
+                }
             }
             if update_attempt {tracing::info!("media resumed after controlled update");update_started=None;}
             retries=0;
@@ -342,7 +361,7 @@ pub(super) async fn run_viewer_connection_owner(
                         break Ok(());
                     }
                     changed = modes.changed() => {
-                        if changed.is_err() { continue; }
+                        if changed.is_err() { break Ok(()); }
                         let wanted = *modes.borrow_and_update();
                         if wanted == audio_only { continue; }
                         session_control.mouse().disable();
@@ -350,10 +369,15 @@ pub(super) async fn run_viewer_connection_owner(
                         let (display_tx, display_rx) = oneshot::channel();
                         *reporter = Arc::new(move |progress| { let _ = progress_tx.send(progress); });
                         reporter(ConnectionProgress::working(1, if wanted { "切换为仅音频" } else { "恢复画面" }, "正在切换媒体模式"));
-                        viewer_sender.send(ViewerWindowEvent::Reconnect {
+                        if let Err(error) = viewer_sender.send(ViewerWindowEvent::Reconnect {
                             alias:resolved.summary.alias.clone(), audio_only: wanted, window:None, progress:progress_rx, display:display_tx,
-                        }).map_err(|_| anyhow!("媒体窗口已关闭"))?;
-                        let mode_display = cancellable(cancel, async { display_rx.await.context("媒体窗口未完成切换") }).await?;
+                        }).map_err(|_| anyhow!("媒体窗口已关闭")) {
+                            break Err(error);
+                        }
+                        let mode_display = match cancellable(cancel, async { display_rx.await.context("媒体窗口未完成切换") }).await {
+                            Ok(display) => display,
+                            Err(error) => break Err(error),
+                        };
                         close = None;
                         let switched = if wanted {
                             cancellable(cancel, await_media_startup(controller.forwarder.session.end_waiter(), controller.start_listening())).await
@@ -371,12 +395,31 @@ pub(super) async fn run_viewer_connection_owner(
                             let _ = session_control.set_video_enabled(false).await;
                             audio_only = true;
                             session_control.request_audio_only(true);
-                            viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), Some(format!("媒体切换失败：{error:#}"))))).map_err(|_| anyhow!("媒体窗口已关闭"))?;
+                            if let Err(send_err) = viewer_sender
+                                .send(ViewerWindowEvent::Listening(
+                                    crate::application::viewer::AudioView::new(
+                                        session_control.clone(),
+                                        Some(format!("媒体切换失败：{error:#}")),
+                                    ),
+                                ))
+                                .map_err(|_| anyhow!("媒体窗口已关闭"))
+                            {
+                                break Err(send_err);
+                            }
                         } else {
                             audio_only = wanted;
                             if wanted {
-                                viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), None)))
-                                    .map_err(|_| anyhow!("音频窗口已关闭"))?;
+                                if let Err(send_err) = viewer_sender
+                                    .send(ViewerWindowEvent::Listening(
+                                        crate::application::viewer::AudioView::new(
+                                            session_control.clone(),
+                                            None,
+                                        ),
+                                    ))
+                                    .map_err(|_| anyhow!("音频窗口已关闭"))
+                                {
+                                    break Err(send_err);
+                                }
                             }
                         }
                         resolved.profile.audio_only = audio_only;
@@ -427,8 +470,10 @@ pub(super) async fn run_viewer_connection_owner(
                             }).map_err(|_| anyhow!("player window closed during device switch"))?;
                             display_rx.await.context("player did not acknowledge device switch")
                         };
-                        let new_display = cancellable(cancel, replacement).await;
-                        let new_display = new_display?;
+                        let new_display = match cancellable(cancel, replacement).await {
+                            Ok(display) => display,
+                            Err(error) => break Err(error),
+                        };
                         next_connection = Some((next, new_display));
                         break Ok(());
                     }
@@ -437,6 +482,9 @@ pub(super) async fn run_viewer_connection_owner(
             drop(power_request);
             let result = result.and(controller.close().await);
             if cancel.is_cancelled() {
+                if let Some(upgrade) = &upgrade { upgrade.retire(); }
+                session_control.clear_remote_upgrade();
+                session_control.clear_screensaver_context();
                 if let Some(close) = close.as_ref() { close.close(); }
                 // Closing the HWND can race the observed server leave. Keep
                 // that reason for the main window instead of losing it here.
@@ -447,6 +495,8 @@ pub(super) async fn run_viewer_connection_owner(
             }
             if let Some((next, new_display)) = next_connection {
                 if let Some(upgrade) = &upgrade { upgrade.retire(); }
+                session_control.clear_remote_upgrade();
+                session_control.clear_screensaver_context();
                 display = new_display;
                 resolved = next;
                 retries = 0;
@@ -459,6 +509,8 @@ pub(super) async fn run_viewer_connection_owner(
                 // waiting out a UI countdown. Ordinary room leave remains final.
                 tracing::info!("old update session ended; checking target readiness immediately");
                 upgrade.as_ref().unwrap().retire();
+                session_control.clear_remote_upgrade();
+                session_control.clear_screensaver_context();
                 resolved.preferences = Some(session_control.preferences());
                 resolved.audio_preferences = Some(session_control.audio().settings());
                 resolved.refresh_after_upgrade = true;
@@ -468,6 +520,8 @@ pub(super) async fn run_viewer_connection_owner(
                 continue;
             }
             if let Some(upgrade) = &upgrade { upgrade.retire(); }
+            session_control.clear_remote_upgrade();
+            session_control.clear_screensaver_context();
             match result {
                 Err(error) if retry_session_failure(&error) => {
                     resolved.preferences = Some(session_control.preferences());
@@ -487,6 +541,7 @@ pub(super) async fn run_viewer_connection_owner(
         }
     }.await;
     monitor.send_replace(None);
+    stream_control.send_replace(None);
     presence_stop.cancel();
     if let Some(task) = presence_task {
         let _ = task.await;
@@ -579,31 +634,4 @@ async fn present_video(
         .send(ViewerWindowEvent::Playing(Box::new(viewer)))
         .map_err(|_| anyhow!("画面窗口已关闭"))?;
     Ok(close)
-}
-
-pub async fn run_native_viewer_session(
-    connection: ControllerConnection,
-    viewer: NativeViewerSession,
-) -> Result<()> {
-    let close_handle = viewer.close_handle();
-    let close_on_session_end = close_handle.clone();
-    let close_on_interrupt = close_handle;
-    let (shutdown, shutdown_rx) = oneshot::channel();
-    let keep_alive = tokio::spawn(async move {
-        let result = connection.keep_alive(shutdown_rx).await;
-        close_on_session_end.close();
-        result
-    });
-    let interrupt = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            close_on_interrupt.close();
-        }
-    });
-    let viewer_result = viewer.run();
-    interrupt.abort();
-    let _ = shutdown.send(());
-    keep_alive
-        .await
-        .context("controller shutdown task failed")??;
-    viewer_result
 }

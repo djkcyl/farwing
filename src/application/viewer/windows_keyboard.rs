@@ -573,6 +573,7 @@ impl Router {
         self.native = NativeKeys::default();
         self.blocked = [false; 256];
         self.consumed = [false; 256];
+        crate::plugins::hotkeys::clear_consumed();
         tracing::debug!("local desktop transition revoked remote input");
     }
     // One observation per stage/source/activation. No per-event keys or text.
@@ -607,11 +608,17 @@ impl Router {
         self.clear();
     }
 
-    fn push_edge(&mut self, edge: KeyEdge, route: Route) {
+    fn push_edge(&mut self, edge: KeyEdge, route: Route) -> bool {
         if self.pending.len() >= MAX_PENDING_KEYS {
             self.stop_ordering();
-            return;
+            return false;
         }
+        // Windows suppresses WM_KEYUP for a paired Shift key (LShift/RShift)
+        // while its opposite side (key ^ 1) remains held. Ctrl/Alt still emit
+        // normal WM_KEYUP/WM_SYSKEYUP, so restrict this exemption to Shift.
+        let suppressed_paired_shift_up = !edge.down
+            && matches!(edge.key, 160 | 161)
+            && self.native.0[usize::from(edge.key ^ 1)].down;
         self.pending.push_back(PendingKey {
             edge,
             route,
@@ -619,9 +626,10 @@ impl Router {
                 Route::Window(owner) | Route::Hook(owner) => owner,
                 Route::Local => self.target.as_ref().map_or(0, |t| t.owner),
             },
-            ready: matches!(route, Route::Hook(_)),
+            ready: matches!(route, Route::Hook(_)) || suppressed_paired_shift_up,
             scope: self.scope,
         });
+        suppressed_paired_shift_up
     }
 
     fn drain_keys(&mut self) {
@@ -689,8 +697,11 @@ impl Router {
             held[i] = edge.down;
             let route = if let Some(owner) = owner {
                 if self.target.as_ref().is_some_and(|t| {
-                    t.input.keyboard_supported()
-                        && intercept_key(edge.key, &held, t.intercept_shortcuts)
+                    intercept_key(
+                        edge.key,
+                        &held,
+                        t.input.keyboard_supported() && t.intercept_shortcuts,
+                    )
                 }) {
                     Route::Hook(owner)
                 } else {
@@ -715,13 +726,23 @@ impl Router {
                 }
             };
         if current {
-            self.push_edge(edge, route);
-            if let Route::Hook(owner) = route {
-                super::windows_mouse::router().wake_keyboard(owner);
+            let wake_immediately = self.push_edge(edge, route);
+            match route {
+                Route::Hook(owner) => super::windows_mouse::router().wake_keyboard(owner),
+                Route::Window(owner) if wake_immediately => {
+                    super::windows_mouse::router().wake_keyboard(owner);
+                }
+                Route::Local if wake_immediately => {
+                    if let Some(target) = &self.target {
+                        super::windows_mouse::router().wake_keyboard(target.owner);
+                    }
+                }
+                _ => {}
             }
         } else if !edge.down {
             // Observed release retires the old press even if its GUI owner was
             // revoked. It must never be dispatched into the new acquisition.
+            crate::plugins::hotkeys::release_key(edge.key);
             self.retire_key(i);
             self.finish_neutral();
         }
@@ -736,7 +757,7 @@ impl Router {
         let position = self.pending.iter().position(|p| {
             p.owner == owner
                 && !matches!(p.route, Route::Hook(_))
-                && !p.ready
+                && (!p.ready || (!edge.down && matches!(edge.key, 160 | 161)))
                 && p.edge.key == edge.key
                 && p.edge.down == edge.down
                 && (p.edge.time == edge.time || edge.coalesced)

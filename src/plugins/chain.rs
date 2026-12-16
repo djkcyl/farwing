@@ -13,6 +13,7 @@ struct Analysis {
 }
 struct Active {
     plan: Compiled,
+    programs: Vec<VideoNode>,
     analyses: Vec<Analysis>,
     revision: u64,
 }
@@ -84,11 +85,42 @@ impl Controller {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
+    fn restore_active_graph(&mut self) {
+        if let Some(active) = &mut self.active {
+            let revision = self
+                .shared
+                .publish(active.programs.clone(), active.plan.output_source);
+            active.revision = revision;
+            for tap in lock(&self.shared.taps).iter_mut() {
+                tap.revision = revision;
+            }
+        } else {
+            self.shared.publish(Vec::new(), 0);
+        }
+    }
     fn prepare(&mut self, plan: Compiled) {
         self.disarm();
-        self.pending = None;
+        if self
+            .pending
+            .take()
+            .is_some_and(|pending| pending.revision.is_some())
+        {
+            self.restore_active_graph();
+        }
         self.latest = Some(plan.clone());
         self.error = None;
+        let active_slots = self.active.as_ref().map_or(0, |active| {
+            active.analyses.iter().filter(|a| a.sample_frames).count()
+        });
+        let pending_slots = plan.analyses.iter().filter(|s| s.sample_frames).count();
+        // Global AnalysisSlot has 4 mutex slots. When active + pending would
+        // exceed 4 (e.g. hot-reloading a 3- or 4-branch graph), release active
+        // analysis slots first so replacement processes can acquire them.
+        if active_slots + pending_slots > 4 && self.active.is_some() {
+            self.active = None;
+            *lock(&self.shared.taps) = Vec::new();
+            self.shared.publish(Vec::new(), 0);
+        }
         let mut analyses = Vec::new();
         let mut gates = std::collections::BTreeMap::new();
         for spec in &plan.analyses {
@@ -196,18 +228,23 @@ impl Controller {
                     .iter()
                     .all(|a| a.controller.shared.ready.load(Ordering::Acquire))
             {
-                pending.revision = Some(self.shared.publish(
-                    pending.programs.take().expect("prepared"),
-                    pending.plan.output_source,
-                ));
+                let programs = pending.programs.as_ref().expect("prepared").clone();
+                pending.revision = Some(self.shared.publish(programs, pending.plan.output_source));
             }
         }
         if let Some(error) = failure {
-            self.pending = None;
+            let was_published = self
+                .pending
+                .take()
+                .is_some_and(|pending| pending.revision.is_some());
+            if was_published {
+                self.restore_active_graph();
+            }
             self.error = Some(format!("应用失败，当前图未替换：{error}"));
         } else if commit {
             let pending = self.pending.take().expect("pending graph");
             let revision = pending.revision.expect("submitted graph");
+            let programs = pending.programs.unwrap_or_default();
             self.active = None;
             *lock(&self.shared.taps) = pending
                 .analyses
@@ -224,6 +261,7 @@ impl Controller {
             self.shared.skipped.store(0, Ordering::Release);
             self.active = Some(Active {
                 plan: pending.plan,
+                programs,
                 analyses: pending.analyses,
                 revision,
             });
@@ -276,7 +314,6 @@ impl Controller {
         }
         self.advance();
         if let Some(update) = self.watcher.as_ref().and_then(super::watch::Watcher::poll) {
-            let _publication_revision = update.revision;
             match update.result {
                 Ok(plan) => self.prepare(plan),
                 Err(error) => self.error = Some(error),
@@ -296,10 +333,38 @@ impl Controller {
         anchor_offset: egui::Vec2,
     ) {
         self.update();
+        let video_bypass = self
+            .active
+            .as_ref()
+            .is_some_and(|active| self.shared.video_failed.load(Ordering::Acquire) == active.revision);
+        crate::ui::controls::observe_notice(
+            ctx,
+            "plugin-video-bypass",
+            "视频节点异常",
+            crate::ui::controls::DialogIcon::Error,
+            video_bypass.then_some("视频节点已旁路"),
+        );
+        crate::ui::controls::progress_notice(
+            ctx,
+            "plugin-prepare",
+            "准备节点图",
+            self.pending.is_some().then_some("正在准备新图…"),
+        );
+        crate::ui::controls::observe_notice(
+            ctx,
+            "plugin-runtime",
+            "节点图运行失败",
+            crate::ui::controls::DialogIcon::Error,
+            self.error.as_deref(),
+        );
         if !*open {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && !ctx.any_popup_open()
+            && !ctx.text_edit_focused()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+        {
             *open = false;
             return;
         }
@@ -357,7 +422,11 @@ impl Controller {
             });
         if self.selected != before && self.enabled {
             self.watcher = None;
+            self.latest = None;
             self.watch();
+            if self.watcher.is_none() {
+                self.stop();
+            }
         }
         let mut enabled = self.enabled;
         if ui
@@ -382,14 +451,6 @@ impl Controller {
                         .show(ui, |ui| analysis.controller.menu(ui));
                 });
             }
-            crate::ui::controls::observe_notice(
-                ui.ctx(),
-                "plugin-video-bypass",
-                "视频节点异常",
-                crate::ui::controls::DialogIcon::Error,
-                (self.shared.video_failed.load(Ordering::Acquire) == active.revision)
-                    .then_some("视频节点已旁路"),
-            );
             let generated = self.shared.generated.load(Ordering::Relaxed);
             if generated > 0 {
                 ui.weak(format!(
@@ -398,19 +459,6 @@ impl Controller {
                 ));
             }
         }
-        crate::ui::controls::progress_notice(
-            ui.ctx(),
-            "plugin-prepare",
-            "准备节点图",
-            self.pending.is_some().then_some("正在准备新图…"),
-        );
-        crate::ui::controls::observe_notice(
-            ui.ctx(),
-            "plugin-runtime",
-            "节点图运行失败",
-            crate::ui::controls::DialogIcon::Error,
-            self.error.as_deref(),
-        );
         ui.horizontal(|ui| {
             if ui.button("刷新列表").clicked() {
                 match super::graph::list() {

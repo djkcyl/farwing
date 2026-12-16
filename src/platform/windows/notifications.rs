@@ -229,15 +229,19 @@ impl Native {
         Ok(data)
     }
     fn remove(&mut self, key: &str) -> Result<()> {
-        if let Some((_, notification)) = self.shown.get(key) {
-            self.notifier.Hide(notification)?;
+        // Always remove from `self.shown` first. WinRT ToastNotifier::Hide
+        // returns an error whenever the toast was already clicked, dismissed,
+        // or expired; failing before removing `key` would wedge all future toasts.
+        if let Some((_, notification)) = self.shown.remove(key) {
+            let _ = self.notifier.Hide(&notification);
         }
-        ToastNotificationManager::History()?.RemoveGroupedTagWithId(
-            &HSTRING::from(&key[..16]),
-            &HSTRING::from(GROUP),
-            &HSTRING::from(AUMID),
-        )?;
-        self.shown.remove(key);
+        if let Ok(history) = ToastNotificationManager::History() {
+            let _ = history.RemoveGroupedTagWithId(
+                &HSTRING::from(&key[..16]),
+                &HSTRING::from(GROUP),
+                &HSTRING::from(AUMID),
+            );
+        }
         Ok(())
     }
     pub fn clear(&mut self) -> Result<()> {

@@ -145,7 +145,9 @@ impl Session {
                         self.active_encoder = None;
                         self.send_capability(signal).await?;
                         while let Some(data) = self.early_soac.pop_front() {
-                            self.soac(&data, signal).await?;
+                            if let Err(error) = self.soac(&data, signal).await {
+                                tracing::warn!(%error, "host early SOAC event rejected");
+                            }
                         }
                     }
                     Ok(prepared) => prepared.peer.close().await,
@@ -567,6 +569,7 @@ impl Session {
                                 options.client_type,
                             ),
                             options.clipboard_level(),
+                            options.private_screen_level(),
                             options.file_capabilities(),
                             data_only,
                             update_resume,
@@ -639,12 +642,9 @@ impl Session {
                     return Ok(());
                 }
                 if args.first().is_some_and(|v| {
-                    v.get("ice_id")
+                    v.get("app_control_id")
                         .and_then(Value::as_str)
-                        .is_some_and(|id| id != self.ice_id)
-                        || v.get("app_control_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| id != self.app_control_id)
+                        .is_some_and(|id| id != self.app_control_id)
                 }) {
                     return Ok(());
                 }

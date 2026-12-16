@@ -377,7 +377,10 @@ impl Editor {
                                             reachable,
                                             url: url.as_deref(),
                                             probing: status.probing,
-                                            can_probe: rule.protocol == super::Protocol::Tcp,
+                                            can_probe: rule.protocol == super::Protocol::Tcp
+                                                && snapshot.enabled
+                                                && rule.enabled
+                                                && status.listening,
                                             enabled: rule.enabled,
                                             color,
                                         },

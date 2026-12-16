@@ -29,6 +29,7 @@ pub(crate) mod notifications;
 pub(crate) mod nvenc;
 pub(crate) mod power_request;
 pub(crate) mod preprocess;
+pub(crate) mod privacy_screen;
 pub(crate) mod qsv;
 pub(crate) mod qsv_allocator;
 pub(crate) mod registry;

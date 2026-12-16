@@ -54,6 +54,7 @@ impl NetworkControl {
     pub(crate) fn configure(&self, relay: bool, forced: bool, has_turns: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.view.relay_enabled = relay;
+        state.view.error = None;
         state.forced = forced;
         state.has_turns = has_turns;
     }
@@ -63,6 +64,7 @@ impl NetworkControl {
         state.connected = connected;
         if !connected {
             state.round_trip = None;
+            state.view.error = None;
         }
     }
 
@@ -188,6 +190,7 @@ impl NetworkControl {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.connected = false;
         state.view.pending = false;
+        state.view.error = None;
         state.waiting_since = None;
     }
 }

@@ -71,25 +71,12 @@ impl Controller {
         let (Some(text), Some(file)) = (binding.text.upgrade(), binding.file.upgrade()) else {
             return;
         };
-        let (endpoint, mut output) =
+        let (endpoint, control_rx, bulk_rx) =
             Endpoint::with_input_flags(Role::Controller, self.1.clone(), self.2.clone());
         if let Some(rate) = &binding.file_rate {
             endpoint.set_file_limiter(rate.clone());
         }
         endpoint.enable(binding.enabled);
-        let (control_tx, control_rx) = mpsc::channel(16);
-        let (bulk_tx, bulk_rx) = mpsc::channel(8);
-        let state = Arc::downgrade(&self.0);
-        let active = endpoint.clone();
-        binding.workers.push(tokio::spawn(async move {
-            while let Some(packet) = output.recv().await {
-                let sender = if packet.bulk { &bulk_tx } else { &control_tx };
-                if sender.try_send(packet.data).is_err() {
-                    fail(&state, &active, "拖放发送队列已满".into());
-                    break;
-                }
-            }
-        }));
         binding.workers.push(tokio::spawn(write(
             text,
             control_rx,
@@ -279,14 +266,15 @@ fn fail(state: &Weak<Mutex<Binding>>, endpoint: &Endpoint, error: String) {
 }
 async fn write(
     channel: Arc<RTCDataChannel>,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<Outgoing>,
     bulk: bool,
     state: Weak<Mutex<Binding>>,
     endpoint: Endpoint,
 ) {
     let stop = endpoint.stop_token();
     loop {
-        let data = tokio::select! { _=stop.cancelled()=>break, v=input.recv()=>match v {Some(v)=>v,None=>break} };
+        let packet = tokio::select! { _=stop.cancelled()=>break, v=input.recv()=>match v {Some(v)=>v,None=>break} };
+        let data = packet.data;
         let sending = tokio::time::timeout(Duration::from_secs(30), async {
             while channel.buffered_amount().await + data.len() > 2 * 1024 * 1024 {
                 tokio::select! { _=stop.cancelled()=>anyhow::bail!("拖放已结束"), _=tokio::time::sleep(Duration::from_millis(5))=>{} }

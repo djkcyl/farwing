@@ -51,12 +51,13 @@ pub(crate) fn secure_directory(path: &Path) -> Result<()> {
 
 pub(crate) fn reject_reparse(path: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
-    if path.exists() {
-        ensure!(
-            std::fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0
-                == 0,
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
             "组件目录不可为重解析点"
-        );
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
@@ -107,5 +108,8 @@ impl Drop for Staging {
             let _ = std::fs::remove_file(path);
         }
         let _ = std::fs::remove_dir(&self.path);
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 }

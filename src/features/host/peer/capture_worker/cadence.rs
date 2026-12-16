@@ -74,19 +74,6 @@ impl Drop for WaitTimer {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-#[derive(Default)]
-struct WaitTimer;
-
-#[cfg(not(target_os = "windows"))]
-impl WaitTimer {
-    fn sleep(&self, duration: Duration) {
-        if !duration.is_zero() {
-            std::thread::sleep(duration);
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Cadence {
     fps: u32,

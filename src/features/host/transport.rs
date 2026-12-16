@@ -187,21 +187,6 @@ mod timer {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-mod timer {
-    use std::time::Instant;
-
-    #[derive(Default)]
-    pub(super) struct HighResTimer;
-
-    impl HighResTimer {
-        pub(super) async fn sleep_until(&mut self, deadline: Instant) {
-            if deadline > Instant::now() {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-            }
-        }
-    }
-}
 fn format_attributes(epoch: u64) -> Attributes {
     let mut attributes = Attributes::new();
     attributes.insert(FORMAT_EPOCH_ATTRIBUTE, epoch as usize);
@@ -227,7 +212,6 @@ struct FrameMeta {
     timestamp: u32,
     keyframe: bool,
     captured: Option<Instant>,
-    first_delay: Option<u16>,
 }
 struct History {
     format: Option<super::format::Format>,
@@ -817,7 +801,6 @@ impl Transport {
             timestamp,
             keyframe,
             captured,
-            first_delay: None,
         });
         drop(history);
         if changed {
@@ -1049,27 +1032,16 @@ impl Transport {
         }
         let id = self.0.tcc_id.load(Ordering::Relaxed) as u8;
         let mut packet = packet.clone();
-        let [absolute, timing, sending_delay, offset] =
+        let [absolute, timing, _, offset] =
             self.0.timing_ids.load(Ordering::Relaxed).to_le_bytes();
         let now = Instant::now();
-        let (capture, delay) = {
-            let mut h = lock(&self.0.history);
+        let capture = {
+            let h = lock(&self.0.history);
             if h.primary == Some(packet.header.ssrc) {
-                if let Some(f) = h
-                    .frame
-                    .as_mut()
+                h.frame
+                    .as_ref()
                     .filter(|f| f.timestamp == packet.header.timestamp)
-                {
-                    let delay = f.captured.map(|at| {
-                        *f.first_delay.get_or_insert_with(|| {
-                            ((now.saturating_duration_since(at).as_micros() + 500) / 1000)
-                                .min(u16::MAX.into()) as u16
-                        })
-                    });
-                    (f.captured, delay)
-                } else {
-                    (None, None)
-                }
+                    .and_then(|f| f.captured)
             } else if h
                 .rtx
                 .as_ref()
@@ -1077,9 +1049,9 @@ impl Transport {
                 && packet.payload.len() >= 2
             {
                 let seq = u16::from_be_bytes([packet.payload[0], packet.payload[1]]);
-                (h.packets.get(&seq).and_then(|p| p.captured), None)
+                h.packets.get(&seq).and_then(|p| p.captured)
             } else {
-                (None, None)
+                None
             }
         };
         if absolute != 0 && packet.header.get_extension(absolute).is_some() {
@@ -1110,13 +1082,6 @@ impl Transport {
                     .header
                     .set_extension(offset, Bytes::copy_from_slice(&ticks.to_be_bytes()[1..]))?;
             }
-        }
-        if let Some(delay) = delay
-            .filter(|_| sending_delay != 0 && packet.header.get_extension(sending_delay).is_some())
-        {
-            packet
-                .header
-                .set_extension(sending_delay, Bytes::copy_from_slice(&delay.to_be_bytes()))?;
         }
         if id > 14 && packet.header.extension_profile != 0x1000 {
             packet.header.extension = true;
@@ -1877,7 +1842,6 @@ impl Transport {
             let index = match ext.uri.as_str() {
                 "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time" => 0,
                 "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => 1,
-                "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay" => 2,
                 "urn:ietf:params:rtp-hdrext:toffset" => 3,
                 _ => continue,
             };

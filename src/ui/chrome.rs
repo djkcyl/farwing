@@ -459,9 +459,9 @@ pub(crate) fn resize_regions(
     ui: &mut egui::Ui,
     window: &Window,
     mut handle: impl FnMut(&egui::Response, ResizeDirection),
-) {
+) -> bool {
     if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
-        return;
+        return false;
     }
     let rect = ui.max_rect();
     // Page panels own the background layer. Keep the narrow resize handles
@@ -543,11 +543,20 @@ pub(crate) fn resize_regions(
             .on_hover_cursor(cursor);
         handle(&response, direction);
     }
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WindowMoveState {
     start: Option<(POINT, PhysicalPosition<i32>)>,
+}
+
+impl WindowMoveState {
+    pub(crate) fn cancel(&mut self) {
+        if self.start.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
 }
 
 pub(crate) fn constrain_drag_position(
@@ -575,7 +584,7 @@ pub(crate) fn update_nonmodal_window_move(
     state: &mut WindowMoveState,
 ) {
     if window.fullscreen().is_some() {
-        state.start = None;
+        state.cancel();
         return;
     }
     if response.double_clicked() {
@@ -658,6 +667,14 @@ pub(crate) struct WindowResizeState {
     pub(crate) requested_render_size: Option<PhysicalSize<u32>>,
 }
 
+impl WindowResizeState {
+    pub(crate) fn cancel(&mut self) {
+        if self.start.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WindowResizeStart {
     cursor: POINT,
@@ -691,7 +708,10 @@ pub(crate) fn update_nonmodal_window_resize(
         }
     }
     let primary_down = ctx.input(|input| input.pointer.primary_down());
-    if primary_down && let Some(start) = state.start {
+    if primary_down
+        && let Some(start) = state.start
+        && start.direction == direction
+    {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
             state.requested_render_size = Some(apply_absolute_resize(
@@ -704,10 +724,13 @@ pub(crate) fn update_nonmodal_window_resize(
             ));
         }
     }
-    if response.drag_stopped() || !primary_down {
-        if state.start.take().is_some() {
-            let _ = unsafe { ReleaseCapture() };
-        }
+    if !primary_down
+        || (response.drag_stopped()
+            && state
+                .start
+                .is_some_and(|start| start.direction == direction))
+    {
+        state.cancel();
     }
 }
 

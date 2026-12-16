@@ -9,7 +9,7 @@ pub(super) struct Wake(Handle);
 // Event handles support concurrent SetEvent/wait; Arc owners keep them alive.
 unsafe impl Send for Wake {}
 unsafe impl Sync for Wake {}
-const PREFIX: &str = "Global\\OpenUUYC.Clipboard.Wake.";
+const PREFIX: &str = "Local\\OpenUUYC.Clipboard.Wake.";
 impl Wake {
     pub fn new() -> Result<Self> {
         Ok(Self(Handle(unsafe {

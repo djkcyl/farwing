@@ -2101,6 +2101,9 @@ impl Parser {
             let mut start_sb = 0;
 
             while start_sb < sb_cols {
+                if i >= MAX_TILE_COLS {
+                    return Err(format!("Invalid tile_cols {}", i + 1));
+                }
                 self.mi_col_starts[i] = start_sb << sb_shift;
                 i += 1;
                 start_sb += tile_width_sb;
@@ -2108,10 +2111,6 @@ impl Parser {
 
             self.mi_col_starts[i] = self.mi_cols;
             self.tile_cols = i as _;
-
-            if self.tile_cols > MAX_TILE_COLS as u32 {
-                return Err(format!("Invalid tile_cols {}", self.tile_cols));
-            }
 
             /* compute this anyways */
             while i >= 1 {
@@ -2142,6 +2141,9 @@ impl Parser {
             let mut start_sb = 0;
 
             while start_sb < sb_rows {
+                if i >= MAX_TILE_ROWS {
+                    return Err(format!("Invalid tile_rows {}", i + 1));
+                }
                 self.mi_row_starts[i] = start_sb << sb_shift;
                 i += 1;
                 start_sb += tile_height_sb;
@@ -2149,10 +2151,6 @@ impl Parser {
 
             self.mi_row_starts[i] = self.mi_rows;
             self.tile_rows = i as _;
-
-            if self.tile_rows > MAX_TILE_ROWS as u32 {
-                return Err(format!("Invalid tile_rows {}", self.tile_cols));
-            }
 
             /* compute this anyways */
             while i >= 1 {
@@ -2168,6 +2166,9 @@ impl Parser {
             let mut i = 0;
 
             while start_sb < sb_cols {
+                if i >= MAX_TILE_COLS {
+                    return Err(format!("Invalid tile_cols {}", i + 1));
+                }
                 self.mi_col_starts[i] = start_sb << sb_shift;
 
                 let max_width = std::cmp::min(sb_cols - start_sb, max_tile_width_sb);
@@ -2194,6 +2195,9 @@ impl Parser {
             let mut start_sb = 0;
             let mut i = 0;
             while start_sb < sb_rows {
+                if i >= MAX_TILE_ROWS {
+                    return Err(format!("Invalid tile_rows {}", i + 1));
+                }
                 self.mi_row_starts[i] = start_sb << sb_shift;
                 let max_height = std::cmp::min(sb_rows - start_sb, max_tile_height_sb);
                 ti.height_in_sbs_minus_1[i] = r.read_ns(max_height.try_into().unwrap())?;

@@ -79,11 +79,20 @@ impl ConnectionCore {
             .set_local_description(offer)
             .await
             .context("install SDP offer")?;
-        apply_uu_application_attributes_for_role(&mut wire, streams, Some(2))?;
+        let offer_kcp = self
+            .control
+            .negotiated_version()
+            .or_else(|| (!restart).then_some(2));
+        apply_uu_application_attributes_for_role(&mut wire, streams, offer_kcp, None)?;
         Ok(wire)
     }
 
-    pub async fn answer(&self, streams: &str, mixed_kcp: Option<u8>) -> Result<String> {
+    pub async fn answer(
+        &self,
+        streams: &str,
+        mixed_kcp: Option<u8>,
+        remote_max_message_size: Option<u32>,
+    ) -> Result<String> {
         let answer = self
             .connection
             .create_answer(None)
@@ -99,7 +108,12 @@ impl ConnectionCore {
             .await
             .context("missing local SDP answer")?
             .sdp;
-        apply_uu_application_attributes_for_role(&mut wire, streams, mixed_kcp)?;
+        apply_uu_application_attributes_for_role(
+            &mut wire,
+            streams,
+            mixed_kcp,
+            remote_max_message_size,
+        )?;
         Ok(wire)
     }
 

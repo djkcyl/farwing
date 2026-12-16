@@ -46,7 +46,7 @@ pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled:
         },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response.on_hover_text(label)
+    response.on_hover_text(label).on_disabled_hover_text(label)
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +138,7 @@ pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Respo
         },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response.on_hover_text(label)
+    response.on_hover_text(label).on_disabled_hover_text(label)
 }
 
 pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {

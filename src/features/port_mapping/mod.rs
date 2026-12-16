@@ -125,7 +125,7 @@ impl Transport {
         .context("端口转发数据通道未就绪")
     }
     pub(crate) fn receive(&self, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.len() < WIRE_LIMIT, "端口转发消息过大");
+        ensure!(bytes.len() <= WIRE_LIMIT, "端口转发消息过大");
         let Some(frame) = crate::features::stream_control::decode_port_mapping(bytes)? else {
             return Ok(());
         };

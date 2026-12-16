@@ -166,7 +166,9 @@ pub(crate) struct Screens {
     source_generation: u16,
     initial: Option<capture::Screen>,
     deferred: Option<Deferred>,
+    deferred_setting: Option<crate::features::stream_control::publisher::DeferredCaptureSetting>,
     before_super: Option<actions::Running>,
+    before_privacy: Option<actions::Running>,
     headless: headless::State,
 }
 pub(crate) struct Deferred {
@@ -177,6 +179,15 @@ pub(crate) struct Deferred {
 impl Screens {
     pub(crate) fn update_media_intent(&self) -> VideoConfig {
         self.base
+    }
+    pub(crate) fn cursor_capture(&self) -> bool {
+        self.slots
+            .iter()
+            .find(|s| s.screen.is_some())
+            .map_or(self.base.cursor_capture, |s| lock(&s.config).cursor_capture)
+    }
+    pub(crate) fn current_entitlements(&self) -> Option<crate::protocol::entitlements::Snapshot> {
+        self.entitlements.clone()
     }
     pub(crate) async fn resume_capture(&mut self) -> Result<()> {
         if let Some(id) = self.prepare_video().await? {
@@ -258,6 +269,22 @@ impl Screens {
             slot.negotiated = negotiated;
             *lock(&slot.config) = prepared.config;
         }
+        if let Some(pending) = self.deferred_setting.take() {
+            let mut next = self.base;
+            next.entitlement_quality_limit = self.entitlement_quality_limit();
+            match pending.apply(&prepared.screen, &mut next, &self.slots[0].negotiated) {
+                Ok(true) => {
+                    self.base = next;
+                    for slot in &mut self.slots {
+                        *lock(&slot.config) = next;
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "deferred capture setting ignored after video preparation");
+                }
+            }
+        }
         *lock(&self.reports.capabilities) = Some(capabilities);
         self.reports
             .current
@@ -284,6 +311,23 @@ impl Screens {
     }
     pub(crate) fn set_media_default(&mut self, config: VideoConfig) {
         self.base = config;
+    }
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+    pub(crate) fn store_deferred_setting(
+        &mut self,
+        setting: crate::features::stream_control::publisher::DeferredCaptureSetting,
+    ) {
+        self.deferred_setting = Some(setting);
+    }
+    pub(crate) fn primary_screen(&self) -> Option<capture::Screen> {
+        let catalog = lock(&self.reports.catalog);
+        catalog
+            .iter()
+            .find(|s| s.screen.primary)
+            .or(catalog.first())
+            .map(|s| s.screen.clone())
     }
     pub(crate) fn handshake_source(&self) -> Option<capture::Screen> {
         self.initial.clone()
@@ -379,7 +423,9 @@ impl Screens {
             source_generation: 0,
             initial: selected.clone(),
             deferred,
+            deferred_setting: None,
             before_super: None,
+            before_privacy: None,
             headless: Default::default(),
         };
         let started = std::time::Instant::now();
@@ -400,19 +446,17 @@ impl Screens {
     pub fn update_entitlements(&mut self, data: &str, server_time: i64) -> Result<()> {
         let snapshot = crate::protocol::entitlements::Schedule::parse(data).and_then(|schedule| {
             crate::protocol::entitlements::Snapshot::new(schedule, server_time)
-        });
-        self.entitlements = snapshot.as_ref().ok().cloned();
+        })?;
+        tracing::info!(
+            features = snapshot.schedule.features.len(),
+            server_time = snapshot.server_time(),
+            quality_limit = snapshot.quality_limit(),
+            "controller entitlements synchronized"
+        );
+        self.entitlements = Some(snapshot);
         self.transfer_rates.snapshot(self.entitlements.clone());
         self.refresh_entitlement_limits();
-        if let Ok(snapshot) = &snapshot {
-            tracing::info!(
-                features = snapshot.schedule.features.len(),
-                server_time = snapshot.server_time(),
-                quality_limit = snapshot.quality_limit(),
-                "controller entitlements synchronized"
-            );
-        }
-        snapshot.map(|_| ())
+        Ok(())
     }
     pub fn entitlement_delay(&self) -> Duration {
         self.entitlements

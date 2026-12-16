@@ -28,9 +28,12 @@ pub(crate) struct Entitlements {
 }
 
 impl Entitlements {
-    pub fn allows(&self, feature: &str, value: Option<serde_json::Value>) -> bool {
+    pub fn enforced(&self) -> bool {
         let now = self.server_time();
-        if self.checkpoint_at.is_none_or(|t| now < t) || now >= self.expired_at {
+        self.checkpoint_at.is_some_and(|t| now >= t) && now < self.expired_at
+    }
+    pub fn allows(&self, feature: &str, value: Option<serde_json::Value>) -> bool {
+        if !self.enforced() {
             return true;
         }
         self.snapshot.allows(feature, value)
@@ -147,4 +150,46 @@ fn verify_response(headers: &HeaderMap, body: &[u8], nonce: &str) -> Result<()> 
     )
     .verify(&data, &signature)
     .map_err(|_| anyhow::anyhow!("权益响应签名校验失败"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_free_limits_and_enforced_respects_checkpoint() {
+        let free = Schedule::builtin_free();
+        let snap = Snapshot::new(free, 1_000).unwrap();
+        let ft = snap.current("file_transport").expect("file_transport period");
+        assert_eq!(ft.limit["max_total_speed"].as_i64(), Some(1_000_000));
+        assert!(snap.current("port_mapping").is_none());
+
+        // server_time is ~1000:
+        // checkpoint_at > 1000 -> not yet enforced
+        let before = Entitlements {
+            version: 1,
+            expired_at: 2_000,
+            checkpoint_at: Some(1_500),
+            snapshot: snap.clone(),
+        };
+        assert!(!before.enforced());
+
+        // checkpoint_at <= 1000 < expired_at -> enforced
+        let active = Entitlements {
+            version: 1,
+            expired_at: 2_000,
+            checkpoint_at: Some(900),
+            snapshot: snap.clone(),
+        };
+        assert!(active.enforced());
+
+        // expired_at <= 1000 -> not enforced
+        let expired = Entitlements {
+            version: 1,
+            expired_at: 1_000,
+            checkpoint_at: Some(900),
+            snapshot: snap,
+        };
+        assert!(!expired.enforced());
+    }
 }

@@ -127,8 +127,9 @@ impl DeviceCenterApp {
         let mut close = false;
         let modal=egui::Modal::new(egui::Id::new("wol-setup")).frame(crate::ui::controls::dialog_frame()).show(ctx,|ui|{
             ui.set_width(540.);
-            ui.label(RichText::new("远程开机设置").size(20.).strong());
-            ui.add_space(8.);
+            if crate::ui::controls::dialog_header(ui, "远程开机设置", crate::ui::controls::DialogIcon::Info, true) {
+                close = true;
+            }
             ui.horizontal(|ui|{
                 ui.label(match status.enabled{Some(true)=>"本设备：已允许远程开机",Some(false)=>"本设备：未允许远程开机",None=>"本设备：云端状态尚未确认"});
                 if ui.add_enabled(!busy,egui::Button::new("重新检查")).clicked(){action=Some(Action::Check);state.confirmed=false;}

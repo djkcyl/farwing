@@ -90,7 +90,6 @@ impl Capture {
         view: VideoTextureView,
         state: &Shared,
         at: Instant,
-        new_frame: bool,
     ) -> Result<()> {
         let generation = state.generation.load(Ordering::Acquire);
         for slot in &mut self.slots {
@@ -144,7 +143,7 @@ impl Capture {
             }
         }
         let now = Instant::now();
-        if !new_frame || now < self.next {
+        if now < self.next {
             return Ok(());
         }
         let Some(slot) = self.slots.iter_mut().find(|s| s.pending.is_none()) else {
@@ -161,7 +160,7 @@ impl Capture {
             context.ClearRenderTargetView(&self.target, &[0.0, 0.0, 0.0, 1.0]);
         }
         self.renderer
-            .draw(device, context, &self.target, texture, view, self.size, 0)?;
+            .draw(device, context, &self.target, texture, view, self.size)?;
         unsafe {
             context.OMSetRenderTargets(None, None);
             context.CopyResource(&slot.texture, &self.texture);

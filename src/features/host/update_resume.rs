@@ -54,16 +54,16 @@ impl MediaIntent {
     }
 
     fn apply(&self, params: &mut CaptureParams, initial: &CaptureParams) -> Result<()> {
+        ensure!((1..=144).contains(&self.fps), "更新前的帧率档位无效");
         params.fps = match self.fps {
-            30 => 1,
-            60 => 2,
-            90 => 3,
-            144 => 4,
-            _ => anyhow::bail!("更新前的帧率档位无效"),
+            1..=30 => 1,
+            31..=60 => 2,
+            61..=90 => 3,
+            _ => 4,
         };
         ensure!((1..=1000).contains(&self.fps_limit), "更新前的帧率限制无效");
         ensure!((1..=6).contains(&self.quality), "更新前的画质无效");
-        ensure!((2..=4).contains(&self.auto_quality), "更新前的自动画质无效");
+        ensure!((1..=4).contains(&self.auto_quality), "更新前的自动画质无效");
         ensure!(matches!(self.chroma, 1 | 3), "更新前的颜色格式无效");
         // fpsCount belongs to the saved request, not decoder capability. The
         // official reconnect builder emits its default 60 alongside fps=0,
@@ -175,5 +175,48 @@ pub(crate) fn clear(scope: &str) -> Result<()> {
     match SecretEntry::new(SERVICE, scope)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_intent_accepts_non_tier_requested_fps() {
+        let intent = MediaIntent {
+            fps: 120,
+            fps_limit: 120,
+            quality: 4,
+            auto_quality: 4,
+            bitrate: 15_000_000,
+            chroma: 1,
+            hdr: false,
+            cursor_capture: true,
+        };
+        let initial = CaptureParams {
+            fps: 0,
+            fps_count: 60,
+            quality: 2,
+            auto_quality: 2,
+            bitrate: 8_000_000,
+            chroma: 1,
+            hdr: false,
+            cursor_capture: true,
+            ..Default::default()
+        };
+        let mut restored = initial.clone();
+        intent.apply(&mut restored, &initial).expect("120fps valid");
+        assert_eq!(restored.fps, 4);
+        assert_eq!(restored.fps_count, 120);
+        assert_eq!(restored.quality, 4);
+
+        let mut tier_one = intent;
+        tier_one.auto_quality = 1;
+        let mut restored_tier_one = initial.clone();
+        tier_one
+            .apply(&mut restored_tier_one, &initial)
+            .expect("auto_quality 1 valid");
+        assert_eq!(restored_tier_one.auto_quality, 1);
     }
 }

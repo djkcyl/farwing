@@ -36,7 +36,9 @@ fn quality_segments(ui: &mut egui::Ui, quality: &mut Quality, tooltips: bool) ->
                 egui::Button::new(kbps.to_string()).selected(quality.kbps == kbps),
             );
             let response = if tooltips {
-                response.on_hover_text(label(kbps))
+                response
+                    .on_hover_text(label(kbps))
+                    .on_disabled_hover_text("正在应用音质设置，请稍候")
             } else {
                 response
             };

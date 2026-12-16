@@ -44,6 +44,10 @@ impl Timeline {
             self.ntp_anchor.1 + self.ntp_anchor.0.elapsed(),
         )
     }
+    pub(super) fn rtp_now(&self) -> u32 {
+        self.origin
+            .wrapping_add(((self.started.elapsed().as_micros() * 9) / 100) as u32)
+    }
 }
 pub(super) fn spawn_rtcp_reader(
     sender: Arc<RTCRtpSender>,
@@ -65,6 +69,27 @@ pub(super) fn spawn_rtcp_reader(
                 Err(_) => break,
             };
             let params = sender.get_parameters().await;
+            let mut reported_ssrcs = Vec::new();
+            for r in &reports {
+                let blocks = r
+                    .as_any()
+                    .downcast_ref::<webrtc::rtcp::receiver_report::ReceiverReport>()
+                    .map(|rr| rr.reports.as_slice())
+                    .or_else(|| {
+                        r.as_any()
+                            .downcast_ref::<webrtc::rtcp::sender_report::SenderReport>()
+                            .map(|sr| sr.reports.as_slice())
+                    });
+                if let Some(list) = blocks {
+                    for b in list {
+                        if !reported_ssrcs.contains(&b.ssrc) {
+                            reported_ssrcs.push(b.ssrc);
+                        }
+                    }
+                }
+            }
+            let compound_matches_sender = reported_ssrcs.len() == 1
+                && params.encodings.iter().any(|e| e.ssrc == reported_ssrcs[0]);
             for report in reports {
                 if let Some(nack) = report
                     .as_any()
@@ -72,6 +97,27 @@ pub(super) fn spawn_rtcp_reader(
                     )
                 {
                     transport.nack(nack);
+                }
+                if let Some(raw) = report
+                    .as_any()
+                    .downcast_ref::<webrtc::rtcp::raw_packet::RawPacket>()
+                    && let Some((ssrc, rtp_ts)) = crate::transport::rtc::parse_iwq_app_packet(&raw.0)
+                    && (compound_matches_sender
+                        || params.encodings.iter().any(|e| e.ssrc == ssrc))
+                {
+                    // Official streamer.dll `sub_18052DC68`: 90 kHz delta -> ms (< 10001 ms).
+                    let delta_ticks = timeline.rtp_now().wrapping_sub(rtp_ts);
+                    let latency_ms = if delta_ticks < 900_090 {
+                        delta_ticks / 90
+                    } else {
+                        0
+                    };
+                    tracing::debug!(
+                        ssrc,
+                        rtp_ts,
+                        latency_ms,
+                        "host received RTCP APP iw-q end-to-end frame latency"
+                    );
                 }
                 let reports = report
                     .as_any()
@@ -228,6 +274,7 @@ impl Worker {
         let owner_keyframe = keyframe.clone();
         let owner_transport = transport.clone();
         let failed_publication = publication.clone();
+        let sending_publication = publication.clone();
         let sending_formats = negotiated.clone();
         let sending_keyframe = keyframe.clone();
         let source_missing = Arc::new(AtomicBool::new(false));
@@ -297,6 +344,7 @@ impl Worker {
             let capture_index_bytes = Bytes::copy_from_slice(&capture_index.to_be_bytes());
             let mut awaiting_keyframe = false;
             let mut cached_codecs_len = usize::MAX;
+            let mut last_captured_at = None::<Instant>;
             loop {
                 let value = tokio::select! {_ = send_cancel.cancelled()=>break,v=frames.recv()=>v};
                 let Some(frame) = value else { break };
@@ -329,9 +377,16 @@ impl Worker {
                 let extensions = parameters.header_extensions;
                 let color =
                     Bytes::from(crate::features::host::format::color_extension(frame.color));
-                let headers:Vec<_>=extensions.iter().filter(|e|frame.timing.is_some() || !matches!(e.uri.as_str(),
-                    "http://www.webrtc.org/experiments/rtp-hdrext/video-timing"|"http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay")).cloned().collect();
-                let base: Vec<_> = headers
+                let headers: Vec<_> = extensions
+                    .iter()
+                    .filter(|e| {
+                        frame.timing.is_some()
+                            || e.uri.as_str()
+                                != "http://www.webrtc.org/experiments/rtp-hdrext/video-timing"
+                    })
+                    .cloned()
+                    .collect();
+                let first: Vec<_> = headers
                     .iter()
                     .filter(|e| {
                         !matches!(
@@ -342,11 +397,41 @@ impl Worker {
                     })
                     .cloned()
                     .collect();
+                let last: Vec<_> = headers
+                    .iter()
+                    .filter(|e| e.uri.as_str() != crate::transport::rtc::VIDEO_CAPTURE_STALL_MS_URI)
+                    .cloned()
+                    .collect();
+                let base: Vec<_> = headers
+                    .iter()
+                    .filter(|e| {
+                        !matches!(
+                            e.uri.as_str(),
+                            "http://www.webrtc.org/experiments/rtp-hdrext/color-space"
+                                | "http://www.webrtc.org/experiments/rtp-hdrext/video-timing"
+                                | crate::transport::rtc::VIDEO_CAPTURE_STALL_MS_URI
+                        )
+                    })
+                    .cloned()
+                    .collect();
                 let repair:Vec<_>=extensions.iter().filter(|e|matches!(e.uri.as_str(),"urn:ietf:params:rtp-hdrext:sdes:mid"|"http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01")).cloned().collect();
                 let mixed = color.len() > 16 || extensions.iter().any(|e| e.id > 14);
                 let header = maximum_header(&headers, track.mid_len(), color.len(), mixed);
+                let first_header = maximum_header(&first, track.mid_len(), color.len(), mixed);
+                let last_header = maximum_header(&last, track.mid_len(), color.len(), mixed);
                 let base_header = maximum_header(&base, track.mid_len(), color.len(), mixed);
                 let repair_header = maximum_header(&repair, track.mid_len(), color.len(), mixed);
+                let packet_header_size = |i: usize, count: usize| {
+                    if i == 0 && i + 1 == count {
+                        header
+                    } else if i == 0 {
+                        first_header
+                    } else if i + 1 == count {
+                        last_header
+                    } else {
+                        base_header
+                    }
+                };
                 let mtu = transport.payload_limit(header, repair_header);
                 let payloads = match frame.format.codec {
                     crate::features::host::format::Codec::H264 => {
@@ -375,17 +460,44 @@ impl Worker {
                         .iter()
                         .enumerate()
                         .map(|(i, p)| {
-                            transport.wire_size(
-                                p.len() + if i + 1 == count { header } else { base_header },
-                            )
+                            transport.wire_size(p.len() + packet_header_size(i, count))
                         })
                         .sum(),
                 );
+                let target_fps = u64::from(sending_publication.borrow().fps.max(1));
+                let nominal_ms = (1000 + target_fps - 1) / target_fps;
+                let capture_stall_ms: u16 = frame
+                    .timing
+                    .map(|t| {
+                        let stall = if !frame.is_new {
+                            0
+                        } else {
+                            last_captured_at
+                                .map(|prev| {
+                                    let gap_ms = t
+                                        .captured
+                                        .saturating_duration_since(prev)
+                                        .as_millis()
+                                        as u64;
+                                    // Ignore long idle/pause gaps (> 500ms) so static desktop
+                                    // transitions do not report bogus capture stalls.
+                                    if gap_ms > 500 {
+                                        0
+                                    } else {
+                                        gap_ms.saturating_sub(nominal_ms)
+                                    }
+                                })
+                                .unwrap_or(0)
+                        };
+                        last_captured_at = Some(t.captured);
+                        stall.min(u64::from(u16::MAX)) as u16
+                    })
+                    .unwrap_or(0);
                 // Resolve negotiated RTP extension IDs once per frame instead of
                 // matching 8 URI strings per packet.
                 let mut ext_abs_send_time = None::<u8>;
                 let mut ext_toffset = None::<u8>;
-                let mut ext_sending_delay = None::<u8>;
+                let mut ext_capture_stall_ms = None::<u8>;
                 let mut ext_video_timing = None::<u8>;
                 let mut ext_capture_index = None::<u8>;
                 let mut ext_is_new = None::<u8>;
@@ -398,8 +510,8 @@ impl Worker {
                             ext_abs_send_time = Some(id)
                         }
                         "urn:ietf:params:rtp-hdrext:toffset" => ext_toffset = Some(id),
-                        "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay" => {
-                            ext_sending_delay = Some(id)
+                        crate::transport::rtc::VIDEO_CAPTURE_STALL_MS_URI => {
+                            ext_capture_stall_ms = Some(id)
                         }
                         "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => {
                             ext_video_timing = Some(id)
@@ -451,8 +563,8 @@ impl Worker {
                     if let Some(id) = ext_toffset {
                         set_ext(id, Bytes::from_static(&[0, 0, 0]));
                     }
-                    if let Some(id) = ext_sending_delay.filter(|_| frame.timing.is_some()) {
-                        set_ext(id, Bytes::from_static(&[0, 0]));
+                    if let Some(id) = ext_capture_stall_ms.filter(|_| index == 0) {
+                        set_ext(id, Bytes::copy_from_slice(&capture_stall_ms.to_be_bytes()));
                     }
                     if let Some(id) = ext_video_timing.filter(|_| is_last && frame.timing.is_some())
                     {
@@ -516,7 +628,7 @@ impl Worker {
                         }
                     }
                     queued.sent(transport.wire_size(
-                        payload_len + if is_last { header } else { base_header },
+                        payload_len + packet_header_size(index, count),
                     ));
                     frame_packets += 1;
                     frame_octets += payload_len as u64;

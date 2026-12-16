@@ -112,12 +112,19 @@ pub(crate) struct Snapshot {
     pub connection_generation: u64,
     pub connecting: bool,
     pub error: Option<String>,
+    pub error_seq: u64,
     pub local: Listing,
     pub remote: Listing,
     pub records: Vec<Arc<Record>>,
     pub progress: HashMap<String, Progress>,
     pub takeover: Option<crate::account::api::DeviceInfo>,
     pub operation_busy: bool,
+}
+impl Snapshot {
+    fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.error_seq = self.error_seq.wrapping_add(1);
+    }
 }
 pub(crate) enum Command {
     Connect,
@@ -166,6 +173,12 @@ impl Handle {
     pub fn snapshot(&self) -> Snapshot {
         lock(&self.service.state).clone()
     }
+    pub fn clear_error(&self, seq: u64) {
+        let mut s = lock(&self.service.state);
+        if s.error_seq == seq {
+            s.error = None;
+        }
+    }
     pub fn send(&self, c: Command) -> Result<()> {
         let power = crate::platform::suspend::state();
         ensure!(!power.suspended, "系统正在休眠，操作未发送");
@@ -209,7 +222,7 @@ impl Repository {
         Ok(())
     }
     pub fn report(&self, error: String) {
-        lock(&self.view).error = Some(error);
+        lock(&self.view).set_error(error);
     }
     pub fn transferred(&self, key: &str) -> u64 {
         lock(&self.view).progress.get(key).map_or(0, |p| p.bytes)
@@ -323,7 +336,7 @@ pub(crate) fn start(
         )
         .await
         {
-            lock(&state).error = Some(format!("{e:#}"));
+            lock(&state).set_error(format!("{e:#}"));
         }
         {
             let mut s = lock(&state);
@@ -358,7 +371,7 @@ async fn connect(
         .find(|d| d.device_id == device.device_id)
         .context("设备已不在当前账号中")?;
     ensure!(
-        matches!(d.platform, 1 | 4)
+        matches!(d.platform, 1 | 4 | 8)
             && d.device_id != client.device_id()
             && d.is_connected()
             && d.controllable
@@ -435,9 +448,9 @@ async fn run(
                 snapshot.takeover = None;
                 snapshot.remote.busy = false;
                 snapshot.local.busy = false;
-                snapshot
-                    .error
-                    .get_or_insert_with(|| "系统休眠，传输已暂停；唤醒后可手动继续".into());
+                if snapshot.error.is_none() {
+                    snapshot.set_error("系统休眠，传输已暂停；唤醒后可手动继续".into());
+                }
             }
             // Reopening the read-only browser is safe; paused writes require
             // an explicit Resume command in the new awake period.
@@ -476,14 +489,10 @@ async fn run(
             let attempt_stop = stop.child_token();
             let attempt_future = async {
                 let c = connect(&client, &device, options, &attempt_stop, approval.take()).await?;
-                let ready = tokio::select! {biased;_=attempt_stop.cancelled()=>Err(anyhow::anyhow!("已取消")),v=c.wait_port_mapping_ready()=>v};
+                let ready = tokio::select! {biased;_=attempt_stop.cancelled()=>Err(anyhow::anyhow!("已取消")),v=c.wait_file_transfer_ready()=>v};
                 if let Err(e) = ready {
                     let _ = c.close().await;
                     return Err(e);
-                }
-                if !c.stream_control_handle().file_transfer().supported() {
-                    let _ = c.close().await;
-                    anyhow::bail!("被控端不支持当前文件传输协议");
                 }
                 Ok(c)
             };
@@ -511,11 +520,13 @@ async fn run(
                 }
                 Err(e) if !cancelled => {
                     let mut s = lock(&state);
-                    s.error = Some(format!("{e:#}"));
                     if let Some(v) =
                         e.downcast_ref::<crate::session::controller::takeover::Required>()
                     {
+                        s.error = None;
                         s.takeover = Some(v.0.clone());
+                    } else {
+                        s.set_error(format!("{e:#}"));
                     }
                 }
                 Err(_) => {}
@@ -540,7 +551,7 @@ async fn run(
             wire = None;
             let mut s = lock(&state);
             s.connected = false;
-            s.error = Some("被控端已关闭连接权限，传输已暂停".into());
+            s.set_error("被控端已关闭连接权限，传输已暂停".into());
         }
         if alive.as_ref().is_some_and(|a| a.is_finished()) {
             let result = alive.take().unwrap().await;
@@ -556,7 +567,7 @@ async fn run(
             let mut s = lock(&state);
             s.connected = false;
             s.remote.busy = false;
-            s.error = Some(match result {
+            s.set_error(match result {
                 Ok(Err(e)) => format!("连接已结束：{e}"),
                 _ => "连接已结束，任务已暂停".into(),
             });
@@ -708,7 +719,10 @@ async fn run(
                     }
                 }
                 Command::Browse(remote, path) => {
-                    ensure!(!path.contains('\0') && path.len() < 65536, "目录路径无效");
+                    ensure!(
+                        !path.is_empty() && !path.contains('\0') && path.len() < 65536,
+                        "目录路径无效"
+                    );
                     let token = if remote {
                         remote_query.cancel();
                         remote_query = stop.child_token();
@@ -873,7 +887,7 @@ async fn run(
                         s.operation_busy = false;
                         s.mutation = s.mutation.wrapping_add(1);
                         if let Err(e) = result {
-                            s.error = Some(format!("{e:#}"));
+                            s.set_error(format!("{e:#}"));
                         } else {
                             s.error = None;
                             s.remote.revision += 1;
@@ -1084,9 +1098,6 @@ async fn manage_current(
             return Ok(());
         }
         let req = match kind {
-            0 => Req::DirCreate(FileDirCreate {
-                path: join_remote(&path, &name),
-            }),
             1 => {
                 let parent = super::paths::split(&path)
                     .context("不能重命名远端根目录")?

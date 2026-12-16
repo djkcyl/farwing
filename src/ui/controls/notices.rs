@@ -84,6 +84,7 @@ fn publish(
             existing.icon = icon;
             existing.action = action.map(str::to_owned);
             existing.report = report;
+            existing.parent = parent;
         } else {
             state.pending.push_back(Notice {
                 source,

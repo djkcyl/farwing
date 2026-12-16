@@ -96,11 +96,25 @@ pub(crate) fn execute(
             removal.preflight()?;
             // Close admission and agents before removing their driver resources.
             host_service::install::stop_for_maintenance()?;
-            super::super::virtual_audio::Defaults::recover_defaults()
-                .context("卸载前恢复默认音频设备失败")?;
-            let mut reboot = removal.remove_optional_drivers()?;
-            reboot |= super::super::input::install::uninstall()?;
-            reboot |= host_service::install::uninstall()?;
+            let removed = (|| -> Result<bool> {
+                super::super::virtual_audio::Defaults::recover_defaults()
+                    .context("卸载前恢复默认音频设备失败")?;
+                let mut reboot = removal.remove_optional_drivers()?;
+                reboot |= super::super::input::install::uninstall()?;
+                reboot |= host_service::install::uninstall()?;
+                Ok(reboot)
+            })();
+            let reboot = match removed {
+                Ok(reboot) => reboot,
+                Err(error) => {
+                    if host_service::install::status().is_ok_and(|s| s.installed)
+                        && let Err(recovery) = host_service::install::start_installed()
+                    {
+                        return Err(anyhow::anyhow!("{error:#}；恢复被控服务失败：{recovery:#}"));
+                    }
+                    return Err(error);
+                }
+            };
             // Only this fixed, explicitly owned vault is removed. Keep unrelated
             // user settings, other drivers and shared signing certificates.
             let root = vault::root()?;
@@ -120,8 +134,25 @@ pub(crate) fn execute(
                 if entry.file_type()?.is_file()
                     && (matches!(
                         name.as_ref(),
-                        "enabled" | "owner.sid" | "identity.lock" | "session.lock"
-                    ) || name.ends_with(".secret") && name.len() == 71)
+                        "enabled"
+                            | "owner.sid"
+                            | "identity.lock"
+                            | "session.lock"
+                            | "host-privacy-screen.json"
+                            | "host-system-controls.json"
+                    ) || (name.ends_with(".secret") && name.len() == 71)
+                        || name
+                            .strip_prefix("host-privacy-screen-")
+                            .and_then(|s| s.strip_suffix(".json"))
+                            .is_some_and(|h| {
+                                h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        || name
+                            .strip_prefix("host-system-controls-")
+                            .and_then(|s| s.strip_suffix(".json"))
+                            .is_some_and(|h| {
+                                h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                            }))
                 {
                     std::fs::remove_file(file)?;
                 }

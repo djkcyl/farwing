@@ -52,7 +52,9 @@ impl AuthenticatedClient {
             .as_bytes(),
         );
         let mut sync = self.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if sync.identity.as_ref() == Some(&key) {
+        if sync.identity.as_ref() == Some(&key)
+            && sync.task.as_ref().is_some_and(|task| !task.is_finished())
+        {
             return;
         }
         let Some(api) = self.api.lock().unwrap_or_else(|e| e.into_inner()).clone() else {

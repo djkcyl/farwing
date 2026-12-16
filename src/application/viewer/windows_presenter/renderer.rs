@@ -61,7 +61,6 @@ pub(super) struct D3D11Presenter {
     pub(super) swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
     pub(super) buffer_count: u32,
     pub(super) size: PhysicalSize<u32>,
-    pub(super) content_top: u32,
     pub(super) display_audit: Option<DisplayAudit>,
 }
 
@@ -218,12 +217,24 @@ impl D3D11Presenter {
             let waitable = unsafe { swap_chain2.GetFrameLatencyWaitableObject() };
             if waitable.is_invalid() {
                 tracing::warn!("DXGI did not return a frame-latency waitable object");
+                HANDLE::default()
+            } else {
+                waitable
             }
-            waitable
         } else {
             HANDLE::default()
         };
-        let video_renderer = VideoShaderRenderer::new(&device)?;
+        let video_renderer = match VideoShaderRenderer::new(&device) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                if !frame_latency_waitable.is_invalid() && !frame_latency_waitable.0.is_null() {
+                    unsafe {
+                        let _ = CloseHandle(frame_latency_waitable);
+                    }
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             hwnd,
             hdr_output: false,
@@ -249,7 +260,6 @@ impl D3D11Presenter {
             swap_chain_flags: swap_chain_creation.flags,
             buffer_count: swap_chain_creation.buffer_count,
             size,
-            content_top: 0,
             display_audit: DisplayAudit::from_environment(),
             captures: plugin_video::Captures::default(),
             plugin_state: None,
@@ -314,9 +324,6 @@ impl D3D11Presenter {
     }
 
     fn needs_letterbox_clear(&self, width: u32, height: u32, rotation: u16) -> bool {
-        if self.content_top > 0 {
-            return true;
-        }
         let (display_w, display_h) = if rotation == 90 || rotation == 270 {
             (height, width)
         } else {
@@ -598,7 +605,14 @@ impl D3D11Presenter {
                             .store(graph.revision, Ordering::Release);
                     }
                     Err(error) => {
-                        *mutex_lock(&state.error) = Some(format!("GPU节点准备失败：{error}"));
+                        let message = format!("GPU节点准备失败：{error}");
+                        if self.effects.is_none()
+                            && state.applied_revision.load(Ordering::Acquire) == graph.revision
+                        {
+                            state.fail(message);
+                        } else {
+                            *mutex_lock(&state.error) = Some(message);
+                        }
                         state
                             .failed_revision
                             .store(graph.revision, Ordering::Release);
@@ -631,7 +645,6 @@ impl D3D11Presenter {
                 view,
                 &taps,
                 self.analysis_at,
-                true,
             );
         }
         if let Some(engine) = self.effects.as_mut() {
@@ -670,7 +683,6 @@ impl D3D11Presenter {
             texture,
             view,
             self.size,
-            self.content_top,
         )?;
         self.drew = true;
         self.effect_output = self.effect_input;
@@ -704,7 +716,6 @@ impl D3D11Presenter {
                 &picture.target.texture,
                 effect_view,
                 self.size,
-                self.content_top,
             )?;
             self.drew = true;
             if fresh {
@@ -767,7 +778,6 @@ impl D3D11Presenter {
                 .context("present D3D11 video swap chain")
                 .map(|()| false)
         };
-        self.release_active_input_sync();
         if let Some(audit) = &mut self.display_audit {
             audit.sample(&self.swap_chain);
         }

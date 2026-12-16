@@ -144,7 +144,10 @@ impl Rate {
     fn refresh_budget(&mut self) {
         let bpf = frame_budget(self.cfg);
         if bpf != self.bits_per_frame && self.bits_per_frame > 1 {
-            self.remaining = round(self.remaining * bpf, self.bits_per_frame);
+            let num = i128::from(self.remaining) * i128::from(bpf);
+            let den = i128::from(self.bits_per_frame);
+            self.remaining =
+                ((num + den / 2) / den).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         }
         self.bits_per_frame = bpf;
         self.buffer_limit = (i64::from(self.cfg.bitrate) + 1) / 2;

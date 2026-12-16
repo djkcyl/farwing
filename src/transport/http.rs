@@ -22,6 +22,9 @@ pub(crate) enum Operation {
     WallpaperDownload,
     WallpaperUpload,
     WallpaperVerify,
+    ScreensaverDownload,
+    ScreensaverUpload,
+    ScreensaverReview,
 }
 
 fn credential(name: &str) -> bool {
@@ -56,6 +59,8 @@ fn credential(name: &str) -> bool {
             | "credential"
             | "icepwd"
             | "iceufrag"
+            | "mobile"
+            | "phone"
     )
 }
 
@@ -145,7 +150,7 @@ impl Redaction {
         }
         static FIELDS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
-            r#"(?i)([\"']?\b(?:password|passwd|access_token|refresh_token|token|secret|signature|sign|backup_sign|verification_code|verify_code|connect_code|auth_code|authorization|cookie|status[-_]?query[-_]?ticket|qr[-_]?code[-_]?jump[-_]?url)[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*(?:\"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;}]+)"#).unwrap()
+            r#"(?i)([\"']?\b(?:password|passwd|access[-_]?token|refresh[-_]?token|token|client[-_]?secret|private[-_]?key|secret|signature|backup[-_]?sign|x[-_]?param[-_]?sign|sign|verification[-_]?code|verify[-_]?code|connect[-_]?code|auth[-_]?code|sms[-_]?code|captcha|qr[-_]?code[-_]?jump[-_]?url|qr[-_]?code|status[-_]?query[-_]?ticket|credential|ice[-_]?pwd|ice[-_]?ufrag|proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|mobile|phone)[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*(?:\"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;}]+)"#).unwrap()
         });
         FIELDS.replace_all(&text, "$1\"<redacted>\"").into_owned()
     }
@@ -353,5 +358,25 @@ impl Drop for Response {
             http_status=self.inner.status().as_u16(),elapsed_ms=self.observation.started.elapsed().as_millis(),
             response_body=?body,received_bytes=self.received,complete=self.complete,
             truncated=self.received>self.preview.len() as u64 || (!self.complete && self.preview.len()==BODY_LIMIT),"HTTP response body");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_masks_mobile_and_truncated_credentials() {
+        let mut redaction = Redaction::default();
+        let json_body = br#"{"country_code":"86","mobile":"13800138000","sms_code":"654321"}"#;
+        let masked_json = redaction.body(json_body, true);
+        assert!(!masked_json.contains("13800138000"));
+        assert!(!masked_json.contains("654321"));
+
+        let truncated = br#"{"mobile":"85212345","client_secret":"topsecret","ice_pwd":"pwd1234","unterminated"#;
+        let masked_truncated = redaction.body(truncated, false);
+        assert!(!masked_truncated.contains("85212345"));
+        assert!(!masked_truncated.contains("topsecret"));
+        assert!(!masked_truncated.contains("pwd1234"));
     }
 }

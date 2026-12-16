@@ -41,6 +41,7 @@ const WORKER_TICK: Duration = Duration::from_millis(250);
 
 pub struct GuiOptions {
     pub background: bool,
+    pub resume_resident: bool,
     pub media: ConnectionMediaOptions,
     pub startup_warning: Option<String>,
     /// 系统按 `uuremote://` 协议注册拉起的协助链接，原样交给界面。
@@ -48,6 +49,14 @@ pub struct GuiOptions {
 }
 
 pub fn run(options: GuiOptions) -> Result<()> {
+    if !options.resume_resident
+        && matches!(
+            crate::platform::windows::host_service::resident::paused(),
+            Ok(true)
+        )
+    {
+        return Ok(());
+    }
     let _user_backend = crate::platform::windows::host_service::user_backend::Server::start()?;
     let _migration = crate::platform::windows::components::migration::UserRecovery::start();
     // 接管过 `uuremote://` 的话，把注册的命令改回当前这份程序（更新或换目录之后
@@ -118,6 +127,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
                 options.media,
                 viewer_window_mode,
                 display_warning,
+                options.resume_resident,
             );
             if let Some(graphics) = graphics {
                 app.diagnostics.graphics.push(graphics);
@@ -248,6 +258,7 @@ impl DeviceCenterApp {
         media: ConnectionMediaOptions,
         viewer_window_mode: crate::application::viewer::ViewerWindowMode,
         display_warning: Option<String>,
+        resume_resident: bool,
     ) -> Self {
         Self {
             brand_texture: crate::ui::branding::load_texture(ctx),
@@ -255,7 +266,7 @@ impl DeviceCenterApp {
             center_ui: CenterUi::default(),
             viewers: Default::default(),
             assist: AssistUi::default(),
-            worker: GuiWorker::spawn(),
+            worker: GuiWorker::spawn(resume_resident),
             devices: None,
             catalog: None,
             catalog_error: None,
@@ -568,6 +579,7 @@ impl DeviceCenterApp {
                             self.login_generation = generation.wrapping_add(1);
                             self.qr_running = false;
                             self.login_qr = None;
+                            self.center_ui.guest_assist_open = false;
                             self.phone.clear_private();
                             self.login_restoring = true;
                             self.startup_stage = StartupStage::Device;
@@ -610,12 +622,14 @@ impl DeviceCenterApp {
                     self.cancel_login();
                     self.phone.clear_private();
                     self.clear_catalog();
-                    for session in &self.viewers.active {
+                    for session in &mut self.viewers.active {
+                        session.closing = true;
                         session.handle.request_close();
                     }
                     self.devices = None;
                     self.selected_device_id = None;
                     self.presence = PresenceState::Offline;
+                    self.login_error = Some(message.clone());
                     self.status = StatusMessage::warning(message);
                     self.refresh_pending = false;
                     self.login_status = "登录已失效".into();
@@ -791,7 +805,12 @@ impl DeviceCenterApp {
         {
             return;
         }
+        let preserved_assist =
+            (self.devices.is_none() && self.catalog.is_none()).then(|| std::mem::take(&mut self.assist));
         self.clear_catalog();
+        if let Some(assist) = preserved_assist {
+            self.assist = assist;
+        }
         self.devices = None;
         self.selected_device_id = None;
         self.qr_generation = self.qr_generation.wrapping_add(1);
@@ -919,6 +938,7 @@ impl DeviceCenterApp {
             self.host = None;
         }
         self.center_ui.clear_host_assist();
+        self.center_ui.guest_assist_open = false;
         self.center_ui.clear_wallpapers();
         self.assist = AssistUi::default();
         self.extra_details.clear();
@@ -941,7 +961,7 @@ impl DeviceCenterApp {
     }
 
     fn show_in_watching_list(&self, device: &DeviceInfo) -> bool {
-        matches!(device.platform, 1 | 4)
+        matches!(device.platform, 1 | 4 | 8)
             && self
                 .devices
                 .as_ref()

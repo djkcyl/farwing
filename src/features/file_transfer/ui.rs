@@ -60,6 +60,11 @@ pub(crate) fn open(
                 connection_generation: 0,
                 dialog: None,
                 error: None,
+                seen_error_seq: if previous.error.is_some() {
+                    previous.error_seq.wrapping_sub(1)
+                } else {
+                    previous.error_seq
+                },
                 policy: 2,
                 mutation: 0,
                 split: 0.5,
@@ -79,6 +84,7 @@ struct Window {
     connection_generation: u64,
     dialog: Option<Dialog>,
     error: Option<String>,
+    seen_error_seq: u64,
     policy: i32,
     mutation: u64,
     split: f32,
@@ -177,13 +183,19 @@ impl crate::ui::App for Window {
                         error,
                     );
                 }
-                crate::ui::controls::observe_notice(
-                    ui.ctx(),
-                    "file-service-error",
-                    "文件传输",
-                    crate::ui::controls::DialogIcon::Error,
-                    s.error.as_deref(),
-                );
+                if s.error_seq != self.seen_error_seq {
+                    self.seen_error_seq = s.error_seq;
+                    if let Some(error) = s.error.clone() {
+                        self.handle.clear_error(s.error_seq);
+                        crate::ui::controls::notice(
+                            ui.ctx(),
+                            "file-service-error",
+                            "文件传输",
+                            crate::ui::controls::DialogIcon::Error,
+                            error,
+                        );
+                    }
+                }
                 ui.add_space(4.);
                 let area = ui.available_rect_before_wrap();
                 let queue_height = if self.queue.collapsed {

@@ -153,6 +153,11 @@ impl UuKcpControl {
         lock(&self.state).version != 0
     }
 
+    pub(crate) fn negotiated_version(&self) -> Option<u8> {
+        let v = lock(&self.state).version;
+        (v != 0).then_some(v)
+    }
+
     pub(crate) fn set_control_stream(&self, stream_id: u16, open: bool) {
         lock(&self.control_streams).set_open(stream_id, open);
     }
@@ -167,7 +172,10 @@ impl UuKcpControl {
         version: u8,
         stream_control: ControlReceiver,
     ) -> Result<()> {
-        ensure!(version == 2, "unsupported UU mixed-KCP version {version}");
+        ensure!(
+            matches!(version, 1 | 2),
+            "unsupported UU mixed-KCP version {version}"
+        );
         let mut state = lock(&self.state);
         if state.version != 0 {
             ensure!(
@@ -660,9 +668,16 @@ impl Worker {
         Ok(bytes.saturating_sub(4))
     }
 
+    fn fec_enabled(&self) -> bool {
+        self.version >= 2
+    }
+
     fn on_tick(&mut self) -> Result<()> {
         let now_ms = self.now_ms();
         self.kcp.update(now_ms).context("update UU mixed-KCP")?;
+        if !self.fec_enabled() {
+            return Ok(());
+        }
         let now = Instant::now();
         if now.duration_since(self.last_recovery_info) > RECOVERY_INFO_INTERVAL {
             self.last_recovery_info = now;
@@ -685,8 +700,10 @@ impl Worker {
 
     async fn flush_output(&mut self, endpoint: &Endpoint) -> Result<()> {
         self.transform_kcp_output()?;
-        for packet in self.fec_generator.poll(Instant::now())? {
-            self.queue_wire_packet(packet);
+        if self.fec_enabled() {
+            for packet in self.fec_generator.poll(Instant::now())? {
+                self.queue_wire_packet(packet);
+            }
         }
         while let Some(packet) = self.wire_packets.pop_front() {
             tracing::trace!(
@@ -715,7 +732,9 @@ impl Worker {
                 continue;
             }
             *lock(&self.send_failure) = None;
-            if let Some(sequence) = packet.fec_original_sequence {
+            if self.fec_enabled()
+                && let Some(sequence) = packet.fec_original_sequence
+            {
                 // Official SendPacket feeds the FEC worker only after the
                 // original datagram has actually been accepted by DTLS.
                 self.fec_generator.push(
@@ -736,6 +755,7 @@ impl Worker {
             let mut packets = lock(&self.output_packets);
             packets.drain(..).collect::<Vec<_>>()
         };
+        let fec = self.fec_enabled();
         for datagram in standard_datagrams {
             let mut cursor = 0;
             while cursor < datagram.len() {
@@ -759,12 +779,12 @@ impl Worker {
                 let command = standard[4];
                 let sequence = read_u32(standard, 12)?;
                 let first_transmission =
-                    command == CMD_PUSH && self.sent_sequences.insert(sequence);
+                    fec && command == CMD_PUSH && self.sent_sequences.insert(sequence);
 
                 let mut wire = Vec::with_capacity(standard.len() + 4);
                 wire.extend_from_slice(&magic(self.version));
                 wire.extend_from_slice(standard);
-                if command == CMD_PUSH && !first_transmission {
+                if fec && command == CMD_PUSH && !first_transmission {
                     wire[8] = CMD_RESEND_PUSH;
                 }
                 self.wire_packets.push_back(WirePacket {
@@ -838,29 +858,34 @@ impl Worker {
             ensure!(end <= datagram.len(), "truncated UU mixed-KCP segment");
             let segment = &datagram[cursor..end];
             match command {
-                CMD_FEC => match self.fec_receiver.receive_repair(segment, Instant::now()) {
-                    Ok(recovered) => {
-                        for packet in recovered {
-                            if let Err(error) =
-                                self.input_data_segment(&packet, true, stream_control)
-                            {
-                                tracing::debug!(%error, "discarded malformed FEC-recovered KCP segment");
+                CMD_FEC if self.fec_enabled() => {
+                    match self.fec_receiver.receive_repair(segment, Instant::now()) {
+                        Ok(recovered) => {
+                            for packet in recovered {
+                                if let Err(error) =
+                                    self.input_data_segment(&packet, true, stream_control)
+                                {
+                                    tracing::debug!(%error, "discarded malformed FEC-recovered KCP segment");
+                                }
                             }
                         }
+                        Err(error) => {
+                            tracing::debug!(%error, "discarded invalid UU mixed-KCP FEC repair segment");
+                        }
                     }
-                    Err(error) => {
-                        tracing::debug!(%error, "discarded invalid UU mixed-KCP FEC repair segment");
-                    }
-                },
-                CMD_RECOVERY_INFO => {
+                }
+                CMD_RECOVERY_INFO if self.fec_enabled() => {
                     if let Err(error) = self.recovery.receive_info(segment) {
                         tracing::debug!(%error, "discarded invalid UU mixed-KCP recovery info");
                     }
                 }
+                CMD_FEC | CMD_RECOVERY_INFO => {
+                    tracing::debug!(command, "ignored v2 FEC/recovery packet on KCP v1");
+                }
                 _ => {
                     if let Err(error) = self.input_data_segment(segment, false, stream_control) {
                         tracing::debug!(%error, command, "discarded invalid UU mixed-KCP data segment");
-                    } else if matches!(command, CMD_PUSH | CMD_RESEND_PUSH) {
+                    } else if self.fec_enabled() && matches!(command, CMD_PUSH | CMD_RESEND_PUSH) {
                         if let (Ok(sequence), Ok(canonical)) = (
                             read_u32(segment, 16),
                             canonical_fec_packet(segment.to_vec()),
@@ -903,13 +928,15 @@ impl Worker {
             "short UU mixed-KCP data segment"
         );
         let wire_command = wire[8];
-        ensure!(
+        let supported = if self.fec_enabled() {
             matches!(
                 wire_command,
                 CMD_PUSH | CMD_ACK | 83 | 84 | CMD_RESEND_PUSH | CMD_FEC_DUPLICATE
-            ),
-            "unsupported UU mixed-KCP command {wire_command}"
-        );
+            )
+        } else {
+            matches!(wire_command, CMD_PUSH | CMD_ACK | 83 | 84)
+        };
+        ensure!(supported, "unsupported UU mixed-KCP command {wire_command}");
         let mut standard = wire[4..].to_vec();
         if matches!(wire_command, CMD_RESEND_PUSH | CMD_FEC_DUPLICATE) {
             standard[4] = CMD_PUSH;
@@ -949,7 +976,7 @@ impl Worker {
         if !recovered_by_fec {
             self.last_peer_input = Some(Instant::now());
         }
-        if self.kcp.accepted_segments() != accepted {
+        if self.fec_enabled() && self.kcp.accepted_segments() != accepted {
             self.recovery
                 .record_received(read_u32(wire, 16)?, wire_command, recovered_by_fec);
         }
@@ -957,8 +984,10 @@ impl Worker {
         self.kcp.update(now).context("flush UU mixed-KCP ACK")?;
         self.kcp.flush().context("flush UU mixed-KCP input")?;
         let result = self.drain_messages(stream_control);
-        self.fec_receiver.receive_next = self.kcp.receive_next();
-        self.fec_receiver.prune(Instant::now());
+        if self.fec_enabled() {
+            self.fec_receiver.receive_next = self.kcp.receive_next();
+            self.fec_receiver.prune(Instant::now());
+        }
         result
     }
 

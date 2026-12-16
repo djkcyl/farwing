@@ -206,7 +206,7 @@ impl RemoteUpgrade {
             let (chosen, dismiss) =
                 version_prompt(ctx, &self.0.alias, &self.0.version, feature, supported);
             if let Some(immediate) = chosen {
-                control.mouse().disable();
+                let _ = control.suspend_mouse_control();
                 self.submit(ctx, owner, immediate);
             } else if dismiss {
                 self.state().prompt = None;
@@ -234,8 +234,11 @@ impl RemoteUpgrade {
                         result = control.stop_acquire_update() => result,
                     };
                     if let Err(error) = result {
-                        this.state().notice =
-                            Some((window, format!("延后安装结果未确认：{error:#}")));
+                        let mut state = this.state();
+                        if state.started.is_none() {
+                            state.notice =
+                                Some((window, format!("延后安装结果未确认：{error:#}")));
+                        }
                     }
                     ctx.request_repaint();
                 });

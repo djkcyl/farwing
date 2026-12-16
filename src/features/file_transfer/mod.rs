@@ -129,9 +129,15 @@ impl Transport {
         *lock(&self.capabilities) = (basic, speedy);
         self.changed.notify_waiters();
     }
+    pub(crate) fn compressed(&self) -> bool {
+        lock(&self.capabilities).0 >= 2
+    }
+    pub(crate) fn speedy(&self) -> bool {
+        lock(&self.capabilities).1 >= 2
+    }
     pub(crate) fn supported(&self) -> bool {
-        let (a, b) = *lock(&self.capabilities);
-        a >= 2 && b >= 2 && crate::platform::suspend::valid(self.power_epoch)
+        let (a, _b) = *lock(&self.capabilities);
+        a >= 1 && crate::platform::suspend::valid(self.power_epoch)
     }
     pub(crate) fn wake(&self) {
         self.changed.notify_waiters();
@@ -320,4 +326,27 @@ pub(crate) fn error(code: i32) -> String {
 pub(crate) fn success(code: i32) -> Result<()> {
     ensure!(code == 1, "{}", error(code));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_ftp_capabilities_allow_uncompressed_and_non_speedy() {
+        let wire = Transport::default();
+        assert!(!wire.supported());
+        wire.capabilities(1, 0);
+        assert!(wire.supported());
+        assert!(!wire.compressed());
+        assert!(!wire.speedy());
+        wire.capabilities(2, 1);
+        assert!(wire.supported());
+        assert!(wire.compressed());
+        assert!(!wire.speedy());
+        wire.capabilities(2, 2);
+        assert!(wire.supported());
+        assert!(wire.compressed());
+        assert!(wire.speedy());
+    }
 }

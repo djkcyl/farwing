@@ -7,6 +7,37 @@ use crate::features::stream_control::display_topology::PbDisplayResult;
 use crate::features::stream_control::wire::PbCaptureSettingRequest;
 use std::collections::BTreeMap;
 
+pub(crate) struct DeferredCaptureSetting {
+    setting: PbCaptureSettingRequest,
+    header: Option<PbRequestHeader>,
+    message: PbControlMessage,
+}
+
+impl DeferredCaptureSetting {
+    pub(crate) fn apply(
+        self,
+        screen: &Screen,
+        config: &mut VideoConfig,
+        negotiated: &crate::features::host::format::Negotiated,
+    ) -> Result<bool> {
+        let mut next = *config;
+        let errors = configure_media(
+            self.setting,
+            screen,
+            self.header,
+            &self.message,
+            &mut next,
+            negotiated,
+        )?;
+        if errors.iter().any(|e| matches!(e.error_code, -1 | -2)) {
+            tracing::debug!(?errors, "deferred capture setting rejected after video preparation");
+            return Ok(false);
+        }
+        *config = next;
+        Ok(true)
+    }
+}
+
 pub(crate) fn screen_states(
     screens: &[ScreenInfo],
     tracks: &BTreeMap<i32, usize>,
@@ -59,7 +90,11 @@ pub(crate) fn screen_states(
                     }),
                     screen_type: info.kind,
                     is_primary_screen: screen.primary,
-                    dpr: 1.0,
+                    dpr: info
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.dpi.as_ref())
+                        .map_or(1.0, |d| f64::from(d.current.max(100)) / 100.0),
                     dpi_scale: info.target.as_ref().and_then(|t| t.dpi.as_ref()).map(|d| {
                         PbDpiScale {
                             current_dpi: d.current as i32,
@@ -122,17 +157,22 @@ pub(crate) async fn receive_session(
     if !control {
         if let Some(PbPayload::SimpleAction(action)) = &message.payload {
             if action.action == 21 {
-                // 4.41 C140DB9A10 sends quitCapture when viewing ends while
-                // another business (files/ports) still owns the connection.
-                // S140560F60 -> S140452530 stops all capture without dropping
-                // the shared peer. Action 7 remains video-only (audio mode).
-                session.stop(-1).await?;
-                tracing::info!("host media stopped; shared business connection retained");
+                // 4.51 S14047D990 (`VideoSession::quitCapture`): stops all capture,
+                // restores display mutations, and signals peer cleanup (temporary
+                // mute restore, auto-lock, microphone/input release) while keeping
+                // shared file/port channels alive.
+                session.quit_capture().await?;
+                tracing::info!("host media quit; shared business connection retained");
                 return Ok(Received {
                     refresh_state: true,
                     media_active: Some(false),
+                    quit_capture: true,
                     ..Default::default()
                 });
+            }
+            if action.action == 20 {
+                tracing::debug!("host received STOP_ACQUIRE_UPDATE (20)");
+                return Ok(Received::default());
             }
             if matches!(action.action, 7 | 8) {
                 let args: serde_json::Value = if action.args.is_empty() {
@@ -140,6 +180,12 @@ pub(crate) async fn receive_session(
                 } else {
                     serde_json::from_str(&action.args)?
                 };
+                if action.action == 8
+                    && args.get("scene").and_then(|v| v.as_str()) == Some("silent_upgrade")
+                {
+                    tracing::info!("host skipped RESTART_CAPTURE for silent_upgrade scene");
+                    return Ok(Received::default());
+                }
                 anyhow::ensure!(
                     action.action == 7 || args.get("scene").is_none_or(|v| v.as_str() == Some("")),
                     "不支持的采集重启场景"
@@ -168,6 +214,7 @@ pub(crate) async fn receive_session(
                 return Ok(Received {
                     refresh_state: true,
                     media_active: (action.action == 8).then_some(true),
+                    video_paused: action.action == 7 && id == -1,
                     ..Default::default()
                 });
             }
@@ -217,16 +264,14 @@ pub(crate) async fn receive_session(
                 }
                 Some(PbRpcRequestPayload::CreateVirtualDisplay(create)) => {
                     let result = async {
-                        anyhow::ensure!(
-                            create.virtual_display_count == 1,
-                            "每次只能添加一块虚拟屏"
-                        );
+                        let count = usize::try_from(create.virtual_display_count)
+                            .map_err(|_| anyhow::anyhow!("虚拟屏创建数量无效"))?;
                         let resolutions = create
                             .local_resolution
                             .into_iter()
                             .map(|r| Ok((u32::try_from(r.width)?, u32::try_from(r.height)?)))
                             .collect::<Result<Vec<_>>>()?;
-                        session.create_virtual(resolutions).await
+                        session.create_virtual_batch(count, resolutions).await
                     }
                     .await;
                     let code = if result.is_ok() {
@@ -246,11 +291,7 @@ pub(crate) async fn receive_session(
                     ));
                 }
                 Some(PbRpcRequestPayload::RemoveVirtualDisplay(remove)) => {
-                    let result = async {
-                        let id = *remove.screen_id.first().context("缺少待删除屏幕")?;
-                        session.remove_virtual(id).await
-                    }
-                    .await;
+                    let result = session.remove_virtual_batch(remove.screen_id).await;
                     report_display_result(&result);
                     return Ok(response(
                         &message,
@@ -260,6 +301,18 @@ pub(crate) async fn receive_session(
                                 error_code: if result.is_ok() { 0 } else { -1 },
                             }
                             .encode_to_vec(),
+                        ),
+                    ));
+                }
+                Some(PbRpcRequestPayload::FlipScreen(_)) => {
+                    // Official 4.51 S14048A860 (`flipSecondScreen`) only supports
+                    // CT_SECOND_SCREEN mode (excluded from scope); return -1 cleanly.
+                    tracing::debug!("host rejected second-screen FlipScreen RPC (unsupported)");
+                    return Ok(response(
+                        &message,
+                        header,
+                        PbRpcResponsePayload::FlipScreenRsp(
+                            super::super::wire::PbSendFlipScreenResponse { error_code: -1 },
                         ),
                     ));
                 }
@@ -393,6 +446,55 @@ pub(crate) async fn receive_session(
                         vec![setting.screen_id]
                     };
                     let mut errors = Vec::new();
+                    if setting.screen_id == EXISTING_SESSION_TRACKS && ids.is_empty() {
+                        let has_display_change = setting.resolution_type == 3
+                            || setting.resolution_width > 0
+                            || setting.resolution_height > 0
+                            || setting.resolution_pixel_width > 0
+                            || setting.resolution_pixel_height > 0
+                            || setting.dpi_scale != 0;
+                        if has_display_change {
+                            errors.push(PbError {
+                                error_code: -2,
+                                error_message: "显示设置需要具体屏幕标识".into(),
+                                ..Default::default()
+                            });
+                        } else if session.is_deferred() {
+                            session.store_deferred_setting(DeferredCaptureSetting {
+                                setting: setting.clone(),
+                                header: request.request_header.clone(),
+                                message: message.clone(),
+                            });
+                        } else if let Some(screen) =
+                            session.handshake_source().or_else(|| session.primary_screen())
+                        {
+                            let mut next = session.update_media_intent();
+                            next.entitlement_quality_limit = session.entitlement_quality_limit();
+                            match configure_media(
+                                setting.clone(),
+                                &screen,
+                                request.request_header.clone(),
+                                &message,
+                                &mut next,
+                                &session.slots[0].negotiated,
+                            ) {
+                                Ok(mut result) => {
+                                    if !result.iter().any(|e| matches!(e.error_code, -1 | -2)) {
+                                        session.set_media_default(next);
+                                    }
+                                    errors.append(&mut result);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "host default capture setting rejected");
+                                    errors.push(PbError {
+                                        error_code: -2,
+                                        error_message: format!("{error:#}"),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
                     for id in ids {
                         match apply_setting(
                             session,
@@ -532,6 +634,11 @@ async fn apply_setting(
         .context("显示器尚未开始采集")?;
     let size = if setting.resolution_type == 3 {
         Some((info.initial.width, info.initial.height))
+    } else if setting.resolution_pixel_width > 0 && setting.resolution_pixel_height > 0 {
+        Some((
+            setting.resolution_pixel_width as u32,
+            setting.resolution_pixel_height as u32,
+        ))
     } else if setting.resolution_width > 0 && setting.resolution_height > 0 {
         Some((
             setting.resolution_width as u32,
@@ -542,7 +649,8 @@ async fn apply_setting(
     };
     anyhow::ensure!((0..=4).contains(&setting.resolution_type), "无效分辨率策略");
     anyhow::ensure!(
-        (setting.resolution_width > 0) == (setting.resolution_height > 0),
+        (setting.resolution_width > 0) == (setting.resolution_height > 0)
+            && (setting.resolution_pixel_width > 0) == (setting.resolution_pixel_height > 0),
         "不完整的分辨率参数"
     );
     anyhow::ensure!(

@@ -72,8 +72,10 @@ impl Receiver {
         channel: &Arc<RTCDataChannel>,
         bytes: &[u8],
     ) -> Result<bool> {
-        ensure!(bytes.len() <= WIRE_LIMIT, "端口转发消息过大");
-        let Some(payload) = crate::features::stream_control::decode_port_mapping(bytes)? else {
+        if bytes.len() > WIRE_LIMIT || bytes.first() == Some(&b'{') {
+            return Ok(false);
+        }
+        let Ok(Some(payload)) = crate::features::stream_control::decode_port_mapping(bytes) else {
             return Ok(false);
         };
         if !lock(&self.transport.channel).ptr_eq(&Arc::downgrade(channel)) {
@@ -137,6 +139,7 @@ pub(crate) async fn run(
             }
             generation = next_generation;
             policy = next_policy;
+            lock(&stats).error = None;
         }
         receiver.lease.port_status(lock(&stats).clone());
         tokio::select! {
@@ -159,6 +162,7 @@ pub(crate) async fn run(
                         if let Ok(key)=result {lock(&receiver.transport.routes).remove(&key);}
                     }
                     generation=actual_generation;policy=actual_policy;
+                    lock(&stats).error = None;
                 }
                 let frame=request.frame;
                 if request.generation!=generation || request.policy!=policy.1 {continue;}
@@ -253,11 +257,12 @@ async fn serve(
                 socket.connect(SocketAddr::new(target.target_host,target.target_port)).await?;
                 reply(&receiver.transport,key,protocol,true,"").await?;
                 accepted=true;
+                lock(&stats).error = None;
                 tracing::debug!(rule=key.0,stream=key.1,?protocol,"host port forwarding stream opened");
                 let first=tokio::time::timeout(TIMEOUT,input.recv()).await.context("UDP 握手超时")?.context("转发已关闭")?;
                 if first.frame.kind==19 {return Ok(());}
                 ensure!(matches!(first.frame.kind,18|20),"UDP 握手顺序错误");
-                if first.frame.kind==18 {ensure!(first.frame.payload.len()<=65_507,"UDP 数据报过大");socket.send(&first.frame.payload).await?;}
+                if first.frame.kind==18 {ensure!(first.frame.payload.len()<=65_507,"UDP 数据报过大");socket.send(&first.frame.payload).await?;lock(&stats).received+=first.frame.payload.len() as u64;}
                 drop(first);
                 let mut buffer=vec![0;65_536];
                 loop {
@@ -293,6 +298,7 @@ async fn serve(
             ensure!(receiver.permitted(generation,policy),"端口转发许可已失效");
             reply(&receiver.transport,key,protocol,true,"").await?;
             accepted=true;
+            lock(&stats).error = None;
             tracing::debug!(rule=key.0,stream=key.1,?protocol,"host port forwarding stream opened");
             let first=tokio::time::timeout(TIMEOUT,input.recv()).await.context("转发握手超时")?.context("转发通道已关闭")?;
             if first.frame.kind==1 {return Ok(());}

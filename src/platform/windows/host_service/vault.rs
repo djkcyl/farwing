@@ -34,6 +34,46 @@ pub(crate) fn sid(pid: u32) -> Result<String> {
     let token = Handle(token);
     token_sid(token.0)
 }
+pub(crate) fn is_admin(pid: u32) -> Result<bool> {
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut token)?;
+    }
+    let token = Handle(token);
+    let mut admin_sid = [0u8; 68];
+    let mut admin_size = admin_sid.len() as u32;
+    unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            None,
+            Some(PSID(admin_sid.as_mut_ptr().cast())),
+            &mut admin_size,
+        )?;
+    }
+    let mut needed = 0;
+    unsafe {
+        let _ = GetTokenInformation(token.0, TokenGroups, None, 0, &mut needed);
+    }
+    ensure!(needed > 0 && needed < 256 * 1024, "用户组信息长度无效");
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenGroups,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )?;
+        const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+        let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        let slice = std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize);
+        let admin = PSID(admin_sid.as_mut_ptr().cast());
+        Ok(slice.iter().any(|group| {
+            (group.Attributes & SE_GROUP_ENABLED) != 0 && EqualSid(group.Sid, admin).is_ok()
+        }))
+    }
+}
 pub(crate) fn token_sid(token: HANDLE) -> Result<String> {
     let mut needed = 0;
     unsafe {
@@ -111,7 +151,6 @@ pub(crate) fn create(owner: &str) -> Result<()> {
         &root,
         &format!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{owner})"),
     )?;
-    std::fs::write(root.join("owner.sid"), owner)?;
     Ok(())
 }
 fn set_acl(path: &Path, sddl: &str) -> Result<()> {

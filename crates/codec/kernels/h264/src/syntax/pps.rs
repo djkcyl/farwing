@@ -173,6 +173,9 @@ impl Pps {
                     }
                     let v = ceil_log2(num_slice_groups_minus1 + 1);
                     let count = pic_size_in_map_units_minus1 as usize + 1;
+                    if v > 0 && r.bits_remaining() < count.saturating_mul(v as usize) {
+                        return Err(PpsError::Bitstream(BitError::Eof));
+                    }
                     let mut slice_group_id = Vec::with_capacity(count);
                     for _ in 0..count {
                         // v==0 means "at most one slice group", which is

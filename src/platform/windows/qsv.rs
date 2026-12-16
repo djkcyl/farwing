@@ -652,6 +652,8 @@ impl Active {
             }
             extensions.bind(&mut params);
             let mut queried = params;
+            let mut queried_extensions = extensions.clone();
+            queried_extensions.bind(&mut queried);
             let mut status = v::MFXVideoENCODE_Query(session.session, &mut params, &mut queried);
             if (status < 0 || validate(&queried, size, format).is_err())
                 && format.codec == Codec::H265
@@ -659,11 +661,15 @@ impl Active {
                 params.__bindgen_anon_1.mfx.LowPower = 32;
                 extensions.three.LowDelayBRC = 32;
                 queried = params;
+                queried_extensions = extensions.clone();
+                queried_extensions.bind(&mut queried);
                 status = v::MFXVideoENCODE_Query(session.session, &mut params, &mut queried);
             }
             check(status, "Query")?;
             validate(&queried, size, format)?;
             params = queried;
+            extensions = queried_extensions;
+            extensions.bind(&mut params);
             let mut request = v::mfxFrameAllocRequest::default();
             check(
                 v::MFXVideoENCODE_QueryIOSurf(session.session, &mut params, &mut request),
@@ -701,13 +707,18 @@ impl Active {
                 v::MFXVideoENCODE_Close(this.raw());
                 this.params.__bindgen_anon_1.mfx.LowPower = 32;
                 this.extensions.three.LowDelayBRC = 32;
+                this.extensions.bind(&mut this.params);
                 let mut queried = this.params;
+                let mut queried_extensions = this.extensions.clone();
+                queried_extensions.bind(&mut queried);
                 check(
                     v::MFXVideoENCODE_Query(this.raw(), &mut this.params, &mut queried),
                     "Query without LowPower",
                 )?;
                 validate(&queried, size, format)?;
                 this.params = queried;
+                this.extensions = queried_extensions;
+                this.extensions.bind(&mut this.params);
                 check(
                     v::MFXVideoENCODE_QueryIOSurf(this.raw(), &mut this.params, &mut request),
                     "QueryIOSurf without LowPower",

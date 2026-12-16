@@ -66,10 +66,6 @@ pub fn decode(frame: &str) -> Result<EnginePacket> {
     }
 }
 
-pub fn encode_pong(payload: &str) -> String {
-    format!("3{payload}")
-}
-
 pub fn encode_event(event: &str, args: &[Value], id: Option<u64>) -> Result<String> {
     if event.is_empty() {
         bail!("Socket.IO event name cannot be empty");

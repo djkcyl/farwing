@@ -716,7 +716,6 @@ fn invert_flat_matrix(matrix: &mut [u8], count: usize) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(crate) fn cm256_decode_originals(
     k: u8,
     m: u8,
@@ -804,7 +803,6 @@ pub(crate) fn cm256_encode_repairs(
     Ok(repairs)
 }
 
-#[allow(dead_code)]
 fn invert_matrix(matrix: &mut [Vec<u8>], count: usize) -> Result<()> {
     for column in 0..count {
         let pivot = (column..count)

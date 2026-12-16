@@ -16,7 +16,7 @@ impl Policy {
     pub fn from_client_type(value: i32) -> Self {
         match value {
             3 => Self::Windows,
-            1 | 2 => Self::Mobile,
+            1 | 2 | 6 => Self::Mobile,
             _ => Self::Other,
         }
     }

@@ -63,7 +63,7 @@ fn ink_button(
     };
     let icon_rect = Rect::from_center_size(rect.center(), vec2(16., 16.));
     paint_annotation_icon(painter, icon_rect, icon, color);
-    response.on_hover_text(hint)
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
 pub(crate) fn annotation_frame() -> egui::Frame {

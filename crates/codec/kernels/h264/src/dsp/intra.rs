@@ -224,16 +224,12 @@ pub fn nxn(dst: &mut Block<'_>, edges: &Edges, mode: u8) -> Result<()> {
     if super::x86::intra_nxn(dst, e, mode) {
         return Ok(());
     }
-    let d = dc(e, n);
     let top = |i: i32| e.t(i.min((2 * n - 1) as i32));
     let left = |i: i32| e.l(i, n);
     for y in 0..n {
         for x in 0..n {
             let (xx, yy) = (x as i32, y as i32);
             let v = match mode {
-                0 => top(xx),
-                1 => left(yy),
-                2 => d as i32,
                 3 => quarter(top(xx + yy), top(xx + yy + 1), top(xx + yy + 2)),
                 4 => {
                     let z = xx - yy;
@@ -304,11 +300,9 @@ pub fn luma16(dst: &mut Block<'_>, e: &Edges, mode: u8) -> Result<()> {
     }
     let mut h = 0;
     let mut v = 0;
-    if mode == 3 {
-        for i in 1..=8 {
-            h += i * (e.t(7 + i) - e.t(7 - i));
-            v += i * (e.l(7 + i, 16) - e.l(7 - i, 16));
-        }
+    for i in 1..=8 {
+        h += i * (e.t(7 + i) - e.t(7 - i));
+        v += i * (e.l(7 + i, 16) - e.l(7 - i, 16));
     }
     let (a, b, c) = (
         16 * (e.t(15) + e.l(15, 16)),
@@ -319,15 +313,9 @@ pub fn luma16(dst: &mut Block<'_>, e: &Edges, mode: u8) -> Result<()> {
     if super::x86::plane(dst, a, b, c, 7) {
         return Ok(());
     }
-    let d = dc(e, 16);
     for y in 0..16 {
         for x in 0..16 {
-            dst.row_mut(y)[x] = match mode {
-                0 => e.top[x],
-                1 => e.left[y],
-                2 => d,
-                _ => clip((a + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5),
-            };
+            dst.row_mut(y)[x] = clip((a + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5);
         }
     }
     Ok(())
@@ -405,27 +393,7 @@ pub fn chroma8(dst: &mut Block<'_>, e: &Edges, mode: u8) -> Result<()> {
     }
     for y in 0..8 {
         for x in 0..8 {
-            let (qx, qy) = (x / 4, y / 4);
-            let d = match (e.has_top, e.has_left) {
-                (true, true) => {
-                    if qx == qy {
-                        (t[qx] + l[qy] + 4) >> 3
-                    } else if qx == 1 {
-                        (t[1] + 2) >> 2
-                    } else {
-                        (l[1] + 2) >> 2
-                    }
-                }
-                (true, false) => (t[qx] + 2) >> 2,
-                (false, true) => (l[qy] + 2) >> 2,
-                _ => 128,
-            };
-            dst.row_mut(y)[x] = match mode {
-                0 => d as u8,
-                1 => e.left[y],
-                2 => e.top[x],
-                _ => clip((a + b * (x as i32 - 3) + c * (y as i32 - 3) + 16) >> 5),
-            };
+            dst.row_mut(y)[x] = clip((a + b * (x as i32 - 3) + c * (y as i32 - 3) + 16) >> 5);
         }
     }
     Ok(())

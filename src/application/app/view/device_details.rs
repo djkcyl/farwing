@@ -401,7 +401,7 @@ impl DeviceCenterApp {
             list.my_binded_devices.iter().any(|d| {
                 d.device_id == id
                     && d.device_id != list.current_device.device_id
-                    && matches!(d.platform, 1 | 4)
+                    && matches!(d.platform, 1 | 4 | 8)
             })
         });
         let has_diagnostics = has_ports && device.platform == 1;
@@ -538,7 +538,7 @@ impl DeviceCenterApp {
             let hero_h = 220.0;
             let card_h = 116.0;
             let card_y = hero_h - 24.0;
-            let has_power = owned && !current && matches!(device.platform, 1 | 4);
+            let has_power = owned && !current && matches!(device.platform, 1 | 4 | 8);
             let viewing = self.is_viewing_target(&id);
             let power_y = card_y + card_h + 16.0;
             let info_y = if has_power || has_ports || viewing {
@@ -915,7 +915,8 @@ impl DeviceCenterApp {
                             vec2(144.0, theme::CONTROL_HEIGHT),
                             ButtonTone::Normal,
                         )
-                        .on_hover_text("获取远端 OpenUUYC 诊断包；点击查看进度和结果");
+                        .on_hover_text("获取远端 OpenUUYC 诊断包；点击查看进度和结果")
+                        .on_disabled_hover_text("设备在线且允许被控时可获取远端诊断包");
                         if let Some(state) = &diagnostic_state
                             && state.busy
                             && state.progress.total > 0

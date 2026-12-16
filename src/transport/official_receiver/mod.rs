@@ -64,7 +64,6 @@ pub(crate) struct ParsedVideoPacket {
     video_capture_index: Option<u16>,
     is_new_picture: Option<bool>,
     video_timing: Option<VideoSendTiming>,
-    frame_sending_delay_ms: Option<u16>,
     playout_delay: Option<PlayoutDelay>,
     nack_count: u8,
     payload: Vec<u8>,
@@ -99,7 +98,6 @@ pub(crate) struct ReceivedVideoFrame {
     pub video_capture_index: Option<u16>,
     pub is_new_picture: Option<bool>,
     pub video_timing: Option<VideoSendTiming>,
-    pub frame_sending_delay_ms: Option<u16>,
     pub received_at: Instant,
     pub last_received_at: Instant,
     pub assembled_at: Instant,
@@ -124,7 +122,6 @@ pub(crate) struct VideoHeaderExtensions {
     pub capture_index: Option<u8>,
     pub is_new_picture: Option<u8>,
     pub timing: Option<u8>,
-    pub sending_delay: Option<u8>,
     pub color_space: Option<u8>,
 }
 
@@ -295,36 +292,12 @@ impl OfficialVideoReceiver {
                 [value] => Some(*value != 0),
                 _ => None,
             });
-        parsed.frame_sending_delay_ms = self
-            .extensions
-            .sending_delay
-            .and_then(|id| packet.header.get_extension(id))
-            .and_then(|payload| match payload.as_ref() {
-                [high, low] => Some(u16::from_be_bytes([*high, *low])),
-                _ => None,
-            });
         Some(parsed)
-    }
-
-    /// Parameter tracking runs in sequence order inside `PacketBuffer::find_frames`
-    /// so reordered SPS/PPS + IDR packets do not discard the IDR slice prematurely.
-    pub(crate) fn prepare_video_packet(&mut self, _parsed: &mut ParsedVideoPacket) -> bool {
-        true
     }
 
     pub(crate) fn receive_prepared(&mut self, parsed: ParsedVideoPacket) -> ReceiverResult {
         let insert = self.packet_buffer.insert(parsed);
         self.accept_insert(insert)
-    }
-
-    /// The caller has already flushed the parameter tracker's keyframe request.
-    pub(crate) fn parameter_packet_rejected(&mut self) -> ReceiverResult {
-        let mut result = self.accept_insert(PacketInsertResult {
-            parameter_rejected: true,
-            ..PacketInsertResult::empty()
-        });
-        result.request_keyframe = false;
-        result
     }
 
     pub(crate) fn receive_padding(&mut self, sequence_number: u16) -> ReceiverResult {
@@ -603,7 +576,6 @@ impl OfficialVideoReceiver {
                 video_capture_index: frame.video_capture_index,
                 is_new_picture: frame.is_new_picture,
                 video_timing: frame.video_timing,
-                frame_sending_delay_ms: frame.frame_sending_delay_ms,
                 received_at: frame.received_at,
                 last_received_at: frame.last_received_at,
                 assembled_at: frame.assembled_at,

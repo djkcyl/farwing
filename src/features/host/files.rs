@@ -135,6 +135,9 @@ pub(super) async fn run(
     scope: String,
     sequence: Arc<std::sync::atomic::AtomicI64>,
     rates: crate::features::transfer_rate::Rates,
+    audio: super::audio::Audio,
+    system_controls: super::system_controls::SystemControls,
+    privacy_screen: super::privacy_screen::PrivacyScreen,
 ) {
     let mut input = lock(&receiver.0)
         .receiver
@@ -144,6 +147,7 @@ pub(super) async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending: Option<(u64, Vec<u8>)> = None;
+    let mut terminal_error: Option<String> = None;
     loop {
         if cancel.is_cancelled() || !lease.requested() {
             break;
@@ -169,6 +173,7 @@ pub(super) async fn run(
         {
             lease.file_notices(backend.take().unwrap().1.close().await);
             pending = None;
+            lease.file_status(Status::default());
         }
         if backend.is_none() && ready && pending.is_some() {
             backend = Some((
@@ -198,10 +203,16 @@ pub(super) async fn run(
                 // A viewing peer need not have a FILE channel. Answer only its
                 // global settings here, without starting a file executor. Real
                 // file RPCs retain their original both-channels-ready gate.
-                if !file_ready && executor::settings_requested(&packet).unwrap_or(false) {
-                    if let Ok(Some(reply)) = executor::reject(&packet, 8) {
-                        if let Err(e) = send(&receiver,generation,reply,&cancel,&lease,&connected,&sequence).await {
-                            lease.file_status(Status{active:false,error:Some(e.to_string())});break;
+                if !file_ready {
+                    let code = if executor::settings_requested(&packet).unwrap_or(false) {
+                        8
+                    } else {
+                        2
+                    };
+                    if let Ok(Some(reply)) = executor::reject(&packet, code) {
+                        if let Err(e) = send(&receiver,generation,reply,&cancel,&lease,&connected,&sequence,&audio,&system_controls,&privacy_screen).await {
+                            terminal_error = Some(e.to_string());
+                            break;
                         }
                     }
                 } else {
@@ -216,16 +227,30 @@ pub(super) async fn run(
             packet=async{match &mut backend{Some((_,b))=>b.output.recv().await,None=>std::future::pending().await}}=>{
                 if let Some((packet_revision,packet))=packet {
                     if packet_revision!=revision {continue;}
-                    if let Err(e)=send(&receiver,generation,packet,&cancel,&lease,&connected,&sequence).await{lease.file_status(Status{active:false,error:Some(e.to_string())});break;}
-                } else {break;}
+                    if let Err(e)=send(&receiver,generation,packet,&cancel,&lease,&connected,&sequence,&audio,&system_controls,&privacy_screen).await{
+                        terminal_error = Some(e.to_string());
+                        break;
+                    }
+                } else {
+                    if let Some((_, b)) = &backend {
+                        terminal_error = lock(&b.error).clone();
+                    }
+                    break;
+                }
             }
         }
     }
     if let Some((_, b)) = backend {
+        if terminal_error.is_none() {
+            terminal_error = lock(&b.error).clone();
+        }
         lease.file_notices(b.close().await);
     }
     lock(&receiver.0).incoming = None;
-    lease.file_status(Status::default());
+    lease.file_status(Status {
+        active: false,
+        error: terminal_error,
+    });
 }
 async fn send(
     receiver: &Receiver,
@@ -235,6 +260,9 @@ async fn send(
     lease: &Lease,
     connected: &AtomicBool,
     sequence: &std::sync::atomic::AtomicI64,
+    audio: &super::audio::Audio,
+    system_controls: &super::system_controls::SystemControls,
+    privacy_screen: &super::privacy_screen::PrivacyScreen,
 ) -> Result<()> {
     // METRIC_SETTING is shared by the video and file pages. Its control flag
     // belongs to this session, even when assistance/guest/file policy forbids IO.
@@ -292,10 +320,13 @@ async fn send(
     let file_allowed = lease.file_access();
     let is_settings = settings.is_some();
     if let Some(settings) = settings {
-        packet = settings.authorized(file_allowed);
+        let mut snapshot = system_controls.snapshot();
+        snapshot.private_screen_type = privacy_screen.current_type();
+        packet = settings.authorized(file_allowed, audio.allowed(), snapshot);
         tracing::debug!(
             control_allowed = 2,
             file_allowed,
+            private_screen_type = snapshot.private_screen_type,
             "host session settings response sending"
         );
     }

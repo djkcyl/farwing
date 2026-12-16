@@ -204,7 +204,7 @@ impl Endpoint {
     pub(crate) fn set_file_limiter(&self, limiter: Arc<crate::features::transfer_rate::Limiter>) {
         *lock(&self.shared.file_rate) = Some(limiter);
     }
-    pub fn new(role: Role) -> (Self, mpsc::Receiver<Outgoing>) {
+    pub fn new(role: Role) -> (Self, mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>) {
         Self::with_input_flags(
             role,
             Arc::new(AtomicU64::new(0)),
@@ -215,7 +215,7 @@ impl Endpoint {
         role: Role,
         pointer_owner: Arc<AtomicU64>,
         source_held: Arc<AtomicU64>,
-    ) -> (Self, mpsc::Receiver<Outgoing>) {
+    ) -> (Self, mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>) {
         let stop = CancellationToken::new();
         let shared = Arc::new(Shared {
             power_epoch: crate::platform::suspend::state().epoch,
@@ -232,12 +232,14 @@ impl Endpoint {
             source_held,
         });
         let (input, receiver) = mpsc::channel(64);
-        let (output, outgoing) = mpsc::channel(16);
+        let (control_output, control_outgoing) = mpsc::channel(16);
+        let (bulk_output, bulk_outgoing) = mpsc::channel(8);
         let actor = Actor {
             role,
             shared: shared.clone(),
             input: input.clone(),
-            output,
+            control_output,
+            bulk_output,
             entries: HashMap::new(),
             token: 0,
             reported: None,
@@ -249,7 +251,8 @@ impl Endpoint {
                 input,
                 _life: Arc::new(Lifetime(stop)),
             },
-            outgoing,
+            control_outgoing,
+            bulk_outgoing,
         )
     }
     pub(crate) fn on_output(&self, notify: Arc<dyn Fn() + Send + Sync>) {
@@ -456,7 +459,8 @@ struct Actor {
     role: Role,
     shared: Arc<Shared>,
     input: mpsc::Sender<Command>,
-    output: mpsc::Sender<Outgoing>,
+    control_output: mpsc::Sender<Outgoing>,
+    bulk_output: mpsc::Sender<Outgoing>,
     entries: HashMap<u64, Entry>,
     token: u64,
     reported: Option<bool>,
@@ -511,7 +515,12 @@ impl Actor {
             sequence,
             payload: Some(payload),
         })?;
-        tokio::select! { _=self.shared.stop.cancelled()=>{}, sent=self.output.send(Outgoing { token: self.token, bulk, data })=>{sent.map_err(|_| anyhow::anyhow!("拖放发送通道已关闭"))?;} }
+        let sender = if bulk {
+            &self.bulk_output
+        } else {
+            &self.control_output
+        };
+        tokio::select! { _=self.shared.stop.cancelled()=>{}, sent=sender.send(Outgoing { token: self.token, bulk, data })=>{sent.map_err(|_| anyhow::anyhow!("拖放发送通道已关闭"))?;} }
         if let Some(notify) = lock(&self.shared.output_ready).clone() {
             notify();
         }
@@ -1081,10 +1090,6 @@ impl Actor {
         }
         entry.offer = Some(offer);
         entry.native = Some(native);
-        if entry.committed {
-            entry.offer.as_ref().unwrap().dragging(false);
-            entry.native.as_ref().unwrap().commit(position)?;
-        }
         Ok(())
     }
     async fn policy(&mut self) -> Result<()> {

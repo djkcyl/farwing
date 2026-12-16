@@ -239,7 +239,6 @@ enum PerformanceSampleEvent {
     Received {
         rtp_timestamp: u32,
         assembled_at: Instant,
-        sending_delay_ms: Option<u16>,
     },
     Decoded {
         decoded_at: Instant,
@@ -266,9 +265,7 @@ struct FrameDelayPeriod {
     started_at: Option<Instant>,
     processing_sum_ms: u128,
     processing_count: u64,
-    sending_sum_ms: u128,
-    sending_count: u64,
-    published: Option<(u64, u64)>,
+    published: Option<u64>,
 }
 
 impl FrameDelayPeriod {
@@ -279,15 +276,12 @@ impl FrameDelayPeriod {
         }
         // UU GetStats reads integer averages and resets interval counters.
         // No samples means zero for that interval, not a held last-frame value.
-        self.published = Some((
+        self.published = Some(
             (self.processing_sum_ms / u128::from(self.processing_count.max(1))) as u64,
-            (self.sending_sum_ms / u128::from(self.sending_count.max(1))) as u64,
-        ));
+        );
         *start = now;
         self.processing_sum_ms = 0;
         self.processing_count = 0;
-        self.sending_sum_ms = 0;
-        self.sending_count = 0;
     }
 }
 
@@ -297,13 +291,8 @@ impl PerformanceSampleState {
             PerformanceSampleEvent::Received {
                 rtp_timestamp,
                 assembled_at,
-                sending_delay_ms,
             } => {
                 self.frame_period.advance(assembled_at);
-                if let Some(delay) = sending_delay_ms {
-                    self.frame_period.sending_sum_ms += u128::from(delay);
-                    self.frame_period.sending_count += 1;
-                }
                 self.source_receive_cadence.receive.record(assembled_at);
                 if let Some(previous) = self.source_receive_cadence.source_timestamp {
                     let ticks = i64::from(rtp_timestamp.wrapping_sub(previous) as i32);
@@ -795,7 +784,6 @@ impl PerformanceMonitor {
         rtp_timestamp: u32,
         assembled_at: Instant,
         keyframe: bool,
-        sending_delay_ms: Option<u16>,
     ) {
         self.inner.received_frames.fetch_add(1, Ordering::Relaxed);
         self.inner
@@ -804,7 +792,6 @@ impl PerformanceMonitor {
         self.push_sample_event(PerformanceSampleEvent::Received {
             rtp_timestamp,
             assembled_at,
-            sending_delay_ms,
         });
 
         if self.inner.stream_switch_active.load(Ordering::Relaxed) {
@@ -1314,7 +1301,7 @@ impl PerformanceMonitor {
             .frame_period
             .published
             .filter(|_| measured_rtt != u64::MAX)
-            .map(|(processing, sending)| processing + sending + measured_rtt / 1000);
+            .map(|processing| processing + measured_rtt / 1000);
         let latency = sample_state.latency;
         let latency_count = latency.local_samples_micros.len();
         let local_average_ms = if latency_count == 0 {

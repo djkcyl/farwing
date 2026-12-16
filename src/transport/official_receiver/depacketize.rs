@@ -129,7 +129,6 @@ pub(super) fn parsed_packet(
         video_capture_index: None,
         is_new_picture: None,
         video_timing: None,
-        frame_sending_delay_ms: None,
         playout_delay: None,
         nack_count: 0,
         payload,

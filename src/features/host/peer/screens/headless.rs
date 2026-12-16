@@ -337,10 +337,6 @@ impl Screens {
                 probe.close().await;
             }
             r.probe = None;
-            // QuitSuper must still be able to restore its saved running layout.
-            if self.before_super.is_some() {
-                return Ok(false);
-            }
             // Do not destroy a manually retained/paused fallback screen. A new
             // selection must actually deliver a frame before automatic cleanup.
             if self.active_slot(r.fallback).is_none()

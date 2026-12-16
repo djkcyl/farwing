@@ -263,8 +263,11 @@ impl Package {
         }
         let directory = inf.parent().context("驱动存储目录无效")?;
         for (name, expected) in self.files {
-            if std::fs::read(directory.join(name))? != *expected {
-                return Ok(false);
+            match std::fs::read(directory.join(name)) {
+                Ok(bytes) if bytes == *expected => {}
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(true)
@@ -288,7 +291,13 @@ impl Package {
         let Some(device) = nodes.first() else {
             return Ok(false);
         };
-        let bound = bound_package(&set, device)?;
+        let bound = match bound_package(&set, device) {
+            Ok(bound) => bound,
+            Err(error) => {
+                tracing::debug!(%error, kind = self.kind.label(), "existing driver node has no bound OEM package; treating as unowned");
+                return Ok(false);
+            }
+        };
         if !self.matches_inf(&inf_directory()?.join(&bound))? {
             return Ok(false);
         }

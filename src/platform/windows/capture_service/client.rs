@@ -128,11 +128,13 @@ impl Client {
             if reply.generation != self.generation || self.screen.adapter != reply.screen.adapter {
                 self.pool.clear();
                 self.pool_layout = None;
+                if !reply.frame || self.screen.adapter != reply.screen.adapter {
+                    self.surface = None;
+                    self.offer_surface = false;
+                }
             }
             if self.screen.adapter != reply.screen.adapter {
                 (self.device, self.context) = capture::create_device(reply.screen.adapter)?;
-                self.surface = None;
-                self.offer_surface = false;
             }
             self.screen = reply.screen;
             self.generation = reply.generation;

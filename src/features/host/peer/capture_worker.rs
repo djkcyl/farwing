@@ -53,16 +53,6 @@ impl Drop for TimerResolutionGuard {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-struct TimerResolutionGuard;
-
-#[cfg(not(target_os = "windows"))]
-impl TimerResolutionGuard {
-    fn acquire_1ms() -> Self {
-        Self
-    }
-}
-
 /// Sliding 1-second frame rate estimator feeding 4.51's `observed_fps` / `buffer_fps`.
 #[derive(Default)]
 struct ObservedFps {
@@ -327,10 +317,6 @@ pub(super) fn capture_loop(
             }
             wanted.quality = policy.quality();
             wanted.fps = policy.fps();
-        } else if wanted.quality != 6 {
-            // The fallback encoder's real size limit also limits the fixed
-            // quality budget and QoS label, not only the GPU texture size.
-            wanted.quality = wanted.quality.min(maximum_quality);
         }
         cadence.configure(wanted.fps, screen.fps);
         metrics.report(
@@ -875,7 +861,19 @@ pub(super) fn capture_loop(
             metrics.send_drops += 1;
             continue;
         }
-        let size = output_size(frame.width, frame.height, wanted.quality);
+        let (width, height) = output_size(screen.width, screen.height, wanted.quality);
+        let size = crate::media::geometry::fit_size(width, height, wanted.maximum);
+        {
+            let mut tex_desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                frame.texture.GetDesc(&mut tex_desc);
+            }
+            if (frame.width, frame.height) != size || (tex_desc.Width, tex_desc.Height) != size {
+                cached = None;
+                pending_new = false;
+                continue;
+            }
+        }
         // 采集源可能刚被换掉（GDI↔DXGI 恢复），设备要按这一帧所属的采集源取。
         let (source_adapter, source_handle) = {
             let source = desktop.as_ref().context("缺少采集源")?;
@@ -1151,6 +1149,8 @@ pub(super) fn capture_loop(
                     continue;
                 }
                 encode_errors += 1;
+                cached = None;
+                pending_new = false;
                 tracing::warn!(%error,hardware,consecutive=encode_errors,"host encoding failed");
                 keyframe.store(true, Ordering::Release);
                 std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(wanted.fps)));

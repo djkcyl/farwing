@@ -143,9 +143,6 @@ pub struct Encoder {
 impl Encoder {
     pub fn new(cfg: Config) -> Result<Self> {
         cfg.validate()?;
-        if cfg.bitrate > rate::MAXIMUM_BITRATE {
-            return Err(EncodeError("H264 initial bitrate exceeds level limit"));
-        }
         let w = (cfg.width as usize).next_multiple_of(16);
         let h = (cfg.height as usize).next_multiple_of(16);
         let buffers = || [vec![0; w * h], vec![0; w * h / 4], vec![0; w * h / 4]];

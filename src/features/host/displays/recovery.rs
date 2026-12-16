@@ -6,7 +6,7 @@ use crate::platform::display::recovery as native;
 #[error("显示恢复尚未完成：{0}")]
 struct Incomplete(String);
 
-fn incomplete(error: impl std::fmt::Display) -> anyhow::Error {
+pub(super) fn incomplete(error: impl std::fmt::Display) -> anyhow::Error {
     Incomplete(error.to_string()).into()
 }
 
@@ -474,7 +474,7 @@ fn recover(path: &std::path::Path, generation: u64) -> Result<bool> {
         has_saved_preferences: false,
         preference_path: None,
         driver: None,
-        fallback_pin: fallback::pin()?,
+        fallback_pin: fallback::pin().ok().flatten(),
         render_adapter: None,
         dirty: true,
         restoring: true,

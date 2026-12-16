@@ -154,13 +154,18 @@ impl Manager {
         if response.clicked() {
             self.confirm = Some(Operation::Install);
         }
-        response.on_hover_text(if active {
+        let tip = if active {
             "请先结束本机被控会话"
+        } else if self.reboot {
+            "组件变更将在重启后生效"
+        } else if self.pending.is_some() {
+            "正在执行服务维护，请稍候"
         } else {
             self.status
                 .as_ref()
                 .map_or("正在检查服务", |s| s.label.as_str())
-        });
+        };
+        response.on_hover_text(tip).on_disabled_hover_text(tip);
     }
     pub(super) fn management(&mut self, ui: &mut egui::Ui, active: bool) {
         self.poll();

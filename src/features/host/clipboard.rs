@@ -311,7 +311,15 @@ async fn binding(
                     // SCTP reserves capacity before its non-suspending message
                     // commit, so policy changes may cancel admission safely.
                     if packet.bulk {
-                        if bulk_tx.try_send(packet).is_err() { native_failed=true; }
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            sent = bulk_tx.send(packet) => {
+                                if sent.is_err() {
+                                    native_failed = true;
+                                }
+                            }
+                        }
                     } else {
                         let data = bytes::Bytes::from(packet.data);
                         if let Some(sent) = crate::lifecycle::while_current(cancel, Duration::from_millis(100), &current,

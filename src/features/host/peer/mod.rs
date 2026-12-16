@@ -47,6 +47,8 @@ pub(crate) struct Peer {
     input: super::input::Session,
     audio: super::audio::Audio,
     microphone: super::microphone::Session,
+    system_controls: super::system_controls::SystemControls,
+    privacy_screen: super::privacy_screen::PrivacyScreen,
     microphone_tracks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     runtime: tokio::runtime::Handle,
     closed: bool,
@@ -112,7 +114,7 @@ impl ReportRoutes {
             || received.clipboard.is_some()
     }
 }
-type ReportTarget = tokio::sync::watch::Sender<ReportRoutes>;
+pub(super) type ReportTarget = tokio::sync::watch::Sender<ReportRoutes>;
 mod upgrade;
 pub(crate) use upgrade::UpdateNotice;
 
@@ -138,6 +140,7 @@ impl Peer {
         controlling_features: Option<crate::account::feature_ability::FeatureCatalog>,
         clipboard_platform: crate::protocol::peer_platform::PeerPlatform,
         clipboard_level: i32,
+        private_screen_level: i32,
         file_capabilities: crate::features::file_transfer::host::Capabilities,
         data_only: bool,
         update_resume: Option<super::update_resume::Context>,
@@ -219,6 +222,56 @@ impl Peer {
             },
             RTPCodecType::Audio,
         )?;
+        let primary_video_feedback = vec![
+            RTCPFeedback {
+                typ: "goog-remb".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "rrtr".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "transport-cc".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: "pli".into(),
+            },
+            RTCPFeedback {
+                typ: "ccm".into(),
+                parameter: "fir".into(),
+            },
+        ];
+        let repair_video_feedback = vec![
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: "pli".into(),
+            },
+            RTCPFeedback {
+                typ: "transport-cc".into(),
+                parameter: String::new(),
+            },
+        ];
+        let fec_video_feedback = vec![
+            RTCPFeedback {
+                typ: "goog-remb".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "transport-cc".into(),
+                parameter: String::new(),
+            },
+        ];
         media.register_codec(
             RTCRtpCodecParameters {
                 capability: RTCRtpCodecCapability {
@@ -227,28 +280,7 @@ impl Peer {
                     sdp_fmtp_line:
                         "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
                             .into(),
-                    rtcp_feedback: vec![
-                        RTCPFeedback {
-                            typ: "rrtr".into(),
-                            parameter: String::new(),
-                        },
-                        RTCPFeedback {
-                            typ: "transport-cc".into(),
-                            parameter: String::new(),
-                        },
-                        RTCPFeedback {
-                            typ: "nack".into(),
-                            parameter: String::new(),
-                        },
-                        RTCPFeedback {
-                            typ: "nack".into(),
-                            parameter: "pli".into(),
-                        },
-                        RTCPFeedback {
-                            typ: "ccm".into(),
-                            parameter: "fir".into(),
-                        },
-                    ],
+                    rtcp_feedback: primary_video_feedback.clone(),
                     ..Default::default()
                 },
                 payload_type: 98,
@@ -287,28 +319,7 @@ impl Peer {
                             mime_type: mime.into(),
                             clock_rate: 90_000,
                             sdp_fmtp_line: fmtp.into(),
-                            rtcp_feedback: vec![
-                                RTCPFeedback {
-                                    typ: "rrtr".into(),
-                                    parameter: String::new(),
-                                },
-                                RTCPFeedback {
-                                    typ: "transport-cc".into(),
-                                    parameter: String::new(),
-                                },
-                                RTCPFeedback {
-                                    typ: "nack".into(),
-                                    parameter: String::new(),
-                                },
-                                RTCPFeedback {
-                                    typ: "nack".into(),
-                                    parameter: "pli".into(),
-                                },
-                                RTCPFeedback {
-                                    typ: "ccm".into(),
-                                    parameter: "fir".into(),
-                                },
-                            ],
+                            rtcp_feedback: primary_video_feedback.clone(),
                             ..Default::default()
                         },
                         payload_type: pt,
@@ -322,6 +333,7 @@ impl Peer {
                             mime_type: "video/rtx".into(),
                             clock_rate: 90_000,
                             sdp_fmtp_line: rtx.into(),
+                            rtcp_feedback: repair_video_feedback.clone(),
                             ..Default::default()
                         },
                         payload_type: pt + 1,
@@ -337,6 +349,7 @@ impl Peer {
                     mime_type: "video/rtx".into(),
                     clock_rate: 90_000,
                     sdp_fmtp_line: "apt=98".into(),
+                    rtcp_feedback: repair_video_feedback,
                     ..Default::default()
                 },
                 payload_type: 99,
@@ -357,16 +370,20 @@ impl Peer {
             )?;
         }
         for uri in [
-            "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
-            "urn:ietf:params:rtp-hdrext:toffset",
-            "http://www.webrtc.org/experiments/rtp-hdrext/video-timing",
-            "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay",
-            "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
-            "urn:ietf:params:rtp-hdrext:sdes:mid",
+            "urn:3gpp:video-orientation",
+            "http://www.webrtc.org/experiments/rtp-hdrext/video-content-type",
             "http://www.webrtc.org/experiments/rtp-hdrext/color-space",
-            "http://www.webrtc.org/experiments/rtp-hdrext/video-capture-index",
-            "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-is-new-frame",
             "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay",
+            "urn:ietf:params:rtp-hdrext:toffset",
+            "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+            "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+            "http://www.webrtc.org/experiments/rtp-hdrext/video-timing",
+            "urn:ietf:params:rtp-hdrext:sdes:mid",
+            "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id",
+            "http://www.webrtc.org/experiments/rtp-hdrext/video-capture-index",
+            "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id",
+            "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-is-new-frame",
+            crate::transport::rtc::VIDEO_CAPTURE_STALL_MS_URI,
         ] {
             media.register_header_extension(
                 RTCRtpHeaderExtensionCapability { uri: uri.into() },
@@ -380,6 +397,7 @@ impl Peer {
                     mime_type: "video/rs-fec-cm256".into(),
                     clock_rate: 90_000,
                     sdp_fmtp_line: "max-k=109;repair-window=10000000;rtx-as-source=1".into(),
+                    rtcp_feedback: fec_video_feedback,
                     ..Default::default()
                 },
                 payload_type: 36,
@@ -451,6 +469,7 @@ impl Peer {
         );
         let transfer_rates = crate::features::transfer_rate::Rates::default();
         transfer_rates.snapshot(entitlements.clone());
+        let initial_entitlements = entitlements.clone();
         let screen_pool = screens::Screens::new(
             connection.clone(),
             handle.clone(),
@@ -460,7 +479,7 @@ impl Peer {
             negotiated.clone(),
             transport.clone(),
             screen.clone(),
-            displays,
+            displays.clone(),
             deferred,
             entitlements,
             transfer_rates.clone(),
@@ -494,6 +513,7 @@ impl Peer {
         )?;
         let microphone =
             super::microphone::Session::new(handle.clone(), cancel.clone(), connected.clone())?;
+        microphone.receiver().set_viewing(!data_only);
         let microphone_tracks = Arc::new(Mutex::new(Vec::new()));
         let track_tasks = microphone_tracks.clone();
         let track_microphone = microphone.receiver();
@@ -649,7 +669,6 @@ impl Peer {
                     transport.route_overhead(network);
                 })
             }));
-        let config = Arc::new(Mutex::new(initial));
         let kcp = core.control.clone();
         let (report_target, report_receiver) = tokio::sync::watch::channel(ReportRoutes {
             control_screens,
@@ -698,6 +717,26 @@ impl Peer {
                 (screens, viewing)
             },
         ));
+        let viewing_active = !data_only && !audio_only;
+        let system_controls = super::system_controls::SystemControls::new(
+            handle.is_assistance(),
+            viewing_active,
+            handle.display_scope().to_owned(),
+        );
+        let privacy_screen = super::privacy_screen::PrivacyScreen::new(
+            handle.is_assistance(),
+            viewing_active,
+            private_screen_level,
+            initial.cursor_capture,
+            initial_entitlements,
+            displays,
+            screens.clone(),
+            report_target.clone(),
+            reports.sequence.clone(),
+            handle.clone(),
+            cancel.clone(),
+        );
+        handle.set_privacy_emergency(privacy_screen.emergency_callback_checked());
         let files = super::files::Receiver::default();
         files.capabilities(file_capabilities);
         let file_worker = tokio::spawn(super::files::run(
@@ -708,6 +747,9 @@ impl Peer {
             handle.file_scope(),
             reports.sequence.clone(),
             transfer_rates.clone(),
+            audio.clone(),
+            system_controls.clone(),
+            privacy_screen.clone(),
         ));
         let publisher = tokio::spawn(publish_state(
             screens.clone(),
@@ -720,16 +762,18 @@ impl Peer {
             input.receiver().mouse_policy(),
             audio.clone(),
             microphone.receiver().status(),
+            privacy_screen.clone(),
+            viewing_active,
             display_geometry,
         ));
         let (control_receiver, control_responses) = ingress::ControlIngress {
-            screen: screen.clone(),
-            config: config.clone(),
-            negotiated: negotiated.clone(),
             input: input.receiver(),
+            microphone: microphone.receiver(),
             files: files.clone(),
             annotation: annotation.clone(),
             screens: screens.clone(),
+            system_controls: system_controls.clone(),
+            privacy_screen: privacy_screen.clone(),
             report_target: report_target.clone(),
             kcp: kcp.clone(),
             cancel: cancel.clone(),
@@ -744,6 +788,8 @@ impl Peer {
         let channel_files = files.clone();
         let channel_ports = ports.clone();
         let channel_annotation = annotation.clone();
+        let channel_system_controls = system_controls.clone();
+        let channel_privacy_screen = privacy_screen.clone();
         let channel_clipboard = clipboard_receiver.clone();
         let channel_control = control_receiver.clone();
         let diagnostics_binding: Arc<Mutex<Option<CancellationToken>>> = Default::default();
@@ -774,6 +820,8 @@ impl Peer {
             let files = channel_files.clone();
             let ports = channel_ports.clone();
             let annotation = channel_annotation.clone();
+            let system_controls = channel_system_controls.clone();
+            let privacy_screen = channel_privacy_screen.clone();
             let control = channel_control.clone();
             Box::pin(async move {
                 bind_channel(
@@ -789,6 +837,8 @@ impl Peer {
                     files,
                     ports,
                     annotation,
+                    system_controls,
+                    privacy_screen,
                     control,
                 )
                 .await;
@@ -935,6 +985,8 @@ impl Peer {
             input,
             audio,
             microphone,
+            system_controls,
+            privacy_screen,
             microphone_tracks,
             runtime: tokio::runtime::Handle::current(),
             closed: false,
@@ -1024,6 +1076,7 @@ impl Peer {
     ) -> Result<String> {
         tracing::info!(sdp_bytes = sdp.len(), "host received video offer");
         let mixed_kcp = crate::transport::rtc::negotiated_mixed_kcp_version(&sdp)?;
+        let remote_max_message_size = crate::transport::rtc::parse_remote_max_message_size(&sdp);
         let fragments: std::collections::HashSet<String> = sdp
             .lines()
             .filter_map(|l| l.strip_prefix("a=ice-ufrag:"))
@@ -1072,7 +1125,11 @@ impl Peer {
         drop(ice);
         let sdp = self
             .core
-            .answer("audio_0 video_0 video_1 video_2 video_3 video_4", mixed_kcp)
+            .answer(
+                "audio_0 video_0 video_1 video_2 video_3 video_4",
+                mixed_kcp,
+                remote_max_message_size,
+            )
             .await?;
         anyhow::ensure!(!self.ended() && self.handle.requested(), "画面会话已取消");
         self.core
@@ -1134,8 +1191,10 @@ impl Peer {
         }
     }
     pub(crate) async fn close(mut self) {
-        self.closed = true;
         let started = std::time::Instant::now();
+        self.privacy_screen.mark_closed();
+        self.privacy_screen.close().await;
+        self.system_controls.on_session_closed();
         self.cancel.cancel();
         self.input.close();
         self.microphone.close();
@@ -1152,6 +1211,7 @@ impl Peer {
         let workers_done = started.elapsed();
         self.screens.lock().await.close().await;
         self.handle.finish();
+        self.closed = true;
         tracing::info!(
             input_ms = input_done.as_millis(),
             transport_ms = (transport_done - input_done).as_millis(),
@@ -1165,6 +1225,7 @@ impl Peer {
         &mut self,
         client: crate::session::host_client::HostClient,
     ) {
+        self.privacy_screen.bind_client(client.clone());
         let input = self.input.receiver();
         let cancel = self.cancel.clone();
         self.tasks.push(tokio::spawn(async move{
@@ -1178,6 +1239,7 @@ impl Drop for Peer {
         if self.closed {
             return;
         }
+        self.privacy_screen.mark_closed();
         self.cancel.cancel();
         self.input.close();
         self.microphone.close();
@@ -1190,9 +1252,13 @@ impl Drop for Peer {
         // Normal close has already joined these owners. This also covers a
         // cancelled close future or an exceptional drop by the signal owner.
         let closing = self.core.close_detached();
+        let privacy_screen = self.privacy_screen.clone();
+        let system_controls = self.system_controls.clone();
         let screens = self.screens.clone();
         let activity = self.activity.take();
         self.runtime.spawn(async move {
+            privacy_screen.close().await;
+            system_controls.on_session_closed();
             if let Some(closing) = closing {
                 let _ = closing.await;
             }
@@ -1222,7 +1288,7 @@ fn maximum_header(
                 "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time" => 3,
                 "urn:ietf:params:rtp-hdrext:toffset" => 3,
                 "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => 13,
-                "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay" => 2,
+                crate::transport::rtc::VIDEO_CAPTURE_STALL_MS_URI => 2,
                 _ => return None,
             };
             (size > 0).then_some(prefix + size)

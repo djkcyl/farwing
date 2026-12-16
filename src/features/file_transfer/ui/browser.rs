@@ -81,55 +81,55 @@ impl Pane {
     }
 
     fn sync(&mut self, list: &Listing, remote: bool) {
-        if list.path.is_empty() {
-            return;
-        }
-        if self.revision != list.revision {
-            self.revision = list.revision;
-            if self.path != list.path {
-                self.selection.clear();
-                self.cursor = None;
-                self.anchor = None;
-                self.scroll_to = Some(0);
-                self.search.clear();
-                self.searching = false;
+        if !list.path.is_empty() {
+            if self.revision != list.revision {
+                self.revision = list.revision;
+                if self.path != list.path {
+                    self.selection.clear();
+                    self.cursor = None;
+                    self.anchor = None;
+                    self.scroll_to = Some(0);
+                    self.search.clear();
+                    self.searching = false;
+                }
+                self.path = list.path.clone();
+                if !self.editing {
+                    self.address = self.path.clone();
+                }
             }
-            self.path = list.path.clone();
-            if !self.editing {
-                self.address = self.path.clone();
-            }
-        }
-        if !list.busy && list.error.is_none() {
-            if let Some(index) = self.history_target
-                && self.history.get(index) == Some(&list.path)
-            {
-                self.history_index = index;
+            if !list.busy && list.error.is_none() {
+                if let Some(index) = self.history_target
+                    && self.history.get(index) == Some(&list.path)
+                {
+                    self.history_index = index;
+                    self.history_target = None;
+                }
+                if self.history.get(self.history_index) != Some(&list.path) {
+                    self.history.truncate(self.history_index + 1);
+                    self.history.push(list.path.clone());
+                    self.history_index = self.history.len() - 1;
+                }
+                if remote && list.path == ":/" {
+                    self.places = [
+                        ("桌面", ["桌面", "desktop"]),
+                        ("下载", ["下载", "downloads"]),
+                        ("文档", ["文档", "documents"]),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, names)| {
+                        list.entries
+                            .iter()
+                            .find(|e| {
+                                e.entry_type < 4
+                                    && names.iter().any(|n| e.name.eq_ignore_ascii_case(n))
+                            })
+                            .map(|e| (label.into(), e.full_path.clone()))
+                    })
+                    .collect();
+                }
+            } else if !list.busy {
                 self.history_target = None;
             }
-            if self.history.get(self.history_index) != Some(&list.path) {
-                self.history.truncate(self.history_index + 1);
-                self.history.push(list.path.clone());
-                self.history_index = self.history.len() - 1;
-            }
-            if remote && list.path == ":/" {
-                self.places = [
-                    ("桌面", ["桌面", "desktop"]),
-                    ("下载", ["下载", "downloads"]),
-                    ("文档", ["文档", "documents"]),
-                ]
-                .into_iter()
-                .filter_map(|(label, names)| {
-                    list.entries
-                        .iter()
-                        .find(|e| {
-                            e.entry_type < 4 && names.iter().any(|n| e.name.eq_ignore_ascii_case(n))
-                        })
-                        .map(|e| (label.into(), e.full_path.clone()))
-                })
-                .collect();
-            }
-        } else if !list.busy {
-            self.history_target = None;
         }
         let needle = self.search.to_lowercase();
         if !Arc::ptr_eq(&self.cache, &list.entries) || self.filter != needle || self.dirty {
@@ -332,7 +332,10 @@ pub(super) fn show(
             p.focus_address = false;
         }
         if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && nav_enabled {
-            action = Some(Action::Browse(p.address.clone()));
+            let trimmed = p.address.trim();
+            if !trimmed.is_empty() {
+                action = Some(Action::Browse(trimmed.to_owned()));
+            }
         }
         if ui.input(|i| i.key_pressed(Key::Escape)) || response.lost_focus() {
             p.editing = false;

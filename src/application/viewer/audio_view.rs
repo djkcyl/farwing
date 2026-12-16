@@ -217,22 +217,18 @@ impl AudioView {
             let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 2.5, color);
             if let Some(error) = error {
-                if !details {
-                    ui.label(RichText::new(text).size(theme::SMALL).color(color));
-                } else {
-                    ui.menu_button(RichText::new(text).size(theme::SMALL).color(color), |ui| {
-                        ui.set_width(280.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(150.0)
-                            .show(ui, |ui| {
-                                ui.label(error);
-                            });
-                        if status.error.is_some() && ui.button("重试音频设备").clicked() {
-                            self.control.audio().retry();
-                            ui.close();
-                        }
-                    });
-                }
+                ui.menu_button(RichText::new(text).size(theme::SMALL).color(color), |ui| {
+                    ui.set_width(280.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            ui.label(error);
+                        });
+                    if status.error.is_some() && ui.button("重试音频设备").clicked() {
+                        self.control.audio().retry();
+                        ui.close();
+                    }
+                });
             } else {
                 ui.label(RichText::new(text).size(theme::SMALL).color(color));
             }

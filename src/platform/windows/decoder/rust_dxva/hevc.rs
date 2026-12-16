@@ -262,7 +262,9 @@ impl Hevc {
             cycle = if i == 0 || i == sh.num_long_term_sps.unwrap_or(0) as usize {
                 entry.delta_poc_msb_cycle_lt
             } else {
-                cycle + entry.delta_poc_msb_cycle_lt
+                cycle
+                    .checked_add(entry.delta_poc_msb_cycle_lt)
+                    .context("HEVC long-term MSB cycle overflow")?
             };
             let (lsb, used) = match entry.source {
                 SliceLongTermRefPicSource::Sps { lt_idx_sps } => {

@@ -335,7 +335,9 @@ impl Audio {
                 if !wanted {
                     endpoint = None;
                     devices = None;
-                    lock(&self.0.status).device.clear();
+                    let mut status = lock(&self.0.status);
+                    status.device.clear();
+                    status.error = None;
                 }
             }
             let result = (|| -> anyhow::Result<()> {
@@ -481,6 +483,12 @@ impl Source for Audio {
     }
     fn send_error(&self, error: String) {
         lock(&self.0.status).error = Some(error);
+    }
+    fn clear_send_error(&self) {
+        let mut status = lock(&self.0.status);
+        if status.capturing && status.error.is_some() {
+            status.error = None;
+        }
     }
 }
 

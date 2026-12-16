@@ -14,18 +14,22 @@ fn wide(text: &str) -> Vec<u16> {
 }
 fn value(key: &str, name: &str) -> Result<Option<String>> {
     let mut bytes = 0;
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     let result = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             PCWSTR(wide(key).as_ptr()),
             PCWSTR(wide(name).as_ptr()),
-            RRF_RT_REG_SZ,
+            flags,
             None,
             None,
             Some(&mut bytes),
         )
     };
-    if result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND {
+    if result == ERROR_FILE_NOT_FOUND
+        || result == ERROR_PATH_NOT_FOUND
+        || result == ERROR_UNSUPPORTED_TYPE
+    {
         return Ok(None);
     }
     result.ok()?;
@@ -36,7 +40,7 @@ fn value(key: &str, name: &str) -> Result<Option<String>> {
             HKEY_CURRENT_USER,
             PCWSTR(wide(key).as_ptr()),
             PCWSTR(wide(name).as_ptr()),
-            RRF_RT_REG_SZ,
+            flags,
             None,
             Some(text.as_mut_ptr().cast()),
             Some(&mut bytes),
@@ -54,6 +58,7 @@ pub(super) fn live() -> Result<Vec<String>> {
             r"Software\Classes\openuuyc-notification\shell\open\command",
             "",
         ),
+        (r"Software\Classes\uuremote\shell\open\command", ""),
     ] {
         if let Some(value) = value(key, name)? {
             values.push(value.to_ascii_lowercase());

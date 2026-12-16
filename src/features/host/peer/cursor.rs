@@ -23,18 +23,23 @@ pub(super) async fn run(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut revision = None;
     let mut sent = None;
+    let mut last_failed = None;
     loop {
         tokio::select! {_=cancel.cancelled()=>return,_=timer.tick()=>{},r=route.changed()=>{if r.is_err(){return}}}
         if !lease.requested() {
             return;
         }
         let routes = route.borrow_and_update().clone();
+        if !routes.handshake_complete || !routes.handshake_answered {
+            continue;
+        }
         let Some(channel) = routes.control.as_ref().and_then(std::sync::Weak::upgrade) else {
             continue;
         };
         if revision != Some(routes.revision) {
             revision = Some(routes.revision);
             sent = None;
+            last_failed = None;
         }
         let media = reports.media();
         let current = reports.current.load(Ordering::Acquire);
@@ -74,7 +79,7 @@ pub(super) async fn run(
                 .as_ref()
                 .map(|s| (s.dpi_scale, s.width, s.height, s.left, s.top)),
         );
-        if sent.as_ref() == Some(&key) {
+        if sent.as_ref() == Some(&key) || last_failed.as_ref() == Some(&key) {
             continue;
         }
         let image = match image {
@@ -88,6 +93,7 @@ pub(super) async fn run(
                 }),
                 Err(error) => {
                     tracing::warn!(%error,"invalid sampled cursor image");
+                    last_failed = Some(key);
                     continue;
                 }
             },
@@ -104,6 +110,7 @@ pub(super) async fn run(
         let bytes = crate::features::stream_control::publisher::cursor_report(payload);
         if bytes.len() > 512 * 1024 {
             tracing::warn!(bytes = bytes.len(), "cursor exceeds signal message limit");
+            last_failed = Some(key);
             continue;
         }
         let result =
@@ -112,6 +119,7 @@ pub(super) async fn run(
             Ok(_) => {
                 tracing::debug!(screen=key.1,visible,size=?image.as_ref().map(|i|(i.width,i.height)),"host cursor CONTROL state published");
                 sent = Some(key);
+                last_failed = None;
             }
             Err(error) => tracing::debug!(%error,"host cursor CONTROL publication failed"),
         }

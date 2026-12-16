@@ -10,8 +10,8 @@ use super::worker::{RenderCommand, RenderWorker};
 use crate::application::viewer::connection_tabs::ConnectionTabs;
 use crate::application::viewer::windows_ui::{UiPresenter, UiTimingAudit, VideoWindow};
 use crate::application::viewer::{
-    ConnectionProgressApp, NativeViewerSession, PerformancePanelMode, StreamControlUi, mutex_lock,
-    show_stream_control_window,
+    ConnectionProgressApp, NativeViewerSession, PerformancePanelMode, PrivacyPanelUi,
+    StreamControlUi, mutex_lock, show_privacy_panel_window, show_stream_control_window,
 };
 use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 use crate::diagnostics::performance::PerformanceMonitor;
@@ -53,12 +53,16 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
     pub(in crate::application::viewer) mouse:
         crate::application::viewer::windows_mouse::WindowMouse,
     pub(in crate::application::viewer) last_mouse_mode: crate::features::remote_input::MouseMode,
+    active_touches: std::collections::BTreeMap<u64, crate::features::remote_input::TouchPoint>,
+    fallback_mouse_touch: Option<u64>,
+    last_touch_capture_gen: u64,
     pub(super) screen_tabs: ScreenTabBar,
     pub(in crate::application::viewer) close_requested: bool,
     pub(in crate::application::viewer) title: String,
     pub(in crate::application::viewer) performance: PerformanceMonitor,
     pub(in crate::application::viewer) stream_control: StreamControlHandle,
     pub(in crate::application::viewer) stream_control_ui: StreamControlUi,
+    pub(in crate::application::viewer) privacy_panel: PrivacyPanelUi,
     pub(in crate::application::viewer) plugin_menu_open: bool,
     pub(in crate::application::viewer) display_transition_visible: bool,
     pub(in crate::application::viewer) bound_screen: u64,
@@ -88,11 +92,292 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
 }
 
 impl ThreadedWindowsApp {
+    fn display_transition_active(&self, window: &Window) -> bool {
+        let annotation = self.stream_control.annotation_snapshot();
+        annotation.enabled
+            || annotation.toggling
+            || self
+                .fullscreen_chrome
+                .owns_pointer(&self.egui_context, self.mouse.grabbed())
+            || self
+                .stream_control
+                .remote_upgrade()
+                .is_some_and(|upgrade| upgrade.owns_input(window.id()))
+            || self.startup_backdrop.is_some()
+            || self.display_transition_visible
+            || crate::application::viewer::stream_menu::topology_menu::owns_input(
+                &self.egui_context,
+            )
+            || self.egui_context.memory(|m| m.top_modal_layer().is_some())
+            || self.bound_screen != self._session.screen_binding()
+            || self
+                .stream_control
+                .display_input_blocked(self._session.track_index, self.bound_screen)
+            || self
+                .stream_control
+                .pending_display_resolution(self._session.screen_id())
+                .is_some()
+    }
+
+    fn touch_video_interactive(&self, window: &Window) -> bool {
+        let snap = self.stream_control.snapshot();
+        snap.ready
+            && snap.mouse_mode != crate::features::remote_input::MouseMode::View
+            && !self.stream_control.mouse().relative_mode()
+            && !self.stream_control_ui.open
+            && !self.privacy_panel.open
+            && !self.plugin_menu_open
+            && !self.display_transition_active(window)
+            && !self.egui_context.any_popup_open()
+            && !self.egui_context.text_edit_focused()
+            && !self.stream_control.drag_drop().interactive()
+            && !self.screen_tabs.is_pending()
+    }
+
+    fn touch_passthrough_active(&self, window: &Window) -> bool {
+        let snap = self.stream_control.snapshot();
+        self.touch_video_interactive(window)
+            && self.stream_control.mouse().touch_passthrough()
+            && snap.remote_support_touch == Some(true)
+            && self
+                .stream_control
+                .supports_feature(crate::account::feature_ability::Feature::PadTouch)
+    }
+
+    fn cancel_active_touches(&mut self, window: &Window) {
+        let hwnd_owner = window_hwnd(window).ok().map(|h| h.0 as u64);
+        if self.fallback_mouse_touch.take().is_some()
+            && let Some(owner) = hwnd_owner
+        {
+            self.stream_control.mouse().button(owner, 1, false);
+        }
+        if self.active_touches.is_empty() {
+            self.mouse.clear_touch_activity();
+            return;
+        }
+        let points: Vec<_> = self.active_touches.values().copied().collect();
+        self.active_touches.clear();
+        if let Some(owner) = hwnd_owner {
+            self.stream_control.mouse().touch(owner, 4, points);
+        }
+        self.mouse.clear_touch_activity();
+    }
+
+    fn sync_touch_capture_generation(&mut self, window: &Window) {
+        let capture_gen = self.mouse.touch_capture_generation();
+        if capture_gen != self.last_touch_capture_gen {
+            self.last_touch_capture_gen = capture_gen;
+            if !self.active_touches.is_empty() || self.fallback_mouse_touch.is_some() {
+                self.cancel_active_touches(window);
+            }
+        }
+    }
+
+    fn handle_touch_event(&mut self, window: &Window, touch: &winit::event::Touch) -> bool {
+        self.sync_touch_capture_generation(window);
+        let Ok(hwnd) = window_hwnd(window) else {
+            return false;
+        };
+        let owner = hwnd.0 as u64;
+        let Some(target) = crate::application::viewer::windows_mouse::Target::for_window(
+            window,
+            &self.stream_control,
+            &self.egui_context,
+            self._session.track_index,
+            &self.renderer.current_video_size,
+        ) else {
+            if matches!(
+                touch.phase,
+                winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+            ) {
+                self.cancel_active_touches(window);
+            }
+            return false;
+        };
+        if !target.focused() {
+            if matches!(
+                touch.phase,
+                winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+            ) {
+                self.cancel_active_touches(window);
+            }
+            return false;
+        }
+        // If UI modals, popups, menus, display transitions, or annotation overlay
+        // are active, cancel any in-flight native or fallback mouse touch immediately
+        // instead of continuing to forward touch motion to the remote host.
+        if !self.touch_video_interactive(window) {
+            if !self.active_touches.is_empty() || self.fallback_mouse_touch.is_some() {
+                self.cancel_active_touches(window);
+            }
+            return false;
+        }
+        // If native touch passthrough is disabled or unsupported by the remote host,
+        // winit still consumes WM_POINTER* without calling DefWindowProcW (blocking
+        // Windows mouse promotion), so synthesize single-finger remote mouse input
+        // directly when touching the video surface.
+        if !self.touch_passthrough_active(window) {
+            if !self.active_touches.is_empty() {
+                self.cancel_active_touches(window);
+            }
+            let input = self.stream_control.mouse();
+            match touch.phase {
+                winit::event::TouchPhase::Started => {
+                    if !self.touch_video_interactive(window)
+                        || self.fallback_mouse_touch.is_some()
+                        || input.waiting_for_neutral()
+                    {
+                        return false;
+                    }
+                    let Some((screen, nx, ny)) =
+                        target.client_mouse_point(touch.location.x, touch.location.y, false)
+                    else {
+                        return false;
+                    };
+                    self.fallback_mouse_touch = Some(touch.id);
+                    self.mouse.note_touch_activity(true);
+                    input.absolute(owner, screen, nx, ny);
+                    input.button(owner, 1, true);
+                    return true;
+                }
+                winit::event::TouchPhase::Moved => {
+                    if self.fallback_mouse_touch != Some(touch.id) {
+                        return false;
+                    }
+                    if let Some((screen, nx, ny)) =
+                        target.client_mouse_point(touch.location.x, touch.location.y, true)
+                    {
+                        input.absolute(owner, screen, nx, ny);
+                    }
+                    return true;
+                }
+                winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => {
+                    if self.fallback_mouse_touch != Some(touch.id) {
+                        return false;
+                    }
+                    self.fallback_mouse_touch = None;
+                    if let Some((screen, nx, ny)) =
+                        target.client_mouse_point(touch.location.x, touch.location.y, true)
+                    {
+                        input.absolute(owner, screen, nx, ny);
+                    }
+                    input.button(owner, 1, false);
+                    self.mouse.note_touch_activity(false);
+                    return true;
+                }
+            }
+        }
+        if self.fallback_mouse_touch.take().is_some() {
+            self.stream_control.mouse().button(owner, 1, false);
+            self.mouse.clear_touch_activity();
+        }
+        let pressure = touch
+            .force
+            .map(|f| (f.normalized() as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.5);
+        match touch.phase {
+            winit::event::TouchPhase::Started => {
+                if self.active_touches.len() >= 10 {
+                    return false;
+                }
+                let Some((nx, ny)) =
+                    target.client_touch_point(touch.location.x, touch.location.y, false)
+                else {
+                    return false;
+                };
+                let was_empty = self.active_touches.is_empty();
+                let id = self
+                    .active_touches
+                    .get(&touch.id)
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| {
+                        (0u32..10)
+                            .find(|cand| !self.active_touches.values().any(|p| p.id == *cand))
+                            .unwrap_or(0)
+                    });
+                let new_point = crate::features::remote_input::TouchPoint {
+                    id,
+                    x: nx,
+                    y: ny,
+                    radius_x: 0.0,
+                    radius_y: 0.0,
+                    angle: 0.0,
+                    pressure,
+                };
+                let mut points: Vec<_> = self
+                    .active_touches
+                    .iter()
+                    .filter(|(k, _)| **k != touch.id)
+                    .map(|(_, v)| *v)
+                    .collect();
+                points.push(new_point);
+                // Official 4.51 & OpenUUYC host semantics: kind=1 starts a new gesture
+                // (cancelling any prior contacts); additional fingers join via kind=2.
+                let kind = if was_empty { 1 } else { 2 };
+                if !self.stream_control.mouse().touch(owner, kind, points) {
+                    return false;
+                }
+                self.active_touches.insert(touch.id, new_point);
+                self.mouse.note_touch_activity(true);
+                true
+            }
+            winit::event::TouchPhase::Moved => {
+                let Some(existing) = self.active_touches.get_mut(&touch.id) else {
+                    return false;
+                };
+                if let Some((nx, ny)) =
+                    target.client_touch_point(touch.location.x, touch.location.y, true)
+                {
+                    existing.x = nx;
+                    existing.y = ny;
+                    existing.pressure = pressure;
+                }
+                let points: Vec<_> = self.active_touches.values().copied().collect();
+                self.stream_control.mouse().touch(owner, 2, points);
+                true
+            }
+            winit::event::TouchPhase::Ended => {
+                let Some(mut point) = self.active_touches.remove(&touch.id) else {
+                    return false;
+                };
+                if let Some((nx, ny)) =
+                    target.client_touch_point(touch.location.x, touch.location.y, true)
+                {
+                    point.x = nx;
+                    point.y = ny;
+                    point.pressure = 0.0;
+                }
+                // Only emit kind=3 (UP) when the last finger lifts; lifting one finger
+                // while others remain held must send kind=2 with the remaining contacts.
+                if self.active_touches.is_empty() {
+                    self.stream_control.mouse().touch(owner, 3, vec![point]);
+                    self.mouse.note_touch_activity(false);
+                } else {
+                    let remaining: Vec<_> = self.active_touches.values().copied().collect();
+                    self.stream_control.mouse().touch(owner, 2, remaining);
+                    self.mouse.note_touch_activity(true);
+                }
+                true
+            }
+            winit::event::TouchPhase::Cancelled => {
+                if self.active_touches.is_empty() {
+                    return false;
+                }
+                self.cancel_active_touches(window);
+                true
+            }
+        }
+    }
+
     pub(super) fn set_visible(&mut self, window: &Window, visible: bool) {
         if !visible {
+            self.cancel_active_touches(window);
             self.stream_control
                 .cancel_display_change(self.bound_screen as u32 as i32);
             let minimum = self.window_resize.min_size;
+            self.screen_tabs.cancel_drag();
+            self.window_move.cancel();
+            self.window_resize.cancel();
             self.window_move = Default::default();
             self.window_resize = Default::default();
             self.window_resize.min_size = minimum;
@@ -137,12 +422,23 @@ impl ThreadedWindowsApp {
         )?);
         self.annotation.bind(session.stream_control.clone());
         self.stream_control_ui = StreamControlUi::default();
+        if !self.stream_control.same_session(&session.stream_control) {
+            self.privacy_panel = PrivacyPanelUi::default();
+        }
+        self.plugin_menu_open = false;
+        self.pending_aspect_size = None;
+        self.display_transition_visible = false;
+        self.egui_context.data_mut(|data| {
+            data.remove_temp::<String>(egui::Id::new("display-topology-local-error"));
+        });
+        self.cancel_active_touches(window);
         self.mouse.release(window);
         self.mouse = crate::application::viewer::windows_mouse::WindowMouse::new(
             window,
             &session.stream_control,
             &self.egui_context,
         );
+        self.last_touch_capture_gen = self.mouse.touch_capture_generation();
         self.last_mouse_mode = crate::features::remote_input::MouseMode::View;
         self.renderer.stop();
         self.performance.pause_presentation();
@@ -187,6 +483,12 @@ impl ThreadedWindowsApp {
             &connecting.egui_context,
             Arc::clone(&cpu_device),
         )?;
+        let mouse = crate::application::viewer::windows_mouse::WindowMouse::new(
+            window,
+            &stream_control,
+            &connecting.egui_context,
+        );
+        let last_touch_capture_gen = mouse.touch_capture_generation();
         Ok(Self {
             fullscreen_chrome: super::fullscreen::FullscreenChrome::default(),
             drag: Some(crate::application::viewer::windows_drag::WindowDrag::new(
@@ -198,12 +500,11 @@ impl ThreadedWindowsApp {
                 stream_control.clone(),
                 window_hwnd(window)?.0 as u64,
             ),
-            mouse: crate::application::viewer::windows_mouse::WindowMouse::new(
-                window,
-                &stream_control,
-                &connecting.egui_context,
-            ),
+            mouse,
             last_mouse_mode: crate::features::remote_input::MouseMode::View,
+            active_touches: std::collections::BTreeMap::new(),
+            fallback_mouse_touch: None,
+            last_touch_capture_gen,
             modifiers: winit::keyboard::ModifiersState::empty(),
             screen_tabs: ScreenTabBar::default(),
             close_requested: false,
@@ -211,6 +512,7 @@ impl ThreadedWindowsApp {
             performance,
             stream_control,
             stream_control_ui: StreamControlUi::default(),
+            privacy_panel: PrivacyPanelUi::default(),
             plugin_menu_open: false,
             display_transition_visible: false,
             bound_screen: session.screen_binding(),
@@ -243,6 +545,7 @@ impl ThreadedWindowsApp {
         event: &WindowEvent,
         event_loop: &ActiveEventLoop,
     ) -> Result<()> {
+        self.sync_touch_capture_generation(window);
         if let WindowEvent::ModifiersChanged(modifiers) = event {
             self.modifiers = modifiers.state();
         }
@@ -276,6 +579,11 @@ impl ThreadedWindowsApp {
             }
             return Ok(());
         }
+        if let WindowEvent::Touch(touch) = event
+            && self.handle_touch_event(window, touch)
+        {
+            return Ok(());
+        }
         let response = self.egui_winit.on_window_event(window, event);
         if let WindowEvent::Focused(focused) = event {
             tracing::debug!(focused, mouse_mode = ?self.stream_control.mouse().mode(),
@@ -285,6 +593,7 @@ impl ThreadedWindowsApp {
             event,
             WindowEvent::Focused(false) | WindowEvent::Occluded(true)
         ) {
+            self.cancel_active_touches(window);
             self.annotation.finish();
             self.renderer.plugins.disarm();
             self.mouse.release(window);
@@ -296,23 +605,36 @@ impl ThreadedWindowsApp {
                 crate::application::viewer_shortcuts::set_text_owner(hwnd.0 as u64, false);
             }
         }
+        let annotation = self.stream_control.annotation_snapshot();
         let pure_video_cursor_move = matches!(
             event,
             WindowEvent::CursorMoved { position, .. }
                 if !self.stream_control_ui.open
+                    && !self.privacy_panel.open
                     && !self.plugin_menu_open
-                    && !self.stream_control.annotation_snapshot().enabled
+                    && !annotation.enabled
+                    && !annotation.toggling
                     && !self.stream_control.drag_drop().interactive()
                     && !self.display_transition_visible
                     && !self.screen_tabs.is_pending()
                     && !self.egui_context.is_pointer_over_egui()
+                    && !self
+                        .fullscreen_chrome
+                        .owns_pointer(&self.egui_context, self.mouse.grabbed())
                     && {
                         let size = window.inner_size();
-                        let top = f64::from(super::title_bar_height_pixels(window)).max(12.0);
+                        let scale = window.scale_factor().max(1.0);
+                        let edge = 12.0 * scale;
+                        let top = if window.fullscreen().is_some() {
+                            f64::from(crate::ui::theme::VIEWER_FULLSCREEN_HANDLE_HIT_SIZE.y) * scale
+                                + 8.0 * scale
+                        } else {
+                            f64::from(super::title_bar_height_pixels(window)).max(edge)
+                        };
                         position.y > top
-                            && position.x > 12.0
-                            && position.x + 12.0 < f64::from(size.width)
-                            && position.y + 12.0 < f64::from(size.height)
+                            && position.x > edge
+                            && position.x + edge < f64::from(size.width)
+                            && position.y + edge < f64::from(size.height)
                     }
         );
         if response.repaint
@@ -362,11 +684,16 @@ impl ThreadedWindowsApp {
                 }
             }
             ViewerShortcut::Fullscreen => {
+                self.cancel_active_touches(window);
+                self.screen_tabs.cancel_drag();
                 self.mouse.release(window);
                 self.pending_aspect_size = None;
+                self.window_move.cancel();
+                self.window_resize.cancel();
                 self.window_move = WindowMoveState::default();
                 self.window_resize = WindowResizeState::default();
                 self.stream_control_ui.open = false;
+                self.privacy_panel.open = false;
                 self.plugin_menu_open = false;
                 let fullscreen = window
                     .fullscreen()
@@ -383,13 +710,14 @@ impl ThreadedWindowsApp {
                 self.close_requested = true;
             }
             ViewerShortcut::Performance => {
-                self.performance_mode = self
-                    .stream_control
-                    .device_preferences()
-                    .performance_mode
-                    .next();
-                self.stream_control
-                    .set_performance_mode(self.performance_mode);
+                let prefs = self.stream_control.device_preferences();
+                if !prefs.performance_always_visible {
+                    self.stream_control.set_performance_always_visible(true);
+                } else {
+                    self.performance_mode = prefs.performance_mode.next();
+                    self.stream_control
+                        .set_performance_mode(self.performance_mode);
+                }
             }
         }
         window.request_redraw();
@@ -450,36 +778,23 @@ impl ThreadedWindowsApp {
         }
         if self.last_mouse_mode != mode && mode != crate::features::remote_input::MouseMode::View {
             self.stream_control_ui.open = false;
+            self.privacy_panel.open = false;
             window.request_redraw();
         }
         self.last_mouse_mode = mode;
+        self.sync_touch_capture_generation(window);
+        if (!self.touch_passthrough_active(window) && !self.active_touches.is_empty())
+            || (!self.touch_video_interactive(window) && self.fallback_mouse_touch.is_some())
+        {
+            self.cancel_active_touches(window);
+        }
         // The visible transition owns the obscured desktop, like a local menu.
         // Release held input while it is shown; the title bar remains interactive.
-        let display_transition = self.stream_control.annotation_snapshot().enabled
-            || self
-                .fullscreen_chrome
-                .owns_pointer(&self.egui_context, self.mouse.grabbed())
-            || self
-                .stream_control
-                .remote_upgrade()
-                .is_some_and(|upgrade| upgrade.owns_input(window.id()))
-            || self.startup_backdrop.is_some()
-            || self.display_transition_visible
-            || crate::application::viewer::stream_menu::topology_menu::owns_input(
-                &self.egui_context,
-            )
-            || self.egui_context.memory(|m| m.top_modal_layer().is_some())
-            || self.bound_screen != self._session.screen_binding()
-            || self
-                .stream_control
-                .display_input_blocked(self._session.track_index, self.bound_screen)
-            || self
-                .stream_control
-                .pending_display_resolution(self._session.screen_id())
-                .is_some();
+        let display_transition = self.display_transition_active(window);
         if let Some(drag) = &self.drag {
             let available = !display_transition
                 && !self.stream_control_ui.open
+                && !self.privacy_panel.open
                 && !self.plugin_menu_open
                 && !self.screen_tabs.is_pending()
                 && !window.is_minimized().unwrap_or(false);
@@ -502,6 +817,7 @@ impl ThreadedWindowsApp {
             && !display_transition
             && !self.stream_control.drag_drop().interactive()
             && !self.stream_control_ui.open
+            && !self.privacy_panel.open
             && !self.plugin_menu_open
             && !self.screen_tabs.is_pending()
             && !self.egui_context.any_popup_open()
@@ -517,6 +833,7 @@ impl ThreadedWindowsApp {
                 && !window.is_minimized().unwrap_or(false)
                 && !self.plugin_menu_open
                 && !self.stream_control_ui.open
+                && !self.privacy_panel.open
                 && !display_transition
                 && !self.screen_tabs.is_pending()
                 && !self.egui_context.any_popup_open()
@@ -530,6 +847,7 @@ impl ThreadedWindowsApp {
             &self.renderer.current_video_size,
             self.intercept_shortcuts,
             self.stream_control_ui.open
+                || self.privacy_panel.open
                 || self.plugin_menu_open
                 || self.screen_tabs.is_pending()
                 || display_transition,
@@ -559,7 +877,6 @@ impl ThreadedWindowsApp {
         let mut chrome_action = PlayerChromeAction::default();
         let fullscreen = window.fullscreen().is_some();
         self.fullscreen_chrome.sync(fullscreen);
-        let mut resize = None;
         let resize_aspect = self.current_presentation_size();
         let plugin_video_size = self.current_presentation_size();
         let output = self.egui_context.run_ui(input, |ui| {
@@ -575,13 +892,15 @@ impl ThreadedWindowsApp {
                         performance: &self.performance,
                         stream_control: &self.stream_control,
                         stream_control_ui: &mut self.stream_control_ui,
+                        privacy_panel: &mut self.privacy_panel,
                         plugin_menu_open: &mut self.plugin_menu_open,
+                        annotation_panel_open: self.annotation.is_open(),
                         move_state: None,
                     },
                     self.mouse.grabbed(),
                 );
             } else {
-                resize =
+                let _ =
                     borderless_resize(ui, window, Some((&mut self.window_resize, resize_aspect)));
                 title_bar_panel(
                     ui,
@@ -598,7 +917,9 @@ impl ThreadedWindowsApp {
                                 performance: &self.performance,
                                 stream_control: &self.stream_control,
                                 stream_control_ui: &mut self.stream_control_ui,
+                                privacy_panel: &mut self.privacy_panel,
                                 plugin_menu_open: &mut self.plugin_menu_open,
+                                annotation_panel_open: self.annotation.is_open(),
                                 move_state: Some(&mut self.window_move),
                             },
                         );
@@ -627,11 +948,18 @@ impl ThreadedWindowsApp {
                     .map(|m| (m.size().width, m.size().height)),
                 egui::vec2(-114.0 - menu_inset, 52.0),
             );
+            show_privacy_panel_window(
+                &ctx,
+                &self.stream_control,
+                &mut self.privacy_panel,
+                window_hwnd(window).ok(),
+                egui::vec2(-148.0 - menu_inset, 52.0),
+            );
             self.renderer.plugins.window(
                 &ctx,
                 &mut self.plugin_menu_open,
                 crate::application::viewer::stream_menu::menu_style,
-                egui::vec2(-148.0 - menu_inset, 52.0),
+                egui::vec2(-182.0 - menu_inset, 52.0),
             );
             let size = window.inner_size();
             let top = title_bar_height_pixels(window);
@@ -668,7 +996,17 @@ impl ThreadedWindowsApp {
                 self.display_transition_visible
                     || self.screen_tabs.is_pending()
                     || self.stream_control_ui.open
+                    || self.privacy_panel.open
                     || self.plugin_menu_open
+                    || self.stream_control.drag_drop().interactive()
+                    || self.egui_context.memory(|m| m.top_modal_layer().is_some())
+                    || crate::application::viewer::stream_menu::topology_menu::owns_input(
+                        &self.egui_context,
+                    )
+                    || self
+                        .stream_control
+                        .remote_upgrade()
+                        .is_some_and(|upgrade| upgrade.owns_input(window.id()))
                     || self
                         .stream_control
                         .display_input_blocked(self._session.track_index, self.bound_screen),
@@ -690,7 +1028,11 @@ impl ThreadedWindowsApp {
                 drag.show(&ctx);
             }
             crate::ui::controls::show_notices(&ctx);
-            if window.has_focus() && !self.stream_control_ui.open && !self.plugin_menu_open {
+            if window.has_focus()
+                && !self.stream_control_ui.open
+                && !self.privacy_panel.open
+                && !self.plugin_menu_open
+            {
                 crate::application::viewer::polling_warning::show(
                     &ctx,
                     self.stream_control.mouse(),
@@ -780,6 +1122,7 @@ impl ThreadedWindowsApp {
             self.mouse.release(window);
             self.renderer.plugins.disarm();
             self.stream_control_ui.open = false;
+            self.privacy_panel.open = false;
             self.plugin_menu_open = false;
             if !self.stream_control.annotation_snapshot().supported
                 && !self.stream_control.annotation_snapshot().enabled
@@ -807,15 +1150,10 @@ impl ThreadedWindowsApp {
             if let Err(error) = self.stream_control.set_mouse_mode(mode) {
                 self.stream_control.mouse().fail(error.to_string());
             }
+            window.request_redraw();
         }
         if chrome_action.one_to_one {
             self.resize_window_one_to_one(window);
-        }
-        if chrome_action.drag_window {
-            let _ = window.drag_window();
-        }
-        if let Some(direction) = resize {
-            let _ = window.drag_resize_window(direction);
         }
         if let Some(error) = mutex_lock(&self.fatal_error).clone() {
             bail!(error);
@@ -888,6 +1226,7 @@ impl ThreadedWindowsApp {
 
 impl Drop for ThreadedWindowsApp {
     fn drop(&mut self) {
+        self.mouse.clear_touch_activity();
         self.stream_control
             .cancel_display_change(self.bound_screen as u32 as i32);
         self.renderer.stop();

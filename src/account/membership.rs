@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum MemberTier {
     Free,
     Vip,
@@ -11,6 +11,15 @@ pub(crate) enum MemberTier {
 }
 
 impl MemberTier {
+    pub fn from_wire(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Free),
+            1 => Some(Self::Vip),
+            2 => Some(Self::GlobalVip),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Free => "免费版",
@@ -74,12 +83,7 @@ impl Membership {
         if info.get("user_id").and_then(|v| v.as_str()) != Some(account) {
             return;
         }
-        let tier = match info["member_type"].as_i64() {
-            Some(0) => Some(MemberTier::Free),
-            Some(1) => Some(MemberTier::Vip),
-            Some(2) => Some(MemberTier::GlobalVip),
-            _ => None,
-        };
+        let tier = info["member_type"].as_i64().and_then(MemberTier::from_wire);
         self.observe_profile(Profile { tier, observed_at });
     }
 
@@ -94,12 +98,43 @@ impl Membership {
     }
 
     pub fn account_push(&self, push: &serde_json::Value) {
-        if matches!(
-            push["type"].as_str(),
-            Some("member_info_changed" | "entitlement_updated")
-        ) && push["data"].is_object()
-        {
-            if push["type"] == "entitlement_updated" {
+        match push["type"].as_str() {
+            Some("member_info_changed") if push["data"].is_object() => {
+                let data = &push["data"];
+                let observed_at = local_counter();
+                let before = data["before_member_type"]
+                    .as_i64()
+                    .and_then(MemberTier::from_wire);
+                let after = data["after_member_type"]
+                    .as_i64()
+                    .and_then(MemberTier::from_wire);
+                let change_type = data["change_type"].as_str().unwrap_or_default();
+                let is_recovered = data["is_recovered"].as_bool().unwrap_or(false);
+                let free_to_vip = change_type == "free_to_vip"
+                    || (before == Some(MemberTier::Free)
+                        && matches!(after, Some(MemberTier::Vip | MemberTier::GlobalVip)));
+                tracing::info!(
+                    free_to_vip,
+                    is_recovered,
+                    change_type,
+                    "member_info_changed push received"
+                );
+                if free_to_vip {
+                    // Reset minimum_version so mid-session free->VIP upgrades
+                    // immediately fetch and push the upgraded rights table.
+                    self.minimum_version
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
+                self.invalidate_rights();
+                if let Some(tier) = after {
+                    self.observe_profile(Profile {
+                        tier: Some(tier),
+                        observed_at,
+                    });
+                }
+                return;
+            }
+            Some("entitlement_updated") if push["data"].is_object() => {
                 match push["data"]["update_type"].as_str() {
                     Some("normal") => {
                         let Some(version) = push["data"]["version"].as_u64() else {
@@ -119,14 +154,17 @@ impl Membership {
                         .store(0, std::sync::atomic::Ordering::Release),
                     _ => return,
                 }
+                self.invalidate_rights();
+                return;
             }
-            self.invalidate_rights();
-            self.observe_profile(Profile {
-                tier: None,
-                observed_at: local_counter(),
-            });
-            self.refresh_profile.notify_one();
-            return;
+            Some("member_expiring_soon") if push["data"].is_object() => {
+                let data = &push["data"];
+                let expire_at = data["expire_at"].as_i64().unwrap_or_default();
+                let remain_days = data["remain_days"].as_i64();
+                tracing::info!(expire_at, ?remain_days, "member_expiring_soon push received");
+                return;
+            }
+            _ => {}
         }
         if push["type"] != "member_expiration_kickout" {
             return;
@@ -143,11 +181,13 @@ impl Membership {
                 received_at: local_counter(),
             });
             self.invalidate_rights();
+            let after = data["after_member_type"]
+                .as_i64()
+                .and_then(MemberTier::from_wire);
             self.observe_profile(Profile {
-                tier: None,
+                tier: after,
                 observed_at: local_counter(),
             });
-            self.refresh_profile.notify_one();
         }
     }
 
@@ -202,5 +242,36 @@ impl RoomExpiration {
             error = Self::revoked(room) => Err(error),
             result = work => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_info_changed_resets_minimum_version_and_updates_profile() {
+        let m = Membership::default();
+        m.account_push(&serde_json::json!({
+            "type": "entitlement_updated",
+            "data": { "update_type": "normal", "version": 42 }
+        }));
+        assert_eq!(m.minimum_version(), 42);
+        let rev_before = m.rights_revision();
+        m.account_push(&serde_json::json!({
+            "type": "member_info_changed",
+            "data": {
+                "before_member_type": 0,
+                "after_member_type": 1,
+                "change_type": "upgrade",
+                "is_recovered": false
+            }
+        }));
+        assert_eq!(m.minimum_version(), 0);
+        assert!(m.rights_revision() > rev_before);
+        assert_eq!(
+            m.profile().borrow().as_ref().and_then(|p| p.tier),
+            Some(MemberTier::Vip)
+        );
     }
 }

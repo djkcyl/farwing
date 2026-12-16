@@ -32,6 +32,7 @@ pub(crate) trait Source: Send + Sync {
     fn report_wake(&self) -> &Notify;
     fn fault(&self, error: String);
     fn send_error(&self, error: String);
+    fn clear_send_error(&self) {}
 }
 #[derive(Clone, Copy)]
 struct SentClock {
@@ -345,6 +346,7 @@ impl Transmitter {
                         first,
                     });
                     drop(clock);
+                    source.clear_send_error();
                     source.report_wake().notify_one();
                     marker = false;
                 }

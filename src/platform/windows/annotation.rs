@@ -233,16 +233,16 @@ struct Layer {
 }
 impl Layer {
     fn raise(&self) -> Result<()> {
+        let privacy_hwnd =
+            super::privacy_screen::privacy_window_for_monitor(&self.screen.device_name);
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
         unsafe {
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )?;
+            if let Some(insert_after) = privacy_hwnd {
+                if SetWindowPos(self.hwnd, Some(insert_after), 0, 0, 0, 0, flags).is_ok() {
+                    return Result::Ok(());
+                }
+            }
+            SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags)?;
         }
         Result::Ok(())
     }
@@ -417,7 +417,7 @@ fn live_screens(screens: &[Screen]) -> Result<Vec<Screen>> {
         let monitors = unsafe { &mut *(data.0 as *mut Vec<(String, RECT, Option<u32>)>) };
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
             let n = info
                 .szDevice
                 .iter()

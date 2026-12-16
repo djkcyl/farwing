@@ -35,7 +35,7 @@ impl Approval {
             .find(|d| d.device_id == target)
             .context("该设备已不在当前账号中，请刷新后重试")?;
         device.validated_device_id()?;
-        anyhow::ensure!(matches!(device.platform, 1 | 4), "此设备类型不支持接管");
+        anyhow::ensure!(matches!(device.platform, 1 | 4 | 8), "此设备类型不支持接管");
         anyhow::ensure!(device.is_connected(), "设备已离线");
         anyhow::ensure!(
             device.controlled_support && device.controllable,

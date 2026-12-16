@@ -180,7 +180,7 @@ struct Worker {
 }
 
 enum SocketEnd {
-    Retry(String),
+    Retry { reason: String, connected: bool },
     Terminal(SignalFailure),
     Stopped,
 }
@@ -350,11 +350,13 @@ impl Worker {
                     continue;
                 }
             };
-            // C05BB0: the transport retry count resets on WS open, not on a
-            // later namespace ACK (whose endpoint counters are separate).
-            attempts = 0;
             match self.connected(socket).await? {
-                SocketEnd::Retry(reason) => retry_reason = Some(reason),
+                SocketEnd::Retry { reason, connected } => {
+                    if connected {
+                        attempts = 0;
+                    }
+                    retry_reason = Some(reason);
+                }
                 SocketEnd::Terminal(error) => return Err(error.into()),
                 SocketEnd::Stopped => return Ok(()),
             }
@@ -407,7 +409,10 @@ impl Worker {
             if namespace_connected {
                 while let Some(messages) = self.queued.pop_front() {
                     if writer.send(messages).is_err() {
-                        return Ok(SocketEnd::Retry("socket writer stopped".into()));
+                        return Ok(SocketEnd::Retry {
+                            reason: "socket writer stopped".into(),
+                            connected: namespace_connected,
+                        });
                     }
                 }
             }
@@ -415,7 +420,7 @@ impl Worker {
                 command = self.commands.recv() => self.command(command, true),
                 result = &mut *writer_result => {
                     let reason = match result { Ok(Err(error)) => format!("{error:#}"), Err(error) => error.to_string(), Ok(Ok(())) => "socket writer ended".into() };
-                    return Ok(SocketEnd::Retry(reason));
+                    return Ok(SocketEnd::Retry { reason, connected: namespace_connected });
                 }
                 _ = tokio::time::sleep_until(namespace_deadline), if !namespace_connected => {
                     return Ok(SocketEnd::Terminal(SignalFailure::NamespaceClosed));
@@ -425,19 +430,26 @@ impl Worker {
                     else { std::future::pending::<()>().await; }
                 } => {
                     self.protocol_close(reader, writer, "Ping timeout").await;
-                    return Ok(SocketEnd::Retry("Engine.IO ping timeout (1008)".into()));
+                    return Ok(SocketEnd::Retry {
+                        reason: "Engine.IO ping timeout (1008)".into(),
+                        connected: namespace_connected,
+                    });
                 }
                 message = reader.next() => {
                     let message = match message {
                         Some(Ok(message)) => message,
-                        Some(Err(error)) => return Ok(SocketEnd::Retry(error.to_string())),
-                        None => return Ok(SocketEnd::Retry("signaling WebSocket EOF".into())),
+                        Some(Err(error)) => return Ok(SocketEnd::Retry { reason: error.to_string(), connected: namespace_connected }),
+                        None => return Ok(SocketEnd::Retry { reason: "signaling WebSocket EOF".into(), connected: namespace_connected }),
                     };
                     match message {
                         Message::Close(frame) => {
                             let normal = frame.as_ref().is_some_and(|frame| frame.code == CloseCode::Normal);
                             let reason = format!("WebSocket closed: {frame:?}");
-                            return Ok(if normal { SocketEnd::Terminal(SignalFailure::Socket(reason)) } else { SocketEnd::Retry(reason) });
+                            return Ok(if normal {
+                                SocketEnd::Terminal(SignalFailure::Socket(reason))
+                            } else {
+                                SocketEnd::Retry { reason, connected: namespace_connected }
+                            });
                         }
                         Message::Ping(payload) => { let _ = writer.send(vec![Message::Pong(payload)]); }
                         Message::Pong(_) | Message::Frame(_) => {}
@@ -450,7 +462,10 @@ impl Worker {
                                 EnginePacket::Open(ref open) => {
                                     if open.get("sid").and_then(serde_json::Value::as_str).is_none() {
                                         self.protocol_close(reader, writer, "Handshake error").await;
-                                        return Ok(SocketEnd::Retry("invalid Engine.IO open (1008)".into()));
+                                        return Ok(SocketEnd::Retry {
+                                            reason: "invalid Engine.IO open (1008)".into(),
+                                            connected: namespace_connected,
+                                        });
                                     }
                                     let interval = open.get("pingInterval").and_then(serde_json::Value::as_i64).map_or(25_000, |n| n as u32);
                                     let timeout = open.get("pingTimeout").and_then(serde_json::Value::as_i64).map_or(60_000, |n| n as u32);
@@ -462,7 +477,10 @@ impl Worker {
                                     let _ = writer.send(vec![Message::Text("3".into())]);
                                     if let Some((duration, deadline)) = heartbeat.as_mut() { *deadline = Instant::now() + *duration; }
                                 }
-                                EnginePacket::Close => return Ok(SocketEnd::Retry("Engine.IO ended by server (1006)".into())),
+                                EnginePacket::Close => return Ok(SocketEnd::Retry {
+                                    reason: "Engine.IO ended by server (1006)".into(),
+                                    connected: namespace_connected,
+                                }),
                                 EnginePacket::Message(SocketPacket::Connect { ref namespace, .. }) if namespace == "/" => {
                                     namespace_connected = true;
                                     for endpoint in &mut self.endpoints { endpoint.uses = 0; }
@@ -473,16 +491,7 @@ impl Worker {
                                 EnginePacket::Message(SocketPacket::Disconnect { ref namespace }) if namespace == "/" => return Ok(SocketEnd::Terminal(SignalFailure::NamespaceClosed)),
                                 EnginePacket::Message(SocketPacket::ConnectError { data, .. }) => return Ok(SocketEnd::Terminal(SignalFailure::Rejected(data.to_string()))),
                                 EnginePacket::Message(SocketPacket::BinaryEvent { namespace, id, event, args, attachments }) => {
-                                    if attachments == 0 {
-                                        match resolve_binary_event(namespace, id, event, args, &[]) {
-                                            Ok(packet) => {
-                                                if let Some(failure) = self.dispatch_event(packet, writer) { return Ok(SocketEnd::Terminal(failure)); }
-                                            }
-                                            Err(error) => tracing::warn!(%error, "discarded invalid zero-attachment signaling binary event"),
-                                        }
-                                    } else {
-                                        binary = Some(PendingBinaryEvent { namespace, id, event, args, expected_attachments: attachments, attachments: Vec::new() });
-                                    }
+                                    binary = Some(PendingBinaryEvent { namespace, id, event, args, expected_attachments: attachments, attachments: Vec::new() });
                                 }
                                 EnginePacket::Message(SocketPacket::Ack { id, .. }) => {
                                     tracing::trace!(id, "received signaling ACK");
@@ -654,7 +663,7 @@ async fn connect_socket(request: Request<()>, tls: Arc<rustls::ClientConfig>) ->
         .to_owned();
     let controlling = request
         .headers()
-        .get("x-nrd-controlling")
+        .get("x-param-controlling")
         .is_some_and(|value| value == "1");
     let host = request
         .uri()

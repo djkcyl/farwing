@@ -439,11 +439,11 @@ impl PredWeightTable {
 
         let delta_chroma_log2_weight_denom: i32 = if chroma_present {
             let v = br.se()?;
-            let chroma_denom = luma_log2_weight_denom as i32 + v;
+            let chroma_denom = i64::from(luma_log2_weight_denom) + i64::from(v);
             if !(0..=7).contains(&chroma_denom) {
                 return Err(SliceError::ValueOutOfRange {
                     field: "ChromaLog2WeightDenom",
-                    got: chroma_denom as i64,
+                    got: chroma_denom,
                 });
             }
             v
@@ -1594,12 +1594,9 @@ fn parse_slice_act_qp_offset(
     pps_act_qp_offset: i32,
 ) -> Result<i32, SliceError> {
     let v = br.se()?;
-    let sum = pps_act_qp_offset + v;
+    let sum = i64::from(pps_act_qp_offset) + i64::from(v);
     if !(-12..=12).contains(&sum) {
-        return Err(SliceError::ValueOutOfRange {
-            field,
-            got: sum as i64,
-        });
+        return Err(SliceError::ValueOutOfRange { field, got: sum });
     }
     Ok(v)
 }

@@ -61,7 +61,6 @@ struct VideoGeometryKey {
     height: u32,
     output_width: u32,
     output_height: u32,
-    content_top: u32,
     rotation: u16,
 }
 
@@ -256,7 +255,6 @@ impl VideoShaderRenderer {
         texture: &ID3D11Texture2D,
         view: VideoTextureView,
         output_size: PhysicalSize<u32>,
-        content_top: u32,
     ) -> Result<()> {
         // A former render target must be unbound before it becomes an input.
         unsafe {
@@ -273,7 +271,6 @@ impl VideoShaderRenderer {
             height: view.height,
             output_width: output_size.width,
             output_height: output_size.height,
-            content_top,
             rotation: view.rotation,
         };
         if self
@@ -384,7 +381,7 @@ impl VideoShaderRenderer {
         };
         let sampler = if self.display_aspect.is_none()
             && display_width.abs_diff(output_size.width) <= 1
-            && display_height.abs_diff(output_size.height.saturating_sub(content_top)) <= 1
+            && display_height.abs_diff(output_size.height) <= 1
         {
             &self.point_sampler
         } else {
@@ -622,14 +619,12 @@ fn video_vertices(key: VideoGeometryKey) -> [VideoVertex; 4] {
     let (display_width, display_height) = key
         .display_aspect
         .unwrap_or((display_width, display_height));
-    let mut destination = fit_rect(
+    let destination = fit_rect(
         display_width,
         display_height,
         key.output_width,
-        key.output_height.saturating_sub(key.content_top).max(1),
+        key.output_height.max(1),
     );
-    destination.top += key.content_top as i32;
-    destination.bottom += key.content_top as i32;
     let left = destination.left as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0;
     let right = destination.right as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0;
     let top = 1.0 - destination.top as f32 / key.output_height.max(1) as f32 * 2.0;

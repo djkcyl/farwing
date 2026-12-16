@@ -223,7 +223,7 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         let complete = batch.len() < 100;
         releases.extend(batch);
         if complete {
-            return select_release(releases, env!("CARGO_PKG_VERSION"), true);
+            return select_release(releases, env!("CARGO_PKG_VERSION"));
         }
     }
     bail!("GitHub 版本列表过长，未完成检查")
@@ -270,7 +270,7 @@ async fn fetch(
     Ok(Some(body))
 }
 
-fn select_release(releases: Vec<Release>, current: &str, allow_prerelease: bool) -> Result<State> {
+fn select_release(releases: Vec<Release>, current: &str) -> Result<State> {
     let selected = releases
         .into_iter()
         .filter_map(|release| {
@@ -284,9 +284,6 @@ fn select_release(releases: Vec<Release>, current: &str, allow_prerelease: bool)
                     .unwrap_or(&release.tag_name),
             )
             .ok()?;
-            if !allow_prerelease && (release.prerelease || !version.pre.is_empty()) {
-                return None;
-            }
             Some((version, release))
         })
         .max_by(|(a, ra), (b, rb)| {

@@ -37,6 +37,7 @@ pub(crate) enum ViewerCaptionIcon {
     Mouse,
     Microphone,
     Clipboard,
+    Privacy,
     Quality,
     Minimize,
     Maximize,
@@ -44,10 +45,35 @@ pub(crate) enum ViewerCaptionIcon {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ViewerCaptionState {
+    Off,
+    Standby { warning: bool },
+    Active,
+}
+
 pub(crate) fn viewer_caption_button(
     ui: &mut egui::Ui,
     icon: ViewerCaptionIcon,
     selected: bool,
+    tooltip: &str,
+) -> egui::Response {
+    viewer_caption_button_state(
+        ui,
+        icon,
+        if selected {
+            ViewerCaptionState::Active
+        } else {
+            ViewerCaptionState::Off
+        },
+        tooltip,
+    )
+}
+
+pub(crate) fn viewer_caption_button_state(
+    ui: &mut egui::Ui,
+    icon: ViewerCaptionIcon,
+    state: ViewerCaptionState,
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
@@ -58,7 +84,7 @@ pub(crate) fn viewer_caption_button(
         egui::Color32::TRANSPARENT
     } else if matches!(icon, ViewerCaptionIcon::Close) && response.hovered() {
         crate::ui::theme::DANGER_FILL
-    } else if selected {
+    } else if matches!(state, ViewerCaptionState::Active) {
         crate::ui::theme::SELECTED
     } else if response.hovered() {
         theme::HOVER
@@ -66,16 +92,49 @@ pub(crate) fn viewer_caption_button(
         egui::Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
+    if ui.is_enabled()
+        && let ViewerCaptionState::Standby { warning } = state
+    {
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            theme::CONTROL_RADIUS,
+            egui::Stroke::new(
+                1.0,
+                if warning {
+                    theme::AMBER
+                } else {
+                    theme::BORDER_FOCUS
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
     let color = if !ui.is_enabled() {
         theme::DISABLED
-    } else if selected {
+    } else if matches!(state, ViewerCaptionState::Active) {
         crate::ui::theme::ACCENT
-    } else if response.hovered() {
+    } else if matches!(state, ViewerCaptionState::Standby { warning: true }) {
+        theme::AMBER
+    } else if matches!(state, ViewerCaptionState::Standby { warning: false }) || response.hovered()
+    {
         theme::TEXT
     } else {
         crate::ui::theme::MUTED
     };
     paint_caption_icon(ui.painter(), rect, icon, color);
+    if ui.is_enabled()
+        && let ViewerCaptionState::Standby { warning } = state
+    {
+        ui.painter().circle_filled(
+            rect.right_top() + egui::vec2(-5.0, 5.0),
+            2.0,
+            if warning {
+                theme::AMBER
+            } else {
+                theme::ACCENT
+            },
+        );
+    }
     if tooltip.is_empty() {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -189,6 +248,28 @@ fn paint_caption_icon(
                 ),
                 1.0,
                 color,
+            );
+        }
+        ViewerCaptionIcon::Privacy => {
+            // Crisp shield silhouette + hidden eye slash representing Privacy Screen & Security.
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    center + egui::vec2(0.0, -7.5),
+                    center + egui::vec2(6.5, -4.8),
+                    center + egui::vec2(5.5, 2.2),
+                    center + egui::vec2(0.0, 7.5),
+                    center + egui::vec2(-5.5, 2.2),
+                    center + egui::vec2(-6.5, -4.8),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(center + egui::vec2(0.0, -0.3), 2.2, stroke);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-3.6, 3.3),
+                    center + egui::vec2(3.6, -3.9),
+                ],
+                stroke,
             );
         }
         ViewerCaptionIcon::Quality => {

@@ -26,7 +26,9 @@ impl Encoder {
             height: size.1,
             format: format.software(),
             fps: rate.fps,
-            bitrate: rate.target,
+            bitrate: rate
+                .target
+                .clamp(rate.fps.max(1), openuuyc_codec::encoder::MAXIMUM_BITRATE),
         })?;
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
@@ -68,7 +70,11 @@ impl Encoder {
         let Some(update) = self.rate_control.decide(rate) else {
             return Ok(false);
         };
-        self.core.configure(update.rate.fps, update.rate.target)?;
+        let target = update
+            .rate
+            .target
+            .clamp(update.rate.fps.max(1), openuuyc_codec::encoder::MAXIMUM_BITRATE);
+        self.core.configure(update.rate.fps, target)?;
         let key = update.quality_changed || self.rate.quality != update.rate.quality;
         self.rate = update.rate;
         self.rate_control.commit(update);

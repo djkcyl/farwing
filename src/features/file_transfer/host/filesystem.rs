@@ -110,6 +110,9 @@ impl Store {
                 "未完成的接收任务过多，请先清理旧任务"
             );
         }
+        // Validate resume invariants before writing to disk so an invalid record
+        // can never overwrite and poison the persisted state.
+        let entries = Self::temporary_entries(r)?;
         let temp = final_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
             let mut f = OpenOptions::new()
@@ -126,9 +129,10 @@ impl Store {
             let _ = std::fs::remove_file(temp);
         }
         result?;
-        self.cache_temporary(r)
+        super::super::lock(&self.temporary).insert(r.remote_key.clone(), entries);
+        Ok(())
     }
-    fn cache_temporary(&self, r: &Record) -> Result<()> {
+    fn temporary_entries(r: &Record) -> Result<Vec<PathBuf>> {
         uuid::Uuid::parse_str(&r.key)?;
         ensure!(r.root.is_absolute(), "续传根目录无效");
         let mut entries = Vec::new();
@@ -137,6 +141,10 @@ impl Store {
             let relative = storage::safe_relative(&p.target)?;
             entries.push(storage::temp_path(&r.root, &relative, &r.key));
         }
+        Ok(entries)
+    }
+    fn cache_temporary(&self, r: &Record) -> Result<()> {
+        let entries = Self::temporary_entries(r)?;
         super::super::lock(&self.temporary).insert(r.remote_key.clone(), entries);
         Ok(())
     }
@@ -390,10 +398,15 @@ pub(super) fn operation(
                 })
             }
             Req::ClearSendTemp(v) => {
-                let _lock = Reservation::acquire(store.clone(), &store.directory)?;
+                let target = store.path(&v.task_unique_id)?;
+                let _lock = Reservation::acquire(store.clone(), &target)?;
                 ensure!(permitted(), "文件操作已撤销");
                 store.clear(&v.task_unique_id)?;
-                return Ok(None);
+                Res::OperationResult(FileOperationResult {
+                    file_error: 1,
+                    err_msg: String::new(),
+                    path: String::new(),
+                })
             }
             _ => anyhow::bail!("文件请求不属于管理操作"),
         }))
@@ -416,5 +429,72 @@ pub(super) fn operation(
             let bytes = request(message.header, req, false).data;
             reject(&bytes, code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_partial(rel_path: &str, done: bool) -> PartialFile {
+        PartialFile {
+            info: FileInfo {
+                rel_path: rel_path.to_owned(),
+                size: 100,
+                modified_time: 1,
+            },
+            target: rel_path.to_owned(),
+            done,
+            skipped: false,
+        }
+    }
+
+    #[test]
+    fn save_rejects_multiple_incomplete_files_without_overwriting_existing_record() {
+        let dir = std::env::temp_dir().join(format!("openuuyc-ft-test-{}", uuid::Uuid::new_v4()));
+        let store = Store {
+            directory: dir.clone(),
+            busy: Mutex::default(),
+            temporary: Mutex::default(),
+        };
+        let key = uuid::Uuid::new_v4().to_string();
+        let valid = Record {
+            key: key.clone(),
+            remote_key: "remote-task-1".to_owned(),
+            destination: dir.clone(),
+            root: dir.clone(),
+            folder: String::new(),
+            policy: 0,
+            files: vec![
+                FileInfo {
+                    rel_path: "a.bin".to_owned(),
+                    size: 100,
+                    modified_time: 1,
+                },
+                FileInfo {
+                    rel_path: "b.bin".to_owned(),
+                    size: 100,
+                    modified_time: 1,
+                },
+            ],
+            partial: vec![make_partial("a.bin", false)],
+        };
+        store.save(&valid).expect("valid record saves");
+
+        let mut invalid = valid.clone();
+        invalid.partial.push(make_partial("b.bin", false));
+        assert!(
+            store.save(&invalid).is_err(),
+            "record with two concurrent incomplete files must be rejected before writing"
+        );
+
+        let loaded = store
+            .load("remote-task-1")
+            .expect("load valid record")
+            .expect("existing valid record must remain intact on disk");
+        assert_eq!(loaded.partial.len(), 1);
+        assert_eq!(loaded.partial[0].target, "a.bin");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

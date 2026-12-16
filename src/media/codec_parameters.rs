@@ -138,15 +138,16 @@ impl ParameterTracker {
                 _ => {}
             }
         }
-        if let Some((sps_id, pps_id)) = prefix_pair {
-            let sps = self.h264_sps[&sps_id]
-                .out_of_band
-                .as_ref()
-                .expect("checked out-of-band SPS");
-            let pps = self.h264_pps[&pps_id]
-                .out_of_band
-                .as_ref()
-                .expect("checked out-of-band PPS");
+        if let Some((sps_id, pps_id)) = prefix_pair
+            && let (Some(sps), Some(pps)) = (
+                self.h264_sps
+                    .get(&sps_id)
+                    .and_then(|entry| entry.out_of_band.as_ref()),
+                self.h264_pps
+                    .get(&pps_id)
+                    .and_then(|entry| entry.out_of_band.as_ref()),
+            )
+        {
             let mut output = Vec::with_capacity(sps.len() + pps.len() + payload.len() + 8);
             output.extend_from_slice(&[0, 0, 0, 1]);
             output.extend_from_slice(sps);
@@ -706,5 +707,34 @@ mod tests {
         assert_eq!(payload, vec![0, 0, 0, 1, 0x65, 0x88]);
         assert!(tracker.h264_sps[&0].out_of_band.is_none());
         assert!(tracker.h264_pps[&0].out_of_band.is_none());
+    }
+
+    #[test]
+    fn idr_followed_by_inband_sps_in_same_packet_does_not_panic() {
+        let mut tracker = ParameterTracker::default();
+        tracker.h264_sps.insert(
+            0,
+            Sps {
+                parent: -1,
+                format: None,
+                out_of_band: Some(vec![0x67, 0x42, 0x00, 0x1f]),
+            },
+        );
+        tracker.h264_pps.insert(
+            0,
+            Pps {
+                sps: 0,
+                out_of_band: Some(vec![0x68, 0xce, 0x3c, 0x80]),
+            },
+        );
+        // Malformed STAP-A order: IDR before in-band SPS reusing the same id.
+        let mut idr_info = NaluInfo::unknown(5);
+        idr_info.pps = 0;
+        let mut sps_info = NaluInfo::unknown(7);
+        sps_info.sps = 0;
+        let mut nalus = vec![idr_info, sps_info];
+        let mut payload = vec![0, 0, 0, 1, 0x65, 0x88];
+        tracker.h264(&mut nalus, true, &mut payload).unwrap();
+        assert_eq!(payload, vec![0, 0, 0, 1, 0x65, 0x88]);
     }
 }

@@ -58,8 +58,15 @@ impl FullscreenChrome {
     ) -> PlayerChromeAction {
         let now = Instant::now();
         let hovering = self.owns_pointer(ctx, mouse_grabbed);
-        let menu_open = bar.stream_control_ui.open || *bar.plugin_menu_open || ctx.any_popup_open();
-        let busy = menu_open || bar.screens.is_pending() || ctx.input(|i| i.pointer.any_down());
+        let menu_open = bar.stream_control_ui.open
+            || bar.privacy_panel.open
+            || *bar.plugin_menu_open
+            || ctx.any_popup_open()
+            || ctx.memory(|m| m.top_modal_layer().is_some());
+        let busy = menu_open
+            || bar.screens.is_pending()
+            || bar.screens.error.is_some()
+            || ctx.input(|i| i.pointer.any_down());
         if hovering || busy {
             self.last_used = Some(now);
         }

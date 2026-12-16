@@ -33,7 +33,6 @@ pub(crate) enum PresenceEvent {
     Warning(String),
     DeviceChanged(DeviceChange),
     DevicesResync,
-    AccountEnded,
 }
 
 pub(crate) struct ActivePresence {
@@ -72,7 +71,6 @@ impl ActivePresence {
                     if let Err(error) = client.clear_saved_generation() {
                         let _ = events.send(PresenceEvent::Warning(format!("清理旧账号凭据失败：{error:#}")));
                     }
-                    let _ = events.send(PresenceEvent::AccountEnded);
                     run.await
                 },
                 result = &mut run => result,
@@ -111,7 +109,7 @@ async fn run_presence(
     let _owner = loop {
         use windows::{
             Win32::{
-                Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+                Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError},
                 System::Threading::CreateMutexW,
             },
             core::PCWSTR,
@@ -120,15 +118,22 @@ async fn run_presence(
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        let handle = Reservation {
-            _handle: crate::platform::windows::host_service::pipe::Handle(unsafe {
-                CreateMutexW(None, false, PCWSTR(name.as_ptr()))?
-            }),
-        };
-        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-            break handle;
+        match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
+            Ok(raw) => {
+                let handle = Reservation {
+                    _handle: crate::platform::windows::host_service::pipe::Handle(raw),
+                };
+                if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                    break handle;
+                }
+                drop(handle);
+            }
+            Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                // Another instance (e.g. SYSTEM resident or elevated process) holds
+                // the global reservation mutex; wait for it to release on handoff.
+            }
+            Err(error) => return Err(error.into()),
         }
-        drop(handle);
         tokio::select! { _ = task_cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_millis(100)) => () }
     };
     let _assistance = crate::features::host::assist::Running::start(client.clone());
@@ -174,9 +179,11 @@ async fn run_presence(
                 } else {
                     initial_requests += 1;
                     if initial_requests >= 3 {
-                        return Err(error);
+                        backoff = true;
+                        policy.failed_backoff_request()
+                    } else {
+                        Duration::from_millis(500)
                     }
-                    Duration::from_millis(500)
                 };
                 let _ = events.send(PresenceEvent::Warning(format!(
                     "在线房间请求失败：{error:#}；{} ms 后重试",
@@ -346,7 +353,7 @@ async fn run_remote(
     use crate::platform::windows::host_service::resident::{self, Reply, Request};
     // Reuse the credential handle, not its contents: each poll must still see
     // logout/account changes and portable/resident storage transitions.
-    let sessions = KeyringSessionStore::new()?;
+    let sessions = Arc::new(KeyringSessionStore::new()?);
     let mut device_cursor = None;
     let mut membership_revision = None;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -356,7 +363,18 @@ async fn run_remote(
         if crate::platform::windows::components::maintaining() {
             continue;
         }
-        let saved = sessions.load()?.map(|s| s.generation());
+        let store = Arc::clone(&sessions);
+        let saved = match tokio::task::spawn_blocking(move || store.load()).await {
+            Ok(Ok(session)) => session.map(|s| s.generation()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "transient credential read failure during remote presence poll");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "credential read task failed during remote presence poll");
+                continue;
+            }
+        };
         if !client.matches_saved(saved.as_deref().unwrap_or_default()) {
             client.retire();
             break;

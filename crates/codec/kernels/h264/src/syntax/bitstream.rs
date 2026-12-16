@@ -93,16 +93,6 @@ impl<'a> BitReader<'a> {
         })
     }
 
-    pub fn te(&mut self, x_max: u32) -> BitResult<u32> {
-        if x_max == 0 {
-            Ok(0)
-        } else if x_max == 1 {
-            Ok(if self.u(1)? == 0 { 1 } else { 0 })
-        } else {
-            self.ue()
-        }
-    }
-
     pub fn more_rbsp_data(&self) -> bool {
         if self.bits_remaining() == 0 {
             return false;

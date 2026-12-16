@@ -266,6 +266,11 @@ impl Microphone {
             23 => s.remote_active = true,
             24 => s.remote_active = false,
             27 => {
+                s.enabled = false;
+                s.confirmed = false;
+                s.remote_active = false;
+                s.pending = None;
+                s.error = Some("远端虚拟麦克风不可用".into());
                 self.0.generation.fetch_add(1, Ordering::AcqRel);
             }
             _ => return,
@@ -284,6 +289,8 @@ impl Microphone {
         s.confirmed = false;
         s.remote_active = false;
         s.pending = None;
+        s.faulted = false;
+        s.error = None;
         self.0.refresh(&s);
     }
     pub(crate) fn needs_cleanup(&self) -> bool {
@@ -374,6 +381,12 @@ impl Source for Microphone {
     }
     fn send_error(&self, error: String) {
         lock(&self.0.state).error = Some(error);
+    }
+    fn clear_send_error(&self) {
+        let mut s = lock(&self.0.state);
+        if s.enabled && s.confirmed && !s.faulted && s.error.is_some() {
+            s.error = None;
+        }
     }
 }
 
@@ -503,6 +516,13 @@ fn capture_owner(shared: Arc<Shared>) {
             }
             shared.capturing.store(false, Ordering::Release);
             shared.peak.store(0, Ordering::Relaxed);
+            let delay = match failures {
+                0..=2 => Duration::from_millis(100),
+                3 => Duration::from_secs(1),
+                4 => Duration::from_secs(2),
+                _ => Duration::from_secs(5),
+            };
+            next_retry = Instant::now() + delay;
         }
         if stream.is_none() && Instant::now() >= next_retry {
             shared.capturing.store(false, Ordering::Release);
@@ -531,7 +551,6 @@ fn capture_owner(shared: Arc<Shared>) {
             match result {
                 Ok(s) => {
                     stream = Some(s);
-                    failures = 0;
                     let _state = lock(&shared.state);
                     if shared.current(generation) {
                         shared.capturing.store(true, Ordering::Release);

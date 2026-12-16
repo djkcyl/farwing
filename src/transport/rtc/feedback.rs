@@ -453,6 +453,29 @@ pub(super) async fn send_transport_layer_nack(
     Ok(())
 }
 
+/// Official 4.51 RTCP APP `"iw-q"` (`0x69772D71`) playback-progress packet:
+/// 16 bytes (RFC 3550 §6.7: V=2, P=0, subtype=0, PT=204, len=3, SSRC BE,
+/// name `b"iw-q"`, 4-byte LE RTP timestamp).
+pub(crate) fn encode_iwq_app_packet(sender_ssrc: u32, rtp_timestamp: u32) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0] = 0x80; // V=2, P=0, subtype=0
+    buf[1] = 204; // PT=APP
+    buf[2..4].copy_from_slice(&3u16.to_be_bytes());
+    buf[4..8].copy_from_slice(&sender_ssrc.to_be_bytes());
+    buf[8..12].copy_from_slice(b"iw-q");
+    buf[12..16].copy_from_slice(&rtp_timestamp.to_le_bytes());
+    buf
+}
+
+pub(crate) fn parse_iwq_app_packet(raw: &[u8]) -> Option<(u32, u32)> {
+    if raw.len() < 16 || (raw[0] >> 6) != 2 || raw[1] != 204 || &raw[8..12] != b"iw-q" {
+        return None;
+    }
+    let sender_ssrc = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let rtp_timestamp = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    Some((sender_ssrc, rtp_timestamp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +491,51 @@ mod tests {
         // 2ms LAN RTT: clamped to 5ms floor, capped at 2*5=10ms.
         assert_eq!(nack_retry_delay(Duration::from_millis(2), 0), Duration::from_millis(10));
         assert_eq!(nack_retry_delay(Duration::from_millis(2), 5), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn iwq_app_packet_roundtrip() {
+        let pkt = encode_iwq_app_packet(0x1122_3344, 0xAABB_CCDD);
+        assert_eq!(pkt.len(), 16);
+        assert_eq!(pkt[0], 0x80);
+        assert_eq!(pkt[1], 204);
+        assert_eq!(&pkt[8..12], b"iw-q");
+        assert_eq!(parse_iwq_app_packet(&pkt), Some((0x1122_3344, 0xAABB_CCDD)));
+
+        // Verify compound [RR, APP("iw-q")] routes to media_ssrc in webrtc-srtp
+        // (standalone RawPacket returns empty destination_ssrc and gets dropped).
+        let rr: Box<dyn RtcpPacket + Send + Sync> = Box::new(
+            webrtc::rtcp::receiver_report::ReceiverReport {
+                ssrc: 0,
+                reports: vec![webrtc::rtcp::reception_report::ReceptionReport {
+                    ssrc: 0x1122_3344,
+                    ..Default::default()
+                }],
+                profile_extensions: bytes::Bytes::new(),
+            },
+        );
+        let app: Box<dyn RtcpPacket + Send + Sync> = Box::new(
+            webrtc::rtcp::raw_packet::RawPacket(bytes::Bytes::copy_from_slice(&pkt)),
+        );
+        let compound = webrtc::rtcp::packet::marshal(&[rr, app]).expect("marshal compound");
+        let mut compound_slice: &[u8] = &compound;
+        let unpacked =
+            webrtc::rtcp::packet::unmarshal(&mut compound_slice).expect("unmarshal compound");
+        assert_eq!(unpacked.len(), 2);
+        let dest_ssrcs: Vec<u32> = unpacked
+            .iter()
+            .flat_map(|p| p.destination_ssrc())
+            .collect();
+        assert!(dest_ssrcs.contains(&0x1122_3344));
+        let raw = unpacked[1]
+            .as_any()
+            .downcast_ref::<webrtc::rtcp::raw_packet::RawPacket>()
+            .expect("PT=204 unmarshals as RawPacket");
+        assert_eq!(parse_iwq_app_packet(&raw.0), Some((0x1122_3344, 0xAABB_CCDD)));
+
+        let mut bad = pkt;
+        bad[8] = b'x';
+        assert_eq!(parse_iwq_app_packet(&bad), None);
+        assert_eq!(parse_iwq_app_packet(&pkt[..12]), None);
     }
 }

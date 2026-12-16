@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use privacy_panel::{PrivacyPanelUi, show_privacy_panel_window};
 use stream_menu::{StreamControlUi, show_stream_control_window};
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,6 +23,7 @@ mod audio_view;
 pub(crate) mod device_switch;
 mod performance_alerts;
 mod performance_panel;
+mod privacy_panel;
 pub(crate) use audio_view::AudioView;
 mod screens;
 mod stream_menu;

@@ -280,14 +280,17 @@ pub(crate) fn request_uninstall(removal: super::RemovalOptions) -> Result<bool> 
     let notification_image = image()?;
     let args = format!("component application uninstall{}", removal.arguments());
     let reboot = super::elevate(&args, super::Kind::Application)?;
+    if reboot {
+        return Ok(true);
+    }
     startup::set(false)?;
     integration::shortcuts(false)?;
     crate::platform::windows::notifications::unregister(&notification_image)?;
     crate::platform::windows::assist_link::disable().context("交回 uuremote:// 协助链接失败")?;
-    if removal.remove_data && !reboot {
+    if removal.remove_data {
         data::user()?;
     }
-    Ok(reboot)
+    Ok(false)
 }
 pub(crate) fn uninstall(removal: super::RemovalOptions) -> Result<bool> {
     use crate::platform::windows::{host_service, input};
@@ -313,11 +316,26 @@ pub(crate) fn uninstall(removal: super::RemovalOptions) -> Result<bool> {
     } else {
         host_service::install::preflight()?;
         host_service::install::stop_for_maintenance()?;
-        let mut reboot = removal.remove_optional_drivers()?;
-        reboot |= input::install::uninstall()?;
-        reboot | host_service::install::uninstall()?
+        let removed = (|| -> Result<bool> {
+            let mut reboot = removal.remove_optional_drivers()?;
+            reboot |= input::install::uninstall()?;
+            Ok(reboot | host_service::install::uninstall()?)
+        })();
+        match removed {
+            Ok(reboot) => reboot,
+            Err(error) => {
+                if host_service::install::status().is_ok_and(|s| s.installed)
+                    && let Err(recovery) = host_service::install::start_installed()
+                {
+                    return Err(anyhow::anyhow!("{error:#}；恢复被控服务失败：{recovery:#}"));
+                }
+                return Err(error);
+            }
+        }
     };
-    ensure!(!reboot, "组件移除需要重启Windows；重启后可继续卸载程序");
+    if reboot {
+        return Ok(true);
+    }
     remove_directory(&directory)?;
     let legacy = legacy_directory()?;
     if legacy != directory && legacy.join("owner.txt").is_file() {

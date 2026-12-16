@@ -429,7 +429,9 @@ impl ViewingSettingsStore {
                         handle.set_persistence_error(error);
                     }
                 }
-                if cancelled.is_cancelled() || !changed {
+                if (cancelled.is_cancelled() || !changed)
+                    && !updates.has_changed().unwrap_or(false)
+                {
                     break;
                 }
             }

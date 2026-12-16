@@ -52,6 +52,8 @@ impl Config {
         Ok(())
     }
 }
+pub const MAXIMUM_BITRATE: u32 = 288_000_000;
+
 pub struct Packet {
     pub data: Vec<u8>,
     pub keyframe: bool,

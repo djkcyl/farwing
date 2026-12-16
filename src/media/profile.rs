@@ -133,14 +133,6 @@ impl CodecPreference {
     pub fn restricted(self) -> bool {
         matches!(self, Self::H264 | Self::H265 | Self::Av1)
     }
-    pub fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::PreferAv1,
-            Self::PreferAv1 | Self::Av1 => Self::PreferH265,
-            Self::PreferH265 | Self::H265 => Self::PreferH264,
-            _ => Self::Auto,
-        }
-    }
 }
 
 impl std::str::FromStr for CodecPreference {

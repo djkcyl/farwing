@@ -127,7 +127,7 @@ impl PocState {
         } else {
             poc_msb(poc_lsb, self.prev_poc_lsb, self.prev_poc_msb, max_poc_lsb)
         };
-        let val = msb + poc_lsb as i32;
+        let val = msb.wrapping_add(poc_lsb as i32);
         PicOrderCnt {
             msb,
             lsb: poc_lsb,
@@ -164,9 +164,9 @@ fn poc_msb(poc_lsb: u32, prev_poc_lsb: u32, prev_poc_msb: i32, max_poc_lsb: u32)
     let prev_lsb = prev_poc_lsb as i32;
     let max = max_poc_lsb as i32;
     if lsb < prev_lsb && (prev_lsb - lsb) >= half {
-        prev_poc_msb + max
+        prev_poc_msb.wrapping_add(max)
     } else if lsb > prev_lsb && (lsb - prev_lsb) > half {
-        prev_poc_msb - max
+        prev_poc_msb.wrapping_sub(max)
     } else {
         prev_poc_msb
     }

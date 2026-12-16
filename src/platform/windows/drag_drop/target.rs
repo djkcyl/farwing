@@ -50,6 +50,7 @@ impl Registration {
         }
         .into();
         if let Err(error) = unsafe { RegisterDragDrop(hwnd, &target) } {
+            drop(target);
             unsafe {
                 OleUninitialize();
             }

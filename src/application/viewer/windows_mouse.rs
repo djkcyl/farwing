@@ -13,10 +13,10 @@ use windows::Win32::UI::Input::{
     RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, MSG, PostMessageW, WM_INPUT,
-    WM_INPUT_DEVICE_CHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageExtraInfo, MSG,
+    PostMessageW, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Cursor, CursorGrabMode, CursorIcon, CustomCursor, Window};
@@ -26,6 +26,12 @@ use super::windows_presenter::title_bar_height_pixels;
 type VideoSize = Arc<Mutex<Option<(u32, u32, u16)>>>;
 use crate::features::remote_input::{BUTTONS, MouseMode, RemoteInput};
 use crate::features::stream_control::StreamControlHandle;
+
+// Windows sets 0xFF515700 for pen and 0xFF515780 (bit 7 = 1) for touch.
+const MI_WP_TOUCH_SIGNATURE: u32 = 0xFF51_5780;
+const MI_WP_TOUCH_MASK: u32 = 0xFFFF_FF80;
+const TOUCH_MOUSE_SUPPRESS_MS: u64 = 150;
+const WM_POINTERCAPTURECHANGED: u32 = 0x024C;
 
 #[derive(Clone)]
 pub(super) struct Target {
@@ -81,7 +87,7 @@ impl Target {
     fn owner(&self) -> u64 {
         self.hwnd as u64
     }
-    fn focused(&self) -> bool {
+    pub(super) fn focused(&self) -> bool {
         unsafe { GetForegroundWindow().0 as isize == self.hwnd }
     }
 
@@ -181,6 +187,72 @@ impl Target {
             .min(1.0 - 1.0 / f64::from(remote_h.max(1)));
         Some((screen, x, y))
     }
+
+    pub(super) fn client_touch_point(
+        &self,
+        client_x: f64,
+        client_y: f64,
+        dragging: bool,
+    ) -> Option<(f32, f32)> {
+        if !client_x.is_finite() || !client_y.is_finite() {
+            return None;
+        }
+        let (width, height, rotation) =
+            (*self.video_size.lock().unwrap_or_else(|p| p.into_inner()))?;
+        let (width, height) = if matches!(rotation, 90 | 270) {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let ppp = self.context.pixels_per_point();
+        let logical = egui::pos2(client_x as f32 / ppp, client_y as f32 / ppp);
+        if !dragging && self.resize_edges {
+            let size = egui::vec2(self.output[0] as f32 / ppp, self.output[1] as f32 / ppp);
+            if logical.x < 6.0
+                || logical.x >= size.x - 6.0
+                || logical.y >= size.y - 6.0
+                || (logical.y >= size.y - 12.0 && (logical.x < 12.0 || logical.x >= size.x - 12.0))
+            {
+                return None;
+            }
+        }
+        if !dragging
+            && self
+                .context
+                .layer_id_at(logical)
+                .is_some_and(|layer| layer.order != egui::Order::Background)
+        {
+            return None;
+        }
+        let (width, height) = self.control.presentation_size(self.track, (width, height));
+        let rect = fit_rect(
+            width,
+            height,
+            self.output[0],
+            self.output[1].saturating_sub(self.top).max(1),
+        );
+        let x = client_x - f64::from(rect.left);
+        let y = client_y - f64::from(rect.top) - f64::from(self.top);
+        let w = f64::from(rect.right - rect.left);
+        let h = f64::from(rect.bottom - rect.top);
+        if w <= 0.0 || h <= 0.0 || (!dragging && (x < 0.0 || y < 0.0 || x >= w || y >= h)) {
+            return None;
+        }
+        Some(((x / w).clamp(0.0, 1.0) as f32, (y / h).clamp(0.0, 1.0) as f32))
+    }
+
+    pub(super) fn client_mouse_point(
+        &self,
+        client_x: f64,
+        client_y: f64,
+        dragging: bool,
+    ) -> Option<(i32, f64, f64)> {
+        let (nx, ny) = self.client_touch_point(client_x, client_y, dragging)?;
+        let (screen, remote_w, remote_h) = self.control.mouse_screen(self.track)?;
+        let x = f64::from(nx).min(1.0 - 1.0 / f64::from(remote_w.max(1)));
+        let y = f64::from(ny).min(1.0 - 1.0 / f64::from(remote_h.max(1)));
+        Some((screen, x, y))
+    }
 }
 
 #[derive(Default)]
@@ -188,6 +260,8 @@ pub(super) struct RawRouter(
     Mutex<Option<Target>>,
     Mutex<crate::features::remote_input::polling::Monitor>,
     std::sync::atomic::AtomicBool,
+    Mutex<(Option<u64>, u64)>,
+    std::sync::atomic::AtomicU64,
 );
 
 pub(super) fn router() -> &'static Arc<RawRouter> {
@@ -196,6 +270,28 @@ pub(super) fn router() -> &'static Arc<RawRouter> {
 }
 
 impl RawRouter {
+    pub(super) fn note_touch_activity(&self, owner: u64, active_fingers: bool) {
+        let until = if active_fingers {
+            u64::MAX
+        } else {
+            unsafe { GetTickCount64() }.saturating_add(TOUCH_MOUSE_SUPPRESS_MS)
+        };
+        *self.3.lock().unwrap_or_else(|p| p.into_inner()) = (Some(owner), until);
+    }
+
+    pub(super) fn clear_touch_activity(&self, owner: u64) {
+        let mut guard = self.3.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.0.is_none() || guard.0 == Some(owner) {
+            *guard = (None, 0);
+        }
+    }
+
+    fn touch_suppress_active(&self, owner: u64) -> bool {
+        let (touch_owner, until) = *self.3.lock().unwrap_or_else(|p| p.into_inner());
+        touch_owner == Some(owner)
+            && (until == u64::MAX || (until != 0 && unsafe { GetTickCount64() } <= until))
+    }
+
     pub(super) fn wake_keyboard(&self, owner: u64) {
         if let Some(target) = self.0.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
             && target.owner() == owner
@@ -311,12 +407,14 @@ impl RawRouter {
         if let Some(previous) = previous
             && previous.hwnd != target.hwnd
         {
+            self.clear_touch_activity(previous.owner());
             self.1.lock().unwrap_or_else(|p| p.into_inner()).interrupt();
             previous.control.mouse().pause_owner(previous.owner());
         }
     }
 
     pub fn clear(&self, owner: u64) {
+        self.clear_touch_activity(owner);
         let old = {
             let mut target = self.0.lock().unwrap_or_else(|p| p.into_inner());
             if target
@@ -341,6 +439,24 @@ impl RawRouter {
             return false;
         }
         let msg = unsafe { &*pointer.cast::<MSG>() };
+        if msg.message == WM_POINTERCAPTURECHANGED {
+            if let Some(target) = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                && msg.hwnd.0 as isize == target.hwnd
+            {
+                self.4.fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.clear_touch_activity(target.owner());
+                target.control.mouse().cancel_touch(target.owner());
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(msg.hwnd),
+                        WM_NULL,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    )
+                };
+            }
+            return false;
+        }
         if msg.message == WM_MOUSEMOVE || host_button_flags(msg).is_some() {
             self.host_message(msg);
             return false;
@@ -436,6 +552,18 @@ impl RawRouter {
         } else {
             unsafe { mouse.Anonymous.Anonymous.usButtonFlags }
         };
+        // Ignore Windows-synthesized touch mouse reports without touching physical
+        // button state; suppress physical mouse motion/presses during active touch
+        // handling while still flushing physical button-UP releases.
+        if !host_input && !input.relative_mode() {
+            if (mouse.ulExtraInformation & MI_WP_TOUCH_MASK) == MI_WP_TOUCH_SIGNATURE {
+                return false;
+            }
+            if self.touch_suppress_active(target.owner()) {
+                release_mouse_buttons(input, target.owner(), flags);
+                return false;
+            }
+        }
         let mode = input.mode();
         if mode == MouseMode::View {
             return false;
@@ -450,7 +578,8 @@ impl RawRouter {
             return false;
         };
         let held = input.owner_holds_buttons(target.owner());
-        if held && target.reverse_drag(msg.pt) {
+        let has_release = button_edges(flags).any(|(_, down)| !down);
+        if held && !has_release && target.reverse_drag(msg.pt) {
             return false;
         }
         // Captured relative input is already accepted independently of pointer
@@ -491,7 +620,7 @@ impl RawRouter {
                 64 => 6,
                 _ => 0,
             };
-            if key != 0 {
+            if key != 0 && (!down || accepted) {
                 crate::plugins::hotkeys::key_event(target.owner(), key, down);
             }
             // UP is routed even outside the video, but the shared owner ledger
@@ -527,6 +656,17 @@ impl RawRouter {
             return;
         }
         let flags = host_button_flags(msg).unwrap_or(0);
+        if !input.relative_mode() {
+            if (unsafe { GetMessageExtraInfo().0 } as u32 & MI_WP_TOUCH_MASK)
+                == MI_WP_TOUCH_SIGNATURE
+            {
+                return;
+            }
+            if self.touch_suppress_active(target.owner()) {
+                release_mouse_buttons(input, target.owner(), flags);
+                return;
+            }
+        }
         if super::windows_keyboard::observe_mouse_buttons(target.owner(), flags)
             || input.waiting_for_neutral()
         {
@@ -536,7 +676,8 @@ impl RawRouter {
             release_mouse_buttons(input, target.owner(), flags);
             return;
         };
-        if target.reverse_drag(msg.pt) {
+        let has_release = button_edges(flags).any(|(_, down)| !down);
+        if !has_release && target.reverse_drag(msg.pt) {
             return;
         }
         let position = if relative {
@@ -556,7 +697,7 @@ impl RawRouter {
                 64 => 6,
                 _ => 0,
             };
-            if key != 0 {
+            if key != 0 && (!down || relative || position.is_some()) {
                 crate::plugins::hotkeys::key_event(target.owner(), key, down);
             }
             if !down || relative || position.is_some() {
@@ -706,6 +847,18 @@ impl WindowMouse {
 
     pub fn wheel(&self, delta: winit::event::MouseScrollDelta) {
         router().wheel(self.owner, delta);
+    }
+
+    pub fn note_touch_activity(&self, active_fingers: bool) {
+        router().note_touch_activity(self.owner, active_fingers);
+    }
+
+    pub fn clear_touch_activity(&self) {
+        router().clear_touch_activity(self.owner);
+    }
+
+    pub fn touch_capture_generation(&self) -> u64 {
+        router().4.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn release_capture(&mut self, window: &Window) -> bool {

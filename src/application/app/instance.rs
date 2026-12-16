@@ -1,7 +1,8 @@
 //! One control center per Windows login session, independent of the EXE name.
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+    LRESULT, WPARAM,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -49,29 +50,80 @@ impl Drop for Instance {
     }
 }
 
-fn acquire_named(name: PCWSTR) -> Result<Option<Instance>> {
+pub enum Acquired {
+    Primary(Instance),
+    Existing,
+    ElevatedPresent,
+}
+
+enum NamedAcquire {
+    Primary(Instance),
+    Existing,
+    AccessDenied,
+}
+
+impl NamedAcquire {
+    fn into_option(self) -> Option<Instance> {
+        match self {
+            Self::Primary(instance) => Some(instance),
+            Self::Existing | Self::AccessDenied => None,
+        }
+    }
+}
+
+fn acquire_named(name: PCWSTR) -> Result<NamedAcquire> {
     // Object lifetime is the reservation; no thread ownership or abandoned lock remains.
-    let handle = unsafe { CreateMutexW(None, false, name) }.context("创建程序实例保护失败")?;
+    let handle = match unsafe { CreateMutexW(None, false, name) } {
+        Ok(handle) => handle,
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            return Ok(NamedAcquire::AccessDenied);
+        }
+        Err(error) => return Err(error).context("创建程序实例保护失败"),
+    };
     let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let instance = Instance(handle);
     if exists {
         drop(instance);
-        Ok(None)
+        Ok(NamedAcquire::Existing)
     } else {
-        Ok(Some(instance))
+        Ok(NamedAcquire::Primary(instance))
+    }
+}
+
+pub fn run_elevated_companion_user_backend() {
+    if let Ok(Some(_server)) =
+        crate::platform::windows::host_service::user_backend::Server::start()
+    {
+        tracing::info!("running headless user-backend while elevated GUI owns control center");
+        while (!matches!(
+            crate::platform::windows::host_service::resident::paused(),
+            Ok(true)
+        ) && !matches!(
+            crate::platform::windows::host_service::vault::applies(),
+            Ok(false)
+        ) && matches!(
+            acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1")),
+            Ok(NamedAcquire::AccessDenied)
+        )) || !crate::platform::windows::host_service::user_backend::local_idle()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 }
 
 /// 抢实例锁。抢不到就把这次启动的来意交给已经在跑的那个实例，然后自己去退出。
-pub fn acquire(activation: Activation<'_>) -> Result<Option<Instance>> {
+pub fn acquire(activation: Activation<'_>) -> Result<Acquired> {
     // The confirmed updater owns startup until replacement or recovery finishes.
-    if acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?.is_none() {
-        return Ok(None);
+    if !matches!(
+        acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?,
+        NamedAcquire::Primary(_)
+    ) {
+        return Ok(Acquired::Existing);
     }
     let result = acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1"));
-    let message = match &result {
-        Ok(Some(_)) => return result,
-        Ok(None) => {
+    let (message, outcome) = match result {
+        Ok(NamedAcquire::Primary(instance)) => return Ok(Acquired::Primary(instance)),
+        Ok(NamedAcquire::Existing) => {
             match activation {
                 // A second start and a protocol activation both hand the
                 // foreground grant to the window that already owns the UI.
@@ -79,9 +131,23 @@ pub fn acquire(activation: Activation<'_>) -> Result<Option<Instance>> {
                 Activation::Show => activate_existing()?,
                 Activation::Link(uri) => deliver_uri(uri)?,
             }
-            return result;
+            return Ok(Acquired::Existing);
         }
-        Err(error) => format!("无法启动 OpenUUYC：{error:#}"),
+        Ok(NamedAcquire::AccessDenied) => {
+            if matches!(activation, Activation::Quiet) {
+                return Ok(Acquired::ElevatedPresent);
+            }
+            (
+                "检测到以管理员权限运行的 OpenUUYC 控制中心实例，请直接切换到该窗口或关闭后再启动。".to_owned(),
+                Ok(Acquired::ElevatedPresent),
+            )
+        }
+        Err(error) => {
+            if matches!(activation, Activation::Quiet) {
+                return Err(error);
+            }
+            (format!("无法启动 OpenUUYC：{error:#}"), Err(error))
+        }
     };
     let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -92,7 +158,7 @@ pub fn acquire(activation: Activation<'_>) -> Result<Option<Instance>> {
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
     }
-    result
+    outcome
 }
 
 pub(crate) fn register_window(hwnd: HWND) -> Result<()> {
@@ -184,7 +250,7 @@ unsafe extern "system" fn window_message(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 pub(crate) fn reserve_after_exit() -> Result<Option<Instance>> {
-    acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1"))
+    Ok(acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1"))?.into_option())
 }
 
 fn activate_existing() -> Result<()> {
@@ -221,10 +287,14 @@ fn exit_message() -> u32 {
     })
 }
 pub(crate) fn reserve_installer() -> Result<Instance> {
-    acquire_named(w!("Local\\OpenUUYC.Installer.v1"))?.context("已有安装或卸载窗口，请先完成该操作")
+    acquire_named(w!("Local\\OpenUUYC.Installer.v1"))?
+        .into_option()
+        .context("已有安装或卸载窗口，请先完成该操作")
 }
 pub(crate) fn reserve_update() -> Result<Instance> {
-    acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?.context("已有程序更新正在进行")
+    acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?
+        .into_option()
+        .context("已有程序更新正在进行")
 }
 pub(crate) struct Running {
     window: HWND,
@@ -260,7 +330,11 @@ fn running_image(expected: &std::path::Path, migrating: bool) -> Result<Option<R
     unsafe {
         EnumWindows(Some(collect), LPARAM(&mut candidates as *mut _ as isize))?;
     }
-    let image = std::fs::canonicalize(expected)?;
+    let image = match std::fs::canonicalize(expected) {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let own = std::process::id();
     let sid = vault::sid(own)?;
     let session = process::session(own)?;
@@ -286,13 +360,17 @@ fn running_image(expected: &std::path::Path, migrating: bool) -> Result<Option<R
         let Ok(path) = process::image(pid).and_then(|p| Ok(std::fs::canonicalize(p)?)) else {
             continue;
         };
-        if process::session(pid)? != session || vault::sid(pid)? != sid {
+        let (Ok(proc_session), Ok(proc_sid)) = (process::session(pid), vault::sid(pid)) else {
+            continue;
+        };
+        if proc_session != session || proc_sid != sid {
             continue;
         }
-        let same_image = path
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&image.as_os_str().to_string_lossy());
+        let same_image = image.as_ref().is_some_and(|image| {
+            path.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&image.as_os_str().to_string_lossy())
+        });
         if !same_image
             && !(migrating
                 && crate::platform::windows::components::migration::registered_client(&path)?)

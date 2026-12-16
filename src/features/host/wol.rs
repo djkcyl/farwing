@@ -264,9 +264,6 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
                 client.host.wol_status(revision, status.clone());
             }
         }
-        if dirty {
-            continue;
-        }
         tokio::select! {biased;
             _=stop.cancelled()=>break,
             _=ended.cancelled()=>break,

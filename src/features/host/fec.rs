@@ -39,8 +39,7 @@ impl Sender {
                 let preserve = match e.uri.as_str() {
                     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
                     | "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"
-                    | "urn:ietf:params:rtp-hdrext:toffset"
-                    | "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay" => 0,
+                    | "urn:ietf:params:rtp-hdrext:toffset" => 0,
                     "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => 7,
                     _ => return None,
                 };

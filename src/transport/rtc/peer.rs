@@ -768,17 +768,23 @@ impl NativePeer {
                     // receiver codec table and must be captured from the receiver
                     // itself, before packet-driven track updates can erase it.
                     let parameters = receiver.get_parameters().await;
+                    // Our wire Offer always emits `a=extmap-allow-mixed` (after
+                    // `set_local_description`), so RFC 8285 mixed 1/2-byte headers
+                    // are negotiated iff the remote Answer also includes it.
+                    let has_extmap_mixed = |description: Option<
+                        webrtc::peer_connection::sdp::session_description::RTCSessionDescription,
+                    >| {
+                        description.is_some_and(|description| {
+                            description
+                                .sdp
+                                .lines()
+                                .take_while(|line| !line.starts_with("m="))
+                                .any(|line| line == "a=extmap-allow-mixed")
+                        })
+                    };
                     let extmap_allow_mixed =
-                        connection
-                            .local_description()
-                            .await
-                            .is_some_and(|description| {
-                                description
-                                    .sdp
-                                    .lines()
-                                    .take_while(|line| !line.starts_with("m="))
-                                    .any(|line| line == "a=extmap-allow-mixed")
-                            });
+                        has_extmap_mixed(connection.remote_description().await)
+                            || has_extmap_mixed(connection.local_description().await);
                     let rsfec_config = parameters
                         .codecs
                         .iter()
@@ -878,7 +884,7 @@ impl NativePeer {
                                 Arc::clone(&receiver),
                                 ssrc,
                                 Arc::clone(&remote_ntp),
-                                rtcp_timing,
+                                rtcp_timing.clone(),
                             ),
                         );
                     } else if media_kind == MediaKind::Audio {
@@ -935,6 +941,7 @@ impl NativePeer {
                                 performance,
                                 nack_rtt_micros,
                                 remote_ntp,
+                                rtcp_timing,
                                 receiver_feedback,
                                 receiver_feedback_sender: feedback,
                             },
