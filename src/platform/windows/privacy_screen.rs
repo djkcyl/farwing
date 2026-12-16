@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -33,8 +33,9 @@ use windows::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{
-                HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-                UnregisterHotKey,
+                GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+                MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+                VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -46,6 +47,7 @@ const WM_PRIVACY_CMD: u32 = WM_APP + 0x41;
 const WM_PRIVACY_SYNC_MONITORS: u32 = WM_APP + 0x42;
 const WM_PRIVACY_RAISE_ALL: u32 = WM_APP + 0x43;
 const WM_PRIVACY_SESSION_RETURN: u32 = WM_APP + 0x44;
+const WM_PRIVACY_EMERGENCY_EXIT: u32 = WM_APP + 0x45;
 const TIMER_SYNC_RETRY_ID: usize = 0x5054;
 const TIMER_RAISE_DEBOUNCE_ID: usize = 0x5055;
 const HOTKEY_EMERGENCY_EXIT_ID: i32 = 0x5053; // 'PS'
@@ -56,6 +58,138 @@ const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const WTS_CONSOLE_CONNECT: usize = 0x1;
 const WTS_SESSION_UNLOCK: usize = 0x8;
+
+const MOD_BIT_CTRL: u8 = 1 << 0;
+const MOD_BIT_ALT: u8 = 1 << 1;
+const MOD_BIT_SHIFT: u8 = 1 << 2;
+const MOD_BIT_ALL: u8 = MOD_BIT_CTRL | MOD_BIT_ALT | MOD_BIT_SHIFT;
+const LLMHF_INJECTED_FLAG: u32 = 0x0000_0001;
+const MI_WP_SIGNATURE_MASK: usize = 0xFFFF_FF00;
+const MI_WP_SIGNATURE: usize = 0xFF51_5700;
+
+static LOCAL_INPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
+static PHYSICAL_MODIFIERS: AtomicU8 = AtomicU8::new(0);
+static EMERGENCY_POSTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns true while privacy screen low-level hooks are actively blocking local
+/// physical keyboard/mouse input. `input::Engine` routes remote input via marked
+/// `SendInput` (`INPUT_MARKER`) while this is true so remote control is never blocked.
+pub(crate) fn local_input_blocked() -> bool {
+    LOCAL_INPUT_BLOCKED.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyDecision {
+    Allow,
+    Swallow,
+    TriggerEmergencyExit,
+}
+
+fn modifier_bit_for_vk(vk: u32) -> u8 {
+    match vk as u16 {
+        v if v == VK_CONTROL.0 || v == VK_LCONTROL.0 || v == VK_RCONTROL.0 => MOD_BIT_CTRL,
+        v if v == VK_MENU.0 || v == VK_LMENU.0 || v == VK_RMENU.0 => MOD_BIT_ALT,
+        v if v == VK_SHIFT.0 || v == VK_LSHIFT.0 || v == VK_RSHIFT.0 => MOD_BIT_SHIFT,
+        _ => 0,
+    }
+}
+
+fn classify_keyboard_event(
+    vk: u32,
+    is_keyup: bool,
+    is_injected: bool,
+    extra_info: usize,
+    modifiers: &AtomicU8,
+) -> KeyDecision {
+    if is_injected && extra_info == crate::platform::windows::input::system::INPUT_MARKER {
+        return KeyDecision::Allow;
+    }
+    let bit = modifier_bit_for_vk(vk);
+    if bit != 0 {
+        if is_keyup {
+            modifiers.fetch_and(!bit, Ordering::AcqRel);
+        } else {
+            modifiers.fetch_or(bit, Ordering::AcqRel);
+        }
+        return KeyDecision::Swallow;
+    }
+    if !is_keyup
+        && vk == u32::from(b'P')
+        && (modifiers.load(Ordering::Acquire) & MOD_BIT_ALL) == MOD_BIT_ALL
+    {
+        return KeyDecision::TriggerEmergencyExit;
+    }
+    KeyDecision::Swallow
+}
+
+fn should_allow_mouse_event(flags: u32, extra_info: usize) -> bool {
+    if (flags & LLMHF_INJECTED_FLAG) == 0 {
+        return false;
+    }
+    extra_info == crate::platform::windows::input::system::INPUT_MARKER
+        || (extra_info & MI_WP_SIGNATURE_MASK) == MI_WP_SIGNATURE
+}
+
+fn sync_initial_physical_modifiers() {
+    let mut bits = 0u8;
+    unsafe {
+        if (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 {
+            bits |= MOD_BIT_CTRL;
+        }
+        if (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 {
+            bits |= MOD_BIT_ALT;
+        }
+        if (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 {
+            bits |= MOD_BIT_SHIFT;
+        }
+    }
+    PHYSICAL_MODIFIERS.store(bits, Ordering::Release);
+}
+
+unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let is_keyup = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP)
+            || (kb.flags.0 & LLKHF_UP.0) != 0;
+        let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+        match classify_keyboard_event(
+            kb.vkCode,
+            is_keyup,
+            is_injected,
+            kb.dwExtraInfo,
+            &PHYSICAL_MODIFIERS,
+        ) {
+            KeyDecision::Allow => {}
+            KeyDecision::Swallow => return LRESULT(1),
+            KeyDecision::TriggerEmergencyExit => {
+                if EMERGENCY_POSTED
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let raw = LISTENER_HWND.get();
+                    if raw != 0 {
+                        let hwnd = HWND(raw as *mut std::ffi::c_void);
+                        let _ = unsafe {
+                            PostMessageW(Some(hwnd), WM_PRIVACY_EMERGENCY_EXIT, WPARAM(0), LPARAM(0))
+                        };
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if !should_allow_mouse_event(ms.flags, ms.dwExtraInfo) {
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
 
 /// Human-readable label for the built-in local emergency exit shortcut.
 pub(crate) const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+P";
@@ -1000,6 +1134,28 @@ fn run_privacy_thread(
         );
     }
 
+    sync_initial_physical_modifiers();
+    EMERGENCY_POSTED.store(false, Ordering::Release);
+    let module = unsafe { GetModuleHandleW(None) }.ok().map(Into::into);
+    let keyboard_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), module, 0) }
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to install privacy WH_KEYBOARD_LL local input blocker");
+        })
+        .ok();
+    let mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), module, 0) }
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to install privacy WH_MOUSE_LL local input blocker");
+        })
+        .ok();
+    if keyboard_hook.is_some() || mouse_hook.is_some() {
+        LOCAL_INPUT_BLOCKED.store(true, Ordering::Release);
+        tracing::info!(
+            keyboard_blocked = keyboard_hook.is_some(),
+            mouse_blocked = mouse_hook.is_some(),
+            "privacy screen local physical input blocker active"
+        );
+    }
+
     let _ = ready_tx.send(Ok(listener_hwnd.0 as isize));
 
     let mut msg = MSG::default();
@@ -1048,6 +1204,7 @@ fn run_privacy_thread(
             }
             WM_PRIVACY_SESSION_RETURN => {
                 RETURN_POSTED.set(false);
+                PHYSICAL_MODIFIERS.store(0, Ordering::Release);
                 if let Some(mgr) = manager.as_mut() {
                     if let Err(error) = mgr.sync_monitors(true) {
                         tracing::debug!(%error, "privacy overlay re-sync after session/desktop switch deferred");
@@ -1102,6 +1259,17 @@ fn run_privacy_thread(
                     .name("privacy-emergency-exit".into())
                     .spawn(move || cb());
             }
+            WM_PRIVACY_EMERGENCY_EXIT => {
+                EMERGENCY_POSTED.store(false, Ordering::Release);
+                tracing::info!(
+                    hotkey = EMERGENCY_HOTKEY_LABEL,
+                    "local privacy screen emergency exit chord triggered from low-level hook"
+                );
+                let cb = Arc::clone(&on_emergency_exit);
+                let _ = std::thread::Builder::new()
+                    .name("privacy-emergency-exit".into())
+                    .spawn(move || cb());
+            }
             _ => unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1110,6 +1278,19 @@ fn run_privacy_thread(
     }
 
     alive.store(false, Ordering::Release);
+    LOCAL_INPUT_BLOCKED.store(false, Ordering::Release);
+    PHYSICAL_MODIFIERS.store(0, Ordering::Release);
+    EMERGENCY_POSTED.store(false, Ordering::Release);
+    if let Some(hook) = mouse_hook {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+    if let Some(hook) = keyboard_hook {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
     if hotkey_registered {
         unsafe {
             let _ = UnregisterHotKey(Some(listener_hwnd), HOTKEY_EMERGENCY_EXIT_ID);
@@ -1165,5 +1346,69 @@ pub(crate) fn lock_workstation() {
     }
     if let Err(error) = unsafe { windows::Win32::System::Shutdown::LockWorkStation() } {
         tracing::warn!(%error, "LockWorkStation failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::windows::input::system::INPUT_MARKER;
+
+    #[test]
+    fn keyboard_hook_allows_remote_injected_and_blocks_physical_except_emergency_chord() {
+        let mods = AtomicU8::new(0);
+        // Remote OpenUUYC SendInput events must pass through untouched.
+        assert_eq!(
+            classify_keyboard_event(u32::from(b'A'), false, true, INPUT_MARKER, &mods),
+            KeyDecision::Allow
+        );
+        // Arbitrary injected input without our INPUT_MARKER is still blocked.
+        assert_eq!(
+            classify_keyboard_event(u32::from(b'A'), false, true, 0, &mods),
+            KeyDecision::Swallow
+        );
+        // Ordinary local physical keys are swallowed.
+        assert_eq!(
+            classify_keyboard_event(u32::from(b'P'), false, false, 0, &mods),
+            KeyDecision::Swallow
+        );
+        // Physical Ctrl + Alt + Shift + P triggers emergency exit while swallowing keys.
+        assert_eq!(
+            classify_keyboard_event(u32::from(VK_LCONTROL.0), false, false, 0, &mods),
+            KeyDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_event(u32::from(VK_LMENU.0), false, false, 0, &mods),
+            KeyDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_event(u32::from(VK_LSHIFT.0), false, false, 0, &mods),
+            KeyDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_event(u32::from(b'P'), false, false, 0, &mods),
+            KeyDecision::TriggerEmergencyExit
+        );
+        // Releasing Shift clears the chord so P no longer triggers exit.
+        assert_eq!(
+            classify_keyboard_event(u32::from(VK_LSHIFT.0), true, false, 0, &mods),
+            KeyDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_event(u32::from(b'P'), false, false, 0, &mods),
+            KeyDecision::Swallow
+        );
+    }
+
+    #[test]
+    fn mouse_hook_allows_only_remote_marked_or_injected_touch_events() {
+        assert!(!should_allow_mouse_event(0, 0));
+        assert!(!should_allow_mouse_event(0, INPUT_MARKER));
+        assert!(!should_allow_mouse_event(LLMHF_INJECTED_FLAG, 0));
+        assert!(should_allow_mouse_event(LLMHF_INJECTED_FLAG, INPUT_MARKER));
+        assert!(should_allow_mouse_event(
+            LLMHF_INJECTED_FLAG,
+            MI_WP_SIGNATURE | 0x2A
+        ));
     }
 }

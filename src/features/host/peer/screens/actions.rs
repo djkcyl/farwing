@@ -278,11 +278,14 @@ impl Screens {
         );
         Ok(())
     }
-    pub(crate) async fn enter_enhanced_privacy(&mut self) -> Result<()> {
+    pub(crate) async fn enter_enhanced_privacy(
+        &mut self,
+        bitmaps: crate::platform::windows::privacy_screen::ScreensaverBitmaps,
+    ) -> Result<()> {
         let before = self.running();
         let had_active_streams = !before.streams.is_empty();
         self.stop(-1).await?;
-        if let Err(error) = self.displays.enter_enhanced_privacy().await {
+        if let Err(error) = self.displays.enter_enhanced_privacy(bitmaps).await {
             let _ = self.refresh();
             let _ = self.resume(before).await;
             return Err(error);
@@ -293,7 +296,7 @@ impl Screens {
                 let _ = self.displays.exit_enhanced_privacy().await;
                 let _ = self.refresh();
                 let _ = self.resume(before).await;
-                anyhow::bail!("增强隐私屏刷新显示器清单已取消");
+                anyhow::bail!("关闭显示屏刷新显示器清单已取消");
             }
             Err(_) => None,
         };

@@ -18,8 +18,8 @@ pub(super) fn caption(
     catalog: Option<&super::catalog::Catalog>,
 ) -> Option<TitleBarAlert> {
     let privacy_prefix = match status.privacy_mode {
-        2 => "隐私屏中 (Ctrl+Alt+Shift+P 退出并锁屏) · ",
-        3 => "增强隐私屏中 (Ctrl+Alt+Shift+P 退出并锁屏) · ",
+        2 => "隐私屏保中 (Ctrl+Alt+Shift+P 退出并锁屏) · ",
+        3 => "关闭显示屏中 (Ctrl+Alt+Shift+P 退出并锁屏) · ",
         _ => "",
     };
     let Some(connection) = &status.connection else {

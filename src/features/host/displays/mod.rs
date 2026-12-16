@@ -8,10 +8,16 @@ pub(crate) fn transfer_preferences(to_service: bool) -> anyhow::Result<()> {
     store::transfer_preferences(to_service)
 }
 use super::{Lease, capture, lock};
-use crate::platform::display::{
-    self,
-    topology::{SavedTarget, SavedTopology, Target, Topology},
-    virtual_driver::Driver,
+use crate::platform::{
+    display::{
+        self,
+        direct_display::{
+            DirectContent, DirectDisplaySession, PhysicalTarget, TakeoverTier,
+        },
+        topology::{SavedTarget, SavedTopology, Target, Topology},
+        virtual_driver::Driver,
+    },
+    windows::privacy_screen::ScreensaverBitmaps,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -83,6 +89,8 @@ struct State {
     driver: Option<Heartbeat>,
     fallback_pin: Option<Driver>,
     render_adapter: Option<u64>,
+    direct_display: Option<DirectDisplaySession>,
+    privacy_bitmaps: ScreensaverBitmaps,
     dirty: bool,
     restoring: bool,
 }
@@ -134,6 +142,7 @@ impl Session {
                     enhanced_privacy_active: false,
                     privacy_baseline: None,
                     privacy_dpi: Vec::new(),
+                    specialized_targets: Vec::new(),
                     applied: None,
                     desired: None,
                     applied_dpi: Vec::new(),
@@ -145,6 +154,8 @@ impl Session {
                 driver: None,
                 fallback_pin: None,
                 render_adapter: None,
+                direct_display: None,
+                privacy_bitmaps: ScreensaverBitmaps::default(),
                 dirty: false,
                 restoring: false,
             })),
@@ -264,7 +275,7 @@ impl Session {
             );
             ensure!(
                 !state.journal.enhanced_privacy_active,
-                "增强隐私屏内不能添加扩展屏"
+                "关闭显示屏模式下不能添加扩展屏"
             );
             let screens = capture::screens()?;
             ensure!(
@@ -319,7 +330,7 @@ impl Session {
             if current.targets.len() == 1 && current.targets[0].identity == identity {
                 ensure!(
                     !state.journal.enhanced_privacy_active,
-                    "增强隐私屏内不能删除唯一活动虚拟屏"
+                    "关闭显示屏模式下不能删除唯一活动虚拟屏"
                 );
                 if !state.journal.baseline.targets.is_empty() {
                     state.restore_initial_layout()?;
@@ -426,7 +437,11 @@ impl Session {
             .await
     }
     pub(crate) async fn quit_super(&self) -> Result<()> {
-        self.run(|state, _| state.quit_super(true)).await
+        let res = self.run(|state, _| state.quit_super(true)).await;
+        if res.is_ok() && !self.is_enhanced_privacy_active() {
+            self.lease.direct_display_status(Default::default());
+        }
+        res
     }
     pub(crate) fn is_enhanced_privacy_active(&self) -> bool {
         lock(&self.state).journal.enhanced_privacy_active
@@ -434,21 +449,34 @@ impl Session {
     pub(crate) fn is_super_active(&self) -> bool {
         lock(&self.state).journal.super_baseline.is_some()
     }
-    pub(crate) async fn enter_enhanced_privacy(&self) -> Result<()> {
-        self.run(|state, lease| state.enter_enhanced_privacy(lease))
+    pub(crate) async fn enter_enhanced_privacy(&self, bitmaps: ScreensaverBitmaps) -> Result<()> {
+        self.run(move |state, lease| state.enter_enhanced_privacy(lease, bitmaps))
             .await
+    }
+    pub(crate) fn update_privacy_bitmaps(&self, bitmaps: ScreensaverBitmaps) {
+        let mut state = lock(&self.state);
+        state.privacy_bitmaps = bitmaps.clone();
+        if state.journal.enhanced_privacy_active
+            && let Some(dd) = state.direct_display.as_ref()
+        {
+            dd.update_content(DirectContent::enhanced_privacy(bitmaps));
+        }
     }
     pub(crate) async fn exit_enhanced_privacy(&self) -> Result<()> {
         let state = self.state.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let _activity = activity;
             let _serial = display::recovery::Serial::acquire()?;
             let mut state = lock(&state);
             state.exit_enhanced_privacy()
         })
         .await
-        .context("增强隐私屏退出工作线程中断")?
+        .context("关闭显示屏退出工作线程中断")?;
+        if res.is_ok() && !self.is_super_active() {
+            self.lease.direct_display_status(Default::default());
+        }
+        res
     }
     pub(crate) async fn resolution_choice(&self, identity: String, kind: i32) -> Result<()> {
         ensure!((2..=4).contains(&kind), "无效分辨率选择");
@@ -654,7 +682,9 @@ impl State {
             );
         }
         self.begin()?;
-        self.journal.super_baseline = Some(Topology::query(true)?.snapshot()?);
+        let super_before = Topology::query(true)?.snapshot()?;
+        let super_before_meta = Topology::query(true)?.metadata()?;
+        self.journal.super_baseline = Some(super_before.clone());
         self.journal.super_dpi = current_dpi()?;
         self.save()?;
         let spec = Virtual {
@@ -710,6 +740,17 @@ impl State {
                 let _ = self.save();
             }
         }
+        let dd_content = if self.journal.enhanced_privacy_active {
+            DirectContent::enhanced_privacy(self.privacy_bitmaps.clone())
+        } else {
+            DirectContent::SuperScreen
+        };
+        self.start_or_update_direct_display(
+            &super_before,
+            &super_before_meta,
+            dd_content,
+            Some(lease),
+        );
         self.preferences.super_enabled = true;
         self.preferences.super_size = Some(size);
         self.preferences.super_dpi = screen.dpi_scale.unwrap_or(dpi);
@@ -1257,6 +1298,9 @@ impl State {
                 }
                 return Ok(());
             }
+            if let Err(error) = self.release_direct_display() {
+                tracing::warn!(%error, "releasing direct display takeover before quitting super screen failed");
+            }
             if !layout.targets.is_empty() {
                 let dpi = self.journal.super_dpi.clone();
                 let restored = self.restore_layout(&layout, &dpi, true)?;
@@ -1335,14 +1379,121 @@ impl State {
         }
         Ok(())
     }
-    fn enter_enhanced_privacy(&mut self, lease: &Lease) -> Result<()> {
+    fn start_or_update_direct_display(
+        &mut self,
+        baseline: &SavedTopology,
+        baseline_meta: &[Target],
+        content: DirectContent,
+        lease: Option<&Lease>,
+    ) {
+        if let Some(dd) = self.direct_display.as_ref() {
+            dd.update_content(content);
+            return;
+        }
+        let physical_targets: Vec<PhysicalTarget> = baseline
+            .targets
+            .iter()
+            .filter_map(|saved| {
+                baseline_meta
+                    .iter()
+                    .find(|m| m.identity == saved.identity && m.virtual_provider.is_none())
+                    .map(|m| PhysicalTarget {
+                        identity: m.identity.clone(),
+                        adapter: m.adapter,
+                        target: m.target,
+                    })
+            })
+            .collect();
+        if physical_targets.is_empty() {
+            return;
+        }
+        let path = self.path.clone();
+        let journal = &mut self.journal;
+        let outcome = DirectDisplaySession::try_acquire(&physical_targets, content, |spec| {
+            journal.specialized_targets = spec.to_vec();
+            store::write(&path, journal)
+        });
+        if let Some(session) = outcome.session {
+            let tier = session.tier();
+            let count = session.active_target_count();
+            if tier != TakeoverTier::None {
+                tracing::info!(?tier, targets = count, "physical display direct takeover engaged");
+                if let Some(lease) = lease {
+                    let tier_num = match tier {
+                        TakeoverTier::Tier1Specialization => 1,
+                        TakeoverTier::None => 0,
+                    };
+                    lease.direct_display_status(super::access::DirectDisplayStatus {
+                        tier: tier_num,
+                        target_count: count as u32,
+                        note: None,
+                    });
+                }
+                self.direct_display = Some(session);
+            }
+        } else if let Some(lease) = lease {
+            lease.direct_display_status(super::access::DirectDisplayStatus {
+                tier: 0,
+                target_count: 0,
+                note: outcome.fallback_reason,
+            });
+        }
+    }
+
+    fn release_direct_display(&mut self) -> Result<()> {
+        if let Some(mut dd) = self.direct_display.take() {
+            match dd.release() {
+                Ok(()) => {
+                    self.journal.specialized_targets.clear();
+                    if self.dirty {
+                        let _ = self.save();
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    return Err(recovery::incomplete(error));
+                }
+            }
+        }
+        if !self.journal.specialized_targets.is_empty() {
+            display::direct_display::recover_persisted(&self.journal.specialized_targets)
+                .map_err(recovery::incomplete)?;
+            self.journal.specialized_targets.clear();
+            if self.dirty {
+                let _ = self.save();
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_enhanced_privacy(
+        &mut self,
+        lease: &Lease,
+        bitmaps: ScreensaverBitmaps,
+    ) -> Result<()> {
+        self.privacy_bitmaps = bitmaps.clone();
         if self.journal.enhanced_privacy_active {
+            if let Some(dd) = self.direct_display.as_ref() {
+                dd.update_content(DirectContent::enhanced_privacy(bitmaps));
+            }
             return Ok(());
         }
         if self.journal.super_baseline.is_some() {
             // Super screen already disabled all physical monitors and runs on a virtual display.
             self.journal.enhanced_privacy_active = true;
             self.save()?;
+            if let Some(dd) = self.direct_display.as_ref() {
+                dd.update_content(DirectContent::enhanced_privacy(bitmaps));
+            } else if let Some(baseline) = self.journal.super_baseline.clone()
+                && let Ok(meta) = Topology::query(false).and_then(|t| t.metadata())
+            {
+                self.start_or_update_direct_display(
+                    &baseline,
+                    &meta,
+                    DirectContent::enhanced_privacy(bitmaps),
+                    Some(lease),
+                );
+            }
             return Ok(());
         }
         let current = Topology::query(true)?.snapshot()?;
@@ -1481,7 +1632,13 @@ impl State {
             return Err(error);
         }
         self.applied()?;
-        tracing::info!("host enhanced privacy screen enabled (physical monitors disabled)");
+        self.start_or_update_direct_display(
+            &current,
+            &meta,
+            DirectContent::enhanced_privacy(bitmaps),
+            Some(lease),
+        );
+        tracing::info!("host enhanced privacy screen enabled (physical monitors isolated)");
         Ok(())
     }
 
@@ -1516,7 +1673,14 @@ impl State {
             }
             self.journal.enhanced_privacy_active = false;
             let _ = self.save();
+            if let Some(dd) = self.direct_display.as_ref() {
+                dd.update_content(DirectContent::SuperScreen);
+            }
             return Ok(());
+        }
+
+        if let Err(error) = self.release_direct_display() {
+            tracing::warn!(%error, "releasing direct display takeover before exiting enhanced privacy failed");
         }
 
         let privacy_owned: Vec<_> = self
@@ -1535,6 +1699,9 @@ impl State {
         let mut restore_err = None;
         if let Some(layout) = self.journal.privacy_baseline.clone() {
             let dpi = self.journal.privacy_dpi.clone();
+            if let Err(error) = self.release_direct_display() {
+                tracing::warn!(%error, "releasing direct display takeover before quitting super screen failed");
+            }
             if !layout.targets.is_empty() {
                 let mut last_err = None;
                 for (attempt, delay_ms) in [0u64, 600, 1200].into_iter().enumerate() {
@@ -1598,7 +1765,7 @@ impl State {
                         && !leaving.contains(&t.identity)
                 })
             })
-            .context("退出增强隐私屏前校验活动显示器失败")?;
+            .context("退出关闭显示屏前校验活动显示器失败")?;
         if !has_replacement {
             let (w, h) = privacy_owned
                 .first()
@@ -1629,11 +1796,18 @@ impl State {
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        let dd_release_err = self.release_direct_display().err();
+        if let Some(error) = &dd_release_err {
+            tracing::error!(%error, "direct display recovery during cleanup failed");
+        }
         if !self.dirty {
             self.journal.enhanced_privacy_active = false;
             self.journal.privacy_baseline = None;
             self.journal.privacy_dpi.clear();
             self.driver.take();
+            if let Some(error) = dd_release_err {
+                return Err(error);
+            }
             return Ok(());
         }
         let disabled_physical =
@@ -1719,8 +1893,8 @@ impl State {
         self.journal.super_dpi.clear();
         self.preferences.physical.clear();
         self.driver.take();
-        if let Some(error) = restore_error {
-            if fallback_ok {
+        if let Some(error) = restore_error.or(dd_release_err) {
+            if fallback_ok && self.journal.specialized_targets.is_empty() {
                 self.journal.enhanced_privacy_active = false;
                 self.journal.privacy_baseline = None;
                 self.journal.privacy_dpi.clear();

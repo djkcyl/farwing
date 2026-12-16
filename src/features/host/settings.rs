@@ -115,6 +115,7 @@ impl Store {
             record.wol,
         ))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
         allowed: bool,

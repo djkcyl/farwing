@@ -43,9 +43,9 @@ impl PrivacyScreenMode {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Off => "关闭",
-            Self::Normal => "普通隐私屏",
-            Self::Enhanced => "增强隐私屏",
+            Self::Off => "不启用",
+            Self::Normal => "隐私屏保",
+            Self::Enhanced => "关闭显示屏",
         }
     }
 
@@ -146,7 +146,7 @@ impl PrivacyState {
             if state.req_privacy_type == 3 && state.cur_privacy_type == 2 {
                 self.notice = Some((
                     Instant::now(),
-                    "增强隐私屏当前不可用，已自动回退为普通隐私屏".into(),
+                    "关闭显示屏当前不可用，已自动回退为隐私屏保".into(),
                 ));
             } else if state.req_privacy_type == 1 && state.cur_privacy_type == 1 {
                 self.notice = Some((Instant::now(), "被控端隐私屏已关闭".into()));
@@ -191,15 +191,15 @@ impl PrivacyState {
             if rsp.req_privacy_type == 3 && rsp.cur_privacy_type == 2 {
                 self.notice = Some((
                     Instant::now(),
-                    "增强隐私屏切换失败，已自动保持普通隐私屏".into(),
+                    "关闭显示屏切换失败，已自动保持隐私屏保".into(),
                 ));
             } else {
                 self.notice = Some((
                     Instant::now(),
                     match self.mode {
-                        PrivacyScreenMode::Off => "隐私屏已关闭".into(),
-                        PrivacyScreenMode::Normal => "已开启普通隐私屏".into(),
-                        PrivacyScreenMode::Enhanced => "已开启增强隐私屏".into(),
+                        PrivacyScreenMode::Off => "已关闭隐私屏".into(),
+                        PrivacyScreenMode::Normal => "已开启隐私屏保".into(),
+                        PrivacyScreenMode::Enhanced => "已开启关闭显示屏".into(),
                     },
                 ));
             }
@@ -302,12 +302,12 @@ pub(crate) fn format_privacy_error(code: i32) -> String {
     match code {
         1 | 10001 => "被控端系统版本不支持隐私屏（需 Windows 10 2004 及以上）".into(),
         2 => "被控端未安装或未运行后台服务（缺少 UIAccess 权限），无法开启隐私屏".into(),
-        401 => "被控端未检测到可用显示器，增强隐私屏切换失败".into(),
+        401 => "被控端未检测到可用显示器，关闭显示屏切换失败".into(),
         402 => "远程协助会话不支持隐私屏".into(),
         403 => "被控端当前无活动桌面会话，无法切换隐私屏".into(),
-        405 => "当前账号权益未开通增强隐私屏".into(),
+        405 => "当前账号权益未开通关闭显示屏".into(),
         505 | 506 => "被控端切换虚拟显示拓扑失败，请确认已安装虚拟显示驱动".into(),
-        507 => "被控端当前处于远程桌面（RDP）会话，不支持增强隐私屏".into(),
+        507 => "被控端当前处于远程桌面（RDP）会话，不支持关闭显示屏".into(),
         508 => "第二屏模式下暂不支持隐私屏".into(),
         513 => "被控端正在切换隐私屏状态，请稍候重试".into(),
         other => format!("隐私屏设置失败（错误码 {other}）"),
@@ -336,10 +336,10 @@ impl StreamControlHandle {
             if state.peer_private_screen < 2
                 || !feature_supported(&state, Feature::PrivacyScreenEnhanced)
             {
-                bail!("当前被控端不支持增强隐私屏");
+                bail!("当前被控端不支持关闭显示屏");
             }
             if !entitlement_allows_enhanced(&state) {
-                bail!("当前账号权益未开通增强隐私屏");
+                bail!("当前账号权益未开通关闭显示屏");
             }
         }
         let sequence = state.next_sequence;

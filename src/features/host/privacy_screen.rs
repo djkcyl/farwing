@@ -298,7 +298,7 @@ impl PrivacyScreen {
                         false
                     } else {
                         guard.screensaver_fetched = false;
-                        me.current_type() == PS_NORMAL
+                        matches!(me.current_type(), PS_NORMAL | PS_ENHANCED)
                     }
                 };
                 if should_refresh && let Err(error) = me.refresh_screensaver().await {
@@ -716,7 +716,13 @@ impl PrivacyScreen {
                 let was_normal = cur == PS_NORMAL;
                 // Keep Normal overlay alive while switching to Enhanced Privacy so the local
                 // desktop never flashes in plaintext during virtual-monitor creation & CCD apply.
-                let enter_res = self.0.screens.lock().await.enter_enhanced_privacy().await;
+                let enter_res = self
+                    .0
+                    .screens
+                    .lock()
+                    .await
+                    .enter_enhanced_privacy(state.bitmaps.clone())
+                    .await;
                 if let Err(error) = enter_res {
                     tracing::warn!(%error, "enhanced privacy screen display switch failed");
                     if state.closed || self.0.closed.load(Ordering::Acquire) {
@@ -775,6 +781,14 @@ impl PrivacyScreen {
                     }
                     .save(self.0.scope.clone())
                     .await;
+                }
+                if !state.screensaver_fetched {
+                    let me = self.clone();
+                    self.0.runtime.spawn(async move {
+                        if let Err(error) = me.refresh_screensaver().await {
+                            tracing::debug!(%error, "background screensaver fetch failed for enhanced privacy");
+                        }
+                    });
                 }
                 (ERR_OK, PS_ENHANCED)
             }
@@ -840,6 +854,8 @@ impl PrivacyScreen {
             && let Some(session) = guard.native.as_ref()
         {
             session.update_bitmaps(guard.bitmaps.clone());
+        } else if self.current_type() == PS_ENHANCED {
+            self.0.displays.update_privacy_bitmaps(guard.bitmaps.clone());
         }
         Ok(())
     }

@@ -3182,6 +3182,7 @@ dependencies = [
  "webrtc",
  "webrtc-srtp",
  "windows",
+ "windows-collections",
  "windows-core",
  "winit",
  "yuv",

@@ -614,7 +614,7 @@ pub(in crate::application::viewer) fn show_privacy_panel_window(
                 }
                 ui.label(
                     RichText::new(if state.screensaver_page {
-                        "隐私屏保设置"
+                        "设置隐私屏保"
                     } else {
                         "隐私与安全"
                     })
@@ -704,12 +704,12 @@ fn draw_main_privacy_page(
     });
     ui.add_space(4.0);
 
-    // Off
+    // Off (不启用)
     let off_enabled =
         snapshot.ready && !busy && (privacy.normal_supported || privacy.mode.is_active());
     if menu_row(
         ui,
-        "关闭隐私屏",
+        "不启用",
         "正常显示画面",
         Some(privacy.mode == PrivacyScreenMode::Off),
         off_enabled,
@@ -724,33 +724,7 @@ fn draw_main_privacy_page(
         }
     }
 
-    // Normal Privacy
-    let normal_enabled = snapshot.ready && !busy && privacy.normal_supported;
-    let normal_resp = menu_row(
-        ui,
-        "普通隐私屏",
-        "防窥遮罩 / 屏保",
-        Some(privacy.mode == PrivacyScreenMode::Normal),
-        normal_enabled,
-        false,
-    );
-    if normal_resp.clicked() && privacy.mode != PrivacyScreenMode::Normal {
-        state.clear_feedback();
-        if let Err(err) =
-            handle.set_privacy_mode(PrivacyScreenMode::Normal, "privacy_status_panel")
-        {
-            state.local_error = Some(err.to_string());
-        }
-    }
-    if !normal_enabled && !busy {
-        normal_resp.on_hover_text(if !snapshot.ready {
-            "等待连接就绪"
-        } else {
-            "当前被控端或会话暂不支持隐私屏"
-        });
-    }
-
-    // Enhanced Privacy
+    // Enhanced Privacy (关闭显示屏)
     let enhanced_detail = if privacy.enhanced_entitlement_locked {
         "需权益"
     } else {
@@ -759,7 +733,7 @@ fn draw_main_privacy_page(
     let enhanced_enabled = snapshot.ready && !busy && privacy.enhanced_supported;
     let enhanced_resp = menu_row(
         ui,
-        "增强隐私屏",
+        "关闭显示屏",
         enhanced_detail,
         Some(privacy.mode == PrivacyScreenMode::Enhanced),
         enhanced_enabled,
@@ -777,9 +751,35 @@ fn draw_main_privacy_page(
         enhanced_resp.on_hover_text(if !snapshot.ready {
             "等待连接就绪"
         } else if privacy.enhanced_entitlement_locked {
-            "当前账号权益未开通增强隐私屏"
+            "当前账号权益未开通关闭显示屏"
         } else {
-            "当前被控端不支持增强隐私屏"
+            "当前被控端不支持关闭显示屏"
+        });
+    }
+
+    // Normal Privacy (隐私屏保)
+    let normal_enabled = snapshot.ready && !busy && privacy.normal_supported;
+    let normal_resp = menu_row(
+        ui,
+        "隐私屏保",
+        "防窥遮罩 / 屏保",
+        Some(privacy.mode == PrivacyScreenMode::Normal),
+        normal_enabled,
+        false,
+    );
+    if normal_resp.clicked() && privacy.mode != PrivacyScreenMode::Normal {
+        state.clear_feedback();
+        if let Err(err) =
+            handle.set_privacy_mode(PrivacyScreenMode::Normal, "privacy_status_panel")
+        {
+            state.local_error = Some(err.to_string());
+        }
+    }
+    if !normal_enabled && !busy {
+        normal_resp.on_hover_text(if !snapshot.ready {
+            "等待连接就绪"
+        } else {
+            "当前被控端或会话暂不支持隐私屏保"
         });
     }
 
@@ -787,7 +787,7 @@ fn draw_main_privacy_page(
         ui.add_space(4.0);
         ui.add(
             egui::Label::new(
-                RichText::new("被控端本机按 Ctrl+Alt+Shift+P 可立即退出隐私屏并锁屏。")
+                RichText::new("被控端已屏蔽本机键鼠；按 Ctrl+Alt+Shift+P 可立即退出并锁屏。")
                     .size(TINY)
                     .color(MUTED),
             )
@@ -804,7 +804,7 @@ fn draw_main_privacy_page(
     };
     let ss_resp = menu_row(
         ui,
-        "隐私屏保设置",
+        "设置隐私屏保",
         ss_detail,
         None,
         privacy.screensaver_supported,

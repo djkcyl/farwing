@@ -330,6 +330,33 @@ impl DeviceCenterApp {
                     }
                 },
             );
+            let tier1_direct = {
+                static TIER1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *TIER1.get_or_init(crate::platform::display::direct_display::tier1_supported)
+            };
+            if tier1_direct {
+                form_row(
+                    ui,
+                    "物理屏隔离接管",
+                    "当前 Windows 版本原生支持显示器专用化，关闭显示屏与超级屏时将自动接管隔离的物理屏显示独立画面",
+                    |ui| {
+                        ui.label(RichText::new("已自动启用（系统原生）").color(GREEN));
+                    },
+                );
+                let dd_status = host.status().direct_display;
+                if dd_status.tier == 1 {
+                    ui.label(
+                        RichText::new(format!(
+                            "当前状态：已通过系统原生专用化接管 {} 台物理显示器",
+                            dd_status.target_count
+                        ))
+                        .small()
+                        .color(GREEN),
+                    );
+                } else if let Some(note) = dd_status.note {
+                    ui.label(RichText::new(note).small().color(theme::AMBER));
+                }
+            }
             let hags_auto = crate::platform::windows::gpu_scheduling::nvidia_hags_active();
             form_row(
                 ui,

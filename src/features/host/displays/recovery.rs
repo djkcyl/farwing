@@ -476,6 +476,8 @@ fn recover(path: &std::path::Path, generation: u64) -> Result<bool> {
         driver: None,
         fallback_pin: fallback::pin().ok().flatten(),
         render_adapter: None,
+        direct_display: None,
+        privacy_bitmaps: Default::default(),
         dirty: true,
         restoring: true,
     };

@@ -74,6 +74,7 @@ flate2 = "1.1.10"
 openuuyc-bootstrap = { path = "crates/bootstrap" }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
+windows-collections = "0.3.2"
 openuuyc-plugin-api = { path = "plugins/sdk" }
 openuuyc-codec = { path = "crates/codec" }
 libloading = "0.8.9"
@@ -82,10 +83,18 @@ egui-directx11 = { path = "vendor/egui-directx11" }
 egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 windows = { version = "0.62.2", default-features = false, features = [
+    "Devices_Display",
+    "Devices_Display_Core",
     "Foundation",
+    "Foundation_Collections",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Display",
     "Win32_System_Variant",
     "Win32_Devices_Display",
     "Win32_Devices_DeviceAndDriverInstallation",

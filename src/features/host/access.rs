@@ -38,6 +38,8 @@ pub(crate) struct Status {
     /// Active host privacy screen mode: 1=off, 2=normal overlay, 3=enhanced virtual-only.
     #[serde(default = "default_privacy_mode")]
     pub privacy_mode: i32,
+    #[serde(default)]
+    pub direct_display: DirectDisplayStatus,
     pub saving: bool,
     pub encoder: Option<(i32, (u32, u32))>,
     pub capture: Option<String>,
@@ -48,6 +50,14 @@ pub(crate) struct Status {
 
 fn default_privacy_mode() -> i32 {
     1
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DirectDisplayStatus {
+    /// 0 = inactive / CCD fallback, 1 = Tier 1 Specialization, 2 = Tier 2 EDID Override.
+    pub tier: u8,
+    pub target_count: u32,
+    pub note: Option<String>,
 }
 
 impl Status {
@@ -256,6 +266,7 @@ fn clear_session(state: &mut Ownership) {
     state.update_notice = None;
     state.privacy_emergency = None;
     state.status.privacy_mode = 1;
+    state.status.direct_display = Default::default();
     if state.status.connected {
         state.last_controlled = Some(std::time::Instant::now());
     }
@@ -1327,6 +1338,11 @@ impl Lease {
     pub(crate) fn privacy_mode(&self, mode: i32) {
         self.modify(|state| {
             state.status.privacy_mode = mode;
+        });
+    }
+    pub(crate) fn direct_display_status(&self, status: DirectDisplayStatus) {
+        self.modify(|state| {
+            state.status.direct_display = status;
         });
     }
     pub(crate) fn set_privacy_emergency(&self, cb: Arc<dyn Fn() -> bool + Send + Sync>) {
