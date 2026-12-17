@@ -1549,9 +1549,12 @@ dependencies = [
  "profiling",
  "raw-window-handle",
  "smithay-clipboard",
+ "wayland-client",
+ "wayland-protocols",
  "web-time",
  "webbrowser",
  "winit",
+ "x11-dl",
 ]
 
 [[package]]
