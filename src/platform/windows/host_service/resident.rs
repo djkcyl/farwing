@@ -85,6 +85,8 @@ pub(crate) enum Request {
         remote_terminal: bool,
         remote_power: bool,
         wol: bool,
+        #[serde(default)]
+        device_policies: host::policy::DevicePolicies,
     },
     Disconnect {
         account: String,
@@ -134,6 +136,8 @@ pub(crate) struct Snapshot {
     pub remote_power: bool,
     #[serde(default)]
     pub wol: bool,
+    #[serde(default)]
+    pub device_policies: host::policy::DevicePolicies,
     pub status: host::Status,
     pub capabilities: Option<host::desktop::Capabilities>,
 }
@@ -1033,6 +1037,7 @@ async fn run_authorized_account(
                                     remote_terminal: current.host.terminal_allowed(),
                                     remote_power: current.host.power_allowed(),
                                     wol: current.host.wol_allowed(),
+                                    device_policies: current.host.device_policies(),
                                     status: current.host.status(),
                                     capabilities: current.host.capabilities().map(|v| (*v).clone()),
                                 })))},
@@ -1062,6 +1067,7 @@ async fn run_authorized_account(
                                     remote_terminal,
                                     remote_power,
                                     wol,
+                                    device_policies,
                                 } => {
                                     ensure!(expected == account, "账号已改变");
                                     encoding.validate()?;
@@ -1077,6 +1083,7 @@ async fn run_authorized_account(
                                     current.host.set_terminal_allowed(remote_terminal)?;
                                     current.host.set_power_allowed(remote_power)?;
                                     current.host.set_wol_allowed(wol)?;
+                                    current.host.set_device_policies(device_policies)?;
                                     current.host.set_allowed(allowed);
                                     current.host.persist_settings().await;
                                     if let Some(error) = current.host.status().settings_error {

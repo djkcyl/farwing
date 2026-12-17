@@ -152,6 +152,7 @@ struct Ownership {
     media: u64,
     stream_generations: std::collections::BTreeMap<usize, u64>,
     allowed: bool,
+    policies: super::policy::DevicePolicies,
     active: bool,
     dirty: bool,
     last_controlled: Option<std::time::Instant>,
@@ -161,6 +162,17 @@ struct Ownership {
     update_notice: Option<Arc<super::peer::UpdateNotice>>,
     privacy_emergency: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     status: Status,
+}
+
+/// 同账号远程控制这一路是否开着：总开关，或者被单独放行的设备。
+fn control_online(state: &Ownership) -> bool {
+    state.active && (state.allowed || super::policy::any_allowed(&state.policies))
+}
+
+/// 本机要不要对服务端保持「可被控」。总开关关掉之后，被单独放行的设备
+/// 仍然要靠这条线上线才能连进来，否则主控那边只会看到「未开放连接」。
+fn want_online(state: &Ownership) -> bool {
+    control_online(state)
 }
 
 #[derive(Clone)]
@@ -212,6 +224,7 @@ impl Default for Handle {
                 media: 0,
                 stream_generations: Default::default(),
                 allowed: false,
+                policies: Default::default(),
                 active: true,
                 dirty: false,
                 last_controlled: None,
@@ -361,6 +374,7 @@ impl Handle {
             return;
         }
         state.allowed = snapshot.allowed;
+        state.policies = snapshot.device_policies;
         state.encoding = snapshot.encoding;
         state.audio_device.send_replace(snapshot.audio_device);
         state.audio_defaults = snapshot.audio_defaults;
@@ -454,26 +468,42 @@ impl Handle {
                 remote_terminal,
                 remote_power,
                 wol,
+                policies,
             )) => {
                 let _ = handle.assistance.configure(assistance);
-                handle.set_allowed(allowed);
-                let mut state = lock(&handle.ownership);
-                state.encoding = encoding;
-                // An unavailable encoder choice must remain editable without
-                // discarding unrelated saved permissions and device settings.
-                state.status.settings_error =
-                    encoding.validate().err().map(|error| error.to_string());
-                state.audio_device.send_replace(audio_device);
-                state.audio_defaults = audio_defaults;
-                state.audio_quality = audio_quality;
-                state.clipboard = clipboard;
-                state.file_transfer = file_transfer;
-                state.port_mapping = port_mapping;
-                state.remote_terminal = remote_terminal;
-                state.remote_power = remote_power;
-                state.wol = wol;
-                state.dirty = false;
-                state.status.saving = false;
+                let request = {
+                    let mut state = lock(&handle.ownership);
+                    state.allowed = allowed;
+                    state.policies = policies;
+                    state.encoding = encoding;
+                    // An unavailable encoder choice must remain editable without
+                    // discarding unrelated saved permissions and device settings.
+                    state.status.settings_error =
+                        encoding.validate().err().map(|error| error.to_string());
+                    state.audio_device.send_replace(audio_device);
+                    state.audio_defaults = audio_defaults;
+                    state.audio_quality = audio_quality;
+                    state.clipboard = clipboard;
+                    state.file_transfer = file_transfer;
+                    state.port_mapping = port_mapping;
+                    state.remote_terminal = remote_terminal;
+                    state.remote_power = remote_power;
+                    state.wol = wol;
+                    state.dirty = false;
+                    state.status.saving = false;
+                    let online = want_online(&state);
+                    if online {
+                        state.permission = state.permission.wrapping_add(1);
+                        state.status.message = "正在启用被控…".into();
+                        Some(AccessRequest {
+                            generation: state.permission,
+                        })
+                    } else {
+                        state.status.message = "已禁止被控".into();
+                        None
+                    }
+                };
+                handle.desired.send_replace(request);
             }
             Err(error) => lock(&handle.ownership).status.settings_error = Some(error.to_string()),
         }
@@ -527,11 +557,12 @@ impl Handle {
     }
     pub(crate) fn wol_permitted(&self) -> bool {
         let s = lock(&self.ownership);
-        !self.guest && s.active && s.allowed && s.wol
+        // 只要本机还挂在同账号控制线上就成立，总开关或单台设备的放行都算。
+        !self.guest && control_online(&s) && s.wol
     }
     pub(crate) fn wol_registration_permitted(&self) -> bool {
         let s = lock(&self.ownership);
-        !self.guest && s.active && s.allowed && (s.wol || self.wol_setup.enabled())
+        !self.guest && control_online(&s) && (s.wol || self.wol_setup.enabled())
     }
     pub(crate) fn set_wol_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut s = lock(&self.ownership);
@@ -560,7 +591,7 @@ impl Handle {
     }
     pub(crate) fn power_permitted(&self) -> bool {
         let state = lock(&self.ownership);
-        !self.guest && state.active && state.allowed && state.remote_power && !state.updating
+        !self.guest && control_online(&state) && state.remote_power && !state.updating
     }
     pub(crate) fn set_power_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
@@ -583,7 +614,7 @@ impl Handle {
     pub(crate) fn begin_power(&self) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
         anyhow::ensure!(
-            !self.guest && state.active && state.allowed && state.remote_power && !state.updating,
+            !self.guest && control_online(&state) && state.remote_power && !state.updating,
             "远程电源许可已撤销"
         );
         state.power_executing = true;
@@ -785,7 +816,50 @@ impl Handle {
         self.media.snapshot()
     }
     pub(crate) fn set_allowed(&self, allowed: bool) {
-        if !allowed {
+        let (control_lost, revoke) = {
+            let mut state = lock(&self.ownership);
+            if !state.active || state.allowed == allowed {
+                return;
+            }
+            let was_online = want_online(&state);
+            state.allowed = allowed;
+            let online = want_online(&state);
+            let control_active = control_online(&state);
+            self.wol.change();
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+            let mut revoke = false;
+            if online != was_online {
+                state.permission = state.permission.wrapping_add(1);
+                finish_session(&mut state);
+                state.status.ready = false;
+                state.status.error = None;
+                state.status.message = if online {
+                    "正在启用被控…"
+                } else {
+                    "已禁止被控"
+                }
+                .into();
+                self.desired.send_replace(online.then_some(AccessRequest {
+                    generation: state.permission,
+                }));
+            } else if online && !state.status.assistance {
+                // 关掉总开关但白名单里还有设备时，保留房间只踢掉不在白名单里的会话。
+                let controller = state
+                    .status
+                    .connection
+                    .as_ref()
+                    .map(|c| c.device_id.as_str())
+                    .filter(|id| !id.is_empty());
+                revoke = controller.is_some_and(|id| {
+                    !super::policy::admits(&state.policies, id, state.allowed)
+                });
+            }
+            (!control_active, revoke)
+        };
+        if control_lost {
             self.power.invalidate();
             if !crate::platform::windows::host_service::resident::managed() {
                 if let Err(error) = super::update_resume::clear(&self.scope) {
@@ -793,30 +867,84 @@ impl Handle {
                 }
             }
         }
-
-        let mut state = lock(&self.ownership);
-        if !state.active || state.allowed == allowed {
-            return;
+        if revoke && !crate::platform::windows::host_service::resident::managed() {
+            self.disconnect();
         }
-        state.allowed = allowed;
-        self.wol.change();
-        state.settings_revision = state.settings_revision.wrapping_add(1);
-        state.permission = state.permission.wrapping_add(1);
-        state.dirty = true;
-        finish_session(&mut state);
-        state.status.ready = false;
-        state.status.error = None;
-        state.status.settings_error = None;
-        state.status.saving = true;
-        state.status.message = if allowed {
-            "正在启用被控…"
-        } else {
-            "已禁止被控"
+    }
+    /// 同账号设备的单独许可。总开关是默认值，这里存的是偏离它的部分。
+    pub(crate) fn device_policies(&self) -> super::policy::DevicePolicies {
+        lock(&self.ownership).policies.clone()
+    }
+    pub(crate) fn set_device_policy(
+        &self,
+        device: &str,
+        policy: super::policy::DevicePolicy,
+    ) -> anyhow::Result<()> {
+        let mut policies = self.device_policies();
+        super::policy::insert(&mut policies, device, policy);
+        self.set_device_policies(policies)
+    }
+    pub(crate) fn set_device_policies(
+        &self,
+        policies: super::policy::DevicePolicies,
+    ) -> anyhow::Result<()> {
+        let (revoke, control_lost) = {
+            let mut state = lock(&self.ownership);
+            anyhow::ensure!(state.active, "账号会话已结束");
+            if state.policies == policies {
+                return Ok(());
+            }
+            anyhow::ensure!(!self.guest, "游客模式不支持按设备设置权限");
+            let was_online = want_online(&state);
+            let was_control = control_online(&state);
+            state.policies = policies;
+            let online = want_online(&state);
+            let control_active = control_online(&state);
+            if control_active != was_control {
+                self.wol.change();
+            }
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+            let mut revoke = false;
+            if online != was_online {
+                state.permission = state.permission.wrapping_add(1);
+                finish_session(&mut state);
+                state.status.ready = false;
+                state.status.error = None;
+                state.status.message = if online {
+                    "正在启用被控…"
+                } else {
+                    "已禁止被控"
+                }
+                .into();
+                self.desired.send_replace(online.then_some(AccessRequest {
+                    generation: state.permission,
+                }));
+            } else if online && !state.status.assistance {
+                // 已经连着的那台设备被改成禁止时，改完就该断开，而不是等它下一次接入。
+                let controller = state
+                    .status
+                    .connection
+                    .as_ref()
+                    .map(|c| c.device_id.as_str())
+                    .filter(|id| !id.is_empty());
+                revoke = controller.is_some_and(|id| {
+                    !super::policy::admits(&state.policies, id, state.allowed)
+                });
+            }
+            (revoke, !control_active)
+        };
+        if control_lost {
+            self.power.invalidate();
         }
-        .into();
-        self.desired.send_replace(allowed.then_some(AccessRequest {
-            generation: state.permission,
-        }));
+        // 装成服务时由常驻端自己按新策略断开；这台观察端再发一次，那边会撞上
+        // 「该连接已结束或已更换」。
+        if revoke && !crate::platform::windows::host_service::resident::managed() {
+            self.disconnect();
+        }
+        Ok(())
     }
     pub(crate) fn set_assistance(&self, settings: super::assist::Settings) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
@@ -846,6 +974,7 @@ impl Handle {
                 remote_terminal,
                 remote_power,
                 wol,
+                device_policies,
             ) = {
                 let state = lock(&self.ownership);
                 if !state.dirty {
@@ -865,6 +994,7 @@ impl Handle {
                     state.remote_terminal,
                     state.remote_power,
                     state.wol,
+                    state.policies.clone(),
                 )
             };
             let result = if crate::platform::windows::host_service::resident::managed() {
@@ -883,6 +1013,7 @@ impl Handle {
                         remote_terminal,
                         remote_power,
                         wol,
+                        device_policies,
                     },
                 )
                 .await
@@ -902,6 +1033,7 @@ impl Handle {
                         remote_terminal,
                         remote_power,
                         wol,
+                        device_policies,
                     )
                 })
                 .await
@@ -926,7 +1058,7 @@ impl Handle {
             return;
         }
         let mut state = lock(&self.ownership);
-        if !state.active || !state.allowed {
+        if !want_online(&state) {
             return;
         }
         state.permission = state.permission.wrapping_add(1);
@@ -965,10 +1097,10 @@ impl Handle {
         finish_session(&mut state);
         state.status.ready = false;
         state.status.message = "本机离线".into();
-        self.desired
-            .send_replace((state.active && state.allowed).then_some(AccessRequest {
-                generation: state.permission,
-            }));
+        let online = want_online(&state);
+        self.desired.send_replace(online.then_some(AccessRequest {
+            generation: state.permission,
+        }));
     }
     pub(crate) fn disconnect(&self) {
         let session = lock(&self.ownership)
@@ -998,10 +1130,14 @@ impl Handle {
     }
     pub(crate) fn requested(&self) -> bool {
         let state = lock(&self.ownership);
-        state.active
-            && state.allowed
+        want_online(&state)
             && !state.power_executing
             && !crate::platform::suspend::state().suspended
+    }
+    /// 同账号远程控制这一路是否开着。总开关或被单独放行的设备都算，
+    /// 唤醒协助、关机等能力只跟这一路走。
+    pub(crate) fn remotely_controllable(&self) -> bool {
+        control_online(&lock(&self.ownership))
     }
     pub(crate) fn subscribe(&self) -> watch::Receiver<Option<AccessRequest>> {
         self.desired.subscribe()
@@ -1032,6 +1168,7 @@ impl Handle {
         Lease {
             handle: self.clone(),
             permission: request.generation,
+            admitted: false,
             media: None,
             track: 0,
             stream_generation: None,
@@ -1051,6 +1188,8 @@ impl Handle {
 pub(crate) struct Lease {
     handle: Handle,
     permission: u64,
+    /// 这条许可已经按设备策略判定过：总开关关着也照常放行。
+    admitted: bool,
     media: Option<u64>,
     track: usize,
     stream_generation: Option<u64>,
@@ -1176,8 +1315,14 @@ impl Lease {
                 .is_none_or(|stop| !stop.is_cancelled())
     }
     fn current_owner(&self, state: &Ownership) -> bool {
-        state.active
-            && state.allowed
+        let permitted = if self.is_assistance() {
+            state.active && want_online(state)
+        } else if self.admitted {
+            control_online(state)
+        } else {
+            want_online(state)
+        };
+        permitted
             && self.permission == state.permission
             && self.media.is_none_or(|m| m == state.media)
             && self
@@ -1189,6 +1334,28 @@ impl Lease {
         if self.current(&state) {
             update(&mut state);
         }
+    }
+    /// 按主控设备 ID 判一次许可。判定通过后这条 lease 不再随总开关失效，
+    /// 「总开关关掉、只放行某几台」才算数。
+    pub(crate) fn admit(&self, controller: &str) -> anyhow::Result<Self> {
+        // 标识由主控自报，必须先按 `controller()` 同样的口径校验：一个空串或
+        // 随便编的 ID 查不到条目就会落到「跟随全局」，把禁止绕过去。
+        anyhow::ensure!(
+            crate::account::api::validate_device_id(controller).is_ok(),
+            "主控设备标识无效"
+        );
+        let mut lease = self.clone();
+        let state = lock(&self.handle.ownership);
+        anyhow::ensure!(
+            state.active && self.permission == state.permission,
+            "本次被控许可已失效"
+        );
+        anyhow::ensure!(
+            super::policy::admits(&state.policies, controller, state.allowed),
+            "本机已禁止这台设备控制"
+        );
+        lease.admitted = true;
+        Ok(lease)
     }
     pub(crate) fn peer_lease(&self) -> anyhow::Result<SessionLease> {
         let power = crate::platform::suspend::Bound::new()?;
@@ -1208,6 +1375,7 @@ impl Lease {
         Ok(SessionLease(Self {
             handle: self.handle.clone(),
             permission: self.permission,
+            admitted: self.admitted,
             media: Some(state.media),
             track: 0,
             stream_generation: None,
@@ -1405,5 +1573,96 @@ impl Lease {
             tracing::warn!(track = self.track, %error, "host media operation failed");
             state.status.error = Some(error);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::host::policy::DevicePolicy;
+
+    const ALLOWED_ID: &str = "1111111111111111";
+    const OTHER_ID: &str = "2222222222222222";
+
+    #[test]
+    fn whitelisted_device_keeps_host_online_when_switch_off() {
+        let handle = Handle::default();
+        assert!(!handle.requested());
+        assert!(!handle.remotely_controllable());
+
+        handle
+            .set_device_policy(ALLOWED_ID, DevicePolicy::Allow)
+            .unwrap();
+        assert!(handle.requested());
+        assert!(handle.remotely_controllable());
+
+        let request = handle
+            .subscribe()
+            .borrow()
+            .clone()
+            .expect("whitelist must request host room");
+        let lease = handle.lease(&request);
+        assert!(lease.requested());
+
+        lease.update(true, false, "等待连接");
+        assert!(handle.status().ready);
+
+        let admitted = lease.admit(ALLOWED_ID).expect("whitelisted device admitted");
+        assert!(admitted.requested());
+        assert!(admitted.peer_lease().is_ok());
+
+        assert!(lease.admit(OTHER_ID).is_err());
+        assert!(lease.admit("").is_err());
+        assert!(lease.admit("invalid").is_err());
+    }
+
+    #[test]
+    fn turning_switch_off_keeps_room_and_disconnects_unlisted_controller() {
+        let handle = Handle::default();
+        handle.set_allowed(true);
+        handle
+            .set_device_policy(ALLOWED_ID, DevicePolicy::Allow)
+            .unwrap();
+
+        let request = handle.subscribe().borrow().clone().unwrap();
+        let initial_gen = request.generation;
+        let lease = handle.lease(&request);
+        let session = lease.admit(OTHER_ID).unwrap().peer_lease().unwrap();
+        session.controller(OTHER_ID, "client-1");
+        assert!(handle.status().session_active);
+
+        handle.set_allowed(false);
+        assert!(handle.requested());
+        assert_eq!(
+            handle.subscribe().borrow().as_ref().map(|r| r.generation),
+            Some(initial_gen),
+            "room generation must stay intact while whitelist keeps host online"
+        );
+        assert!(
+            !handle.status().session_active,
+            "non-whitelisted active session must be disconnected"
+        );
+    }
+
+    #[test]
+    fn denying_connected_device_disconnects_and_clearing_whitelist_retires_room() {
+        let handle = Handle::default();
+        handle
+            .set_device_policy(ALLOWED_ID, DevicePolicy::Allow)
+            .unwrap();
+
+        let request = handle.subscribe().borrow().clone().unwrap();
+        let lease = handle.lease(&request);
+        let session = lease.admit(ALLOWED_ID).unwrap().peer_lease().unwrap();
+        session.controller(ALLOWED_ID, "client-1");
+        assert!(handle.status().session_active);
+
+        handle
+            .set_device_policy(ALLOWED_ID, DevicePolicy::Deny)
+            .unwrap();
+        assert!(!handle.requested());
+        assert!(!handle.remotely_controllable());
+        assert!(handle.subscribe().borrow().is_none());
+        assert!(!handle.status().session_active);
     }
 }

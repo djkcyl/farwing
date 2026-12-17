@@ -98,13 +98,13 @@ impl DeviceCenterApp {
         ui.horizontal(|ui| {
             ui.label("局域网信息登记");
             let refreshing = wol.reporting || state.wol_refresh.is_some();
-            let can_refresh = host.allowed()
+            let can_refresh = host.remotely_controllable()
                 && (host.wol_allowed() || host.status().wol_setup.enabled == Some(true))
                 && !refreshing;
             let disabled_hint = if refreshing {
                 "正在刷新局域网信息登记，请稍候"
-            } else if !host.allowed() {
-                "请先在连接设置中开启“允许被控”"
+            } else if !host.remotely_controllable() {
+                "请先在连接设置中允许被控"
             } else {
                 "请先开启远程开机或局域网唤醒协助"
             };

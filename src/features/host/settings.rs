@@ -34,6 +34,9 @@ struct Record {
     remote_power: bool,
     #[serde(default)]
     wol: bool,
+    /// 同账号设备的单独许可，覆盖 `allow_control` 这个默认值。
+    #[serde(default)]
+    device_policies: super::policy::DevicePolicies,
 }
 fn file_transfer_default() -> bool {
     true
@@ -79,6 +82,7 @@ impl Store {
         bool,
         bool,
         bool,
+        super::policy::DevicePolicies,
     )> {
         let bytes = match self.0.get_secret() {
             Ok(bytes) => bytes,
@@ -96,6 +100,7 @@ impl Store {
                     true,
                     false,
                     false,
+                    Default::default(),
                 ));
             }
             Err(_) => bail!("无法读取被控设置"),
@@ -121,6 +126,7 @@ impl Store {
             record.remote_terminal,
             record.remote_power,
             record.wol,
+            record.device_policies,
         ))
     }
     #[allow(clippy::too_many_arguments)]
@@ -138,6 +144,7 @@ impl Store {
         remote_terminal: bool,
         remote_power: bool,
         wol: bool,
+        device_policies: super::policy::DevicePolicies,
     ) -> Result<()> {
         encoding.validate()?;
         audio_quality.validate()?;
@@ -160,6 +167,7 @@ impl Store {
                 remote_terminal,
                 remote_power,
                 wol,
+                device_policies,
             })?)
             .map_err(|_| anyhow::anyhow!("无法保存被控设置"))
     }

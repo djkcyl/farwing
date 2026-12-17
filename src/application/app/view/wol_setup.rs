@@ -93,7 +93,8 @@ impl DeviceCenterApp {
         }
         let host = self.host.as_ref().unwrap();
         let status = host.status().wol_setup;
-        let allowed = host.allowed();
+        // 总开关或单台设备的放行都算「同账号控制开着」；协助开着不算。
+        let allowed = host.remotely_controllable();
         let state = &mut self.center_ui.wol_setup;
         if let Some(rx) = &state.pending {
             match rx.try_recv() {
@@ -261,7 +262,7 @@ impl DeviceCenterApp {
                         ui.checkbox(&mut state.confirmed, "我已了解上述条件，允许本设备被远程开机");
                     });
                     if !allowed {
-                        ui.colored_label(AMBER, "请先在连接设置中开启“允许被控”。");
+                        ui.colored_label(AMBER, "请先在连接设置中允许被控。");
                     }
                 });
                 ui.add_space(10.);
@@ -282,7 +283,7 @@ impl DeviceCenterApp {
                 let enable_disabled_hint = if busy {
                     "正在处理，请稍候"
                 } else if !allowed {
-                    "请先在连接设置中开启“允许被控”"
+                    "请先在连接设置中允许被控"
                 } else if state.selected.is_none() {
                     "请先选择一块可用的物理有线网卡"
                 } else {
