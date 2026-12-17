@@ -327,6 +327,20 @@ pub(crate) fn viewport_builder(title: String) -> egui::ViewportBuilder {
         .with_min_inner_size([520.0, 320.0])
 }
 
+fn isolate_remote_keyboard(ctx: &egui::Context, region: Option<Rect>) {
+    if let Some(rect) = region
+        && ctx.input(|i| i.focused && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)))
+    {
+        // egui queues navigation before drawing widgets. Leave the key events for Pane::input.
+        ctx.memory_mut(|memory| {
+            memory.move_focus(egui::FocusDirection::None);
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+    }
+}
+
 fn caption(root: &mut egui::Ui, title: &str, toolbar: impl FnOnce(&mut egui::Ui)) -> bool {
     let ctx = root.ctx().clone();
     let expanded = ctx.input(|i| i.viewport().maximized == Some(true));
@@ -423,7 +437,7 @@ struct Pane {
     menu: stream_menu::StreamControlUi,
     annotation: AnnotationUi,
     control: StreamControlHandle,
-    clipboard_shortcut_region: Arc<Mutex<Option<Rect>>>,
+    remote_input_region: Arc<Mutex<Option<Rect>>>,
     annotating: bool,
     presence: participants::Presence,
     modifiers: [bool; 4],
@@ -449,7 +463,7 @@ impl Pane {
             error: None,
             closed: false,
             control: control.clone(),
-            clipboard_shortcut_region: egui_winit::clipboard_shortcut_passthrough(ctx, viewport),
+            remote_input_region: egui_winit::clipboard_shortcut_passthrough(ctx, viewport),
             menu: Default::default(),
             annotation: AnnotationUi::new(control.clone(), owner),
             annotating: false,
@@ -546,6 +560,8 @@ impl Pane {
         let text = t();
         let focused = ctx.input(|i| i.focused);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
+        let region = *mutex_lock(&self.remote_input_region);
+        isolate_remote_keyboard(&ctx, region);
         let mut toggle_performance = false;
         for action in self.shortcuts.take(&ctx) {
             match action {
@@ -828,7 +844,7 @@ impl Pane {
             mouse.fail(error.to_string());
         }
         let rect = rect.filter(|_| mouse.mode() != MouseMode::View);
-        *mutex_lock(&self.clipboard_shortcut_region) = rect;
+        *mutex_lock(&self.remote_input_region) = rect;
         let Some(rect) = rect else {
             mouse.pause_owner(owner);
             self.modifiers = [false; 4];
@@ -1034,6 +1050,45 @@ fn local_monitor_size(ctx: &egui::Context) -> Option<(u32, u32)> {
             (monitor.y * scale).round() as u32,
         ))
     })
+}
+
+#[test]
+fn remote_typing_does_not_activate_caption() {
+    use egui::{Key, Modifiers, RawInput};
+
+    let ctx = egui::Context::default();
+    let frame = |key: Key, remote: bool| {
+        let mut input = RawInput::default();
+        input
+            .events
+            .push(Event::PointerMoved(egui::pos2(300.0, 200.0)));
+        for pressed in [true, false] {
+            input.events.push(Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let mut closed = false;
+        let mut output = ctx.run_ui(input, |ui| {
+            isolate_remote_keyboard(&ctx, remote.then_some(ui.max_rect()));
+            closed = caption(ui, "Desktop", |_| {});
+            if remote {
+                assert!(ui.input(|i| i.key_pressed(key)));
+            }
+        });
+        output.textures_delta.clear();
+        closed
+    };
+    for key in [Key::Space, Key::Enter] {
+        assert!(!frame(Key::Tab, true));
+        assert!(!frame(key, true));
+    }
+    assert!(!frame(Key::Tab, false));
+    assert!(frame(Key::Enter, false));
+    assert!(!frame(Key::Space, true));
 }
 
 #[tokio::test]
