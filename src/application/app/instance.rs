@@ -52,6 +52,9 @@ mod platform {
     const DELIVER_ATTEMPTS: usize = 5;
     const DELIVER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
     static UPDATE_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(crate) fn mark_update_exit() {
+        UPDATE_EXIT.store(true, std::sync::atomic::Ordering::Release);
+    }
     pub(crate) fn take_update_exit() -> bool {
         UPDATE_EXIT.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
@@ -597,6 +600,7 @@ mod platform {
 pub use platform::{Instance, acquire, run_elevated_companion_user_backend};
 #[cfg(windows)]
 pub(crate) use platform::{
-    deliver_uri, reserve_after_exit, reserve_installer, reserve_update, running_installed,
+    deliver_uri, mark_update_exit, reserve_after_exit, reserve_installer, reserve_update,
+    running_installed,
 };
 pub(crate) use platform::{register_window, take_update_exit};

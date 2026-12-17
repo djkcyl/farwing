@@ -13,6 +13,10 @@ pub(crate) enum Request {
     FinishMigration {
         target: String,
     },
+    ApplySignedUpdate {
+        file_name: String,
+        relaunch_gui: bool,
+    },
     PrepareUpdate,
     CancelUpdate,
     Snapshot {

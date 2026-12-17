@@ -80,8 +80,22 @@ pub fn uninstall_application(parent: Option<u32>) -> anyhow::Result<()> {
     app::maintenance::uninstall(parent).inspect_err(app::maintenance::report_error)
 }
 #[cfg(windows)]
-pub fn update_application(silent: bool, no_elevate: bool) -> anyhow::Result<bool> {
-    app::maintenance::update(silent, no_elevate)
+pub fn update_application(
+    silent: bool,
+    no_elevate: bool,
+    relaunch_gui: bool,
+) -> anyhow::Result<bool> {
+    app::maintenance::update(silent, no_elevate, relaunch_gui)
+}
+#[cfg(windows)]
+pub fn apply_service_update(
+    owner: String,
+    stage: String,
+    wait_pid: Option<u32>,
+    resume: bool,
+    relaunch_session: Option<u32>,
+) -> anyhow::Result<bool> {
+    app::maintenance::apply_service_update(owner, stage, wait_pid, resume, relaunch_session)
 }
 #[cfg(windows)]
 pub fn update_error_code(error: &anyhow::Error) -> i32 {

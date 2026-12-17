@@ -29,6 +29,11 @@ pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled:
             Sense::hover()
         },
     );
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     if enabled && response.hovered() {
         ui.painter()
             .rect_filled(rect, theme::CONTROL_RADIUS, theme::HOVER);
@@ -65,26 +70,39 @@ pub(crate) fn button_at(
 ) -> Response {
     let response = ui.interact(
         rect,
-        ui.id()
-            .with((label, rect.min.x.to_bits(), rect.min.y.to_bits())),
+        ui.id().with(label),
         if enabled {
             Sense::click()
         } else {
             Sense::hover()
         },
     );
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     let fill = match style {
-        ButtonStyle::Primary if enabled => theme::ACCENT,
-        ButtonStyle::Primary | ButtonStyle::Secondary => theme::SURFACE,
+        ButtonStyle::Primary if !enabled => theme::ACCENT.gamma_multiply(0.45),
+        ButtonStyle::Primary if response.is_pointer_button_down_on() => theme::ACCENT_ACTIVE,
+        ButtonStyle::Primary if response.hovered() => theme::ACCENT_HOVER,
+        ButtonStyle::Primary => theme::ACCENT,
+        ButtonStyle::Secondary if enabled && response.is_pointer_button_down_on() => theme::ACTIVE,
+        ButtonStyle::Secondary if enabled && response.hovered() => theme::HOVER,
+        ButtonStyle::Secondary => theme::SURFACE,
+        ButtonStyle::Quiet if enabled && response.is_pointer_button_down_on() => theme::ACTIVE,
+        ButtonStyle::Quiet if enabled && response.hovered() => theme::HOVER,
         ButtonStyle::Quiet => Color32::TRANSPARENT,
     };
-    let fill = if response.hovered() && enabled && !matches!(style, ButtonStyle::Primary) {
-        theme::HOVER
-    } else {
-        fill
-    };
     let stroke = if matches!(style, ButtonStyle::Secondary) {
-        Stroke::new(1., theme::LINE)
+        Stroke::new(
+            1.,
+            if enabled && response.hovered() {
+                theme::BORDER_FOCUS
+            } else {
+                theme::LINE
+            },
+        )
     } else {
         Stroke::NONE
     };
@@ -96,7 +114,11 @@ pub(crate) fn button_at(
         egui::StrokeKind::Inside,
     );
     let color = if !enabled {
-        theme::DISABLED
+        if matches!(style, ButtonStyle::Primary) {
+            Color32::WHITE.gamma_multiply(0.6)
+        } else {
+            theme::DISABLED
+        }
     } else if matches!(style, ButtonStyle::Primary) {
         Color32::WHITE
     } else {
@@ -119,26 +141,25 @@ pub(crate) fn button_at(
 }
 
 pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
-    let response = ui.add_enabled(
-        enabled,
-        egui::Button::new("")
-            .frame(false)
-            .min_size(vec2(theme::COMPACT_HEIGHT, theme::COMPACT_HEIGHT)),
-    );
-    paint_icon(
-        ui.painter(),
-        response.rect,
-        icon,
-        if !enabled {
-            theme::DISABLED
-        } else if response.hovered() {
-            theme::TEXT
-        } else {
-            theme::MUTED
-        },
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response.on_hover_text(label).on_disabled_hover_text(label)
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = super::icon_button_area(ui, theme::COMPACT_HEIGHT);
+        paint_icon(
+            ui.painter(),
+            rect,
+            icon,
+            if !enabled {
+                theme::DISABLED
+            } else if response.hovered() {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            },
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        response.on_hover_text(label).on_disabled_hover_text(label)
+    })
+    .inner
 }
 
 pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -207,7 +228,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
     }
 }
 
-pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool) {
+pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool) -> bool {
     let mut job = egui::text::LayoutJob::simple_singleline(
         value.into(),
         FontId::proportional(theme::SMALL),
@@ -217,6 +238,7 @@ pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let elided = galley.elided;
     let x = if right {
         rect.right() - galley.size().x
     } else {
@@ -229,6 +251,7 @@ pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool
             galley,
             color,
         );
+    elided
 }
 
 pub(crate) fn panel(ui: &Ui, rect: Rect, active: bool) {
@@ -308,7 +331,7 @@ pub(crate) fn file_row(
     let mut name_rect = cols[0];
     name_rect.min.x += 32.;
     name_rect.max.x -= 8.;
-    text(ui, name_rect, name, theme::TEXT, false);
+    let elided = text(ui, name_rect, name, theme::TEXT, false);
     text(
         ui,
         cols[1].shrink2(vec2(6., 0.)),
@@ -317,12 +340,61 @@ pub(crate) fn file_row(
         false,
     );
     text(ui, cols[2].shrink2(vec2(8., 0.)), size, theme::MUTED, true);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
+    if elided {
+        response.on_hover_text(name)
+    } else {
+        response
+    }
 }
 
-pub(crate) fn table_heading(ui: &mut Ui, rect: Rect, label: &str, right: bool) -> Response {
-    text(ui, rect.shrink2(vec2(8., 0.)), label, theme::MUTED, right);
-    ui.interact(rect, ui.id().with(label), Sense::click())
+pub(crate) fn table_heading(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    right: bool,
+    sort_descending: Option<bool>,
+) -> Response {
+    let response = ui
+        .interact(rect, ui.id().with(label), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, theme::CONTROL_RADIUS, theme::HOVER);
+    }
+    let color = if response.hovered() {
+        theme::TEXT
+    } else {
+        theme::MUTED
+    };
+    let mut text_rect = rect.shrink2(vec2(8., 0.));
+    if let Some(descending) = sort_descending {
+        let icon_center = if right {
+            pos2(text_rect.left() + 6., rect.center().y)
+        } else {
+            pos2(text_rect.right() - 6., rect.center().y)
+        };
+        if right {
+            text_rect.min.x += 14.;
+        } else {
+            text_rect.max.x -= 14.;
+        }
+        let dir = if descending { 1. } else { -1. };
+        let stroke = Stroke::new(theme::ICON_STROKE, theme::ACCENT);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                icon_center + vec2(-3.5, -1.5 * dir),
+                icon_center + vec2(0., 2. * dir),
+                icon_center + vec2(3.5, -1.5 * dir),
+            ],
+            stroke,
+        ));
+    }
+    text(ui, text_rect, label, color, right);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
 }
 
 pub(crate) fn empty(ui: &Ui, rect: Rect, message: &str) {

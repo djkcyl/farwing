@@ -453,16 +453,22 @@ impl PrivacyScreen {
         }
         let peer_level = self.0.peer_private_screen_level.load(Ordering::Acquire);
         let enhanced_allowed = self.enhanced_entitlement_allowed();
-        let effective = if persisted == PS_ENHANCED && (peer_level < 2 || !enhanced_allowed) {
+        let Some(effective) = resolve_auto_restore_mode(persisted, peer_level, enhanced_allowed)
+        else {
+            tracing::info!(
+                persisted,
+                peer_level,
+                "skipping persisted privacy screen auto-restore because controller does not support privacy screen"
+            );
+            return;
+        };
+        if persisted == PS_ENHANCED && effective == PS_NORMAL {
             tracing::info!(
                 peer_level,
                 enhanced_allowed,
                 "degrading persisted enhanced privacy to normal while preserving setting on disk"
             );
-            PS_NORMAL
-        } else {
-            persisted
-        };
+        }
         let (code, actual) = self
             .apply_locked(&mut state, effective, false, true, true)
             .await;
@@ -913,6 +919,21 @@ impl PrivacyScreen {
     }
 }
 
+fn resolve_auto_restore_mode(
+    persisted: i32,
+    peer_level: i32,
+    enhanced_allowed: bool,
+) -> Option<i32> {
+    if persisted == PS_NOT_SET || peer_level < 1 {
+        return None;
+    }
+    if persisted == PS_ENHANCED && (peer_level < 2 || !enhanced_allowed) {
+        Some(PS_NORMAL)
+    } else {
+        Some(persisted)
+    }
+}
+
 async fn resolve_image(
     url: Option<String>,
     cached: Option<(String, Arc<DecodedImage>)>,
@@ -930,4 +951,36 @@ async fn resolve_image(
         .await
         .map_err(|_| anyhow::anyhow!("屏保图片解码任务中断"))??;
     Ok(Some((url, Arc::new(decoded))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_restore_skips_legacy_controller_without_privacy_support() {
+        assert_eq!(resolve_auto_restore_mode(PS_NORMAL, 0, true), None);
+        assert_eq!(resolve_auto_restore_mode(PS_ENHANCED, 0, true), None);
+        assert_eq!(resolve_auto_restore_mode(PS_NOT_SET, 2, true), None);
+    }
+
+    #[test]
+    fn auto_restore_respects_peer_level_and_entitlement() {
+        assert_eq!(
+            resolve_auto_restore_mode(PS_NORMAL, 1, false),
+            Some(PS_NORMAL)
+        );
+        assert_eq!(
+            resolve_auto_restore_mode(PS_ENHANCED, 1, true),
+            Some(PS_NORMAL)
+        );
+        assert_eq!(
+            resolve_auto_restore_mode(PS_ENHANCED, 2, false),
+            Some(PS_NORMAL)
+        );
+        assert_eq!(
+            resolve_auto_restore_mode(PS_ENHANCED, 2, true),
+            Some(PS_ENHANCED)
+        );
+    }
 }

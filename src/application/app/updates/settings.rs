@@ -5,11 +5,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_auto_download() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
     pub allow_prerelease: bool,
+    #[serde(default = "default_auto_download")]
+    pub auto_download: bool,
 }
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            allow_prerelease: false,
+            auto_download: true,
+        }
+    }
+}
+
 impl Settings {
     fn path() -> Result<PathBuf> {
         Ok(crate::platform::paths::require_local_app_data()?

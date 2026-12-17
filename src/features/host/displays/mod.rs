@@ -907,7 +907,7 @@ fn remove_owned(driver: &Driver, guid: &str) -> Result<()> {
     }
 }
 fn current_dpi() -> Result<Vec<(String, u32)>> {
-    Ok(Topology::query(true)?
+    Ok(Topology::query_active_or_empty()?
         .metadata()?
         .into_iter()
         .filter_map(|t| t.dpi.map(|d| (t.identity, d.current)))
@@ -975,8 +975,9 @@ impl State {
             );
         }
         self.begin()?;
-        let super_before = Topology::query(true)?.snapshot()?;
-        let super_before_meta = Topology::query(true)?.metadata()?;
+        let super_topology = Topology::query_active_or_empty()?;
+        let super_before = super_topology.snapshot()?;
+        let super_before_meta = super_topology.metadata()?;
         self.journal.super_baseline = Some(super_before.clone());
         self.journal.super_dpi = current_dpi()?;
         self.save()?;
@@ -1052,7 +1053,7 @@ impl State {
     }
     fn begin(&mut self) -> Result<()> {
         if !self.dirty {
-            self.journal.baseline = Topology::query(true)?.snapshot()?;
+            self.journal.baseline = Topology::query_active_or_empty()?.snapshot()?;
             self.journal.dpi = current_dpi()?;
             self.journal.applied = Some(self.journal.baseline.clone());
             self.journal.applied_dpi = self.journal.dpi.clone();
@@ -1482,7 +1483,7 @@ impl State {
             }
             return self.create_compositor(spec, lease);
         }
-        let before = Topology::query(true)?.snapshot()?;
+        let before = Topology::query_active_or_empty()?.snapshot()?;
         let dpi = current_dpi()?;
         let preferences = self.preferences.clone();
         let guid = spec.guid.clone();
@@ -1528,12 +1529,17 @@ impl State {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let target = loop {
             ensure!(lease.requested(), "显示操作已取消");
-            let targets = Topology::query(false)?.metadata()?;
-            if let Some(target) = targets
-                .into_iter()
-                .find(|t| t.adapter == output.adapter && t.target == output.target)
-            {
-                break target;
+            match Topology::query(false).and_then(|t| t.metadata()) {
+                Ok(targets) => {
+                    if let Some(target) = targets
+                        .into_iter()
+                        .find(|t| t.adapter == output.adapter && t.target == output.target)
+                    {
+                        break target;
+                    }
+                }
+                Err(error) if display::topology::is_gen_failure(&error) => {}
+                Err(error) => return Err(error),
             }
             ensure!(
                 std::time::Instant::now() < deadline,
@@ -1545,7 +1551,7 @@ impl State {
         self.save()?;
         // A physical monitor may return while the IDD monitor is arriving.
         // Preserve its current layout instead of applying the earlier empty one.
-        let mut before = Topology::query(true)?.snapshot()?;
+        let mut before = Topology::query_active_or_empty()?.snapshot()?;
         before.targets.retain(|t| t.identity != target.identity);
         let default_left = before
             .targets
@@ -2273,7 +2279,7 @@ impl State {
             return Err(restore_err.unwrap_or_else(|| anyhow::anyhow!("无法恢复物理显示器")));
         }
 
-        let has_replacement = Topology::query(true)
+        let has_replacement = Topology::query_active_or_empty()
             .and_then(|t| t.metadata())
             .map(|targets| {
                 targets.iter().any(|t| {

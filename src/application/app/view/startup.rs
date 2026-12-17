@@ -47,7 +47,14 @@ impl DeviceCenterApp {
         let busy = self.maintenance_busy();
         section(ui, "启动");
         let mut changed = false;
-        form_row(
+        let switch_disabled_hint = if busy {
+            "正在安装或卸载组件，请稍候"
+        } else if system_disabled {
+            "Windows 已在系统设置中禁用本程序自启动"
+        } else {
+            "暂时无法读取开机自启设置"
+        };
+        form_row_content(
             ui,
             "开机自启",
             if managed {
@@ -61,6 +68,7 @@ impl DeviceCenterApp {
                         crate::ui::controls::switch(ui, &mut enabled)
                     })
                     .inner
+                    .on_disabled_hover_text(switch_disabled_hint)
                     .changed();
             },
         );
@@ -85,7 +93,11 @@ impl DeviceCenterApp {
                     "Windows 已禁用本程序自启动，请在“应用 → 启动”中启用 OpenUUYC。",
                 );
                 if ui
-                    .add_enabled(!busy, egui::Button::new("打开 Windows 启动设置"))
+                    .add_enabled(
+                        !busy,
+                        crate::ui::controls::secondary("打开 Windows 启动设置"),
+                    )
+                    .on_disabled_hover_text("正在安装或卸载组件，请稍候")
                     .clicked()
                 {
                     ui.ctx()
@@ -105,5 +117,6 @@ impl DeviceCenterApp {
         }
         #[cfg(target_os = "linux")]
         self.login_screen_settings(ui);
+        ui.separator();
     }
 }

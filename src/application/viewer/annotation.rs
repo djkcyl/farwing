@@ -138,6 +138,7 @@ impl AnnotationUi {
         screen: i32,
         rect: Option<Rect>,
         blocked: bool,
+        hide_toolbar: bool,
         focused: bool,
     ) {
         let ctx = ui.ctx().clone();
@@ -183,11 +184,11 @@ impl AnnotationUi {
             return;
         }
         let panel_was_open = self.open;
-        let popup_was_open = ctx.any_popup_open();
+        let popup_was_open = egui::Popup::is_any_open(&ctx) || ctx.any_popup_open();
         if !focused {
             self.panel_drag = None;
         }
-        if self.open {
+        if self.open && !hide_toolbar {
             let bounds = ui.available_rect_before_wrap().shrink(8.0);
             let initial = pos2(
                 bounds.center().x - self.panel_size.x / 2.,
@@ -380,6 +381,7 @@ impl AnnotationUi {
             || blocked
             || !focused
             || self.clear_confirm
+            || egui::Popup::is_any_open(&ctx)
             || ctx.any_popup_open()
             || ctx.text_edit_focused()
             || ctx.memory(|m| m.top_modal_layer().is_some());

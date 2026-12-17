@@ -136,7 +136,7 @@ impl State {
         }
         // Linux 上零输出时枚举会直接报错（`capture::screens` 把「一块屏都没有」当
         // 异常），而兜底屏要的正是这个状态，所以先按拓扑判断有没有屏。
-        let targets = Topology::query(true)?.metadata()?;
+        let targets = Topology::query_active_or_empty()?.metadata()?;
         let has_display = targets.iter().any(|t| {
             // Linux 的连接但没启用的输出采集不到，不算「有屏」。
             (t.available && (cfg!(windows) || t.active))

@@ -3626,7 +3626,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openuuyc"
-version = "1.0.2-beta.15"
+version = "1.0.2-beta.16"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3747,10 +3747,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dunce",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "windows",
+ "zstd",
 ]
 
 [[package]]

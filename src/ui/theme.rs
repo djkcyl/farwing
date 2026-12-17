@@ -9,10 +9,14 @@ pub const LINE: Color32 = Color32::from_rgb(45, 53, 66);
 pub const TEXT: Color32 = Color32::from_rgb(231, 235, 242);
 pub const MUTED: Color32 = Color32::from_rgb(156, 167, 184);
 pub const ACCENT: Color32 = Color32::from_rgb(75, 136, 235);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(95, 152, 242);
+pub const ACCENT_ACTIVE: Color32 = Color32::from_rgb(61, 118, 212);
 pub const GREEN: Color32 = Color32::from_rgb(102, 207, 156);
 pub const AMBER: Color32 = Color32::from_rgb(238, 190, 111);
 pub const RED: Color32 = Color32::from_rgb(241, 125, 132);
 pub const DANGER_FILL: Color32 = Color32::from_rgb(161, 56, 67);
+pub const DANGER_HOVER: Color32 = Color32::from_rgb(184, 67, 79);
+pub const DANGER_ACTIVE: Color32 = Color32::from_rgb(138, 46, 56);
 pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(85, 34, 43);
 pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(140, 59, 72);
 pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
@@ -47,12 +51,9 @@ pub const TINY: f32 = 11.0;
 pub const ICON_STROKE: f32 = 1.35;
 pub const VIEWER_CAPTION_BUTTON: f32 = 30.0;
 /// 标题栏右侧动作区的固定宽度：每个按钮 VIEWER_CAPTION_BUTTON 再加 4px 间距，
-/// 全屏按钮宽 VIEWER_FULLSCREEN_BUTTON_WIDTH，两头各留 4px。这是抢标题和屏标签
-/// 地方换来的，加减按钮时要跟着改，不然排在最左边（最后添加）的按钮会被裁掉。
-pub const VIEWER_ACTIONS_WIDTH: f32 =
-    282.0 - VIEWER_CAPTION_BUTTON + VIEWER_FULLSCREEN_BUTTON_WIDTH;
-/// 全屏按钮比其他按钮宽，触屏上好点。
-pub const VIEWER_FULLSCREEN_BUTTON_WIDTH: f32 = 44.0;
+/// 两头各留 4px。这是抢标题和屏标签地方换来的，加减按钮时要跟着改，
+/// 不然排在最左边（最后添加）的按钮会被裁掉。
+pub const VIEWER_ACTIONS_WIDTH: f32 = 316.0;
 pub const VIEWER_FLOATING_WIDTH: f32 = 1100.0;
 /// The collapsed fullscreen control is deliberately small. It is click-to-open
 /// so moving the remote pointer across the top edge does not steal the input.
@@ -69,7 +70,7 @@ pub const NOTIFICATION_WIDTH: f32 = 380.0;
 pub const NOTIFICATION_MARGIN: f32 = 16.0;
 pub const NOTIFICATION_PADDING: egui::Margin = egui::Margin::symmetric(12, 10);
 pub const NOTIFICATION_GAP: f32 = 4.0;
-pub const NOTIFICATION_HEADER_HEIGHT: f32 = 20.0;
+pub const NOTIFICATION_HEADER_HEIGHT: f32 = 24.0;
 pub const NOTIFICATION_ACTION_HEIGHT: f32 = 26.0;
 pub const NOTIFICATION_ACTION_GAP: f32 = 8.0;
 pub const NOTIFICATION_PROGRESS_HEIGHT: f32 = 4.0;
@@ -79,7 +80,7 @@ pub const MICRO: f32 = 10.0;
 pub const SECTION: f32 = 16.0;
 pub const DIALOG_TITLE: f32 = 21.0;
 pub const UPDATE_DIALOG_WIDTH: f32 = 520.0;
-pub const MAINTENANCE_WINDOW_SIZE: [f32; 2] = [580.0, 340.0];
+pub const MAINTENANCE_WINDOW_SIZE: [f32; 2] = [580.0, 420.0];
 pub const TAKEOVER_DIALOG_WIDTH: f32 = 440.0;
 pub const DEVICE_STATUS_SIZE: [f32; 2] = [106.0, 26.0];
 pub const REMOTE_UPGRADE_WIDTH: f32 = 408.0;
@@ -132,7 +133,6 @@ pub const DIAGNOSTICS_GAP: f32 = 10.0;
 pub const DIAGNOSTICS_ACTION_WIDTH: f32 = 112.0;
 pub const MENU_HEIGHT: f32 = 28.0;
 pub const MENU_GROUP_GAP: f32 = 8.0;
-pub const AUDIO_MENU_WIDTH: f32 = 320.0;
 pub const AUDIO_WINDOW_SIZE: [f32; 2] = [480.0, 464.0];
 pub const AUDIO_COMPACT_SIZE: [f32; 2] = [420.0, 140.0];
 pub const SHORTCUT_ROW_HEIGHT: f32 = 56.0;
@@ -217,6 +217,7 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.selection.bg_fill = SELECTION;
     style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
     style.visuals.window_corner_radius = PANEL_RADIUS.into();
+    style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     super::controls::configure(&mut style, CONTROL_HEIGHT);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.interaction.selectable_labels = false;

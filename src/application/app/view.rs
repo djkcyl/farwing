@@ -107,6 +107,7 @@ struct DeviceEdit {
     device: DeviceInfo,
     alias: String,
     action: EditAction,
+    focus: bool,
 }
 enum EditAction {
     Rename,
@@ -307,7 +308,7 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
     }
 }
 
-fn primary(label: &str) -> egui::Button<'_> {
+fn primary(label: &str) -> crate::ui::controls::StyledButton<'_> {
     crate::ui::controls::primary(label).min_size(vec2(84.0, crate::ui::controls::HEIGHT))
 }
 
@@ -330,6 +331,11 @@ fn nav_item(
         vec2(ui.available_width(), theme::NAV_HEIGHT),
         Sense::click(),
     );
+    let response = if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -339,8 +345,11 @@ fn nav_item(
         )
     });
     if selected || response.hovered() || response.has_focus() {
-        ui.painter()
-            .rect_filled(rect, 5.0, if selected { theme::SELECTED } else { SURFACE });
+        ui.painter().rect_filled(
+            rect,
+            theme::CONTROL_RADIUS,
+            if selected { theme::SELECTED } else { SURFACE },
+        );
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -397,20 +406,28 @@ fn form_row_content(
 ) {
     ui.horizontal(|ui| {
         let label_width = (ui.available_width() - 258.0).max(160.0);
-        ui.allocate_ui_with_layout(
-            vec2(label_width, 52.0),
-            egui::Layout::top_down(Align::Min),
-            |ui| {
-                ui.label(RichText::new(label).size(crate::ui::theme::BODY));
-                if !hint.is_empty() {
+        if hint.is_empty() {
+            ui.allocate_ui_with_layout(
+                vec2(label_width, theme::CONTROL_HEIGHT),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(crate::ui::theme::BODY));
+                },
+            );
+        } else {
+            ui.allocate_ui_with_layout(
+                vec2(label_width, 52.0),
+                egui::Layout::top_down(Align::Min),
+                |ui| {
+                    ui.label(RichText::new(label).size(crate::ui::theme::BODY));
                     ui.label(
                         RichText::new(hint)
                             .size(crate::ui::theme::SMALL)
                             .color(MUTED),
                     );
-                }
-            },
-        );
+                },
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), content);
     });
 }
@@ -601,13 +618,11 @@ fn qr_form(
         if overlay
             .add_enabled(
                 enabled,
-                login_button(if texture.is_some() {
+                crate::ui::controls::centered_primary(if texture.is_some() {
                     "刷新二维码"
                 } else {
                     "重试登录"
                 })
-                .fill(BLUE)
-                .stroke(Stroke::NONE)
                 .min_size(button.size()),
             )
             .clicked()
@@ -725,7 +740,7 @@ impl DeviceCenterApp {
                 let title_color = if response.hovered() { BLUE } else { TEXT };
                 if response.clicked() {
                     ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab("https://github.com/djkcyl/openuuyc"));
+                        .open_url(egui::OpenUrl::new_tab("https://github.com/djkcyl/farwing"));
                 }
                 let title = ui.painter().layout_no_wrap(
                     crate::APP_NAME.into(),
@@ -920,8 +935,7 @@ impl DeviceCenterApp {
                             .color(TEXT),
                     )
                     .truncate(),
-                )
-                .on_hover_text(account);
+                );
             },
         );
 
@@ -932,23 +946,27 @@ impl DeviceCenterApp {
         if self.logout_pending {
             egui::Spinner::new().paint_at(ui, exit.shrink(5.0));
         } else {
-            let response = ui
-                .interact(exit, ui.id().with("account-logout"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("退出账号");
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "退出账号")
-            });
-            if response.hovered() {
-                ui.painter().rect_filled(exit, 5.0, SURFACE);
-            }
-            paint_icon(
-                ui.painter(),
-                exit,
-                Icon::Logout,
-                if response.hovered() { TEXT } else { MUTED },
-            );
-            if response.clicked() {
+            let clicked = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("account-logout")
+                        .max_rect(exit),
+                    |ui| {
+                        let (rect, response) = crate::ui::controls::icon_button_area(ui, 28.0);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "退出账号")
+                        });
+                        paint_icon(
+                            ui.painter(),
+                            rect,
+                            Icon::Logout,
+                            if response.hovered() { TEXT } else { MUTED },
+                        );
+                        response.on_hover_text("退出账号").clicked()
+                    },
+                )
+                .inner;
+            if clicked {
                 self.logout();
             }
         }
@@ -1020,13 +1038,8 @@ impl DeviceCenterApp {
                 format!("当前版本 {current}\n检查更新失败：{error}\n点击重试"),
                 None,
             ),
-            State::Available {
-                version,
-                url,
-                prerelease,
-                ..
-            } => {
-                let label = format!("↑ v{version}");
+            State::Available { info, .. } => {
+                let label = format!("↑ v{}", info.version);
                 (
                     if label.chars().count() <= 10 {
                         label
@@ -1035,18 +1048,59 @@ impl DeviceCenterApp {
                     },
                     BLUE,
                     format!(
-                        "发现{} v{version}（当前 {current}）\n点击查看更新内容",
-                        if *prerelease {
+                        "发现{} v{}（当前 {current}）\n点击查看并更新",
+                        if info.prerelease {
                             "测试版"
                         } else {
                             "新版本"
-                        }
+                        },
+                        info.version
                     ),
-                    Some(url.clone()),
+                    Some(info.url.clone()),
                 )
             }
+            State::Downloading {
+                info,
+                downloaded,
+                total,
+                verifying,
+                ..
+            } => {
+                let pct = if *total > 0 {
+                    ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as u32
+                } else {
+                    0
+                };
+                (
+                    if *verifying {
+                        "验签中…".into()
+                    } else if *total > 0 {
+                        format!("下载 {pct}%")
+                    } else {
+                        "下载中…".into()
+                    },
+                    BLUE,
+                    format!("正在后台下载 v{}，点击查看进度", info.version),
+                    Some(info.url.clone()),
+                )
+            }
+            State::ReadyToInstall { info, .. } => (
+                "重启更新".into(),
+                GREEN,
+                format!(
+                    "新版本 v{} 已下载并验签完成\n点击立即重启更新",
+                    info.version
+                ),
+                Some(info.url.clone()),
+            ),
+            State::Applying { info, .. } => (
+                "更新中…".into(),
+                BLUE,
+                format!("正在应用 v{} 更新…", info.version),
+                None,
+            ),
         };
-        let checking = matches!(self.updates.state, State::Checking);
+        let checking = matches!(self.updates.state, State::Checking | State::Applying { .. });
         let wait = self.updates.retry_wait();
         let enabled = !checking && (destination.is_some() || wait == 0);
         if !checking && destination.is_none() && wait > 0 {
@@ -1219,8 +1273,7 @@ impl DeviceCenterApp {
                     .color(MUTED),
             )
             .truncate(),
-        )
-        .on_hover_text(text);
+        );
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui, title: &str, action: Option<&str>) -> bool {
@@ -1240,11 +1293,17 @@ impl DeviceCenterApp {
             });
             if self.devices.is_none() && !self.refresh_pending {
                 ui.add_space(16.0);
+                let refresh_disabled_hint = if self.has_viewers() {
+                    "请先关闭播放窗口后再刷新设备列表"
+                } else {
+                    "正在处理账号状态，请稍候"
+                };
                 if ui
                     .add_enabled(
                         !self.login_running && !self.logout_pending && !self.has_viewers(),
                         primary("刷新"),
                     )
+                    .on_disabled_hover_text(refresh_disabled_hint)
                     .clicked()
                 {
                     self.request_refresh();
@@ -1481,15 +1540,11 @@ impl DeviceCenterApp {
             self.power_confirmation(ctx);
         } else if self.center_ui.edit.is_some() {
             self.device_edit_dialog(ctx);
-        }
-        if self.logout_confirmation {
+        } else if self.logout_confirmation {
             self.logout_dialog(ctx);
-        }
-        if self.center_ui.edit.is_none()
-            && self.center_ui.power.is_none()
-            && self.center_ui.page != Page::DeviceDetails
-            && !self.logout_confirmation
-        {
+        } else if self.center_ui.wol_setup.open {
+            self.wol_setup_dialog(ctx);
+        } else if self.center_ui.page != Page::DeviceDetails {
             self.assist_dialogs(ctx);
         }
     }
@@ -1557,11 +1612,39 @@ impl DeviceCenterApp {
                         .color(MUTED),
                 );
                 ui.add_space(12.0);
+                let can_submit = !self.mutation_pending
+                    && (!rename
+                        || (!edit.alias.trim().is_empty()
+                            && edit.alias != edit.device.alias
+                            && !edit.alias.chars().any(char::is_control)));
+                let disabled_reason = if self.mutation_pending {
+                    Some("正在保存修改，请稍候")
+                } else if !rename {
+                    None
+                } else if edit.alias.trim().is_empty() {
+                    Some("请输入设备名称")
+                } else if edit.alias.chars().any(char::is_control) {
+                    Some("名称不能包含换行或控制字符")
+                } else if edit.alias == edit.device.alias {
+                    Some("名称未更改")
+                } else {
+                    None
+                };
                 if rename {
-                    ui.add_sized(
+                    let input = ui.add_sized(
                         [ui.available_width(), theme::CONTROL_HEIGHT],
                         singleline_input(&mut edit.alias).hint_text("设备名称"),
                     );
+                    if edit.focus {
+                        input.request_focus();
+                        edit.focus = false;
+                    }
+                    if input.lost_focus()
+                        && can_submit
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        commit = true;
+                    }
                     crate::ui::controls::observe_form_notice(
                         ui.ctx(),
                         "device-name-validation",
@@ -1575,7 +1658,10 @@ impl DeviceCenterApp {
                     if let Some(catalog) = &self.catalog
                         && edit.device.device_id == catalog.groups.current_device_id
                         && ui
-                            .button(format!("使用短名  {}", catalog.suggested_name))
+                            .add(crate::ui::controls::secondary(&format!(
+                                "使用短名  {}",
+                                catalog.suggested_name
+                            )))
                             .clicked()
                     {
                         edit.alias = catalog.suggested_name.clone();
@@ -1593,18 +1679,13 @@ impl DeviceCenterApp {
                         } else {
                             "确认移除"
                         })
-                        .enabled(
-                            !self.mutation_pending
-                                && (!rename
-                                    || (!edit.alias.trim().is_empty()
-                                        && edit.alias != edit.device.alias
-                                        && !edit.alias.chars().any(char::is_control))),
-                        )
+                        .enabled(can_submit)
+                        .disabled_hint(disabled_reason)
                         .danger(!rename),
                     ),
                     Some("取消"),
                 );
-                commit = accept;
+                commit |= accept;
                 cancel |= dismiss;
             });
         if commit {
@@ -1747,41 +1828,51 @@ impl DeviceCenterApp {
                 .frame(egui::Frame::new().fill(BG).inner_margin(32))
                 .show(root, |ui| {
                     self.alert(ui);
-                    if ui.add(crate::ui::controls::secondary("返回登录")).clicked() {
+                    let can_escape = ui.ctx().memory(|m| m.top_modal_layer().is_none())
+                        && !egui::Popup::is_any_open(ui.ctx());
+                    if crate::ui::controls::back_button(ui, "返回登录").clicked()
+                        || (can_escape
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            }))
+                    {
                         self.center_ui.guest_assist_open = false;
+                        return;
                     }
-                    ui.add_space(24.0);
-                    ui.heading("远程协助");
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("远程协助").size(theme::TITLE).strong());
                     ui.label(
                         RichText::new("无需登录，将设备 ID 和验证码分享给协助你的人。")
                             .color(MUTED),
                     );
-                    ui.add_space(20.0);
-                    if self.host.as_ref().is_some_and(|h| h.is_guest()) {
-                        self.host_assist_controls(ui);
-                        self.notification_settings(ui);
-                        if let Some(host) = &self.host {
-                            let status = host.status();
-                            ui.add_space(12.0);
-                            ui.label(if status.connected {
-                                "正在接受远程协助"
-                            } else if !host.allowed() {
-                                "尚未开启远程协助"
-                            } else {
-                                &status.message
-                            });
-                            if status.session_active
-                                && ui.add(crate::ui::controls::secondary("断开连接")).clicked()
-                            {
-                                host.disconnect();
+                    ui.add_space(16.0);
+                    crate::ui::controls::page_scroll("guest-assist-scroll").show(ui, |ui| {
+                        if self.host.as_ref().is_some_and(|h| h.is_guest()) {
+                            self.host_assist_controls(ui);
+                            self.notification_settings(ui);
+                            if let Some(host) = &self.host {
+                                let status = host.status();
+                                ui.add_space(12.0);
+                                ui.label(if status.connected {
+                                    "正在接受远程协助"
+                                } else if !host.allowed() {
+                                    "尚未开启远程协助"
+                                } else {
+                                    &status.message
+                                });
+                                if status.session_active
+                                    && ui.add(crate::ui::controls::secondary("断开连接")).clicked()
+                                {
+                                    host.disconnect();
+                                }
+                                if let Some(error) = status.error {
+                                    ui.colored_label(AMBER, error);
+                                }
                             }
-                            if let Some(error) = status.error {
-                                ui.colored_label(AMBER, error);
-                            }
+                        } else {
+                            ui.label("正在准备本机协助…");
                         }
-                    } else {
-                        ui.label("正在准备本机协助…");
-                    }
+                    });
                 });
             return;
         }
@@ -1805,7 +1896,7 @@ impl DeviceCenterApp {
         // First restore saved credentials. Once the login page is idle,
         // request QR automatically; failures require an explicit refresh.
         if !locked && !self.qr_running && self.login_qr.is_none() && self.login_error.is_none() {
-            self.begin_login();
+            self.begin_login(root.ctx());
         }
         let mut qr_action = QrAction::None;
         let mut phone_action = PhoneAction::default();
@@ -1829,7 +1920,7 @@ impl DeviceCenterApp {
         if phone_action.cancel {
             self.cancel_phone_login();
         } else if qr_action == QrAction::Start {
-            self.begin_login();
+            self.begin_login(root.ctx());
         } else if phone_action.send {
             self.request_sms_code();
         } else if phone_action.submit {
@@ -1895,7 +1986,7 @@ fn phone_form(
                         .hint_text("6位短信验证码")
                         .char_limit(6),
                 );
-                if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     action.submit = phone.can_submit();
                 }
             });
@@ -1907,12 +1998,22 @@ fn phone_form(
             } else {
                 "获取验证码".into()
             };
+            let send_disabled_hint = if busy {
+                "正在处理，请稍候"
+            } else if remaining > 0 {
+                "请等待倒计时结束后重发"
+            } else if !phone.agreed {
+                "请先勾选同意用户协议和隐私政策"
+            } else {
+                "请输入有效的手机号"
+            };
             action.send = ui
                 .add_enabled(
                     !busy && remaining == 0 && phone.agreed && phone.contact().is_ok(),
                     login_button(&label)
                         .min_size(vec2(theme::AUTH_CODE_ACTION_WIDTH, theme::CONTROL_HEIGHT)),
                 )
+                .on_disabled_hover_text(send_disabled_hint)
                 .clicked();
         });
         ui.add_space(12.0);
@@ -1936,20 +2037,32 @@ fn phone_form(
             });
         });
         ui.add_space(18.0);
+        let login_disabled_hint = if busy {
+            "正在登录，请稍候"
+        } else if !phone.agreed {
+            "请先勾选同意用户协议和隐私政策"
+        } else if let Ok(contact) = phone.contact() {
+            if phone.requested.as_ref() != Some(&contact) {
+                "请先获取短信验证码"
+            } else {
+                "请输入 6 位短信验证码"
+            }
+        } else {
+            "请输入有效的手机号"
+        };
         action.submit |= ui
             .add_enabled_ui(!busy && phone.can_submit(), |ui| {
                 ui.add_sized(
                     [width, theme::CONTROL_HEIGHT],
-                    login_button(if busy && !phone.sending {
+                    crate::ui::controls::centered_primary(if busy && !phone.sending {
                         "正在登录…"
                     } else {
                         "登录"
-                    })
-                    .fill(BLUE)
-                    .stroke(Stroke::NONE),
+                    }),
                 )
             })
             .inner
+            .on_disabled_hover_text(login_disabled_hint)
             .clicked();
         if !busy && !phone.status.is_empty() {
             crate::ui::controls::notice(

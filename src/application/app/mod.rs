@@ -35,7 +35,7 @@ pub(crate) mod maintenance;
 mod phone;
 mod power;
 mod tray_startup;
-mod updates;
+pub(crate) mod updates;
 mod view;
 
 const WORKER_TICK: Duration = Duration::from_millis(250);
@@ -342,7 +342,7 @@ impl DeviceCenterApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        self.updates.poll();
+        self.updates.poll(ctx);
         self.diagnostics.poll();
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
@@ -355,6 +355,7 @@ impl DeviceCenterApp {
                         }
                         Err(error) => {
                             self.exit_requested = false;
+                            self.updates.fail_apply(format!("后台尚未退出：{error}"));
                             self.status = StatusMessage::error(format!("后台尚未退出：{error}"));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         }
@@ -516,7 +517,7 @@ impl DeviceCenterApp {
                     }
                 }
                 GuiEvent::SessionUnavailable(message) => {
-                    self.clear_catalog();
+                    self.clear_catalog(ctx, true);
                     self.devices = None;
                     self.selected_device_id = None;
                     self.refresh_pending = false;
@@ -527,7 +528,7 @@ impl DeviceCenterApp {
                     self.login_qr = None;
                 }
                 GuiEvent::SignedOut => {
-                    self.clear_catalog();
+                    self.clear_catalog(ctx, true);
                     self.devices = None;
                     self.selected_device_id = None;
                     self.refresh_pending = false;
@@ -645,9 +646,9 @@ impl DeviceCenterApp {
                     }
                 }
                 GuiEvent::AccountEnded(message) => {
+                    self.clear_catalog(ctx, true);
                     self.cancel_login();
                     self.phone.clear_private();
-                    self.clear_catalog();
                     for session in &mut self.viewers.active {
                         session.closing = true;
                         session.handle.request_close();
@@ -663,7 +664,7 @@ impl DeviceCenterApp {
                 GuiEvent::LoggedOut(outcome) => {
                     self.qr_running = false;
                     self.phone.clear_private();
-                    self.clear_catalog();
+                    self.clear_catalog(ctx, true);
                     self.logout_pending = false;
                     self.logout_sent = false;
                     self.devices = None;
@@ -824,7 +825,7 @@ impl DeviceCenterApp {
         }
     }
 
-    fn begin_login(&mut self) {
+    fn begin_login(&mut self, ctx: &egui::Context) {
         if self.maintenance_busy()
             || self.logout_pending
             || self.has_viewers()
@@ -834,7 +835,7 @@ impl DeviceCenterApp {
         }
         let preserved_assist = (self.devices.is_none() && self.catalog.is_none())
             .then(|| std::mem::take(&mut self.assist));
-        self.clear_catalog();
+        self.clear_catalog(ctx, preserved_assist.is_none());
         if let Some(assist) = preserved_assist {
             self.assist = assist;
         }
@@ -958,7 +959,20 @@ impl DeviceCenterApp {
             })
     }
 
-    fn clear_catalog(&mut self) {
+    fn clear_catalog(&mut self, ctx: &egui::Context, clear_assist: bool) {
+        for (id, progress) in &self.power_progress {
+            crate::ui::controls::clear_notice(
+                ctx,
+                ("device-power-waiting", progress.generation, id.as_str()),
+            );
+            crate::ui::controls::clear_notice(
+                ctx,
+                ("device-power-done", progress.generation, id.as_str()),
+            );
+        }
+        if clear_assist {
+            crate::ui::controls::clear_notice(ctx, ("assist-query", self.assist.query_generation));
+        }
         self.takeover_confirmation = None;
         self.takeover_waiting.clear();
         if !self.host.as_ref().is_some_and(|h| h.is_guest()) {
@@ -1304,7 +1318,9 @@ impl crate::ui::App for DeviceCenterApp {
         #[cfg(windows)]
         self.component_dialogs(&ctx);
         self.prepare_exit();
-        if !self.exit_requested && !self.login_restoring && !self.login_running {
+        if self.updates.is_applying() {
+            self.update_applying_overlay(&ctx);
+        } else if !self.exit_requested && !self.login_restoring && !self.login_running {
             self.update_dialog(&ctx);
         }
         ui.ctx().request_repaint_after(WORKER_TICK);

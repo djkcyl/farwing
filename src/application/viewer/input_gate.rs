@@ -37,6 +37,7 @@ impl InputGate {
             && self.controlling
             && !self.dragging
             && !self.menu_open
+            && !egui::Popup::is_any_open(context)
             && !context.any_popup_open()
             && !context.memory(|memory| memory.top_modal_layer().is_some())
             && !context.text_edit_focused()

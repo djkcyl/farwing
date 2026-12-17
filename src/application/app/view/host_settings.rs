@@ -24,7 +24,7 @@ impl DeviceCenterApp {
         }
         if let Some(error) = &self.notifications.error {
             ui.label(egui::RichText::new(error).color(theme::AMBER));
-            if ui.button("重试通知").clicked() {
+            if ui.add(crate::ui::controls::secondary("重试通知")).clicked() {
                 self.notifications.set_mode(mode);
             }
         }
@@ -33,6 +33,7 @@ impl DeviceCenterApp {
                 self.notifications.available(),
                 crate::ui::controls::secondary("查看当前通知"),
             )
+            .on_disabled_hover_text("当前没有待查看的被控通知")
             .clicked()
         {
             self.notifications.reopen();
@@ -54,7 +55,6 @@ impl DeviceCenterApp {
         ui.add_enabled_ui(!self.maintenance_busy(), |ui| {
             self.host_settings_controls(ui)
         });
-        self.wol_setup_dialog(ui.ctx());
     }
     fn host_access_settings(&mut self, ui: &mut egui::Ui, host: &crate::features::host::Handle) {
         let guest = host.is_guest();
@@ -102,7 +102,7 @@ impl DeviceCenterApp {
         };
         let id = egui::Id::new(("host-access-settings", self.login_generation));
         let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
-        form_row(
+        form_row_content(
             ui,
             "访问权限",
             &format!("已开启 {enabled} / {total} 项"),
@@ -121,6 +121,7 @@ impl DeviceCenterApp {
         );
         ui.data_mut(|data| data.insert_temp(id, open));
         if open {
+            ui.add_space(4.0);
             crate::ui::controls::section_frame()
                 .inner_margin(theme::DIALOG_MARGIN)
                 .show(ui, |ui| {
@@ -128,23 +129,31 @@ impl DeviceCenterApp {
                         let ui = &mut columns[0];
                         ui.label(RichText::new("文件与剪贴板").strong());
                         if !guest {
-                            ui.checkbox(&mut files, "文件浏览与传输");
+                            crate::ui::controls::switch_row(ui, "文件浏览与传输", &mut files);
                         }
-                        ui.checkbox(&mut clipboard.enabled, "剪贴板同步");
+                        crate::ui::controls::switch_row(ui, "剪贴板同步", &mut clipboard.enabled);
                         ui.add_enabled_ui(clipboard.enabled, |ui| {
-                            ui.checkbox(&mut clipboard.files, "文件复制粘贴");
+                            crate::ui::controls::switch_row(
+                                ui,
+                                "文件复制粘贴",
+                                &mut clipboard.files,
+                            )
+                            .on_disabled_hover_text("请先开启剪贴板同步");
                         });
                         if !guest {
                             let ui = &mut columns[1];
                             ui.label(RichText::new("系统与网络").strong());
-                            ui.checkbox(&mut power, "关机和重启");
-                            ui.checkbox(&mut ports, "端口转发");
-                            ui.checkbox(&mut wol, "局域网唤醒协助");
+                            crate::ui::controls::switch_row(ui, "关机和重启", &mut power);
+                            crate::ui::controls::switch_row(ui, "端口转发", &mut ports);
+                            crate::ui::controls::switch_row(ui, "局域网唤醒协助", &mut wol);
                             if let Some(reason) = terminal_refusal {
-                                ui.add_enabled(false, egui::Checkbox::new(&mut false, "终端"));
+                                ui.add_enabled_ui(false, |ui| {
+                                    let mut disabled = false;
+                                    crate::ui::controls::switch_row(ui, "终端", &mut disabled);
+                                });
                                 ui.label(RichText::new(reason).small().color(MUTED));
                             } else {
-                                ui.checkbox(&mut terminal, "终端");
+                                crate::ui::controls::switch_row(ui, "终端", &mut terminal);
                                 ui.label(
                                     RichText::new("主控设备可以以当前用户身份在本机执行任意命令")
                                         .small()
@@ -155,10 +164,13 @@ impl DeviceCenterApp {
                                 // again whenever the terminal is turned off.
                                 ui.indent("host-terminal-local", |ui| {
                                     let mut shown = terminal_local && before.4;
-                                    ui.add_enabled(
-                                        before.4 && terminal,
-                                        egui::Checkbox::new(&mut shown, "允许主控接入本机终端会话"),
-                                    );
+                                    ui.add_enabled_ui(before.4 && terminal, |ui| {
+                                        crate::ui::controls::switch_row(
+                                            ui,
+                                            "允许主控接入本机终端会话",
+                                            &mut shown,
+                                        );
+                                    });
                                     if before.4 && terminal {
                                         terminal_local = shown;
                                     }
@@ -230,6 +242,7 @@ impl DeviceCenterApp {
         if !terminal {
             terminal_local = false;
         }
+        ui.separator();
         let results = [
             (files != before.0).then(|| host.set_file_transfer_allowed(files)),
             (ports != before.1).then(|| host.set_port_mapping_allowed(ports)),
@@ -522,16 +535,13 @@ impl DeviceCenterApp {
                             .selected_text(selected.mode.label())
                             .show_ui(ui, |ui| {
                                 for mode in EncoderMode::ALL {
-                                    ui.add_enabled_ui(
-                                        available(EncodingSettings { mode, ..selected }),
-                                        |ui| {
-                                            ui.selectable_value(
-                                                &mut selected.mode,
-                                                mode,
-                                                mode.label(),
+                                    let ok = available(EncodingSettings { mode, ..selected });
+                                    ui.add_enabled_ui(ok, |ui| {
+                                        ui.selectable_value(&mut selected.mode, mode, mode.label())
+                                            .on_disabled_hover_text(
+                                                "当前格式限制或本机显卡能力不支持此编码方式",
                                             );
-                                        },
-                                    );
+                                    });
                                 }
                             });
                     });
@@ -545,20 +555,21 @@ impl DeviceCenterApp {
                             })
                             .show_ui(ui, |ui| {
                                 for codec in EncoderCodec::ALL {
-                                    ui.add_enabled_ui(
-                                        available(EncodingSettings { codec, ..selected }),
-                                        |ui| {
-                                            ui.selectable_value(
-                                                &mut selected.codec,
-                                                codec,
-                                                if codec == EncoderCodec::Automatic {
-                                                    "不限制"
-                                                } else {
-                                                    codec.label()
-                                                },
-                                            );
-                                        },
-                                    );
+                                    let ok = available(EncodingSettings { codec, ..selected });
+                                    ui.add_enabled_ui(ok, |ui| {
+                                        ui.selectable_value(
+                                            &mut selected.codec,
+                                            codec,
+                                            if codec == EncoderCodec::Automatic {
+                                                "不限制"
+                                            } else {
+                                                codec.label()
+                                            },
+                                        )
+                                        .on_disabled_hover_text(
+                                            "当前编码方式或本机显卡能力不支持此格式",
+                                        );
+                                    });
                                 }
                             });
                     });

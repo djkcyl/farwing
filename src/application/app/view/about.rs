@@ -143,7 +143,12 @@ impl DeviceCenterApp {
         let back = crate::ui::controls::back_button(ui, "返回关于").clicked();
         ui.add_space(12.0);
         ui.label(RichText::new(title).size(theme::DIALOG_TITLE).strong());
-        if back || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        let can_escape = ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ui.ctx());
+        if back
+            || (can_escape
+                && ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             self.center_ui.legal_document = None;
             ui.ctx().request_repaint();
@@ -172,65 +177,104 @@ impl DeviceCenterApp {
                 _ => None,
             },
         );
-        let (message, color, destination) = match &self.updates.state {
+        let (message, color, can_open_dialog, button_label) = match &self.updates.state {
             State::Checking => (
                 format!("正在检查最新{}…", self.updates.release_label()),
                 MUTED,
-                None,
+                false,
+                "检查中…",
             ),
             State::Current => (
                 format!("已是最新{}", self.updates.release_label()),
                 GREEN,
-                None,
+                false,
+                "检查更新",
             ),
             State::Ahead => (
                 format!("当前版本高于已发布的最新{}", self.updates.release_label()),
                 MUTED,
-                None,
+                false,
+                "检查更新",
             ),
             State::NoRelease => (
                 format!("暂无公开{}", self.updates.release_label()),
                 MUTED,
-                None,
+                false,
+                "检查更新",
             ),
-            State::Failed(_) => ("未能检查更新".into(), MUTED, None),
-            State::Available {
-                version,
-                url,
-                prerelease,
-                ..
-            } => (
+            State::Failed(_) => ("未能检查更新".into(), RED, false, "检查更新"),
+            State::Available { info, .. } => (
                 format!(
-                    "发现{} v{version}",
-                    if *prerelease {
+                    "发现{} v{}",
+                    if info.prerelease {
                         "测试版"
                     } else {
                         "新版本"
-                    }
+                    },
+                    info.version
                 ),
                 BLUE,
-                Some(url.clone()),
+                true,
+                "查看并更新",
+            ),
+            State::Downloading {
+                info,
+                downloaded,
+                total,
+                verifying,
+                ..
+            } => {
+                let msg = if *verifying {
+                    format!("正在校验 v{} 数字签名…", info.version)
+                } else if *total > 0 {
+                    let pct = ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!(
+                        "正在下载 v{}（{:.1}% · {:.1} / {:.1} MiB）",
+                        info.version,
+                        pct,
+                        *downloaded as f64 / 1_048_576.0,
+                        *total as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!(
+                        "正在下载 v{}（{:.1} MiB）",
+                        info.version,
+                        *downloaded as f64 / 1_048_576.0
+                    )
+                };
+                (msg, BLUE, true, "查看进度")
+            }
+            State::ReadyToInstall { info, .. } => (
+                format!("v{} 已下载并验签完成，可立即重启更新", info.version),
+                GREEN,
+                true,
+                "重启更新",
+            ),
+            State::Applying { info, .. } => (
+                format!("正在应用 v{} 更新…", info.version),
+                BLUE,
+                false,
+                "更新中…",
             ),
         };
-        let checking = matches!(self.updates.state, State::Checking);
+        let busy = matches!(self.updates.state, State::Checking | State::Applying { .. });
         let wait = self.updates.retry_wait();
-        let enabled = !checking && (destination.is_some() || wait == 0);
-        let button = if destination.is_some() {
-            "查看新版本"
-        } else if checking {
-            "检查中…"
-        } else {
-            "检查更新"
-        };
+        let enabled = !busy && (can_open_dialog || wait == 0);
         let mut clicked = false;
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
         let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row));
         row_ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            let response = ui.add_enabled(enabled, primary(button));
+            let response = ui.add_enabled(enabled, primary(button_label));
             clicked = response.clicked();
-            if !enabled && !checking {
+            if !enabled && !busy {
                 response.on_disabled_hover_text(format!("{wait} 秒后可重新检查"));
             }
+            let status_hover = match &self.updates.state {
+                State::Failed(error) if !error.trim().is_empty() => {
+                    format!("未能检查更新：{error}")
+                }
+                _ => message.clone(),
+            };
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 ui.label(RichText::new("软件更新").size(theme::SECTION).strong());
                 ui.add(
@@ -239,17 +283,31 @@ impl DeviceCenterApp {
                             .size(theme::COMPACT_TEXT)
                             .color(color),
                     )
-                    .truncate(),
+                    .truncate()
+                    .show_tooltip_when_elided(false),
                 )
-                .on_hover_text(&message);
+                .on_hover_text(status_hover);
             });
         });
         if clicked {
-            if destination.is_some() {
+            if can_open_dialog {
                 self.updates.dialog_open = true;
             } else {
                 self.updates.request(ui.ctx());
             }
+        }
+        if super::super::updates::SELF_UPDATE_SUPPORTED {
+            let mut auto_dl = self.updates.auto_download();
+            form_row_content(
+                ui,
+                "静默下载新版本",
+                "发现新版本后自动在后台下载并校验签名，就绪后提示重启更新",
+                |ui| {
+                    if crate::ui::controls::switch(ui, &mut auto_dl).changed() {
+                        let _ = self.updates.set_auto_download(auto_dl, ui.ctx());
+                    }
+                },
+            );
         }
         let mut allow = self.updates.allow_prerelease();
         form_row_content(

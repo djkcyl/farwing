@@ -33,15 +33,16 @@ impl DeviceCenterApp {
                 let clicked = ui
                     .add_enabled(
                         state.task.is_none(),
-                        egui::Button::new(if state.task.is_some() {
+                        crate::ui::controls::secondary(if state.task.is_some() {
                             "正在导出…"
                         } else {
                             "导出诊断包"
                         }),
                     )
+                    .on_disabled_hover_text("正在导出诊断包，请稍候")
                     .clicked();
                 if let Some(task) = &state.task {
-                    if ui.button("取消").clicked() {
+                    if ui.add(crate::ui::controls::secondary("取消")).clicked() {
                         task.cancel();
                     }
                 }
@@ -55,9 +56,14 @@ impl DeviceCenterApp {
                             ""
                         }
                     ));
-                    if ui.link("打开文件夹").clicked() {
-                        if let Err(e) = crate::diagnostics::bundle::open_folder(&result.path) {
-                            state.error = Some(format!("{e:#}"));
+                    if ui
+                        .link("打开文件夹")
+                        .on_hover_text(result.path.display().to_string())
+                        .clicked()
+                    {
+                        match crate::diagnostics::bundle::open_folder(&result.path) {
+                            Ok(()) => state.error = None,
+                            Err(e) => state.error = Some(format!("{e:#}")),
                         }
                     }
                 }

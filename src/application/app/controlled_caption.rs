@@ -17,21 +17,19 @@ pub(super) fn caption(
     devices: Option<&crate::account::api::DeviceList>,
     catalog: Option<&super::catalog::Catalog>,
 ) -> Option<TitleBarAlert> {
-    let privacy_prefix = match status.privacy_mode {
-        2 => "隐私屏保中 (Ctrl+Alt+Shift+P 退出并锁屏) · ",
-        3 => "关闭显示屏中 (Ctrl+Alt+Shift+P 退出并锁屏) · ",
+    let privacy_suffix = match status.privacy_mode {
+        2 => " · 隐私屏保中（Ctrl+Alt+Shift+P 退出并锁屏）",
+        3 => " · 关闭显示屏中（Ctrl+Alt+Shift+P 退出并锁屏）",
         _ => "",
     };
     let Some(connection) = &status.connection else {
+        let base = if status.assistance {
+            "正在接受远程协助"
+        } else {
+            "正在被远程访问"
+        };
         return status.connected.then(|| TitleBarAlert {
-            source: format!(
-                "{privacy_prefix}{}",
-                if status.assistance {
-                    "正在接受远程协助"
-                } else {
-                    "正在被远程访问"
-                }
-            ),
+            source: format!("{base}{privacy_suffix}"),
             duration: "已连接".into(),
         });
     };
@@ -90,7 +88,7 @@ pub(super) fn caption(
         "自有设备"
     };
     Some(TitleBarAlert {
-        source: format!("{privacy_prefix}{kind} · {name}"),
+        source: format!("{kind} · {name}{privacy_suffix}"),
         duration: if connection.observation_lost {
             format!("上次已连接 {}", duration(seconds))
         } else {

@@ -60,11 +60,17 @@ pub(super) fn draw_connection_tabs(
                         ConnectionTabState::Ready => tab.alias.clone(),
                         ConnectionTabState::Failed { .. } => format!("{} · !", tab.alias),
                     };
+                    let tab_tooltip = match &tab.state {
+                        ConnectionTabState::Connecting { detail }
+                        | ConnectionTabState::Failed { detail } => detail.as_str(),
+                        ConnectionTabState::Ready => "切换设备；拖出或右键可独立开窗",
+                    };
                     let (response, close_clicked) = ui
                         .push_id(("connection-tab", tab.key.as_str()), |ui| {
                             crate::ui::controls::screen_tab(
                                 ui,
                                 &label,
+                                tab_tooltip,
                                 selected,
                                 pending,
                                 true,
@@ -78,16 +84,20 @@ pub(super) fn draw_connection_tabs(
                         connections.request_select(tab.key.clone());
                     }
                     response.context_menu(|ui| {
-                        if crate::ui::controls::menu_row(
+                        super::super::stream_menu::menu_style(ui);
+                        ui.set_width(crate::ui::theme::CONTEXT_MENU_WIDTH);
+                        let can_detach = connections.len() > 1;
+                        let detach = crate::ui::controls::menu_row(
                             ui,
                             "在独立窗口打开",
                             "",
                             None,
-                            connections.len() > 1,
+                            can_detach,
                             false,
-                        )
-                        .clicked()
-                        {
+                        );
+                        if !can_detach {
+                            detach.on_hover_text("当前窗口仅剩一个设备标签");
+                        } else if detach.clicked() {
                             connections.request_detach(tab.key.clone(), None);
                             ui.close();
                         }
@@ -129,11 +139,6 @@ pub(super) fn draw_connection_tabs(
                             windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture()
                         };
                     }
-                    response.on_hover_text(match &tab.state {
-                        ConnectionTabState::Connecting { detail }
-                        | ConnectionTabState::Failed { detail } => detail.as_str(),
-                        ConnectionTabState::Ready => "切换设备；拖出或右键可独立开窗",
-                    });
                 }
             });
         });
@@ -170,9 +175,17 @@ pub(in crate::application::viewer) fn player_title_bar(
             .size()
             .x
     };
+    let has_connection_tabs = bar.connections.len() > 1;
+    let has_display_tabs = !bar.screens.tabs.is_empty();
+    let has_tabs = has_connection_tabs || has_display_tabs;
+    let identity_max = if has_tabs && rect.width() < 960.0 {
+        140.0
+    } else {
+        crate::ui::theme::VIEWER_IDENTITY_MAX_WIDTH
+    };
     let identity_width =
         (crate::ui::theme::WINDOW_LOGO_SIZE + ui.spacing().item_spacing.x + title_width)
-            .min(crate::ui::theme::VIEWER_IDENTITY_MAX_WIDTH);
+            .min(identity_max);
     let controls_rect = egui::Rect::from_min_max(
         egui::pos2(
             rect.max.x - crate::ui::theme::WINDOW_CONTROLS_WIDTH,
@@ -198,19 +211,34 @@ pub(in crate::application::viewer) fn player_title_bar(
         ),
         egui::pos2(actions_rect.min.x, rect.max.y),
     );
+    let min_tabs_width = if has_connection_tabs && has_display_tabs {
+        232.0
+    } else if has_tabs {
+        136.0
+    } else {
+        0.0
+    };
+    let available_for_metrics = (content_rect.width() - min_tabs_width).max(0.0);
+    let metrics_width = if available_for_metrics >= 110.0 {
+        available_for_metrics.min(184.0)
+    } else {
+        0.0
+    };
     let metrics_rect = egui::Rect::from_min_max(
-        egui::pos2(
-            (content_rect.max.x - 184.0).max(content_rect.min.x),
-            rect.min.y,
-        ),
+        egui::pos2(content_rect.max.x - metrics_width, rect.min.y),
         content_rect.max,
     );
     let tabs_rect =
         egui::Rect::from_min_max(content_rect.min, egui::pos2(metrics_rect.min.x, rect.max.y));
-    let connection_tabs_width = if bar.connections.len() > 1 {
-        (tabs_rect.width() * 0.52)
+    let tab_group_gap = if has_connection_tabs && has_display_tabs && tabs_rect.width() > 24.0 {
+        12.0
+    } else {
+        0.0
+    };
+    let connection_tabs_width = if has_connection_tabs {
+        ((tabs_rect.width() - tab_group_gap).max(0.0) * 0.52)
             .clamp(105.0, 230.0)
-            .min(tabs_rect.width())
+            .min((tabs_rect.width() - tab_group_gap).max(0.0))
     } else {
         0.0
     };
@@ -219,7 +247,7 @@ pub(in crate::application::viewer) fn player_title_bar(
         egui::vec2(connection_tabs_width, tabs_rect.height()),
     );
     let display_tabs_rect = egui::Rect::from_min_max(
-        egui::pos2(connection_tabs_rect.max.x, tabs_rect.min.y),
+        egui::pos2(connection_tabs_rect.max.x + tab_group_gap, tabs_rect.min.y),
         tabs_rect.max,
     );
 
@@ -291,6 +319,15 @@ pub(in crate::application::viewer) fn player_title_bar(
     } else if bar.connections.release_stale_drag(false) {
         let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
     }
+    if tab_group_gap > 0.0 {
+        crate::ui::controls::viewer_caption_separator(
+            ui,
+            egui::pos2(
+                connection_tabs_rect.max.x + tab_group_gap / 2.0,
+                rect.center().y,
+            ),
+        );
+    }
     if !bar.screens.tabs.is_empty() {
         let mut tabs = ui.new_child(
             egui::UiBuilder::new()
@@ -302,43 +339,47 @@ pub(in crate::application::viewer) fn player_title_bar(
     } else {
         bar.screens.cancel_drag();
     }
-    let codec_info = if stats.video_format.contains("264") || stats.video_format.contains("265") {
-        &stats.video_format
-    } else {
-        &stats.video_codec
-    };
-    let codec = if codec_info.contains("AV1") {
-        "AV1"
-    } else if codec_info.contains("265") || codec_info.contains("HEVC") {
-        "H.265"
-    } else if codec_info.contains("264") || codec_info.contains("AVC") {
-        "H.264"
-    } else {
-        "—"
-    };
-    let parameters = stats.decoded_resolution.map_or_else(
-        || "等待画面".to_owned(),
-        |(width, height)| {
-            format!(
-                "{width}×{height} · {:.0} FPS · {codec}",
-                stats.actual_fps.max(1.0)
+    if metrics_rect.width() > 0.0 {
+        let codec_info = if stats.video_format.contains("264") || stats.video_format.contains("265")
+        {
+            &stats.video_format
+        } else {
+            &stats.video_codec
+        };
+        let codec = if codec_info.contains("AV1") {
+            "AV1"
+        } else if codec_info.contains("265") || codec_info.contains("HEVC") {
+            "H.265"
+        } else if codec_info.contains("264") || codec_info.contains("AVC") {
+            "H.264"
+        } else {
+            "—"
+        };
+        let parameters = stats.decoded_resolution.map_or_else(
+            || "等待画面".to_owned(),
+            |(width, height)| {
+                format!(
+                    "{width}×{height} · {:.0} FPS · {codec}",
+                    stats.actual_fps.max(1.0)
+                )
+            },
+        );
+        let mut metrics = ui.new_child(egui::UiBuilder::new().max_rect(metrics_rect).layout(
+            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+        ));
+        metrics.set_clip_rect(metrics_rect);
+        metrics
+            .add(
+                egui::Label::new(
+                    egui::RichText::new(parameters)
+                        .size(crate::ui::theme::TINY)
+                        .color(crate::ui::theme::MUTED),
+                )
+                .truncate()
+                .show_tooltip_when_elided(false),
             )
-        },
-    );
-    let mut metrics = ui.new_child(egui::UiBuilder::new().max_rect(metrics_rect).layout(
-        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-    ));
-    metrics.set_clip_rect(metrics_rect);
-    metrics
-        .add(
-            egui::Label::new(
-                egui::RichText::new(parameters)
-                    .size(crate::ui::theme::TINY)
-                    .color(crate::ui::theme::MUTED),
-            )
-            .truncate(),
-        )
-        .on_hover_text(&stats.video_format);
+            .on_hover_text(&stats.video_format);
+    }
 
     let mut actions = ui.new_child(
         egui::UiBuilder::new()
@@ -346,20 +387,6 @@ pub(in crate::application::viewer) fn player_title_bar(
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     actions.spacing_mut().item_spacing.x = 4.0;
-    // Rightmost, so it stays reachable without a keyboard; the Linux player
-    // has the same button in the same place.
-    let fullscreen = bar.window.fullscreen().is_some();
-    action.toggle_fullscreen = title_icon_button(
-        &mut actions,
-        if fullscreen {
-            TitleIcon::ExitFullscreen
-        } else {
-            TitleIcon::Fullscreen
-        },
-        fullscreen,
-        if fullscreen { "退出全屏" } else { "全屏" },
-    )
-    .clicked();
     let quality_button = title_icon_button(
         &mut actions,
         TitleIcon::Quality,
@@ -432,7 +459,7 @@ pub(in crate::application::viewer) fn player_title_bar(
         &mut actions,
         TitleIcon::Plugins,
         *bar.plugin_menu_open,
-        "插件",
+        "节点图插件",
     )
     .clicked()
     {
@@ -481,20 +508,50 @@ pub(in crate::application::viewer) fn player_title_bar(
         .inner
         .on_disabled_hover_text(annotation_disabled_hint)
         .clicked();
+    let is_fullscreen = bar.window.fullscreen().is_some();
+    let fullscreen_key = crate::application::viewer_shortcuts::label(ViewerShortcut::Fullscreen);
+    let fullscreen_hint = if is_fullscreen {
+        if fullscreen_key != "未绑定" {
+            format!("退出全屏（{fullscreen_key}）")
+        } else {
+            "退出全屏".to_owned()
+        }
+    } else if fullscreen_key != "未绑定" {
+        format!("切换全屏（{fullscreen_key}）")
+    } else {
+        "切换全屏".to_owned()
+    };
+    action.toggle_fullscreen = title_icon_button(
+        &mut actions,
+        if is_fullscreen {
+            TitleIcon::ExitFullscreen
+        } else {
+            TitleIcon::Fullscreen
+        },
+        is_fullscreen,
+        &fullscreen_hint,
+    )
+    .clicked();
+    let one_to_one_enabled =
+        !bar.window.is_maximized() && !is_fullscreen && stats.decoded_resolution.is_some();
+    let one_to_one_disabled_hint = if is_fullscreen {
+        "请先退出全屏"
+    } else if bar.window.is_maximized() {
+        "请先还原窗口"
+    } else {
+        "正在等待视频画面"
+    };
     action.one_to_one = actions
-        .add_enabled_ui(
-            !bar.window.is_maximized() && bar.window.fullscreen().is_none(),
-            |ui| {
-                title_icon_button(
-                    ui,
-                    TitleIcon::OneToOne,
-                    false,
-                    "1:1 实际像素（固定左上角，空间不足时等比缩小）",
-                )
-            },
-        )
+        .add_enabled_ui(one_to_one_enabled, |ui| {
+            title_icon_button(
+                ui,
+                TitleIcon::OneToOne,
+                false,
+                "1:1 实际像素（固定左上角，空间不足时等比缩小）",
+            )
+        })
         .inner
-        .on_disabled_hover_text("请先还原窗口")
+        .on_disabled_hover_text(one_to_one_disabled_hint)
         .clicked();
     let mic = bar.stream_control.microphone().snapshot();
     let mic_hint = if mic.pending {
@@ -624,18 +681,22 @@ pub(in crate::application::viewer) fn player_title_bar(
     };
     action.toggle_mouse = actions
         .add_enabled_ui(enabled || (control.ready && !annotation_blocking), |ui| {
+            let release_key =
+                crate::application::viewer_shortcuts::label(ViewerShortcut::ReleaseMouse);
             let hint = if bar.stream_control.mouse().transport_recovering() {
                 "键鼠控制正在自动恢复；点击取消".into()
             } else if bar.stream_control.mouse().waiting_for_neutral() {
-                format!(
-                    "等待松开全部键鼠；退出控制快捷键：{}",
-                    crate::application::viewer_shortcuts::label(ViewerShortcut::ReleaseMouse)
-                )
+                if release_key != "未绑定" {
+                    format!("等待松开全部键鼠；退出控制快捷键：{release_key}")
+                } else {
+                    "等待松开全部键鼠".into()
+                }
             } else if enabled {
-                format!(
-                    "退出控制（{}）",
-                    crate::application::viewer_shortcuts::label(ViewerShortcut::ReleaseMouse)
-                )
+                if release_key != "未绑定" {
+                    format!("退出控制（{release_key}）")
+                } else {
+                    "退出控制".into()
+                }
             } else {
                 if bar.stream_control.mouse().keyboard_supported() {
                     "开启键鼠控制".into()
@@ -661,9 +722,8 @@ pub(in crate::application::viewer) fn player_title_bar(
             bar.window.set_minimized(true);
         }
         action.exit_fullscreen =
-            title_icon_button(&mut controls, TitleIcon::Restore, false, "退出全屏").clicked();
-        action.close =
-            title_icon_button(&mut controls, TitleIcon::Close, false, "关闭当前串流窗口").clicked();
+            title_icon_button(&mut controls, TitleIcon::Restore, false, &fullscreen_hint).clicked();
+        action.close = title_icon_button(&mut controls, TitleIcon::Close, false, "关闭").clicked();
     } else {
         action.close = window_buttons(&mut controls, bar.window);
     }

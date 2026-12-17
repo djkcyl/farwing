@@ -6,13 +6,15 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 
 ## 下载与使用
 
-- **下载**：Windows x64 从上游 [Releases](https://github.com/djkcyl/farwing/releases) 下载，Linux 从本 fork 的 Release（deb / 压缩包）或本地 AUR 配方安装。支持扫码/短信登录并与官方端互通；无需登录也可在登录页开启“接受远程协助”。
-- **版本**：最新稳定版 [v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)，最新测试版 [v1.0.2-beta.15](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.15)（可在「关于」开启“允许测试版”接收提醒）。
+- **下载**：Windows x64 从 [Releases](https://github.com/djkcyl/farwing/releases) 下载单文件客户端，Linux 从对应 `v*-linux.*` Release（deb / 压缩包）或本地 AUR 配方安装。支持扫码/短信登录并与官方端互通；无需登录也可在登录页开启“接受远程协助”。
+- **最新稳定版**：[v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)
+- **最新测试版**：[v1.0.2-beta.16](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.16) — 对齐官方 4.51 协议，新增签名自更新与后台静默下载（Windows）、多设备共享窗口、主被控隐私屏保与关闭显示屏、远端静音与断连锁屏、主控 PC 触摸透传、观看窗口全屏按钮与切屏快捷键等。
+- **更新设置**：在「关于」中可开启“允许测试版”（默认关闭）以接收测试版更新；Windows 端“静默下载新版本”默认开启，下载并校验签名后提示重启更新（Linux 仅检查提醒并打开发布页）。
 - **兼容性提示**：协议基线已升级至 `4.51.0.7252` / SDK `V5.1.6`。旧构建连接官方端若提示“客户端版本太低”，请更新到新版并完全退出旧进程后重启。从 `alpha.6` 或更早版本升级需重新登录，并手动删除旧设备条目。
 
 ## Windows / Linux 功能矩阵
 
-对应本分支（[v1.0.2-beta.15](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.15) + Linux 移植）在各平台与角色下的能力：对齐官方 4.51 协议与能力协商，新增隐私屏保与关闭显示屏（含云端屏保管理、本机物理键鼠屏蔽及 `Ctrl+Alt+Shift+P` 紧急退出锁屏）、远端静音与断连自动锁屏、主控 PC 触摸透传，以及 Windows 企业版/专业工作站版系统原生显示器专用化接管。实际可用功能受双方能力、权限与当前账号权益限制（由主控同步账号权益，购买/续费请通过官方客户端）。
+对应本分支（[v1.0.2-beta.16](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.16) + Linux 移植）在各平台与角色下的能力。实际可用功能取决于双方能力、权限与当前账号权益（会员购买与续费仍通过 UU 远程官方客户端办理）。
 
 图例：✅ 支持，⚠️ 部分支持或有前提，❌ 不支持，— 不涉及。Linux 的安装、权限与运行前提见 [构建 → Linux](#linux)。
 
@@ -22,7 +24,7 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 | 远程协助与邀请链接 | ✅ 设备 ID/验证码（含最近/收藏）；可选接管 `uuremote://` | ✅ 账号及游客协助 | ✅ 同左；经 `.desktop` 登记 `uuremote://` | ✅ 账号及游客协助 | ✅ 账号及游客协助 |
 | 画面采集 | — | ✅ DXGI 桌面复制 | — | ✅ NvFBC → MIT-SHM → 门户 | ⚠️ wlr-screencopy → 门户（需 XWayland；缩放桌面需 ≥ 23.1） |
 | 视频编码 | — | ✅ NVENC / AMF / QSV 硬编；H.264 软编 | — | ✅ NVENC / VA-API H.264 硬编；H.264 软编 | ✅ 同左 |
-| 视频解码 | ✅ DXVA H.264/H.265/AV1；Rust 软解 H.264/AV1 | — | ⚠️ 仅 VA-API H.264 硬解；软解 H.264 及 8 位 4:2:0 AV1 | — | — |
+| 视频解码 | ✅ DXVA11 H.264/H.265/AV1；Rust 软解 H.264/AV1 | — | ⚠️ 仅 VA-API H.264 硬解；软解 H.264 及 8 位 4:2:0 AV1 | — | — |
 | 显卡选择 / GPU 调度 | ✅ | ✅ | ⚠️ 自动（桌面显卡） | ⚠️ 自动，无 GPU 调度 | ⚠️ 同左 |
 | H.265 | ✅ 硬解 | ✅ 硬编 | ❌ | ⚠️ 仅 NVENC | ⚠️ 仅 NVENC |
 | AV1 | ✅ 硬解 / 软解 | ✅ 硬编（视显卡） | ⚠️ 软解 8 位 4:2:0（最高 4K） | ⚠️ 仅 NVENC 4:2:0（RTX 40 系+） | ⚠️ 同左 |
@@ -32,8 +34,8 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 | 手柄与震动 | ❌ | ❌ | ✅ 最多 4 个标准手柄（连支持手柄的官方被控） | ❌ | ❌ |
 | 触摸（多点） | ✅ Windows 触摸屏原生多点透传（可开关，不支持时回退鼠标） | ✅ 原生多点 | ⚠️ 支持“触摸屏原生透传”开关（当前屏原生多点，其余单指模拟） | ⚠️ 单指模拟 | ⚠️ 单屏未旋转时多点 |
 | 移动端输入法文字输入 | — | ✅ | — | ✅ XTest | ⚠️ 虚拟键盘协议（GNOME 回退 XTest） |
-| 快捷键与按键拦截 | ✅ 自定义/全局快捷键、拦截本机快捷键 | — | ⚠️ 快捷键仅播放窗聚焦时生效；拦截需 Xorg 抓键盘或合成器协议 | — | — |
-| 多屏与设备切换 | ✅ 切屏、标签拖出独立窗口、播放中切设备 | ✅ 多屏采集 | ⚠️ 切屏、标签拖出独立窗口（仅硬解；Wayland 摆位由合成器定）、播放中切设备（未实测） | ✅ | ✅ 门户需共享多屏 |
+| 快捷键与按键拦截 | ✅ 自定义/全局快捷键（含 `Ctrl+Alt+左/右` 切屏）、拦截本机快捷键 | — | ⚠️ 快捷键（含切屏）仅播放窗聚焦时生效；拦截需 Xorg 抓键盘或合成器协议 | — | — |
+| 多屏与设备切换 | ✅ 切屏、标签拖出独立窗口、顶栏全屏按钮、播放中切设备 | ✅ 多屏采集 | ⚠️ 切屏、标签拖出独立窗口（仅硬解；Wayland 摆位由合成器定）、顶栏全屏按钮、播放中切设备（未实测） | ✅ | ✅ 门户需共享多屏 |
 | 分辨率 / DPI / 1:1 像素 | ✅ 远端调整、本地拉伸、1:1 像素 | ✅ | ⚠️ 远端调整、本地拉伸；无 1:1 像素（置灰） | ⚠️ 仅 RandR 分辨率，无 DPI | ⚠️ 物理屏不可改，虚拟屏经 niri；无 DPI |
 | 虚拟屏 / 超级屏 / 无屏兜底 | ✅ 操作远端 | ✅ 需显示驱动；企业版/专业工作站版支持原生显示器专用化接管物理屏 | ✅ 操作远端 | ❌ | ⚠️ 仅 niri（内核 ≥ 6.19 且启用 `openuuyc-vkms`） |
 | 隐私屏保与关闭显示屏 | ✅ 顶栏切换模式及管理云端屏保 | ✅ 隐私屏保（需后台服务 `TokenUIAccess` 及 Win10 2004+）；关闭显示屏（需虚拟显示驱动，屏蔽本机物理键鼠并保留 `Ctrl+Alt+Shift+P` 紧急退出锁屏） | ✅ 同左（自定义屏保选图需 `zenity` / `kdialog`） | ⚠️ 纯黑防窥（RandR CRTC 全零伽马 + XInput2 屏蔽本机物理键鼠 + `Ctrl+Alt+Shift+P` 退出锁屏 + 崩溃恢复看门狗）；无屏保图与关闭物理屏 | ❌ 无捕获排除遮罩与物理屏隔离 |
@@ -52,15 +54,15 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 | 开机自启与登录界面被控 | ✅ 登录后进托盘 | ✅ 装服务后开机及锁屏可接入 | ✅ 登录后进托盘 | ⚠️ 登录后被控；GDM X11 装后台服务后支持登录界面（仅画面与键鼠） | ⚠️ 仅登录后被控（登录界面须为 X11） |
 | 托盘、通知与观看辅助 | ✅ 托盘、性能监控、异常图标、全屏栏 | ✅ 浮窗/系统通知、红角标 | ✅ SNI 托盘（GNOME 需扩展）、监控与全屏栏 | ✅ 浮窗/桌面通知、红角标 | ✅ 同左（浮窗位置由合成器定） |
 | 诊断包 / 插件 / 设备资料 | ✅ 脱敏诊断包（含解码检查）、[插件与节点图](plugins/README.md) | ✅ 远端诊断包、资料与壁纸 | ⚠️ 无解码检查页；可管理插件，无节点图 | ⚠️ 壁纸仅部分桌面；支持远端诊断包 | ⚠️ 同左 |
-| 凭据、安装与更新 | ✅ 凭据管理器；一键装服务/驱动；自动更新 | ✅ 同左 | ⚠️ Secret Service（无明文回退）；deb / AUR；仅更新提醒 | ⚠️ 同左 | ⚠️ 同左 |
+| 凭据、安装与更新 | ✅ 凭据管理器；一键装服务/驱动；Ed25519 签名零 UAC / 便携自更新 | ✅ 同左 | ⚠️ Secret Service（无明文回退）；deb / AUR；仅更新提醒 | ⚠️ 同左 | ⚠️ 同左 |
 
 > 提示：向官方被控端拖入文件需同时开启键鼠控制、剪贴板同步和文件复制；远端获取脱敏诊断包需双方 beta.3+ 并开启被控端文件访问权限；AV1 与 SDR 自动 10 位需双端 OpenUUYC 支持。
 
 ## Windows 安装与服务
 
-- **服务与驱动**：主页点击“安装服务”可将程序安装至 `Program Files\OpenUUYC`，一并安装后台服务、输入/显示驱动并配置托盘自启（需管理员权限及驱动证书信任）。开启被控后支持锁屏、PIN 界面及开机未登录接入；虚拟声卡可在「连接设置 → 服务管理」中选装。
+- **服务与驱动**：主页点击“安装服务”可将程序安装至 `Program Files\OpenUUYC`，一并安装后台服务、输入/显示驱动并配置托盘自启（需管理员权限及驱动证书信任）。开启被控后支持锁屏、PIN 界面及开机未登录接入；虚拟声卡可在「连接设置 → 服务管理」中选装，卸载时可选择保留驱动或用户数据。
 - **开机自启与邀请链接**：自启可在「连接设置 → 启动」开关；关闭后不再自动显示托盘，但已授权的常驻服务仍可开机被控。安装或设置中可勾选接管本用户 `uuremote://` 协议（仅写 HKCU，不动官方 HKLM 登记，取消或卸载时自动恢复）。
-- **更新与静默更新**：运行新版 EXE 点击“更新并打开”即可就地更新。无人值守场景支持命令行静默更新（会中断当前连接，不自动打开界面或重启）：
+- **自动更新与命令行静默更新**：官方发布包内置 Ed25519 签名；已安装常驻服务支持零 UAC 无感升级并自动重开控制中心，便携版支持原子自替换；也可直接运行新版 EXE 点击“更新并打开”。无人值守场景支持命令行静默更新（会中断当前连接，不自动打开界面或重启）：
   - `OpenUUYC.exe update --silent`（非管理员运行时弹 UAC）
   - `OpenUUYC.exe update --silent --no-elevate`（在管理员终端执行，无权限返回 `740`）
   - 退出码：`0` 成功、`3010` 需重启、`170` 已有安装操作、`1605` 未安装、`2404` 驱动占用、`1` 其他失败。
@@ -78,13 +80,15 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 
 ### Windows
 
-需要 Rust stable（MSVC）、Visual Studio C++ 构建工具、Windows SDK、CMake 和 NASM（均需在 PATH 中）。源码已包含签名驱动包与公钥证书，修改驱动见 [驱动构建说明](drivers/README.md)。
+需要 Rust stable（MSVC）、Visual Studio C++ 构建工具、Windows SDK、CMake 和 NASM（均需在 PATH 中）。
 
 ```powershell
-git clone https://github.com/djkcyl/openuuyc.git
-cd openuuyc
+git clone https://github.com/djkcyl/farwing.git
+cd farwing
 cargo dist          # 产物在 target/dist/；仅编原生 EXE 可用 cargo dist --native
 ```
+
+源码已包含签名驱动包与公钥证书，社区本地构建不需要发布签名私钥；驱动修改与验证见 [drivers/README.md](drivers/README.md)。
 
 ### Linux
 
@@ -176,7 +180,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now openuuyc-vkms.socket
 
 ## 反馈与许可
 
-问题与建议请提交至 [Issues](https://github.com/djkcyl/openuuyc/issues)，反馈时建议附上双方版本、复现步骤与脱敏诊断包（分享前请确认不含隐私信息）。
+问题与建议请提交至 [Issues](https://github.com/djkcyl/farwing/issues)，反馈故障时建议附上双方版本、复现步骤、发生时间及检查后的脱敏诊断包。
 
 OpenUUYC 非网易官方项目。源码公开，但项目整体未采用开源许可证，使用与分发条件见 [LICENSE](LICENSE)；第三方及派生代码许可见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 
@@ -190,4 +194,8 @@ OpenUUYC 非网易官方项目。源码公开，但项目整体未采用开源�
 - [WebRTC](https://webrtc.googlesource.com/src/+/refs/branch-heads/5481/)、[WebRTC-rs](https://github.com/webrtc-rs/webrtc)、[goog_cc](https://github.com/kixelated/goog_cc)：实时传输与拥塞控制基础。
 - Opus / [SpeexDSP](src/media/audio/COPYING.SpeexDSP)：音频编解码与重采样算法。
 - egui / [egui-directx11](https://github.com/NekomaruQwQ/egui-directx11)：图形界面与渲染基础。
-- [OpenAI](https://openai.com/)（Codex）、[sisi0318](https://github.com/sisi0318)、~~[Tibo（Thibault Sottiaux）](https://x.com/thsottiaux)~~ 以及所有[项目贡献者](https://github.com/djkcyl/openuuyc/graphs/contributors)与测试反馈用户。
+- [OpenAI](https://openai.com/)：Codex 为本项目的开发提供 AI 编程辅助。
+- [sisi0318](https://github.com/sisi0318)：提供两个 Codex x20 账号，支持本项目开发。
+- ~~[Tibo（Thibault Sottiaux）](https://x.com/thsottiaux)：感谢他与 Codex 团队提供的额外额度重置。~~
+
+也感谢[项目贡献者](https://github.com/djkcyl/farwing/graphs/contributors)及提供测试反馈和改进建议的用户。完整的第三方来源与许可说明见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。

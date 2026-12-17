@@ -95,8 +95,8 @@ struct Window {
 
 enum Dialog {
     Transfer(Vec<Record>),
-    Create(bool, String, String),
-    Rename(bool, String, String),
+    Create(bool, String, String, bool),
+    Rename(bool, String, String, bool),
     Delete(bool, FileEntry),
     Cancel(String),
 }
@@ -138,23 +138,6 @@ impl crate::ui::App for Window {
                 ui.horizontal(|ui| {
                     let (icon, _) = ui.allocate_exact_size(vec2(26., 30.), egui::Sense::hover());
                     files::paint_icon(ui.painter(), icon, Icon::Computer, theme::MUTED);
-                    ui.label(RichText::new(&self.alias).strong());
-                    ui.add_space(8.);
-                    ui.label(
-                        RichText::new(if s.connected {
-                            "● 已连接"
-                        } else if s.connecting {
-                            "正在连接…"
-                        } else {
-                            "未连接"
-                        })
-                        .size(theme::SMALL)
-                        .color(if s.connected {
-                            theme::GREEN
-                        } else {
-                            theme::MUTED
-                        }),
-                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
@@ -165,6 +148,7 @@ impl crate::ui::App for Window {
                                     "重新连接"
                                 }),
                             )
+                            .on_disabled_hover_text("正在连接…")
                             .clicked()
                         {
                             if s.connected {
@@ -173,6 +157,32 @@ impl crate::ui::App for Window {
                                 self.submit(Command::Connect);
                             }
                         }
+                        ui.add_space(8.);
+                        ui.label(
+                            RichText::new(if s.connected {
+                                "已连接"
+                            } else if s.connecting {
+                                "正在连接…"
+                            } else {
+                                "未连接"
+                            })
+                            .size(theme::SMALL)
+                            .color(if s.connected {
+                                theme::GREEN
+                            } else {
+                                theme::MUTED
+                            }),
+                        );
+                        if s.connected {
+                            let (dot, _) =
+                                ui.allocate_exact_size(vec2(7., 14.), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 2.5, theme::GREEN);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&self.alias).strong()).truncate(),
+                            );
+                        });
                     });
                 });
                 if let Some(error) = self.error.take() {
@@ -331,9 +341,12 @@ impl Window {
                         self.local.path.clone()
                     },
                     String::new(),
+                    true,
                 ))
             }
-            Action::Rename(e) => self.dialog = Some(Dialog::Rename(remote, e.full_path, e.name)),
+            Action::Rename(e) => {
+                self.dialog = Some(Dialog::Rename(remote, e.full_path, e.name, true))
+            }
             Action::Delete(e) => self.dialog = Some(Dialog::Delete(remote, e)),
             Action::Transfer => {
                 let pane = if remote { &self.remote } else { &self.local };
@@ -356,9 +369,16 @@ impl Window {
                     self.error = Some("请先打开目标文件夹".into());
                     return;
                 }
+                if entries
+                    .iter()
+                    .any(|e| pane.selection.contains(&e.full_path) && e.entry_type == 3)
+                {
+                    self.error = Some("无法直接传输整个磁盘驱动器".into());
+                    return;
+                }
                 let records = entries
                     .iter()
-                    .filter(|e| pane.selection.contains(&e.full_path))
+                    .filter(|e| pane.selection.contains(&e.full_path) && e.entry_type != 3)
                     .map(|e| {
                         Record::new(
                             if remote {
@@ -390,8 +410,8 @@ impl Window {
                     }
                     self.submit(Command::Add(r));
                 }
-                Dialog::Create(a, b, c) => self.submit(Command::Create(a, b, c)),
-                Dialog::Rename(a, b, c) => self.submit(Command::Rename(a, b, c)),
+                Dialog::Create(a, b, c, _) => self.submit(Command::Create(a, b, c.trim().into())),
+                Dialog::Rename(a, b, c, _) => self.submit(Command::Rename(a, b, c.trim().into())),
                 Dialog::Delete(a, e) => {
                     self.submit(Command::Delete(a, e.full_path, e.entry_type < 4))
                 }
@@ -432,6 +452,7 @@ fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (b
                 },
                 true,
             );
+            let mut enter_submit = false;
             match d {
                 Dialog::Transfer(records) => {
                     ui.label(format!("{} 个项目", records.len()));
@@ -459,19 +480,22 @@ fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (b
                             ui.selectable_value(policy, 3, "同名时跳过");
                         });
                 }
-                Dialog::Create(_, path, name) => {
+                Dialog::Create(_, path, name, focus) | Dialog::Rename(_, path, name, focus) => {
                     ui.label(path.as_str());
-                    ui.add_sized(
+                    let input = ui.add_sized(
                         [ui.available_width(), theme::CONTROL_HEIGHT],
-                        controls::singleline(name, theme::CONTROL_HEIGHT),
+                        controls::singleline(name, theme::CONTROL_HEIGHT).hint_text("请输入名称"),
                     );
-                }
-                Dialog::Rename(_, path, name) => {
-                    ui.label(path.as_str());
-                    ui.add_sized(
-                        [ui.available_width(), theme::CONTROL_HEIGHT],
-                        controls::singleline(name, theme::CONTROL_HEIGHT),
-                    );
+                    if *focus {
+                        input.request_focus();
+                        *focus = false;
+                    }
+                    if input.lost_focus()
+                        && !name.trim().is_empty()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        enter_submit = true;
+                    }
                 }
                 Dialog::Delete(remote, e) => {
                     ui.label(format!(
@@ -489,15 +513,23 @@ fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (b
                     ui.label("停止此任务并清理未完成的临时文件。已完成的文件会保留。");
                 }
             }
+            let valid = match d {
+                Dialog::Create(_, _, name, _) | Dialog::Rename(_, _, name, _) => {
+                    !name.trim().is_empty()
+                }
+                _ => true,
+            };
             let (accept, dismiss) = crate::ui::controls::dialog_actions(
                 ui,
                 Some(
                     crate::ui::controls::DialogAction::new("确认")
-                        .danger(matches!(d, Dialog::Delete(..))),
+                        .enabled(valid)
+                        .disabled_hint((!valid).then_some("请输入名称"))
+                        .danger(matches!(d, Dialog::Delete(..) | Dialog::Cancel(..))),
                 ),
                 Some("取消"),
             );
-            yes = accept;
+            yes = accept || enter_submit;
             no |= dismiss;
         });
     (yes, no || response.should_close())

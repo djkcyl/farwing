@@ -4,6 +4,12 @@ use crate::diagnostics::performance::health::{Level, Metric};
 use crate::diagnostics::performance::{PerformanceMonitor, PerformanceSnapshot};
 use std::time::Duration;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum PerformanceOverlayAction {
+    Close,
+    Compact,
+}
+
 pub(in crate::application) fn show_performance_overlay(
     ctx: &egui::Context,
     performance: &PerformanceMonitor,
@@ -12,16 +18,19 @@ pub(in crate::application) fn show_performance_overlay(
     always_visible: bool,
     video_bounds: egui::Rect,
     grid_id: &'static str,
-) {
+) -> Option<PerformanceOverlayAction> {
     let stats = performance.snapshot();
     // Keep observing and expire held alerts even on an otherwise idle desktop.
     ctx.request_repaint_after(Duration::from_millis(250));
     super::performance_alerts::show(ctx, &stats.health, video_bounds);
     if !always_visible {
-        return;
+        return None;
     }
     match mode {
-        PerformancePanelMode::Compact => show_compact_performance(ctx, &stats, audio),
+        PerformancePanelMode::Compact => {
+            show_compact_performance(ctx, &stats, audio);
+            None
+        }
         PerformancePanelMode::Detailed => {
             performance_panel::show(ctx, performance, &stats, grid_id)
         }

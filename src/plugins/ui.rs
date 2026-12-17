@@ -76,9 +76,23 @@ impl AnalysisController {
         let status = lock(&self.shared.display).status.clone();
         if !status.is_empty() {
             if enabled {
-                ui.label(status);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(status)
+                            .size(crate::ui::theme::SMALL)
+                            .color(crate::ui::theme::MUTED),
+                    )
+                    .wrap(),
+                );
             } else {
-                ui.label("插件已停止").on_hover_text(status);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("插件已停止：{status}"))
+                            .size(crate::ui::theme::SMALL)
+                            .color(crate::ui::theme::RED),
+                    )
+                    .wrap(),
+                );
             }
         }
     }

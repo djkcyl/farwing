@@ -253,13 +253,13 @@ pub(super) fn show(
         egui::FontId::proportional(theme::SECTION),
         theme::TEXT,
     );
-    files::text(
-        ui,
-        Rect::from_min_max(title.min + vec2(44., 0.), title.max),
-        if remote { alias } else { "此电脑" },
-        theme::MUTED,
-        false,
-    );
+    let alias_label = if remote { alias } else { "此电脑" };
+    let alias_rect = Rect::from_min_max(title.min + vec2(44., 0.), title.max);
+    let alias_elided = files::text(ui, alias_rect, alias_label, theme::MUTED, false);
+    if alias_elided {
+        ui.interact(alias_rect, ui.id().with("pane-alias"), egui::Sense::hover())
+            .on_hover_text(alias_label);
+    }
 
     let mut history_action = None;
     let nav = row(30., theme::FILES_NAV_HEIGHT);
@@ -376,7 +376,10 @@ pub(super) fn show(
         let mut x = content.left();
         if start > 0 {
             let r = Rect::from_min_size(pos2(x, content.top()), vec2(26., content.height()));
-            if files::button_at(ui, r, "…", true, ButtonStyle::Quiet).clicked() {
+            if files::button_at(ui, r, "…", true, ButtonStyle::Quiet)
+                .on_hover_text(format!("{}\n点击编辑完整路径", p.path))
+                .clicked()
+            {
                 p.editing = true;
                 p.focus_address = true;
                 p.address = p.path.clone();
@@ -389,7 +392,16 @@ pub(super) fn show(
                 break;
             }
             let r = Rect::from_min_size(pos2(x, content.top()), vec2(width, content.height()));
-            let response = files::button_at(ui, r, label, nav_enabled, ButtonStyle::Quiet);
+            let response = ui
+                .push_id(("crumb", index), |ui| {
+                    let resp = files::button_at(ui, r, label, nav_enabled, ButtonStyle::Quiet);
+                    if width + 0.5 < widths[index] {
+                        resp.on_hover_text(label)
+                    } else {
+                        resp
+                    }
+                })
+                .inner;
             if response.double_clicked() {
                 p.editing = true;
                 p.focus_address = true;
@@ -424,7 +436,8 @@ pub(super) fn show(
             p.focus_search = false;
         }
         if files::icon_at(ui, close, Icon::Close, "关闭筛选", true).clicked()
-            || (response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)))
+            || ((response.lost_focus() || response.has_focus())
+                && ui.input(|i| i.key_pressed(Key::Escape)))
         {
             p.searching = false;
             p.search.clear();
@@ -450,36 +463,71 @@ pub(super) fn show(
     let rename = Rect::from_min_size(actions.min + vec2(96., 0.), vec2(62., actions.height()));
     let delete = Rect::from_min_size(actions.min + vec2(164., 0.), vec2(50., actions.height()));
     let transfer = Rect::from_min_max(actions.right_top() - vec2(78., 0.), actions.max);
-    if files::button_at(
+    let create_enabled = enabled && p.path != ":/";
+    let create_resp = files::button_at(
         ui,
         create,
         "新建文件夹",
-        enabled && p.path != ":/",
+        create_enabled,
         ButtonStyle::Secondary,
-    )
-    .clicked()
-    {
+    );
+    if !create_enabled {
+        create_resp.on_hover_text(if !enabled {
+            "当前列表不可操作"
+        } else {
+            "请先进入具体磁盘或文件夹"
+        });
+    } else if create_resp.clicked() {
         action = Some(Action::Create);
     }
-    if files::button_at(ui, rename, "重命名", single, ButtonStyle::Quiet).clicked() {
+    let single_disabled_hint = if !enabled {
+        "当前列表不可操作"
+    } else if p.selection.is_empty() {
+        "请先选择一个文件或文件夹"
+    } else if p.selection.len() > 1 {
+        "一次仅可操作单个项目"
+    } else {
+        "无法操作磁盘驱动器"
+    };
+    let rename_resp = files::button_at(ui, rename, "重命名", single, ButtonStyle::Quiet);
+    if !single {
+        rename_resp.on_hover_text(single_disabled_hint);
+    } else if rename_resp.clicked() {
         action = one.cloned().map(Action::Rename);
     }
-    if files::button_at(ui, delete, "删除", single, ButtonStyle::Quiet).clicked() {
+    let delete_resp = files::button_at(ui, delete, "删除", single, ButtonStyle::Quiet);
+    if !single {
+        delete_resp.on_hover_text(single_disabled_hint);
+    } else if delete_resp.clicked() {
         action = one.cloned().map(Action::Delete);
     }
-    if files::button_at(
+    let has_drive = list
+        .entries
+        .iter()
+        .any(|e| p.selection.contains(&e.full_path) && e.entry_type == 3);
+    let transfer_enabled = enabled && connected && !p.selection.is_empty() && !has_drive;
+    let transfer_resp = files::button_at(
         ui,
         transfer,
         if remote { "← 下载" } else { "上传 →" },
-        enabled && connected && !p.selection.is_empty(),
+        transfer_enabled,
         if remote {
             ButtonStyle::Secondary
         } else {
             ButtonStyle::Primary
         },
-    )
-    .clicked()
-    {
+    );
+    if !transfer_enabled {
+        transfer_resp.on_hover_text(if !connected {
+            "请等待远端连接就绪"
+        } else if !enabled {
+            "当前列表不可操作"
+        } else if has_drive {
+            "无法直接传输整个磁盘驱动器"
+        } else {
+            "请先选择要传输的文件或文件夹"
+        });
+    } else if transfer_resp.clicked() {
         action = Some(Action::Transfer);
     }
     let table = Rect::from_min_max(
@@ -490,12 +538,8 @@ pub(super) fn show(
     let header = Rect::from_min_size(table.min + vec2(1., 1.), vec2(table.width() - 2., 30.));
     for (index, col) in files::file_columns(header).iter().enumerate() {
         let label = ["名称", "修改时间", "大小"][index];
-        let label = if p.sort == index {
-            format!("{label} {}", if p.descending { "↓" } else { "↑" })
-        } else {
-            label.into()
-        };
-        if files::table_heading(ui, *col, &label, index == 2).clicked() {
+        let sort = (p.sort == index).then_some(p.descending);
+        if files::table_heading(ui, *col, label, index == 2, sort).clicked() {
             if p.sort == index {
                 p.descending = !p.descending;
             } else {
@@ -513,7 +557,13 @@ pub(super) fn show(
         header.left_bottom() + vec2(1., 2.),
         table.max - vec2(2., 2.),
     );
-    if keyboard && *active == remote && !ui.ctx().egui_wants_keyboard_input() {
+    if keyboard
+        && *active == remote
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && !ui.ctx().any_popup_open()
+    {
         ui.input(|i| {
             if i.modifiers.ctrl && i.key_pressed(Key::L) {
                 p.editing = true;
@@ -535,7 +585,7 @@ pub(super) fn show(
                 if i.key_pressed(Key::F5) {
                     action = Some(Action::Browse(p.path.clone()));
                 }
-                if i.key_pressed(Key::Backspace) {
+                if i.key_pressed(Key::Backspace) && p.path != ":/" {
                     action = Some(Action::Browse(parent(&p.path)));
                 }
                 if i.modifiers.alt && i.key_pressed(Key::ArrowLeft) && p.history_index > 0 {
@@ -548,6 +598,7 @@ pub(super) fn show(
                     history_action = Some(p.history_index + 1);
                 }
                 if i.key_pressed(Key::Enter)
+                    && p.selection.len() == 1
                     && let Some(e) = one
                     && e.entry_type < 4
                 {
@@ -590,12 +641,21 @@ pub(super) fn show(
     }
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
         ui.spacing_mut().item_spacing.y = 0.;
+        let scroll_id = ui.make_persistent_id("entries");
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("entries")
             .max_height(body.height())
             .auto_shrink([false, false]);
         if let Some(index) = p.scroll_to.take() {
-            scroll = scroll.vertical_scroll_offset(index as f32 * theme::FILES_ROW_HEIGHT);
+            let row_top = index as f32 * theme::FILES_ROW_HEIGHT;
+            let row_bottom = row_top + theme::FILES_ROW_HEIGHT;
+            let cur_y = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+                .map_or(0.0, |state| state.offset.y);
+            if row_top < cur_y {
+                scroll = scroll.vertical_scroll_offset(row_top);
+            } else if row_bottom > cur_y + body.height() {
+                scroll = scroll.vertical_scroll_offset((row_bottom - body.height()).max(0.0));
+            }
         }
         scroll.show_rows(ui, theme::FILES_ROW_HEIGHT, p.visible.len(), |ui, range| {
             for index in range {

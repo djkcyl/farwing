@@ -1,9 +1,18 @@
-//! Public release checks are independent of UU login and device sessions.
+//! Public release checks, silent background download, Ed25519 verification, and
+//! zero-UAC update orchestration — independent of UU login and device sessions.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+#[cfg(windows)]
+pub(crate) mod apply;
+#[cfg(windows)]
+mod download;
+#[cfg(windows)]
+pub(crate) mod package;
 mod settings;
 mod version;
 use version::ReleaseVersion;
@@ -18,11 +27,39 @@ pub(super) const PROJECT: &str = "https://github.com/djkcyl/farwing";
 pub(super) const RELEASES: &str = "https://github.com/djkcyl/farwing/releases";
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
+/// In-app signed package download & zero-UAC self-replacement is Windows-only;
+/// Linux builds are installed and upgraded via distribution packages (deb / AUR).
+pub(super) const SELF_UPDATE_SUPPORTED: bool = cfg!(windows);
+
 pub(super) fn version_label() -> &'static str {
     let version = option_env!("OPENUUYC_RELEASE_TAG")
         .filter(|tag| !tag.is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"));
     version.strip_prefix('v').unwrap_or(version)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ReleaseInfo {
+    pub version: String,
+    pub url: String,
+    pub notes: String,
+    pub published: Option<String>,
+    pub prerelease: bool,
+    #[cfg(windows)]
+    asset: Option<download::AssetSpec>,
+}
+
+impl ReleaseInfo {
+    pub fn can_self_update(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.asset.is_some() && openuuyc_bootstrap::release::official_public_key().is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -31,22 +68,77 @@ pub(super) enum State {
     Current,
     Ahead,
     Available {
-        version: String,
-        url: String,
-        notes: String,
-        published: Option<String>,
-        prerelease: bool,
+        info: ReleaseInfo,
+        download_error: Option<String>,
+    },
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Only Windows downloads signed in-app update packages."
+        )
+    )]
+    Downloading {
+        info: ReleaseInfo,
+        downloaded: u64,
+        total: u64,
+        bytes_per_sec: f64,
+        verifying: bool,
+        silent: bool,
+    },
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Only Windows installs signed in-app update packages."
+        )
+    )]
+    ReadyToInstall {
+        info: ReleaseInfo,
+        package_path: PathBuf,
+        apply_error: Option<String>,
+    },
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Only Windows applies signed in-app update packages."
+        )
+    )]
+    Applying {
+        info: ReleaseInfo,
+        started: Instant,
     },
     NoRelease,
     Failed(String),
+}
+
+impl State {
+    pub fn release_info(&self) -> Option<&ReleaseInfo> {
+        match self {
+            Self::Available { info, .. }
+            | Self::Downloading { info, .. }
+            | Self::ReadyToInstall { info, .. }
+            | Self::Applying { info, .. } => Some(info),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct UpdateCheck {
     pub state: State,
     pub dialog_open: bool,
     notified_version: Option<String>,
+    #[cfg(windows)]
+    notified_ready_version: Option<String>,
     pending: Option<Receiver<Result<State>>>,
     cancel: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
+    download_rx: Option<Receiver<download::DownloadEvent>>,
+    #[cfg(windows)]
+    download_cancel: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
+    apply_rx: Option<Receiver<Result<apply::ApplyOutcome, String>>>,
     retry_at: Instant,
     settings: settings::Settings,
     pub settings_error: Option<String>,
@@ -54,6 +146,11 @@ pub(super) struct UpdateCheck {
 
 impl UpdateCheck {
     pub fn start(ctx: &egui::Context) -> Self {
+        #[cfg(windows)]
+        std::thread::Builder::new()
+            .name("update-cache-cleanup".into())
+            .spawn(|| package::cleanup_old_downloads(env!("CARGO_PKG_VERSION")))
+            .ok();
         let (settings, settings_error) = match settings::Settings::load() {
             Ok(settings) => (settings, None),
             Err(error) => (Default::default(), Some(format!("{error:#}"))),
@@ -62,8 +159,16 @@ impl UpdateCheck {
             state: State::Checking,
             dialog_open: false,
             notified_version: None,
+            #[cfg(windows)]
+            notified_ready_version: None,
             pending: None,
             cancel: None,
+            #[cfg(windows)]
+            download_rx: None,
+            #[cfg(windows)]
+            download_cancel: None,
+            #[cfg(windows)]
+            apply_rx: None,
             retry_at: Instant::now(),
             settings,
             settings_error,
@@ -71,9 +176,23 @@ impl UpdateCheck {
         check.request(ctx);
         check
     }
+
     pub fn allow_prerelease(&self) -> bool {
         self.settings.allow_prerelease
     }
+
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "Silent download setting is Windows-only.")
+    )]
+    pub fn auto_download(&self) -> bool {
+        self.settings.auto_download
+    }
+
+    pub fn is_applying(&self) -> bool {
+        matches!(self.state, State::Applying { .. })
+    }
+
     pub fn release_label(&self) -> &'static str {
         if self.allow_prerelease() {
             "可用版本"
@@ -81,12 +200,14 @@ impl UpdateCheck {
             "正式版"
         }
     }
+
     pub fn set_allow_prerelease(&mut self, allow: bool, ctx: &egui::Context) -> Result<()> {
         if allow == self.allow_prerelease() {
             return Ok(());
         }
         let next = settings::Settings {
             allow_prerelease: allow,
+            ..self.settings
         };
         if let Err(error) = next.save() {
             self.settings_error = Some(format!("{error:#}"));
@@ -96,24 +217,67 @@ impl UpdateCheck {
         self.request(ctx);
         Ok(())
     }
+
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "Silent download setting is Windows-only.")
+    )]
+    pub fn set_auto_download(&mut self, enabled: bool, ctx: &egui::Context) -> Result<()> {
+        if enabled == self.auto_download() {
+            return Ok(());
+        }
+        let next = settings::Settings {
+            auto_download: enabled,
+            ..self.settings
+        };
+        if let Err(error) = next.save() {
+            self.settings_error = Some(format!("{error:#}"));
+            return Err(error);
+        }
+        self.settings = next;
+        self.settings_error = None;
+        if enabled
+            && let State::Available { info, .. } = &self.state
+            && info.can_self_update()
+        {
+            self.start_download(true, ctx);
+        }
+        Ok(())
+    }
+
     fn change_channel(&mut self, next: settings::Settings) {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
-        // Drop the old mailbox before a replacement can publish its result.
+        self.cancel_download_task();
         self.pending = None;
         self.settings = next;
         self.settings_error = None;
         self.dialog_open = false;
         self.notified_version = None;
+        #[cfg(windows)]
+        {
+            self.notified_ready_version = None;
+        }
         self.state = State::Checking;
         self.retry_at = Instant::now();
     }
 
+    fn cancel_download_task(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(cancel) = self.download_cancel.take() {
+                let _ = cancel.send(());
+            }
+            self.download_rx = None;
+        }
+    }
+
     pub fn request(&mut self, ctx: &egui::Context) {
-        if self.pending.is_some() || Instant::now() < self.retry_at {
+        if self.pending.is_some() || self.is_applying() || Instant::now() < self.retry_at {
             return;
         }
+        self.cancel_download_task();
         self.retry_at = Instant::now() + RETRY_INTERVAL;
         let (tx, rx) = mpsc::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -132,7 +296,7 @@ impl UpdateCheck {
                                 biased;
                                 _ = cancel_rx => None,
                                 result = tokio::time::timeout(Duration::from_secs(25), latest(allow_prerelease)) =>
-                                    Some(result.context("更新检查超时").and_then(|r|r)),
+                                    Some(result.context("更新检查超时").and_then(|r| r)),
                             }
                         });
                         runtime.shutdown_background();
@@ -155,26 +319,336 @@ impl UpdateCheck {
         }
     }
 
-    pub fn poll(&mut self) {
-        let Some(rx) = &self.pending else {
+    #[cfg(windows)]
+    pub fn start_download(&mut self, silent: bool, ctx: &egui::Context) {
+        let info = match &self.state {
+            State::Available { info, .. } => info.clone(),
+            _ => return,
+        };
+        let Some(asset) = info.asset.clone() else {
+            self.state = State::Available {
+                info,
+                download_error: Some(
+                    "该版本未提供 Windows x86_64 安装包，请使用浏览器查看。".into(),
+                ),
+            };
             return;
         };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("更新检查未完成")),
-        };
-        self.pending = None;
-        self.cancel = None;
-        self.state = result.unwrap_or_else(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "release check failed");
-            State::Failed(format!("{error:#}"))
-        });
-        if let State::Available { version, .. } = &self.state
-            && self.notified_version.as_ref() != Some(version)
+        // Fast path: already downloaded and signature-verified in cache.
+        if let Ok(cached) = package::cached_package_path(&info.version)
+            && cached.is_file()
+            && package::verify_signed_package(&cached, Some(env!("CARGO_PKG_VERSION")))
+                .is_ok_and(|env| env.version == info.version)
         {
-            self.notified_version = Some(version.clone());
+            let version = info.version.clone();
+            self.state = State::ReadyToInstall {
+                info,
+                package_path: cached,
+                apply_error: None,
+            };
+            if !silent {
+                self.notified_ready_version = Some(version);
+                self.dialog_open = true;
+            } else {
+                self.notify_ready_once(&version);
+            }
+            return;
+        }
+        self.cancel_download_task();
+        let total = asset.size;
+        match download::spawn_download(asset, ctx.clone()) {
+            Ok((rx, cancel)) => {
+                self.download_rx = Some(rx);
+                self.download_cancel = Some(cancel);
+                self.state = State::Downloading {
+                    info,
+                    downloaded: 0,
+                    total,
+                    bytes_per_sec: 0.0,
+                    verifying: false,
+                    silent,
+                };
+            }
+            Err(error) => {
+                self.state = State::Available {
+                    info,
+                    download_error: Some(format!("{error:#}")),
+                };
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_download(&mut self, _silent: bool, _ctx: &egui::Context) {}
+
+    pub fn cancel_download(&mut self) {
+        self.cancel_download_task();
+        if let State::Downloading { info, .. } = &self.state {
+            self.state = State::Available {
+                info: info.clone(),
+                download_error: None,
+            };
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn start_apply(&mut self, ctx: &egui::Context) {
+        let (info, package_path) = match &self.state {
+            State::ReadyToInstall {
+                info, package_path, ..
+            } => (info.clone(), package_path.clone()),
+            _ => return,
+        };
+        self.dialog_open = false;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let apply_path = package_path.clone();
+        let worker = std::thread::Builder::new()
+            .name("release-apply".into())
+            .spawn(move || {
+                let res = apply::apply_verified_package(&apply_path).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        match worker {
+            Ok(_) => {
+                self.apply_rx = Some(rx);
+                self.state = State::Applying {
+                    info,
+                    started: Instant::now(),
+                };
+            }
+            Err(error) => {
+                self.state = State::ReadyToInstall {
+                    info,
+                    package_path,
+                    apply_error: Some(format!("无法启动更新安装线程：{error}")),
+                };
+                self.dialog_open = true;
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_apply(&mut self, _ctx: &egui::Context) {}
+
+    fn notify_once(&mut self, version: &str) {
+        if self.notified_version.as_deref() != Some(version) {
+            self.notified_version = Some(version.to_owned());
             self.dialog_open = true;
+        }
+    }
+
+    #[cfg(windows)]
+    fn notify_ready_once(&mut self, version: &str) {
+        if self.notified_ready_version.as_deref() != Some(version) {
+            self.notified_ready_version = Some(version.to_owned());
+            self.notified_version = Some(version.to_owned());
+            self.dialog_open = true;
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn fail_apply(&mut self, error: String) {
+        if let State::Applying { info, .. } = &self.state {
+            let info = info.clone();
+            let path = package::cached_package_path(&info.version).unwrap_or_default();
+            self.apply_rx = None;
+            self.state = State::ReadyToInstall {
+                info,
+                package_path: path,
+                apply_error: Some(error),
+            };
+            self.dialog_open = true;
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn fail_apply(&mut self, _error: String) {}
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        // 1. Poll release check
+        if let Some(rx) = &self.pending {
+            let received = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("更新检查未完成"))),
+            };
+            if let Some(result) = received {
+                self.pending = None;
+                self.cancel = None;
+                let next_state = result.unwrap_or_else(|error| {
+                    tracing::warn!(error = %format!("{error:#}"), "release check failed");
+                    State::Failed(format!("{error:#}"))
+                });
+                self.state = next_state;
+                match &self.state {
+                    #[cfg(windows)]
+                    State::ReadyToInstall { info, .. } => {
+                        let version = info.version.clone();
+                        self.notify_ready_once(&version);
+                    }
+                    State::Available { info, .. } => {
+                        let can_self_update = info.can_self_update();
+                        let version = info.version.clone();
+                        if self.auto_download() && can_self_update {
+                            self.start_download(true, ctx);
+                        } else {
+                            self.notify_once(&version);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        // 2. Poll active download
+        if let Some(rx) = self.download_rx.take() {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(download::DownloadEvent::Progress {
+                        downloaded,
+                        total,
+                        bytes_per_sec,
+                    }) => {
+                        if let State::Downloading {
+                            downloaded: d,
+                            total: t,
+                            bytes_per_sec: speed,
+                            ..
+                        } = &mut self.state
+                        {
+                            *d = downloaded;
+                            if total > 0 {
+                                *t = total;
+                            }
+                            *speed = bytes_per_sec;
+                        }
+                    }
+                    Ok(download::DownloadEvent::Verifying) => {
+                        if let State::Downloading { verifying, .. } = &mut self.state {
+                            *verifying = true;
+                        }
+                    }
+                    Ok(download::DownloadEvent::Ready { path }) => {
+                        keep = false;
+                        self.download_cancel = None;
+                        if let State::Downloading { info, silent, .. } = &self.state {
+                            let info = info.clone();
+                            let silent = *silent;
+                            let version = info.version.clone();
+                            self.state = State::ReadyToInstall {
+                                info,
+                                package_path: path,
+                                apply_error: None,
+                            };
+                            if !silent {
+                                self.notified_ready_version = Some(version.clone());
+                                self.notified_version = Some(version);
+                                self.dialog_open = true;
+                            } else {
+                                self.notify_ready_once(&version);
+                            }
+                        }
+                        break;
+                    }
+                    Ok(download::DownloadEvent::Cancelled) => {
+                        keep = false;
+                        self.download_cancel = None;
+                        if let State::Downloading { info, .. } = &self.state {
+                            self.state = State::Available {
+                                info: info.clone(),
+                                download_error: None,
+                            };
+                        }
+                        break;
+                    }
+                    Ok(download::DownloadEvent::Failed(message)) => {
+                        keep = false;
+                        self.download_cancel = None;
+                        if let State::Downloading { info, silent, .. } = &self.state {
+                            let info = info.clone();
+                            let silent = *silent;
+                            let version = info.version.clone();
+                            self.state = State::Available {
+                                info,
+                                download_error: Some(message),
+                            };
+                            if silent {
+                                // Silent download failed (e.g. GitHub network or unsigned build):
+                                // still notify user once so they can retry or use browser download.
+                                self.notify_once(&version);
+                            } else {
+                                self.dialog_open = true;
+                            }
+                        }
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep = false;
+                        self.download_cancel = None;
+                        if let State::Downloading { info, silent, .. } = &self.state {
+                            let info = info.clone();
+                            let silent = *silent;
+                            let version = info.version.clone();
+                            self.state = State::Available {
+                                info,
+                                download_error: Some("下载任务意外中断，请重试。".into()),
+                            };
+                            if silent {
+                                self.notify_once(&version);
+                            } else {
+                                self.dialog_open = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.download_rx = Some(rx);
+            }
+        }
+
+        #[cfg(windows)]
+        // 3. Poll apply result
+        if let Some(rx) = &self.apply_rx {
+            let received = match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("更新启动任务意外中断".into())),
+            };
+            if let Some(result) = received {
+                self.apply_rx = None;
+                match result {
+                    Ok(apply::ApplyOutcome::ExitForUpdate) => {
+                        super::instance::mark_update_exit();
+                        let _ = crate::ui::window_manager::send(
+                            crate::ui::window_manager::Request::Exit,
+                        );
+                    }
+                    Ok(apply::ApplyOutcome::ElevatedInstallerLaunched) => {
+                        // Keep the local "正在更新" overlay visible until the elevated
+                        // installer sends ExitForUpdate to close this GUI cleanly.
+                    }
+                    Err(error) => {
+                        if let State::Applying { info, .. } = &self.state {
+                            let info = info.clone();
+                            let path =
+                                package::cached_package_path(&info.version).unwrap_or_default();
+                            self.state = State::ReadyToInstall {
+                                info,
+                                package_path: path,
+                                apply_error: Some(error),
+                            };
+                            self.dialog_open = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -191,7 +665,21 @@ impl Drop for UpdateCheck {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
+        #[cfg(windows)]
+        if let Some(cancel) = self.download_cancel.take() {
+            let _ = cancel.send(());
+        }
     }
+}
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +689,9 @@ struct Release {
     prerelease: bool,
     body: Option<String>,
     published_at: Option<String>,
+    #[cfg(windows)]
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
 }
 
 async fn latest(allow_prerelease: bool) -> Result<State> {
@@ -320,10 +811,35 @@ fn release_state(body: &[u8], current: &str) -> Result<State> {
     state_for_release(release, version, current)
 }
 
+#[cfg(windows)]
+fn match_windows_asset(version: &str, assets: Vec<ReleaseAsset>) -> Option<download::AssetSpec> {
+    let expected_name = package::package_filename(version);
+    let asset = assets
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&expected_name))?;
+    let parsed_url = url::Url::parse(&asset.browser_download_url).ok()?;
+    if !download::is_allowed_download_url(&parsed_url) {
+        return None;
+    }
+    let sha256_digest = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+    Some(download::AssetSpec {
+        version: version.to_owned(),
+        file_name: expected_name,
+        download_url: asset.browser_download_url,
+        size: asset.size,
+        sha256_digest,
+    })
+}
+
 fn state_for_release(release: Release, version: ReleaseVersion, current: &str) -> Result<State> {
-    let current = ReleaseVersion::current(current, cfg!(target_os = "linux"))
+    let current_ver = ReleaseVersion::current(current, cfg!(target_os = "linux"))
         .context("当前程序版本号格式不正确")?;
-    match version.cmp_precedence(&current) {
+    match version.cmp_precedence(&current_ver) {
         std::cmp::Ordering::Equal => Ok(State::Current),
         std::cmp::Ordering::Less => Ok(State::Ahead),
         std::cmp::Ordering::Greater => {
@@ -332,13 +848,16 @@ fn state_for_release(release: Release, version: ReleaseVersion, current: &str) -
                 .expect("GitHub base URL")
                 .push("tag")
                 .push(&release.tag_name);
-            Ok(State::Available {
+            let version_str = release
+                .tag_name
+                .strip_prefix('v')
+                .unwrap_or(&release.tag_name)
+                .to_owned();
+            #[cfg(windows)]
+            let asset = match_windows_asset(&version_str, release.assets);
+            let info = ReleaseInfo {
                 prerelease: release.prerelease || !version.base.pre.is_empty(),
-                version: release
-                    .tag_name
-                    .strip_prefix('v')
-                    .unwrap_or(&release.tag_name)
-                    .to_owned(),
+                version: version_str.clone(),
                 url: url.to_string(),
                 notes: release.body.unwrap_or_default(),
                 published: release.published_at.and_then(|value| {
@@ -346,6 +865,26 @@ fn state_for_release(release: Release, version: ReleaseVersion, current: &str) -
                         .ok()
                         .map(|date| date.format("%Y-%m-%d").to_string())
                 }),
+                #[cfg(windows)]
+                asset,
+            };
+            // If this exact release was already silently downloaded & verified in cache,
+            // transition directly to ReadyToInstall without re-downloading.
+            #[cfg(windows)]
+            if let Ok(cached) = package::cached_package_path(&version_str)
+                && cached.is_file()
+                && package::verify_signed_package(&cached, Some(current))
+                    .is_ok_and(|env| env.version == version_str)
+            {
+                return Ok(State::ReadyToInstall {
+                    info,
+                    package_path: cached,
+                    apply_error: None,
+                });
+            }
+            Ok(State::Available {
+                info,
+                download_error: None,
             })
         }
     }
@@ -388,21 +927,15 @@ mod tests {
             true,
         )
         .unwrap();
-        let State::Available {
-            version,
-            url,
-            prerelease,
-            ..
-        } = state
-        else {
+        let State::Available { info, .. } = state else {
             panic!("expected a Linux update");
         };
-        assert_eq!(version, "1.0.2-beta.5-linux.10");
+        assert_eq!(info.version, "1.0.2-beta.5-linux.10");
         assert_eq!(
-            url,
+            info.url,
             "https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.5-linux.10"
         );
-        assert!(prerelease);
+        assert!(info.prerelease);
     }
 
     #[test]
@@ -416,7 +949,10 @@ mod tests {
         assert!(matches!(
             state,
             State::Available {
-                prerelease: false,
+                info: ReleaseInfo {
+                    prerelease: false,
+                    ..
+                },
                 ..
             }
         ));
@@ -428,7 +964,10 @@ mod tests {
         assert!(matches!(
             release_state(body, "1.0.2-beta.5-linux.10").unwrap(),
             State::Available {
-                prerelease: false,
+                info: ReleaseInfo {
+                    prerelease: false,
+                    ..
+                },
                 ..
             }
         ));

@@ -98,7 +98,15 @@ fn specification(
     let value_x = rect.left() + 144.0;
     let value_rect = egui::Rect::from_min_max(
         egui::pos2(value_x, rect.top()),
-        egui::pos2(rect.right() - if copy { 24.0 } else { 0.0 }, rect.bottom()),
+        egui::pos2(
+            rect.right()
+                - if copy {
+                    theme::COMPACT_HEIGHT + 4.0
+                } else {
+                    0.0
+                },
+            rect.bottom(),
+        ),
     );
     let mut cell = ui.new_child(
         egui::UiBuilder::new()
@@ -106,26 +114,46 @@ fn specification(
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     cell.set_clip_rect(value_rect.intersect(ui.clip_rect()));
-    let display = if value.trim().is_empty() {
+    let has_value = !value.trim().is_empty();
+    let display = if !has_value {
         "未提供".into()
     } else {
         hardware_summary(label, value)
     };
-    cell.add(egui::Label::new(RichText::new(display).size(font)).truncate())
-        .on_hover_text(value);
+    let val_resp = cell.add(
+        egui::Label::new(RichText::new(display).size(font))
+            .truncate()
+            .show_tooltip_when_elided(false),
+    );
+    if has_value {
+        val_resp.on_hover_text(value);
+    }
     if copy {
         let button_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - 8.0, rect.center().y),
-            vec2(22.0, 30.0),
+            egui::pos2(rect.right() - theme::COMPACT_HEIGHT / 2.0, rect.center().y),
+            vec2(theme::COMPACT_HEIGHT, theme::COMPACT_HEIGHT),
         );
-        let mut copy_ui = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
-        let response = copy_ui
-            .add_sized(button_rect.size(), egui::Button::new("").frame(false))
-            .on_hover_text("复制设备 ID");
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "复制设备 ID")
-        });
-        paint_glyph(ui.painter(), button_rect.shrink(4.0), Glyph::Copy, MUTED);
+        let response = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt(("copy-device-id", value))
+                    .max_rect(button_rect),
+                |ui| {
+                    let (btn_rect, response) =
+                        crate::ui::controls::icon_button_area(ui, theme::COMPACT_HEIGHT);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "复制设备 ID")
+                    });
+                    paint_glyph(
+                        ui.painter(),
+                        btn_rect.shrink(4.0),
+                        Glyph::Copy,
+                        if response.hovered() { TEXT } else { MUTED },
+                    );
+                    response.on_hover_text("复制设备 ID")
+                },
+            )
+            .inner;
         let feedback_id = ui.id().with(("copied-device-id", value));
         if response.clicked() {
             ui.ctx().copy_text(value.into());
@@ -156,10 +184,6 @@ fn detail_button(
     size: egui::Vec2,
     tone: ButtonTone,
 ) -> egui::Response {
-    let button = match tone {
-        ButtonTone::Primary => crate::ui::controls::primary(""),
-        ButtonTone::Normal | ButtonTone::Danger => egui::Button::new(""),
-    };
     let color = match tone {
         ButtonTone::Primary => Color32::WHITE,
         ButtonTone::Normal => TEXT,
@@ -170,7 +194,12 @@ fn detail_button(
         slot.center(),
         vec2(size.x, crate::ui::controls::HEIGHT.min(size.y)),
     );
-    let response = ui.add_enabled_ui(enabled, |ui| ui.put(rect, button)).inner;
+    let response = ui
+        .add_enabled_ui(enabled, |ui| match tone {
+            ButtonTone::Primary => ui.put(rect, crate::ui::controls::primary("")),
+            ButtonTone::Normal | ButtonTone::Danger => ui.put(rect, egui::Button::new("")),
+        })
+        .inner;
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled() && enabled, label)
     });
@@ -425,11 +454,13 @@ impl DeviceCenterApp {
                 refresh = ui
                     .add_enabled(
                         self.detail_pending.as_deref() != Some(&id),
-                        egui::Button::new(if self.detail_pending.as_deref() == Some(&id) {
-                            "刷新中…"
-                        } else {
-                            "刷新详情"
-                        }),
+                        crate::ui::controls::secondary(
+                            if self.detail_pending.as_deref() == Some(&id) {
+                                "刷新中…"
+                            } else {
+                                "刷新详情"
+                            },
+                        ),
                     )
                     .clicked();
             });
@@ -439,6 +470,7 @@ impl DeviceCenterApp {
             && !self.logout_confirmation
             && !self.exit_requested
             && self.takeover_confirmation.is_none()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -619,8 +651,7 @@ impl DeviceCenterApp {
                         .strong(),
                 )
                 .truncate(),
-            )
-            .on_hover_text(display_alias(&device));
+            );
             let status = self.device_status(&device);
             crate::ui::controls::device_status_badge(
                 ui,
@@ -637,16 +668,14 @@ impl DeviceCenterApp {
                     card.max - vec2(15.0, 5.0),
                 )));
             let summary_text = format!("{os}   |   设备 ID: {id}   |   客户端版本: {version}");
-            summary
-                .add(
-                    egui::Label::new(
-                        RichText::new(&summary_text)
-                            .size(crate::ui::theme::COMPACT_TEXT)
-                            .color(MUTED),
-                    )
-                    .truncate(),
+            summary.add(
+                egui::Label::new(
+                    RichText::new(&summary_text)
+                        .size(crate::ui::theme::COMPACT_TEXT)
+                        .color(MUTED),
                 )
-                .on_hover_text(&summary_text);
+                .truncate(),
+            );
             if viewing {
                 let rect = egui::Rect::from_min_size(
                     egui::pos2(card.right() - 176.0, card.top() + 28.0),
@@ -726,15 +755,25 @@ impl DeviceCenterApp {
                         &id,
                     )
                 });
+                let file_enabled = !self.logout_pending
+                    && device.is_connected()
+                    && device.controllable
+                    && device.controlled_support;
+                let file_disabled_hint = if self.logout_pending {
+                    "正在退出账号"
+                } else if !device.is_connected() {
+                    "设备当前不在线"
+                } else if !device.controlled_support {
+                    "此设备不支持文件传输"
+                } else {
+                    "此设备暂不允许被控或传输文件"
+                };
                 let mut file_ui = ui.new_child(egui::UiBuilder::new().max_rect(file_rect));
                 files = detail_button(
                     &mut file_ui,
                     "文件传输",
                     Glyph::Files,
-                    !self.logout_pending
-                        && device.is_connected()
-                        && device.controllable
-                        && device.controlled_support,
+                    file_enabled,
                     file_rect.size(),
                     if transferring {
                         ButtonTone::Primary
@@ -742,6 +781,7 @@ impl DeviceCenterApp {
                         ButtonTone::Normal
                     },
                 )
+                .on_disabled_hover_text(file_disabled_hint)
                 .clicked();
                 let terminal_rect = egui::Rect::from_min_size(
                     at(pad + (power_count + 2) as f32 * (button_w + gap), power_y),
@@ -1190,6 +1230,7 @@ impl DeviceCenterApp {
                 alias: device.alias.clone(),
                 device: device.clone(),
                 action,
+                focus: true,
             });
         }
         if let Some(action) = power {

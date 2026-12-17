@@ -7,10 +7,12 @@ license-file = "../../LICENSE"
 
 [features]
 extract = ["dep:zstd"]
+signing = ["dep:ring"]
 
 [dependencies]
 anyhow = "1.0"
 dunce = "1.0"
+ring = { version = "0.17.14", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10.9"

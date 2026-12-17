@@ -56,6 +56,14 @@ fn main() {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
+    let manifest_rc = out
+        .join("manifest.json")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let payload_rc = out
+        .join("payload.zst")
+        .to_string_lossy()
+        .replace('\\', "/");
     let icon = std::fs::canonicalize("../assets/icon.ico")
         .unwrap()
         .to_string_lossy()
@@ -64,7 +72,18 @@ fn main() {
     let application = std::fs::canonicalize("../assets/windows.manifest")
         .expect("shared Windows application manifest");
     let application = application.to_string_lossy().replace('\\', "/");
-    std::fs::write(&rc, format!("1 ICON \"{icon}\"\n1 24 \"{application}\"\n")).unwrap();
+    std::fs::write(
+        &rc,
+        format!(
+            "1 ICON \"{icon}\"\n\
+             1 24 \"{application}\"\n\
+             {} RCDATA \"{manifest_rc}\"\n\
+             {} RCDATA \"{payload_rc}\"\n",
+            openuuyc_bootstrap::release::RESOURCE_MANIFEST_ID,
+            openuuyc_bootstrap::release::RESOURCE_PAYLOAD_ID,
+        ),
+    )
+    .unwrap();
     embed_resource::compile(&rc, embed_resource::NONE)
         .manifest_required()
         .unwrap();

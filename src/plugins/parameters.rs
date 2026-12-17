@@ -188,9 +188,7 @@ impl Fields {
                 .max_rect(label_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        label_ui
-            .add(egui::Label::new(label).truncate())
-            .on_hover_text(label);
+        label_ui.add(egui::Label::new(label).truncate());
         let mut control = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt((key, "value"))
@@ -207,6 +205,8 @@ impl Fields {
                 let recording = ui.id().with("recording");
                 let mut waiting = ui.data(|d| d.get_temp::<bool>(recording)).unwrap_or(false);
                 let was_waiting=waiting;
+                let primary_release = ui.id().with("recorded-primary-release");
+                let suppress_primary = ui.data(|d| d.get_temp::<bool>(primary_release)).unwrap_or(false);
                 let secondary_release = ui.id().with("recorded-secondary-release");
                 let suppress_secondary = ui.data(|d| d.get_temp::<bool>(secondary_release)).unwrap_or(false);
                 let mut shortcut = if value.is_null() {
@@ -230,9 +230,15 @@ impl Fields {
                 } else {
                     format!("未绑定 · {mode_label}")
                 };
-                let response = ui.add_sized([(width - height - 4.0).max(20.0), height], egui::Button::new(text))
+                let response = ui
+                    .add_sized(
+                        [(width - height - 4.0).max(20.0), height],
+                        egui::Button::new(text).truncate(),
+                    )
                     .on_hover_text("左键录入 · 右键切换模式");
-                if response.clicked() { waiting = true; }
+                if response.clicked() && !was_waiting && !suppress_primary {
+                    waiting = true;
+                }
                 // While recording, right mouse is a valid binding, not a menu command.
                 if !was_waiting && !suppress_secondary {
                     response.context_menu(|ui| {
@@ -255,15 +261,61 @@ impl Fields {
                     value = serde_json::Value::Null;
                     waiting = false;
                 }
+                if waiting
+                    && (!ui.input(|i| i.viewport().focused.unwrap_or(false))
+                        || ui.ctx().memory(|m| m.top_modal_layer().is_some()))
+                {
+                    waiting = false;
+                }
                 if waiting {
                     ui.data_mut(|d| d.insert_temp(egui::Id::new("plugin-key-recording"), true));
                     let events = ui.input(|i| i.events.clone());
                     for event in events {
-                        let recorded=match event {
-                            egui::Event::Key{key:egui::Key::Escape,pressed:true,..}=>{waiting=false;break;}
-                            egui::Event::Key{key,physical_key,pressed:true,repeat:false,modifiers}=>super::hotkeys::key_code(physical_key.unwrap_or(key)).map(|key|(key,modifiers)),
-                            egui::Event::PointerButton{button,pressed:true,modifiers,..} if was_waiting=>Some((match button{egui::PointerButton::Primary=>1,egui::PointerButton::Secondary=>2,egui::PointerButton::Middle=>4,egui::PointerButton::Extra1=>5,egui::PointerButton::Extra2=>6},modifiers)),
-                            _=>None,
+                        let recorded = match event {
+                            egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                ..
+                            } => {
+                                waiting = false;
+                                break;
+                            }
+                            egui::Event::Key {
+                                key,
+                                physical_key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                            } => super::hotkeys::key_code(physical_key.unwrap_or(key))
+                                .map(|key| (key, modifiers)),
+                            egui::Event::PointerButton {
+                                pos,
+                                button,
+                                pressed: true,
+                                modifiers,
+                            } if was_waiting => {
+                                let local_pos = ui
+                                    .ctx()
+                                    .layer_transform_from_global(response.layer_id)
+                                    .map_or(pos, |t| t * pos);
+                                if button == egui::PointerButton::Primary
+                                    && !response.rect.contains(local_pos)
+                                {
+                                    waiting = false;
+                                    break;
+                                }
+                                Some((
+                                    match button {
+                                        egui::PointerButton::Primary => 1,
+                                        egui::PointerButton::Secondary => 2,
+                                        egui::PointerButton::Middle => 4,
+                                        egui::PointerButton::Extra1 => 5,
+                                        egui::PointerButton::Extra2 => 6,
+                                    },
+                                    modifiers,
+                                ))
+                            }
+                            _ => None,
                         };
                         if let Some((key,modifiers))=recorded {
                             #[cfg(windows)]
@@ -280,10 +332,13 @@ impl Fields {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(50));
                 }
+                let suppress_primary = (was_waiting || suppress_primary)
+                    && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
                 let suppress_secondary = (was_waiting || suppress_secondary)
                     && ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
                 ui.data_mut(|d| {
                     d.insert_temp(recording, waiting);
+                    d.insert_temp(primary_release, suppress_primary);
                     d.insert_temp(secondary_release, suppress_secondary);
                 });
             } else if field.kind == "file" || field.kind == "choice" {
@@ -294,6 +349,7 @@ impl Fields {
                     .unwrap_or_else(|| value.as_str().unwrap_or("未选择").to_owned());
                 egui::ComboBox::from_id_salt("choice")
                     .width(width)
+                    .truncate()
                     .selected_text(selected)
                     .show_ui(ui, |ui| {
                         if options.is_empty() {
@@ -319,6 +375,7 @@ impl Fields {
                 egui::ComboBox::from_id_salt("multi")
                     .width(width)
                     .height(320.0)
+                    .truncate()
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .selected_text(text)
                     .show_ui(ui, |ui| {

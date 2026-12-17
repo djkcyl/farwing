@@ -254,9 +254,12 @@ impl FullscreenChrome {
         }
         let now = Instant::now();
         let hovering = self.owns_pointer(ctx, mouse_grabbed);
-        let menu_open =
-            menu_open || ctx.any_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some());
-        let busy = menu_open || pending || ctx.input(|i| i.pointer.any_down());
+        let menu_open = menu_open
+            || egui::Popup::is_any_open(ctx)
+            || ctx.any_popup_open()
+            || ctx.memory(|m| m.top_modal_layer().is_some());
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        let busy = menu_open || pending || ctx.dragged_id().is_some() || (hovering && pointer_down);
         if hovering || busy {
             self.last_used = Some(now);
         }

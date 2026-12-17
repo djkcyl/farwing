@@ -115,6 +115,12 @@ pub(crate) fn modes(source: &str) -> Result<Vec<Mode>> {
         .unwrap_or_default())
 }
 
+/// Windows headless `QueryDisplayConfig` returns `ERROR_GEN_FAILURE` while no
+/// monitor is attached; RandR never produces that error.
+pub(crate) fn is_gen_failure(_error: &anyhow::Error) -> bool {
+    false
+}
+
 pub(crate) fn identity(name: &str) -> String {
     format!("x11/{name}")
 }
@@ -225,6 +231,12 @@ impl Topology {
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .is_some_and(|reply| reply.present)
+    }
+
+    /// Active outputs, or an empty topology when headless. RandR already
+    /// returns zero outputs without error when no display is active.
+    pub(crate) fn query_active_or_empty() -> Result<Self> {
+        Self::query(true)
     }
 
     pub(crate) fn query(active_only: bool) -> Result<Self> {

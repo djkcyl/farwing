@@ -238,6 +238,7 @@ pub(crate) struct UiPresenter {
     pending_output: Option<RendererOutput>,
     size: PhysicalSize<u32>,
     configured: bool,
+    presented_once: bool,
     /// Since when every video upload has failed for lack of memory.
     upload_failing_since: Option<Instant>,
 }
@@ -269,14 +270,20 @@ impl UiPresenter {
             pending_output: None,
             size,
             configured: true,
+            presented_once: false,
             upload_failing_since: None,
         })
+    }
+
+    pub(crate) fn is_attached(&self) -> bool {
+        self.surface.is_some() && self.presented_once
     }
 
     /// 窗口要销毁了（主窗口收进托盘）：放掉 surface，绘制资源留下。
     pub(crate) fn detach(&mut self) {
         self.surface = None;
         self.configured = false;
+        self.presented_once = false;
     }
 
     /// 托盘再打开时的窗口接上：同一个设备、同一套表面格式，绘制资源原样用。
@@ -539,6 +546,7 @@ impl UiPresenter {
         // if any is still pending.
         output.textures_delta.clear();
         self.queue.present(frame);
+        self.presented_once = true;
         // Nothing else reclaims what a finished submission held. Each frame's
         // `write_texture` takes a staging buffer from the device, and neither
         // submitting nor presenting hands it back -- only maintaining the device

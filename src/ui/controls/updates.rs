@@ -55,20 +55,8 @@ pub(crate) fn update_device_row(ui: &mut egui::Ui, alias: &str, version: &str) {
                     .max_rect(name_rect)
                     .layout(egui::Layout::left_to_right(Align::Center)),
             );
-            let name_response = name_ui
+            name_ui
                 .add(egui::Label::new(RichText::new(alias).size(theme::COMPACT_TEXT)).truncate());
-            if painter
-                .layout_no_wrap(
-                    alias.to_owned(),
-                    FontId::proportional(theme::COMPACT_TEXT),
-                    theme::TEXT,
-                )
-                .size()
-                .x
-                > name_rect.width()
-            {
-                name_response.on_hover_text(alias);
-            }
             let version_rect =
                 Rect::from_min_max(pos2(rect.right() - version_width, rect.top()), rect.max);
             let mut version_ui = ui.new_child(

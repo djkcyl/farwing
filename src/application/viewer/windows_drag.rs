@@ -105,6 +105,10 @@ impl WindowDrag {
             .movable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    crate::ui::controls::configure(
+                        ui.style_mut(),
+                        crate::ui::controls::COMPACT_HEIGHT,
+                    );
                     ui.set_max_width(360.);
                     if let Some(ticket) = &state.preview {
                         let snapshot = ticket.snapshot();
@@ -117,7 +121,7 @@ impl WindowDrag {
                     }
                     let mut dismiss_official = Vec::new();
                     for (index, (ticket, _)) in state.official.iter().enumerate() {
-                        ui.horizontal(|ui| match ticket.state() {
+                        match ticket.state() {
                             SubmissionState::Preparing => {
                                 ui.label("正在准备文件…");
                             }
@@ -131,12 +135,11 @@ impl WindowDrag {
                                 ui.label("文件已接收");
                             }
                             SubmissionState::Failed(error) => {
-                                ui.label(error);
-                                if ui.button("关闭").clicked() {
+                                if drag_notice_row(ui, &error, true, None) {
                                     dismiss_official.push(index);
                                 }
                             }
-                        });
+                        }
                     }
                     for index in dismiss_official.into_iter().rev() {
                         state.official.remove(index);
@@ -144,46 +147,75 @@ impl WindowDrag {
                     let mut dismiss = Vec::new();
                     for (index, ticket) in state.transfers.iter().enumerate() {
                         let snapshot = ticket.snapshot();
-                        ui.horizontal(|ui| {
-                            if snapshot.stage == Stage::Failed {
-                                ui.label(snapshot.error.as_deref().unwrap_or("文件拖放失败"));
-                                if ui.button("关闭").clicked() {
-                                    dismiss.push(index);
-                                }
-                            } else {
-                                ui.label(match snapshot.stage {
-                                    Stage::Preparing => "正在准备文件…".to_owned(),
-                                    Stage::Dragging if snapshot.effect == COPY => {
-                                        "松开以复制到此处".to_owned()
-                                    }
-                                    Stage::Dragging => "此处不能接收文件".to_owned(),
-                                    Stage::Returning => "正在交还原拖动…".to_owned(),
-                                    Stage::Submitted => "等待目标接收…".to_owned(),
-                                    _ => format!(
-                                        "正在复制文件 · {:.1} MiB",
-                                        snapshot.bytes_read as f64 / 1048576.
-                                    ),
-                                });
-                                if ui.button("取消").clicked() {
-                                    ticket.cancel();
-                                }
+                        if snapshot.stage == Stage::Failed {
+                            if drag_notice_row(
+                                ui,
+                                snapshot.error.as_deref().unwrap_or("文件拖放失败"),
+                                true,
+                                None,
+                            ) {
+                                dismiss.push(index);
                             }
-                        });
+                        } else {
+                            let status = match snapshot.stage {
+                                Stage::Preparing => "正在准备文件…".to_owned(),
+                                Stage::Dragging if snapshot.effect == COPY => {
+                                    "松开以复制到此处".to_owned()
+                                }
+                                Stage::Dragging => "此处不能接收文件".to_owned(),
+                                Stage::Returning => "正在交还原拖动…".to_owned(),
+                                Stage::Submitted => "等待目标接收…".to_owned(),
+                                _ => format!(
+                                    "正在复制文件 · {:.1} MiB",
+                                    snapshot.bytes_read as f64 / 1048576.
+                                ),
+                            };
+                            if drag_notice_row(ui, &status, false, Some("取消")) {
+                                ticket.cancel();
+                            }
+                        }
                     }
                     for index in dismiss.into_iter().rev() {
                         state.transfers.remove(index);
                     }
                     if let Some(error) = state.error.clone() {
-                        ui.horizontal(|ui| {
-                            ui.label(error);
-                            if ui.button("关闭").clicked() {
-                                state.error = None;
-                            }
-                        });
+                        if drag_notice_row(ui, &error, true, None) {
+                            state.error = None;
+                        }
                     }
                 });
             });
     }
+}
+
+fn drag_notice_row(ui: &mut egui::Ui, text: &str, error: bool, action: Option<&str>) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width(if action.is_some() { 268.0 } else { 304.0 });
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).color(if error {
+                    crate::ui::theme::RED
+                } else {
+                    crate::ui::theme::TEXT
+                }))
+                .wrap(),
+            );
+        });
+        if let Some(label) = action {
+            clicked = ui
+                .add(
+                    crate::ui::controls::secondary(label)
+                        .min_size(egui::vec2(0.0, crate::ui::controls::COMPACT_HEIGHT)),
+                )
+                .clicked();
+        } else {
+            clicked =
+                crate::ui::controls::close_button(ui, "关闭", crate::ui::controls::COMPACT_HEIGHT)
+                    .clicked();
+        }
+    });
+    clicked
 }
 impl State {
     fn point(&self, point: POINTL) -> Option<Point> {

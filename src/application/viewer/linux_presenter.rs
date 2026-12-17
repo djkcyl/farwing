@@ -2592,7 +2592,7 @@ impl Player {
                 .mouse()
                 .send_ctrl_alt_del(self.owner);
         }
-        super::show_performance_overlay(
+        if let Some(perf_action) = super::show_performance_overlay(
             ui.ctx(),
             &self.session.performance,
             &self.session.stream_control.audio(),
@@ -2601,7 +2601,18 @@ impl Player {
             self.video_rect
                 .unwrap_or_else(|| ui.available_rect_before_wrap()),
             "linux-player",
-        );
+        ) {
+            match perf_action {
+                super::hud::PerformanceOverlayAction::Close => {
+                    self.session
+                        .stream_control
+                        .set_performance_always_visible(false);
+                }
+                super::hud::PerformanceOverlayAction::Compact => {
+                    self.set_performance_mode(PerformancePanelMode::Compact);
+                }
+            }
+        }
         if self.focused && !self.stream_control_ui.open && !self.privacy_panel.open {
             super::polling_warning::show(
                 ui.ctx(),
@@ -2773,6 +2784,19 @@ impl Player {
 
         // 全屏放在最右：没有键盘（触屏、游戏模式）也能进出全屏。Windows 同位置。
         let fullscreen = window.fullscreen().is_some();
+        let fullscreen_key =
+            crate::application::viewer_shortcuts::label(ViewerShortcut::Fullscreen);
+        let fullscreen_hint = if fullscreen {
+            if fullscreen_key != "未绑定" {
+                format!("退出全屏（{fullscreen_key}）")
+            } else {
+                "退出全屏".to_owned()
+            }
+        } else if fullscreen_key != "未绑定" {
+            format!("切换全屏（{fullscreen_key}）")
+        } else {
+            "切换全屏".to_owned()
+        };
         if caption_button(
             &mut row,
             if fullscreen {
@@ -2781,7 +2805,7 @@ impl Player {
                 ViewerCaptionIcon::Fullscreen
             },
             fullscreen,
-            if fullscreen { "退出全屏" } else { "全屏" },
+            &fullscreen_hint,
         )
         .clicked()
         {
@@ -3135,6 +3159,7 @@ impl Player {
                                 crate::ui::controls::screen_tab(
                                     ui,
                                     &name,
+                                    &name,
                                     selected == id,
                                     pending == Some(id) || control.display_change_pending(id),
                                     !software,
@@ -3142,7 +3167,6 @@ impl Player {
                                 )
                             })
                             .inner;
-                        let response = response.on_hover_text(&name);
                         if close_clicked {
                             super::stream_menu::topology_menu::request(
                                 ui.ctx(),
@@ -3657,7 +3681,46 @@ impl Player {
                 self.request_close(window);
             }
             ViewerShortcut::Performance => {
-                self.set_performance_mode(self.performance_mode.next());
+                let prefs = self.session.stream_control.device_preferences();
+                if !prefs.performance_always_visible {
+                    self.set_performance_mode(PerformancePanelMode::Compact);
+                    self.session
+                        .stream_control
+                        .set_performance_always_visible(true);
+                } else if prefs.performance_mode == PerformancePanelMode::Compact {
+                    self.set_performance_mode(PerformancePanelMode::Detailed);
+                } else {
+                    self.set_performance_mode(PerformancePanelMode::Compact);
+                    self.session
+                        .stream_control
+                        .set_performance_always_visible(false);
+                }
+            }
+            ViewerShortcut::PrevScreen | ViewerShortcut::NextScreen => {
+                if self.is_pending() || self.tabs.len() <= 1 {
+                    return;
+                }
+                let delta: isize = if action == ViewerShortcut::PrevScreen {
+                    -1
+                } else {
+                    1
+                };
+                let selected = self.session.screen_id();
+                let current = self.tabs.iter().position(|id| *id == selected).unwrap_or(0) as isize;
+                let next_index = (current + delta).rem_euclid(self.tabs.len() as isize) as usize;
+                let next_id = self.tabs[next_index];
+                if next_id == selected {
+                    return;
+                }
+                self.stream_control_ui.open = false;
+                self.privacy_panel.open = false;
+                if let Err(error) = self.select(next_id, window) {
+                    self.failed_screen = Some(self.failed_screen_for(next_id));
+                    self.report(
+                        "显示器操作失败",
+                        format!("切到显示器 {next_id} 失败：{error:#}"),
+                    );
+                }
             }
         }
     }

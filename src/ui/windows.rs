@@ -985,10 +985,21 @@ impl ApplicationHandler<Event> for Windows {
                             Err(error) => tracing::warn!(%error, "could not create tray icon"),
                         }
                     }
-                    state.window.set_visible(true);
-                    state.window.set_minimized(false);
-                    state.window.focus_window();
-                    state.context.request_repaint();
+                    if !state.presenter.is_attached() {
+                        state.show_after_present = true;
+                        state.focus_after_present = true;
+                        state.window.set_minimized(false);
+                        state.schedule(Instant::now());
+                        state.context.request_repaint();
+                    } else {
+                        state.show_after_present = false;
+                        state.focus_after_present = false;
+                        state.window.set_visible(true);
+                        state.window.set_minimized(false);
+                        state.window.focus_window();
+                        state.schedule(Instant::now());
+                        state.context.request_repaint();
+                    }
                 } else if self.main.hidden.is_some()
                     && let Err(error) = self.main.create(event_loop)
                 {

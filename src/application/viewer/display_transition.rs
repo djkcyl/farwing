@@ -22,7 +22,8 @@ pub(super) fn show(
             ui.set_min_size(viewport.size());
             ui.set_clip_rect(viewport);
             ui.painter().rect_filled(viewport, 0.0, theme::VIEWER_SCRIM);
-            ui.allocate_rect(viewport, egui::Sense::click());
+            ui.allocate_rect(viewport, egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::Default);
             let card = egui::Rect::from_center_size(
                 viewport.center(),
                 egui::vec2(viewport.width().min(280.0), 152.0),

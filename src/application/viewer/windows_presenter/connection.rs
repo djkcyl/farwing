@@ -773,8 +773,11 @@ impl WindowsConnectionApp {
         if matches!(
             self.progress.current.state,
             crate::application::viewer::ConnectionProgressState::Failed
-        ) {
-            self.audio = None;
+        ) && self.audio.take().is_some()
+        {
+            restore_video_window_constraints(window);
+            let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+            super::chrome::fit_window_in_work_area(window, false);
         }
         let started = Instant::now();
         let input = self.egui_winit.take_egui_input(window);

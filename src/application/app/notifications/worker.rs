@@ -85,6 +85,7 @@ impl Worker {
                 }
                 if attempted_revision != revision {
                     initialization_error = None;
+                    last_error = None;
                     attempted_revision = revision;
                 }
                 let result = (|| -> Result<()> {

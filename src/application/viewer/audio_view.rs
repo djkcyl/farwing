@@ -80,7 +80,11 @@ impl AudioView {
         let audio = self.control.audio();
         let status = audio.snapshot();
         let mut settings = audio.settings();
-        if !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
+        if !ui.ctx().egui_wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.ctx().any_popup_open()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+        {
             let mut toggle = false;
             ui.input_mut(|input| {
                 input.events.retain(|event| {
@@ -154,18 +158,27 @@ impl AudioView {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn_size = vec2(60.0, controls::COMPACT_HEIGHT);
                         if !self.compact {
-                            close = ui.button("断开").clicked();
+                            close = ui
+                                .add(controls::danger("断开").min_size(btn_size))
+                                .clicked();
                         }
-                        if ui.button("恢复画面").clicked() {
+                        if ui
+                            .add(controls::secondary("恢复画面").min_size(btn_size))
+                            .clicked()
+                        {
                             self.control.request_audio_only(false);
                         }
                         if ui
-                            .button(if self.compact {
-                                "完整模式"
-                            } else {
-                                "精简模式"
-                            })
+                            .add(
+                                controls::secondary(if self.compact {
+                                    "完整模式"
+                                } else {
+                                    "精简模式"
+                                })
+                                .min_size(btn_size),
+                            )
                             .clicked()
                         {
                             self.compact = !self.compact;
@@ -219,12 +232,20 @@ impl AudioView {
             if let Some(error) = error {
                 ui.menu_button(RichText::new(text).size(theme::SMALL).color(color), |ui| {
                     ui.set_width(280.0);
+                    let max_scroll = (ui.ctx().content_rect().height() - 68.0).clamp(32.0, 150.0);
                     egui::ScrollArea::vertical()
-                        .max_height(150.0)
+                        .max_height(max_scroll)
                         .show(ui, |ui| {
                             ui.label(error);
                         });
-                    if status.error.is_some() && ui.button("重试音频设备").clicked() {
+                    if status.error.is_some()
+                        && ui
+                            .add(
+                                controls::secondary("重试音频设备")
+                                    .min_size(vec2(64.0, controls::COMPACT_HEIGHT)),
+                            )
+                            .clicked()
+                    {
                         self.control.audio().retry();
                         ui.close();
                     }
@@ -260,23 +281,25 @@ impl AudioView {
 
     fn playback_controls(ui: &mut egui::Ui, settings: &mut crate::media::audio::AudioSettings) {
         ui.horizontal(|ui| {
-            let response = ui.add_sized(
-                vec2(36.0, 36.0),
-                egui::Button::new("")
-                    .fill(theme::ACCENT)
-                    .corner_radius(18.0),
-            );
-            let c = response.rect.center();
+            let (btn_rect, response) =
+                ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let fill = if response.is_pointer_button_down_on() {
+                theme::ACCENT_ACTIVE
+            } else if response.hovered() {
+                theme::ACCENT_HOVER
+            } else {
+                theme::ACCENT
+            };
+            ui.painter().circle_filled(btn_rect.center(), 18.0, fill);
+            let c = btn_rect.center();
+            let toggle_hint = if settings.muted {
+                "继续监听（Space）"
+            } else {
+                "暂停监听（Space）"
+            };
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    true,
-                    if settings.muted {
-                        "继续监听"
-                    } else {
-                        "暂停监听"
-                    },
-                )
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, toggle_hint)
             });
             if settings.muted {
                 ui.painter().add(egui::Shape::convex_polygon(
@@ -285,7 +308,7 @@ impl AudioView {
                         c + vec2(8.0, 0.0),
                         c + vec2(-4.0, 8.0),
                     ],
-                    theme::TEXT,
+                    egui::Color32::WHITE,
                     Stroke::NONE,
                 ));
             } else {
@@ -293,7 +316,7 @@ impl AudioView {
                     ui.painter().rect_filled(
                         Rect::from_center_size(c + vec2(x, 0.0), vec2(3.0, 15.0)),
                         1.0,
-                        theme::TEXT,
+                        egui::Color32::WHITE,
                     );
                 }
             }
@@ -307,26 +330,25 @@ impl AudioView {
                 } if *repeat || !modifiers.is_none())
                 })
             });
-            if response.clicked() && !other_key {
+            if response.on_hover_text(toggle_hint).clicked() && !other_key {
                 settings.muted = !settings.muted;
             }
-            ui.spacing_mut().slider_width = (ui.available_width() - 58.0).max(80.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(80.0);
             ui.add(
                 egui::Slider::new(&mut settings.volume, 0..=crate::media::audio::MAX_VOLUME)
                     .show_value(false)
                     .trailing_fill(true)
                     .handle_shape(egui::style::HandleShape::Circle),
-            );
+            )
+            .on_hover_text("拖动调节监听音量（最高 200% 增益）");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
+                let vol_resp = ui
                     .add(
-                        egui::Button::new(
-                            RichText::new(format!("{}%", settings.volume)).size(theme::SECTION),
-                        )
-                        .frame(false),
+                        crate::ui::controls::quiet_button(&format!("{}%", settings.volume))
+                            .min_size(vec2(48.0, theme::COMPACT_HEIGHT)),
                     )
-                    .double_clicked()
-                {
+                    .on_hover_text("双击恢复 100% 音量");
+                if vol_resp.double_clicked() {
                     settings.volume = 100;
                 }
             });
@@ -342,7 +364,7 @@ impl AudioView {
         let selected = audio.selected_output();
         egui::Frame::new()
             .fill(theme::SURFACE)
-            .corner_radius(6.0)
+            .corner_radius(theme::CONTROL_RADIUS)
             .stroke(Stroke::new(1.0, theme::LINE))
             .inner_margin(2)
             .show(ui, |ui| {
@@ -578,6 +600,7 @@ impl AudioView {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .small_button(format!("{:.0}×", self.waveform_zoom))
+                    .on_hover_text("切换波形纵向缩放（1× / 2× / 4× / 8×）")
                     .clicked()
                 {
                     self.waveform_zoom = if self.waveform_zoom >= 8.0 {

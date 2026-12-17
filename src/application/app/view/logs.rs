@@ -44,7 +44,7 @@ impl DeviceCenterApp {
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .button("打开日志文件夹")
+                    .add(crate::ui::controls::secondary("打开日志文件夹"))
                     .on_hover_text(snapshot.directory.display().to_string())
                     .clicked()
                     && let Err(e) = logging::open_directory()
@@ -57,33 +57,45 @@ impl DeviceCenterApp {
         self.diagnostic_export(ui);
         ui.add_space(8.0);
         let state = &mut self.center_ui.logs;
+        let dirty = state.draft != state.baseline;
         ui.horizontal(|ui| {
-            if ui.add(primary("保存")).clicked() {
-                match logging::apply(state.draft.as_ref().unwrap().clone()) {
-                    Ok(()) => {
-                        let saved = logging::snapshot().unwrap().settings;
-                        state.baseline = Some(saved.clone());
-                        state.draft = Some(saved);
-                        state.message = Some((true, "已保存".into()));
-                    }
-                    Err(e) => state.message = Some((false, format!("保存失败：{e:#}"))),
-                }
-            }
-            if ui.button("恢复默认").clicked() {
+            if ui
+                .add(crate::ui::controls::quiet_button("恢复默认"))
+                .on_hover_text("恢复默认日志级别，保存后生效")
+                .clicked()
+            {
                 state.draft = Some(Settings::default());
                 state.message = None;
             }
-            if ui
-                .add_enabled(state.draft != state.baseline, egui::Button::new("撤销修改"))
-                .clicked()
-            {
-                state.draft = Some(snapshot.settings.clone());
-                state.baseline = Some(snapshot.settings.clone());
-                state.message = None;
+            if dirty {
+                ui.label(
+                    RichText::new("未保存")
+                        .size(crate::ui::theme::SMALL)
+                        .color(AMBER),
+                );
             }
-            if state.draft != state.baseline {
-                ui.label(RichText::new("未保存").small().color(AMBER));
-            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(dirty, primary("保存"))
+                    .on_disabled_hover_text("当前没有未保存的日志设置更改")
+                    .clicked()
+                {
+                    match logging::apply(state.draft.as_ref().unwrap().clone()) {
+                        Ok(()) => {
+                            let saved = logging::snapshot().unwrap().settings;
+                            state.baseline = Some(saved.clone());
+                            state.draft = Some(saved);
+                            state.message = Some((true, "已保存".into()));
+                        }
+                        Err(e) => state.message = Some((false, format!("保存失败：{e:#}"))),
+                    }
+                }
+                if dirty && ui.add(crate::ui::controls::secondary("撤销修改")).clicked() {
+                    state.draft = Some(snapshot.settings.clone());
+                    state.baseline = Some(snapshot.settings.clone());
+                    state.message = None;
+                }
+            });
         });
         if let Some((ok, message)) = state.message.take() {
             crate::ui::controls::notice(
@@ -124,13 +136,41 @@ impl DeviceCenterApp {
                 level_picker(ui, "dependency-level", &mut draft.dependencies);
             });
             ui.add_space(12.0);
-            ui.add(
-                singleline_input(&mut state.search)
-                    .hint_text("搜索模块")
-                    .desired_width(ui.available_width()),
-            );
+            ui.horizontal(|ui| {
+                let clear_width = if state.search.is_empty() { 0.0 } else { 64.0 };
+                ui.add(
+                    singleline_input(&mut state.search)
+                        .hint_text("搜索模块")
+                        .desired_width((ui.available_width() - clear_width).max(160.0)),
+                );
+                if !state.search.is_empty()
+                    && ui
+                        .add(
+                            crate::ui::controls::quiet_button("清除")
+                                .min_size(vec2(56.0, crate::ui::controls::HEIGHT)),
+                        )
+                        .clicked()
+                {
+                    state.search.clear();
+                }
+            });
             let search = state.search.trim().to_lowercase();
+            let mut matched_any = false;
             for external in [false, true] {
+                let modules: Vec<_> = logging::MODULES
+                    .iter()
+                    .filter(|m| {
+                        m.external == external
+                            && (search.is_empty()
+                                || format!("{} {}", m.name, m.targets.join(" "))
+                                    .to_lowercase()
+                                    .contains(&search))
+                    })
+                    .collect();
+                if modules.is_empty() {
+                    continue;
+                }
+                matched_any = true;
                 ui.add_space(12.0);
                 ui.label(
                     RichText::new(if external {
@@ -140,13 +180,7 @@ impl DeviceCenterApp {
                     })
                     .strong(),
                 );
-                for module in logging::MODULES.iter().filter(|m| {
-                    m.external == external
-                        && (search.is_empty()
-                            || format!("{} {}", m.name, m.targets.join(" "))
-                                .to_lowercase()
-                                .contains(&search))
-                }) {
+                for module in modules {
                     ui.push_id(module.id, |ui| {
                         ui.horizontal(|ui| {
                             let width = (ui.available_width() - 166.0).max(180.0);
@@ -170,7 +204,8 @@ impl DeviceCenterApp {
                                         egui::Label::new(
                                             RichText::new(targets).monospace().small().color(MUTED),
                                         )
-                                        .truncate(),
+                                        .truncate()
+                                        .show_tooltip_when_elided(false),
                                     )
                                     .on_hover_text(module.targets.join("\n"));
                                 },
@@ -195,6 +230,16 @@ impl DeviceCenterApp {
                         ui.separator();
                     });
                 }
+            }
+            if !matched_any {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("没有匹配的日志模块").color(MUTED));
+                    ui.add_space(8.0);
+                    if ui.add(crate::ui::controls::secondary("清除搜索")).clicked() {
+                        state.search.clear();
+                    }
+                });
             }
         });
     }

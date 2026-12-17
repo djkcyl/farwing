@@ -102,12 +102,13 @@ pub(super) fn show(
     monitor: &PerformanceMonitor,
     s: &PerformanceSnapshot,
     id: &'static str,
-) {
+) -> Option<super::hud::PerformanceOverlayAction> {
     let key = egui::Id::new((ctx.viewport_id(), id, "performance-trends"));
     let mut panel = ctx.data_mut(|d| d.get_temp::<Panel>(key).unwrap_or_default());
     panel.sample(monitor.history_identity(), s);
     ctx.request_repaint_after(Duration::from_millis(250));
     let width = theme::PERFORMANCE_WIDTH.min((ctx.content_rect().width() - 56.0).max(340.0));
+    let mut action = None;
     egui::Window::new("性能监控")
         .id(egui::Id::new((id, "monitor")))
         .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
@@ -123,6 +124,21 @@ pub(super) fn show(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("性能监控").size(theme::COMPACT_TEXT).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if controls::close_button(ui, "隐藏性能监控", controls::COMPACT_HEIGHT)
+                        .clicked()
+                    {
+                        action = Some(super::hud::PerformanceOverlayAction::Close);
+                    }
+                    if ui
+                        .add(
+                            controls::quiet_button("精简")
+                                .min_size(egui::vec2(44.0, controls::COMPACT_HEIGHT)),
+                        )
+                        .on_hover_text("切换为精简性能简报")
+                        .clicked()
+                    {
+                        action = Some(super::hud::PerformanceOverlayAction::Compact);
+                    }
                     ui.label(
                         RichText::new(format_uptime(s.uptime))
                             .monospace()
@@ -211,6 +227,7 @@ pub(super) fn show(
                 });
         });
     ctx.data_mut(|d| d.insert_temp(key, panel));
+    action
 }
 
 fn ms(value: Option<f64>) -> String {
