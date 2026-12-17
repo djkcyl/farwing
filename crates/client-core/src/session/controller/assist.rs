@@ -64,10 +64,12 @@ impl AssistConnection {
                 .clone()
                 .context(t().session.error_cannot_resume)?;
             match cancellable(cancel, client.assist_refetch(&session_id)).await {
-                Ok(ticket) => AssistJoined {
-                    ticket,
-                    ..previous.clone()
-                },
+                Ok(ticket) => {
+                    let resumed = AssistJoined { ticket, ..previous.clone() };
+                    #[cfg(target_os = "linux")]
+                    validate_target(&self.request, &resumed, controller_id)?;
+                    resumed
+                }
                 // The server session ended with the host (restart, sleep):
                 // ask the same verified device again with this session's code.
                 Err(error) if session_ended(&error) => {
@@ -76,22 +78,33 @@ impl AssistConnection {
                     self.request
                         .expected_publisher_id
                         .get_or_insert_with(|| previous.host.device_id.clone());
-                    authorize(client, &self.request, visit, reporter, cancel, history).await?
+                    authorize(
+                        client,
+                        &self.request,
+                        #[cfg(target_os = "linux")]
+                        controller_id,
+                        visit,
+                        reporter,
+                        cancel,
+                        history,
+                    ).await?
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            authorize(client, &self.request, visit, reporter, cancel, history).await?
+            authorize(
+                client,
+                &self.request,
+                #[cfg(target_os = "linux")]
+                controller_id,
+                visit,
+                reporter,
+                cancel,
+                history,
+            ).await?
         };
-        reply.validate(controller_id)?;
-        if self
-            .request
-            .expected_publisher_id
-            .as_ref()
-            .is_some_and(|id| id != &reply.host.device_id)
-        {
-            bail!("{}", t().session.error_entry_identity_changed);
-        }
+        #[cfg(not(target_os = "linux"))]
+        validate_target(&self.request, &reply, controller_id)?;
         if reply.host.alias.trim().is_empty() {
             reply.host.alias = target_label(&self.request.target);
         }
@@ -147,9 +160,28 @@ fn session_ended(error: &anyhow::Error) -> bool {
     })
 }
 
+fn validate_target(request: &AssistRequest, reply: &AssistJoined, controller_id: &str) -> Result<()> {
+    reply.validate(controller_id)?;
+    #[cfg(target_os = "linux")]
+    if !crate::account::assist::is_short_number(&request.target)
+        && request.target != reply.host.device_id
+    {
+        bail!("{}", t().session.error_entry_identity_changed);
+    }
+    if request
+        .expected_publisher_id
+        .as_ref()
+        .is_some_and(|id| id != &reply.host.device_id)
+    {
+        bail!("{}", t().session.error_entry_identity_changed);
+    }
+    Ok(())
+}
+
 async fn authorize<D: AccountDevice>(
     client: &AccountSession<D>,
     request: &AssistRequest,
+    #[cfg(target_os = "linux")] controller_id: &str,
     visit: &str,
     reporter: Option<&ConnectionProgressReporter>,
     cancel: &CancellationToken,
@@ -239,6 +271,9 @@ async fn authorize<D: AccountDevice>(
         )
         .await?;
         check_key(&joined.host.device_id, &joined.host.public_key)?;
+        // A rejected or redirected grant must not overwrite Linux's paired host history.
+        #[cfg(target_os = "linux")]
+        validate_target(request, &joined, controller_id)?;
         joined.pake_key = key;
         // Listed under "最近与收藏", and reached without a code next time
         // when the host trusts this device.

@@ -3,9 +3,10 @@ use crate::i18n::t;
 use crate::account::client::AuthenticatedClient;
 use crate::session::controller::ControllerConnection;
 use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::{Arc, Weak},
 };
 use tokio::sync::mpsc;
@@ -211,7 +212,21 @@ async fn connect(
         "{}", t().features.transfer_device_not_available
     );
     let policy = client.feature_catalog().policy_for(d);
-    ControllerConnection::connect_files(client, d, policy, options, stop).await
+    let connection = ControllerConnection::connect_files(client, d, policy, options, stop).await?;
+    let ready = tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(anyhow::anyhow!("{}", t().features.transfer_cancelled)),
+        result = connection.wait_port_mapping_ready() => result,
+    };
+    if let Err(error) = ready {
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    if !connection.stream_control_handle().file_transfer().supported() {
+        let _ = connection.close().await;
+        anyhow::bail!("{}", t().features.transfer_host_unsupported);
+    }
+    Ok(connection)
 }
 async fn run(
     client: Arc<AuthenticatedClient>,
@@ -242,6 +257,11 @@ async fn run(
     let mut end: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut running = HashMap::<String, (CancellationToken, tokio::task::JoinHandle<()>)>::new();
     let mut connecting = false;
+    #[cfg(target_os = "linux")]
+    let mut attempt: Option<(
+        CancellationToken,
+        tokio::task::JoinHandle<Result<ControllerConnection>>,
+    )> = None;
     let mut had_window = false;
     let mut tick = tokio::time::interval(Duration::from_millis(150));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -269,37 +289,50 @@ async fn run(
         {
             connecting = false;
         }
-        if connecting && !stop.is_cancelled() {
+        #[cfg(windows)]
+        let completed_attempt = if connecting && !stop.is_cancelled() {
             {
                 let mut s = lock(&state);
                 s.connecting = true;
                 s.error = None;
             }
             let attempt_stop = stop.child_token();
-            let attempt_future = async {
-                let c = connect(&client, &device, options, &attempt_stop).await?;
-                let ready = tokio::select! {biased;_=attempt_stop.cancelled()=>Err(anyhow::anyhow!("{}", t().features.transfer_cancelled)),v=c.wait_port_mapping_ready()=>v};
-                if let Err(e) = ready {
-                    let _ = c.close().await;
-                    return Err(e);
-                }
-                if !c.stream_control_handle().file_transfer().supported() {
-                    let _ = c.close().await;
-                    anyhow::bail!("{}", t().features.transfer_host_unsupported);
-                }
-                Ok(c)
-            };
+            let attempt_future = connect(&client, &device, options, &attempt_stop);
             tokio::pin!(attempt_future);
-            let attempt = loop {
+            let result = loop {
                 tokio::select! {
-                    result=&mut attempt_future=>break result,
-                    changed=windows.changed()=>{
-                        if changed.is_err() || *windows.borrow() == 0 {attempt_stop.cancel();}
+                    result = &mut attempt_future => break result,
+                    changed = windows.changed() => {
+                        if changed.is_err() || *windows.borrow() == 0 {
+                            attempt_stop.cancel();
+                        }
                     }
                 }
             };
-            let cancelled = attempt_stop.is_cancelled();
-            match attempt {
+            Some((result, attempt_stop.is_cancelled()))
+        } else {
+            None
+        };
+        // Linux keeps dispatching local browse commands while connecting.
+        #[cfg(target_os = "linux")]
+        let completed_attempt = {
+            if !visible && let Some((cancel, _)) = &attempt {
+                cancel.cancel();
+            }
+            if attempt.as_ref().is_some_and(|(_, job)| job.is_finished()) {
+                let (cancel, job) = attempt.take().unwrap();
+                let result = job.await.map_err(anyhow::Error::from).and_then(|result| result);
+                Some((result, cancel.is_cancelled()))
+            } else {
+                None
+            }
+        };
+        if let Some((result, cancelled)) = completed_attempt {
+            match result {
+                #[cfg(target_os = "linux")]
+                Ok(connection) if cancelled => {
+                    let _ = connection.close().await;
+                }
                 Ok(c) => {
                     let w = c.stream_control_handle().file_transfer().clone();
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -317,8 +350,33 @@ async fn run(
                 Err(_) => {}
             }
             lock(&state).connecting = false;
-            connecting = cancelled && *windows.borrow() > 0 && !stop.is_cancelled();
+            #[cfg(windows)]
+            {
+                connecting = cancelled && *windows.borrow() > 0 && !stop.is_cancelled();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                connecting |= cancelled && visible && !stop.is_cancelled();
+            }
         }
+        #[cfg(target_os = "linux")]
+        if connecting && attempt.is_none() && !stop.is_cancelled() {
+            connecting = false;
+            let mut s = lock(&state);
+            s.connecting = true;
+            s.error = None;
+            let (client, device) = (client.clone(), device.clone());
+            let cancel = stop.child_token();
+            let token = cancel.clone();
+            attempt = Some((
+                cancel,
+                tokio::spawn(async move { connect(&client, &device, options, &token).await }),
+            ));
+        }
+        #[cfg(windows)]
+        let attempt_pending = false;
+        #[cfg(target_os = "linux")]
+        let attempt_pending = attempt.is_some();
         if wire.as_ref().is_some_and(|w| !w.allowed()) {
             for (c, _) in running.values() {
                 c.cancel();
@@ -413,7 +471,9 @@ async fn run(
         let queued = lock(&repo.records)
             .iter()
             .any(|r| r.state == TaskState::Queued);
-        if !attached && running.is_empty() && !queued && queries.is_empty() && commands.is_empty() {
+        if !attached && running.is_empty() && !queued && queries.is_empty()
+            && commands.is_empty() && !attempt_pending
+        {
             // Release only the file-transfer connection lease; viewing and port
             // forwarding keep their own leases on the shared device session.
             if let Some(tx) = end.take() {
@@ -427,8 +487,12 @@ async fn run(
             s.connected = false;
             s.connecting = false;
         }
-        let ticking =
-            attached || wire.is_some() || !running.is_empty() || !queries.is_empty() || connecting;
+        let ticking = attached
+            || wire.is_some()
+            || !running.is_empty()
+            || !queries.is_empty()
+            || connecting
+            || attempt_pending;
         let command = tokio::select! {
             biased;
             _=stop.cancelled()=>continue,
@@ -497,7 +561,7 @@ async fn run(
                         .retain(|key, _| records.iter().any(|r| r.key == *key));
                 }
                 Command::Connect => {
-                    if wire.is_none() {
+                    if wire.is_none() && !attempt_pending {
                         connecting = true;
                     }
                 }
@@ -620,7 +684,16 @@ async fn run(
                         let cleanup: Result<()> = async {
                             if r.direction == Direction::Download {
                                 if let Some(root) = &r.local_root {
+                                    #[cfg(windows)]
                                     storage::cleanup(root, &r.key, &r.partial)?;
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        if let Some(root) = storage::linux::resume_target(
+                                            std::path::Path::new(&r.destination), root,
+                                        )? {
+                                            storage::cleanup(&root, &r.key, &r.partial)?;
+                                        }
+                                    }
                                 }
                             } else if r.started {
                                 let w = wire.as_ref().context(t().features.transfer_device_not_connected)?;
@@ -675,6 +748,13 @@ async fn run(
             repo.report(format!("{e:#}"));
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some((cancel, job)) = attempt {
+        cancel.cancel();
+        if let Ok(Ok(connection)) = job.await {
+            let _ = connection.close().await;
+        }
+    }
     remote_query.cancel();
     local_query.cancel();
     if let Err(error) = pause_queued(&repo) {
@@ -717,11 +797,11 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
         Command::Delete(r, p, d) => (r, p, String::new(), if d { 3 } else { 2 }),
         _ => unreachable!(),
     };
-    if kind < 2 {
+    if kind < 2 && (remote || cfg!(windows)) {
         let n = storage::safe_relative(&name)?;
         ensure!(n.components().count() == 1, "{}", t().features.transfer_name_has_path);
     }
-    if kind != 0 {
+    if kind != 0 && (remote || cfg!(windows)) {
         ensure!(
             !path.trim_end_matches(['\\', '/']).is_empty()
                 && path.trim_end_matches(['\\', '/']) != ":"
@@ -737,7 +817,10 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
             _ => tasks::remove(wire, path, kind == 3, stop).await,
         };
     }
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let result = tokio::task::spawn_blocking(move || storage::linux::manage(&path, &name, kind, &stop)).await?;
+    #[cfg(windows)]
+    let result = tokio::task::spawn_blocking(move || -> Result<()> {
         let p = PathBuf::from(path);
         let parent = storage::canonical_dir(if kind == 0 {
             &p
@@ -770,5 +853,48 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
         }
         Ok(())
     })
-    .await?
+    .await?;
+    result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use super::super::{model::entry, storage::local_list};
+
+    #[test]
+    fn local_browser_manages_posix_names_without_following_a_link() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let roots = local_list(":/").unwrap();
+        assert!(roots.iter().any(|e| e.entry_type == entry::DRIVE && e.full_path == "/"));
+        local_list("/").unwrap();
+
+        let base = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("farwing-local-browser-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&base).unwrap();
+        let directory = base.join("dir");
+        let outside = base.join("outside");
+        fs::create_dir(&directory).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"keep").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let command = |c| runtime.block_on(manage(c, None, CancellationToken::new()));
+        let name = ". path\\with:spaces. ";
+        let directory_text = directory.to_str().unwrap().to_owned();
+        command(Command::Create(false, directory_text.clone(), name.into())).unwrap();
+        let listing = local_list(&directory_text).unwrap();
+        let shown = listing.iter().find(|e| e.name == name).unwrap();
+        assert_eq!(shown.full_path, directory.join(name).to_str().unwrap());
+        assert!(shown.hidden);
+        let renamed = "renamed\\child: ";
+        command(Command::Rename(false, shown.full_path.clone(), renamed.into())).unwrap();
+        let moved = directory.join(renamed);
+        symlink(&outside, moved.join("escape")).unwrap();
+        command(Command::Delete(false, moved.to_str().unwrap().into(), true)).unwrap();
+        assert!(!moved.exists());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
+        fs::remove_dir_all(base).unwrap();
+    }
 }

@@ -21,6 +21,7 @@ pub(crate) struct Snapshot {
     pub wallpaper_at: Option<i64>,
 }
 static STATE: LazyLock<Mutex<Snapshot>> = LazyLock::new(|| Mutex::new(Snapshot::default()));
+#[cfg(windows)]
 pub(crate) static REFRESH: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 pub(crate) fn snapshot() -> Snapshot {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -28,6 +29,7 @@ pub(crate) fn snapshot() -> Snapshot {
 pub(crate) fn update(action: impl FnOnce(&mut Snapshot)) {
     action(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()));
 }
+#[cfg(all(windows, feature = "host"))]
 pub(crate) fn replace(value: Snapshot) {
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = value;
 }

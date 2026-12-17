@@ -70,6 +70,7 @@ impl ControlEndpoints {
         Self {
             microphone: crate::media::microphone::Microphone::new(),
             clipboard: crate::features::clipboard::Clipboard::new(),
+            #[cfg(windows)]
             drag_drop: Default::default(),
             files: Arc::new(crate::features::file_transfer::Transport::default()),
             diagnostics: Default::default(),
@@ -114,6 +115,7 @@ impl DataChannels {
                 workers.spawn(async move { mapping.bind(&channel).await });
             }
             stream_control.file_transfer().bind(channel);
+            #[cfg(windows)]
             stream_control.drag_drop().bind(channel);
             stream_control.diagnostics().bind(channel);
             Self::install_handlers(
@@ -134,6 +136,8 @@ impl DataChannels {
         let text_channel = channel(label::SESSION);
         let bulk_channel = channel(label::BULK);
         let clipboard = clipboard_of(&stream_control);
+        #[cfg(target_os = "linux")]
+        workers.spawn(clipboard.clone().run_desktop());
         let session_channel = text_channel.clone();
         workers.spawn(clipboard.clone().sender(move |epoch, data| {
             let bulk = crate::features::clipboard::is_bulk(&data);
@@ -218,6 +222,7 @@ impl DataChannels {
         channel.on_close(Box::new(move || {
             if matches!(label.as_str(), label::SESSION | label::BULK) {
                 close_stream_control.file_transfer().close();
+                #[cfg(windows)]
                 if let Some(channel) = closed_channel.upgrade() {
                     close_stream_control.drag_drop().close(&channel);
                 }
@@ -253,8 +258,10 @@ impl DataChannels {
 
         let channel_label = channel.label().to_owned();
         let message_stream_control = stream_control;
+        #[cfg(windows)]
         let drag_channel = channel.downgrade();
         channel.on_message(Box::new(move |message| {
+            #[cfg(windows)]
             let drag_channel = drag_channel.clone();
             let mapping = Arc::clone(&port_mapping);
             let label = channel_label.clone();
@@ -265,6 +272,7 @@ impl DataChannels {
                     &message,
                     &stream_control,
                     &mapping,
+                    #[cfg(windows)]
                     drag_channel.upgrade(),
                 )
                 .await;
@@ -280,7 +288,7 @@ async fn route_message(
     data: &Bytes,
     stream_control: &StreamControlHandle,
     mapping: &Arc<crate::features::port_mapping::Transport>,
-    channel: Option<Channel>,
+    #[cfg(windows)] channel: Option<Channel>,
 ) {
     let route = match dispatch::controller(label, data) {
         Ok(route) => route,
@@ -290,6 +298,12 @@ async fn route_message(
         }
     };
     let result = match route {
+        #[cfg(target_os = "linux")]
+        Controller::Drag { bulk } => {
+            tracing::debug!(%label, bulk, "ignored native Windows drag frame");
+            Ok(())
+        }
+        #[cfg(windows)]
         Controller::Drag { bulk } => match channel {
             Some(channel) => stream_control
                 .drag_drop()
@@ -342,7 +356,11 @@ async fn route_message(
 /// The clipboard exchange of this connection: the viewer's, or the one
 /// `dev clipboard` installed.
 fn clipboard_of(stream_control: &StreamControlHandle) -> crate::features::clipboard::Clipboard {
-    crate::features::clipboard::dev_exchange().unwrap_or_else(|| stream_control.clipboard().clone())
+    #[cfg(windows)]
+    if let Some(clipboard) = crate::features::clipboard::dev_exchange() {
+        return clipboard;
+    }
+    stream_control.clipboard().clone()
 }
 
 fn receive_clipboard(
@@ -602,8 +620,10 @@ async fn recover_remote_input(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::{file_transfer, port_mapping};
+    use crate::features::file_transfer::{Inbound, wire};
+    use crate::features::port_mapping;
     use crate::protocol::host_event::encode_permissions;
+    use crate::transport::transfer::{Chunk, kind};
     use farwing_net::nat;
     use farwing_protocol::caps;
     use tokio_util::sync::CancellationToken;
@@ -635,7 +655,14 @@ mod tests {
         let local = peer::decode_hello(&control.hello_request(None).unwrap())?.unwrap();
         assert!(local.hello.has(feature::FILES));
         let route = async |label: &str, data: Vec<u8>| {
-            route_message(label, &Bytes::from(data), control, mapping, None).await;
+            route_message(
+                label,
+                &Bytes::from(data),
+                control,
+                mapping,
+                #[cfg(windows)]
+                None,
+            ).await;
         };
         let hello = peer::hello(&[peer::feature::FILES]);
         (channels.control_receiver)(0, &peer::hello_response(&hello, 1))?;
@@ -643,10 +670,27 @@ mod tests {
         route(label::SESSION, encode_permissions(grants.clone())).await;
         assert_eq!(control.granted(), Some(grants));
         let files = control.file_transfer();
-        let transfer = files.register(CancellationToken::new())?;
+        let mut transfer = files.register(CancellationToken::new())?;
         let credit = files.credit(&transfer).await? + 100;
-        route(label::BULK, file_transfer::wire::flow(transfer.id, credit)).await;
+        route(label::BULK, wire::flow(transfer.id, credit)).await;
         assert_eq!(files.credit(&transfer).await?, credit);
+
+        let chunk = Chunk {
+            stream: transfer.id,
+            kind: kind::FILE,
+            offset: 0,
+            data: Bytes::from_static(b"file"),
+            last: true,
+            entry: 2,
+        };
+        route(label::BULK, wire::chunk(&chunk)).await;
+        let received = tokio::time::timeout(Duration::from_secs(1), transfer.next()).await??;
+        assert!(matches!(received, Inbound::Chunk(value) if value == chunk));
+
+        let done = wire::ItemDone::new(transfer.id, 2, wire::code::OK);
+        route(label::SESSION, wire::item_done(done.clone())).await;
+        let received = tokio::time::timeout(Duration::from_secs(1), transfer.next()).await??;
+        assert!(matches!(received, Inbound::ItemDone(value) if value == done));
 
         // A port stream can have the same number as a file transfer.
         let (_port, mut received) = mapping.register(transfer.id, CancellationToken::new())?;

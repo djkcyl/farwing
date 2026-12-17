@@ -31,8 +31,11 @@ pub(super) struct Pane {
 }
 
 impl Pane {
-    pub fn new(path: String, remote: bool) -> Self {
-        let places = if remote {
+    pub fn new(path: String, _remote: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        let places = Vec::new();
+        #[cfg(windows)]
+        let places = if _remote {
             Vec::new()
         } else {
             use windows::Win32::UI::Shell::{
@@ -251,16 +254,37 @@ pub(super) fn show(
     };
     use files::ButtonStyle;
     let title = row(0., 24.);
-    ui.painter().text(
-        title.left_center(),
-        egui::Align2::LEFT_CENTER,
-        if remote { t().features.transfer_remote } else { t().features.transfer_local },
-        egui::FontId::proportional(theme::SECTION),
-        theme::TEXT,
-    );
+    let font = egui::FontId::proportional(theme::SECTION);
+    let side = if remote {
+        t().features.transfer_remote
+    } else {
+        t().features.transfer_local
+    };
+    #[cfg(windows)]
+    let alias_offset = {
+        ui.painter().text(
+            title.left_center(),
+            egui::Align2::LEFT_CENTER,
+            side,
+            font,
+            theme::TEXT,
+        );
+        44.
+    };
+    #[cfg(target_os = "linux")]
+    let alias_offset = {
+        let side = ui.painter().layout_no_wrap(side.into(), font, theme::TEXT);
+        let width = side.size().x;
+        ui.painter().galley(
+            title.left_center() - vec2(0., side.size().y / 2.),
+            side,
+            theme::TEXT,
+        );
+        width + 8.
+    };
     files::text(
         ui,
-        Rect::from_min_max(title.min + vec2(44., 0.), title.max),
+        Rect::from_min_max(title.min + vec2(alias_offset, 0.), title.max),
         if remote { alias } else { t().features.transfer_this_pc },
         theme::MUTED,
         false,
@@ -458,12 +482,32 @@ pub(super) fn show(
         .entries
         .iter()
         .find(|e| p.selection.contains(&e.full_path));
-    let single = enabled && p.selection.len() == 1 && one.is_some_and(|e| e.entry_type != 3);
+    let single = enabled
+        && (remote || cfg!(windows) || p.path != ":/")
+        && p.selection.len() == 1
+        && one.is_some_and(|e| e.entry_type != 3);
     let actions = row(100., theme::CONTROL_HEIGHT);
     let create = Rect::from_min_size(actions.min, vec2(90., actions.height()));
     let rename = Rect::from_min_size(actions.min + vec2(96., 0.), vec2(62., actions.height()));
     let delete = Rect::from_min_size(actions.min + vec2(164., 0.), vec2(50., actions.height()));
-    let transfer = Rect::from_min_max(actions.right_top() - vec2(78., 0.), actions.max);
+    let transfer_label = if remote {
+        format!("← {}", t().features.transfer_download)
+    } else {
+        format!("{} →", t().features.transfer_upload)
+    };
+    #[cfg(windows)]
+    let transfer_width = 78.;
+    #[cfg(target_os = "linux")]
+    let transfer_width = ui
+        .painter()
+        .layout_no_wrap(
+            transfer_label.clone(),
+            egui::FontId::proportional(theme::COMPACT_TEXT),
+            theme::TEXT,
+        )
+        .size()
+        .x + 16.;
+    let transfer = Rect::from_min_max(actions.right_top() - vec2(transfer_width, 0.), actions.max);
     if files::button_at(
         ui,
         create,
@@ -484,11 +528,7 @@ pub(super) fn show(
     if files::button_at(
         ui,
         transfer,
-        &if remote {
-            format!("← {}", t().features.transfer_download)
-        } else {
-            format!("{} →", t().features.transfer_upload)
-        },
+        &transfer_label,
         enabled && connected && !p.selection.is_empty(),
         if remote {
             ButtonStyle::Secondary
@@ -707,6 +747,14 @@ fn parent(path: &str) -> String {
     if path == ":/" || path == "/" {
         return ":/".into();
     }
+    #[cfg(target_os = "linux")]
+    if path.starts_with('/') {
+        let parent = path
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir);
+        return if parent.is_empty() { "/" } else { parent }.into();
+    }
     let path = path.trim_end_matches(['\\', '/']);
     match path.rfind(['\\', '/']) {
         Some(0) if path.starts_with('/') => "/".into(),
@@ -719,6 +767,17 @@ fn parent(path: &str) -> String {
 fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
     let mut result = vec![(root.into(), ":/".into())];
     if path == ":/" {
+        return result;
+    }
+    #[cfg(target_os = "linux")]
+    if path.starts_with('/') {
+        let mut current = String::new();
+        result.push(("/".into(), "/".into()));
+        for segment in path.split('/').filter(|s| !s.is_empty()) {
+            current.push('/');
+            current.push_str(segment);
+            result.push((segment.into(), current.clone()));
+        }
         return result;
     }
     let sep = if path.contains('\\') { '\\' } else { '/' };
@@ -764,5 +823,27 @@ fn display_name(e: &FileEntry) -> std::borrow::Cow<'_, str> {
         entry::DRIVE => format!("{} {}", names.local_disk, e.name).into(),
         entry::DIRECTORY if !location.is_empty() => location.into(),
         _ => e.name.as_str().into(),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_navigation_preserves_literal_backslashes_and_colons() {
+        let path = "/home/work\\notes:/latest";
+        assert_eq!(parent(path), "/home/work\\notes:");
+        assert_eq!(
+            breadcrumbs(path, "Local"),
+            [
+                ("Local", ":/"),
+                ("/", "/"),
+                ("home", "/home"),
+                ("work\\notes:", "/home/work\\notes:"),
+                ("latest", path),
+            ]
+            .map(|(label, path)| (label.to_owned(), path.to_owned()))
+        );
     }
 }

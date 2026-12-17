@@ -3,7 +3,9 @@ use super::{
     ConnectionProgressReporter, ConnectionSummary, ControllerConnection, assist,
     await_media_startup, cancellable, report_progress, shared, SESSIONS,
 };
-use farwing_client_core::session::controller::target::{self, updated_target};
+use farwing_client_core::session::controller::target;
+#[cfg(windows)]
+use farwing_client_core::session::controller::target::updated_target;
 use crate::session::negotiation::ControlPurpose;
 use crate::account::client::AuthenticatedClient;
 use crate::i18n::t;
@@ -30,6 +32,7 @@ pub(super) struct ResolvedConnection {
     pub(super) preferences: Option<crate::features::stream_control::StreamControlPreferences>,
     pub(super) audio_preferences: Option<crate::media::audio::AudioSettings>,
     pub(super) target_platform: farwing_protocol::Platform,
+    #[cfg(windows)]
     pub(super) refresh_after_upgrade: bool,
     pub(super) wallpaper_url: Option<String>,
 }
@@ -47,6 +50,7 @@ impl ResolvedConnection {
     ) -> Result<ControllerConnection> {
         let key = shared::key(&self.controller_device_id, &self.target_device_id);
         let _gate = SESSIONS.acquire_connection(&key, cancel).await?;
+        #[cfg(windows)]
         if self.refresh_after_upgrade && self.assist.is_none() {
             target::wait_for_updated_target(
                 &*self.client, &self.target_device_id, farwing_protocol::Platform::Windows,
@@ -86,12 +90,16 @@ impl ResolvedConnection {
                         .feature_catalog()
                         .policy(&self.target_device_id),
                 );
+                #[cfg(windows)]
                 if self.target_platform == farwing_protocol::Platform::Windows {
                     handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
                 }
                 store.restore_device(&handle).await;
                 connection.preference_writer = Some(store.clone().bind(handle.clone()));
+                #[cfg(target_os = "linux")]
+                handle.mouse().set_host_input_allowed(self.target_device_id != self.controller_device_id);
                 connection.local_preference_writer = Some(store.bind_local_preferences(handle));
+                #[cfg(windows)]
                 if !self.profile.camera_only {
                     connection.activate_viewing().await?;
                 }
@@ -123,6 +131,8 @@ impl ResolvedConnection {
         tracing::info!("creating server session");
         report_progress(reporter, 3, t().session.progress_creating_session, "");
         let mut pake_key = None;
+        #[cfg(target_os = "linux")]
+        let mut expected_host = None;
         let room = if let Some(assist) = &mut self.assist {
             let reply = assist
                 .join(
@@ -140,6 +150,10 @@ impl ResolvedConnection {
             if !reply.host.alias.is_empty() {
                 self.summary.alias = reply.host.alias.clone();
             }
+            #[cfg(target_os = "linux")]
+            {
+                expected_host = Some((reply.host.device_id, reply.host.public_key));
+            }
             reply.ticket
         } else {
             target::join(
@@ -147,6 +161,7 @@ impl ResolvedConnection {
                 &self.visit, retries, cancel, reporter,
             ).await?
         };
+        #[cfg(windows)]
         if self.refresh_after_upgrade {
             // Rejoining the room establishes that the target is back online.
             // Refresh its real version before rebuilding feature policy.
@@ -258,6 +273,8 @@ impl ResolvedConnection {
             reporter,
             cancel,
             ControlPurpose::media(self.profile),
+            #[cfg(target_os = "linux")]
+            expected_host.as_ref().map(|(id, key)| (id.as_str(), key.as_str())),
         )
         .await?;
         connection.follow_forwarding(&self.client, session_id).await;
@@ -265,10 +282,13 @@ impl ResolvedConnection {
         if self.assist.is_none() {
             SESSIONS.register(key, &connection.forwarder.session, self.client.ended());
         }
+        #[cfg(windows)]
         if self.assist.is_none() && self.target_platform == farwing_protocol::Platform::Windows {
             handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(cancel));
         }
         handle.mouse().set_keyboard_platform(self.target_platform);
+        #[cfg(target_os = "linux")]
+        handle.mouse().set_host_input_allowed(self.target_device_id != self.controller_device_id);
         handle.set_persistence_error(persistence_error);
         handle.set_audio_persistence_error(audio_persistence_error);
         connection.preference_writer = store.clone().map(|store| store.bind(handle.clone()));
@@ -287,6 +307,7 @@ impl ResolvedConnection {
     }
 }
 
+#[cfg(windows)]
 pub async fn connect_saved_alias(
     alias: &str,
     options: ConnectionMediaOptions,
@@ -294,6 +315,7 @@ pub async fn connect_saved_alias(
     connect_saved_alias_with_progress(alias, options, None).await
 }
 
+#[cfg(windows)]
 pub async fn connect_saved_alias_with_progress(
     alias: &str,
     options: ConnectionMediaOptions,
@@ -308,6 +330,7 @@ pub async fn connect_saved_alias_with_progress(
     Ok((connection?, resolved.summary))
 }
 
+#[cfg(windows)]
 pub(super) async fn resolve_saved_connection(
     alias: &str,
     options: ConnectionMediaOptions,
@@ -322,6 +345,7 @@ pub(super) async fn resolve_saved_connection(
     result
 }
 
+#[cfg(windows)]
 pub(super) async fn resolve_connection_with_client(
     client: Arc<AuthenticatedClient>,
     alias: &str,
@@ -375,4 +399,68 @@ pub(super) async fn resolve_connection_with_client(
         refresh_after_upgrade: false,
         wallpaper_url: Some(device.wallpaper_url.clone()),
     })
+}
+
+#[cfg(target_os = "linux")]
+impl ControllerConnection {
+    /// The Linux device center already has the selected device and refreshes it on recovery.
+    pub(crate) async fn connect_account_device(
+        client: Arc<AuthenticatedClient>,
+        device: crate::account::api::DeviceInfo,
+        options: ConnectionMediaOptions,
+        visit: &str,
+        record: &super::VisitRecord,
+        reporter: Option<&ConnectionProgressReporter>,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        report_progress(reporter, 1, t().session.progress_reading_local, "");
+        cancellable(cancel, client.ready()).await?;
+        let controller_device_id = client.device_id();
+        crate::account::api::validate_device_id(&controller_device_id)?;
+        let target_device_id = device.validated_device_id()?.to_owned();
+        if target_device_id == controller_device_id {
+            bail!("{}", t().session.error_connect_to_self);
+        }
+        if !device.is_connected() {
+            return Err(crate::account::api::ApiFailure::new(
+                farwing_protocol::error::ErrorCode::DeviceOffline,
+                (t().session.error_device_offline)(&device.alias),
+            ).into());
+        }
+        if !device.platform.is_desktop() {
+            bail!("{}", t().session.error_management_only_device);
+        }
+        if !device.controlled_support || !device.controllable {
+            bail!("{}", (t().session.error_device_not_controllable)(&device.alias));
+        }
+        let profile = options.resolve(detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK))?;
+        if device.is_shared() && !device.granted(ControlPurpose::media(profile).wire().required_cap()) {
+            bail!("{}", (t().session.error_device_not_shared_for_viewing)(&device.alias));
+        }
+        let mut resolved = ResolvedConnection {
+            client,
+            visit: visit.to_owned(),
+            target_device_id,
+            controller_device_id,
+            profile,
+            default_codec: profile.codec,
+            transport: options.transport,
+            summary: ConnectionSummary { alias: device.alias },
+            assist: None,
+            preferences: None,
+            audio_preferences: None,
+            target_platform: device.platform,
+            wallpaper_url: Some(device.wallpaper_url),
+        };
+        let mut retries = 0;
+        let connection = resolved.connect(reporter, cancel, &mut retries).await?;
+        record.bind(
+            Some(resolved.client),
+            visit,
+            &resolved.target_device_id,
+            &resolved.controller_device_id,
+            None,
+        );
+        Ok(connection)
+    }
 }

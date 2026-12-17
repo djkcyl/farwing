@@ -11,6 +11,7 @@ mod audio_quality;
 use super::{MAX_CUSTOM_BITRATE_MBPS, camera, wire};
 mod cameras;
 mod control_turn;
+#[cfg(windows)]
 pub(crate) use control_turn::held_by;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::i18n::t;
@@ -36,7 +37,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::{Notify, mpsc};
-pub(crate) use handshake::{ProfileWatch, controller_recovery, disable_controller_recovery};
+pub(crate) use handshake::{ProfileWatch, controller_recovery};
+#[cfg(windows)]
+pub(crate) use handshake::disable_controller_recovery;
 use farwing_client_core::features::stream_control::controller::{handshake::HelloStatus, viewer::ViewerControl};
 
 pub(crate) mod annotation;
@@ -104,6 +107,7 @@ pub struct StreamControlSnapshot {
 pub(crate) struct ControlEndpoints {
     pub microphone: crate::media::microphone::Microphone,
     pub clipboard: crate::features::clipboard::Clipboard,
+    #[cfg(windows)]
     pub drag_drop: crate::features::drag_drop::controller::Controller,
     pub files: Arc<crate::features::file_transfer::Transport>,
     pub diagnostics: crate::diagnostics::remote::Controller,
@@ -136,7 +140,11 @@ pub(crate) struct OutgoingControlMessage {
 
 struct StreamControlState {
     clipboard_files_allowed: bool,
+    #[cfg(windows)]
     remote_upgrade: Option<crate::features::remote_upgrade::RemoteUpgrade>,
+    // Linux can receive the announcement before the viewer starts playback.
+    #[cfg(target_os = "linux")]
+    remote_upgrade: crate::features::remote_upgrade::RemoteUpgrade,
     annotation: annotation::Annotation,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, u64, String, bool)>,
@@ -234,7 +242,12 @@ impl StreamControlHandle {
         let cursor = crate::features::remote_cursor::RemoteCursorState::default();
         let state = StreamControlState {
             clipboard_files_allowed: true,
+            #[cfg(windows)]
             remote_upgrade: None,
+            #[cfg(target_os = "linux")]
+            remote_upgrade: crate::features::remote_upgrade::RemoteUpgrade::new(
+                &tokio_util::sync::CancellationToken::new(),
+            ),
             annotation: Default::default(),
             features: None,
             device_preferences: crate::features::viewing_settings::DevicePreferences {
@@ -390,6 +403,7 @@ impl StreamControlHandle {
             .send(wire::push(wire::SessionBody::VideoFeedback(feedback)))
             .is_ok()
     }
+    #[cfg(windows)]
     pub(crate) fn drag_drop(&self) -> &crate::features::drag_drop::controller::Controller {
         &self.endpoints.drag_drop
     }
@@ -538,6 +552,7 @@ impl StreamControlHandle {
         lock(&self.shared).features = Some(policy);
     }
 
+    #[cfg(windows)]
     pub(crate) fn set_remote_upgrade(
         &self,
         upgrade: crate::features::remote_upgrade::RemoteUpgrade,
@@ -545,7 +560,13 @@ impl StreamControlHandle {
         lock(&self.shared).remote_upgrade = Some(upgrade);
     }
 
+    #[cfg(windows)]
     pub(crate) fn remote_upgrade(&self) -> Option<crate::features::remote_upgrade::RemoteUpgrade> {
+        lock(&self.shared).remote_upgrade.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remote_upgrade(&self) -> crate::features::remote_upgrade::RemoteUpgrade {
         lock(&self.shared).remote_upgrade.clone()
     }
 

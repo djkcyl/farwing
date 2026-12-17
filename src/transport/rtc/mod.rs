@@ -5,7 +5,9 @@ mod peer;
 mod statistics;
 mod tracks;
 
-pub(crate) use farwing_net::rtc::{SessionWorkers, impair, recovery};
+pub(crate) use farwing_net::rtc::SessionWorkers;
+#[cfg(windows)]
+pub(crate) use farwing_net::rtc::{impair, recovery};
 pub use farwing_protocol::peer::channel::ALL as DATA_CHANNEL_LABELS;
 pub use farwing_protocol::realtime::IceServer;
 pub(crate) use peer::DataChannels;

@@ -11,9 +11,9 @@ mod query;
 pub(crate) use query::discover;
 #[cfg(feature = "desktop")]
 pub(crate) use query::Found;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 mod responder;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) use responder::{Announcer, Responder};
 
 fn group() -> Ipv4Addr {

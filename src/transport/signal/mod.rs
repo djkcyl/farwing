@@ -4,9 +4,11 @@ use crate::account::server::{ProfileServer as _, ServerConfig};
 use anyhow::Result;
 pub(crate) use farwing_client_core::session::signal::SignalSession as Session;
 pub use farwing_client_core::session::signal::SignalRole;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) use farwing_client_core::session::signal::router;
-pub(crate) use farwing_client_core::session::signal::{SignalPushHandler, SocketState};
+pub(crate) use farwing_client_core::session::signal::SignalPushHandler;
+#[cfg(windows)]
+pub(crate) use farwing_client_core::session::signal::SocketState;
 #[cfg(feature = "controller")]
 pub use farwing_client_core::session::signal::ControlSessionInfo;
 #[cfg(feature = "controller")]
@@ -17,7 +19,7 @@ pub(crate) use farwing_client_core::session::signal::{
 pub(crate) use controller::NegotiationEvent;
 #[cfg(feature = "controller")]
 mod controller;
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use farwing_client_core::session::signal::SignalFailure;
 
 pub struct SignalSession(Session);

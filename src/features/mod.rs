@@ -2,12 +2,13 @@
 
 #[cfg(all(feature = "controller", feature = "publish"))]
 pub(crate) mod chat;
-#[cfg(all(feature = "controller", feature = "publish"))]
+#[cfg(all(windows, feature = "controller", feature = "publish"))]
 pub(crate) mod voice;
 pub(crate) mod clipboard;
+#[cfg(windows)]
 pub(crate) mod drag_drop;
 pub(crate) mod file_transfer;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) mod host;
 pub(crate) use farwing_client_core::features::remote_cursor;
 #[cfg(feature = "controller")]
@@ -20,4 +21,5 @@ pub(crate) mod remote_upgrade;
 pub mod stream_control;
 #[cfg(feature = "controller")]
 pub(crate) mod viewing_settings;
+#[cfg(windows)]
 pub(crate) mod wol;

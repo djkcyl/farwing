@@ -13,7 +13,7 @@ use crate::account::api::{ApiFailure, DevicePolicy};
 use crate::account::auth::{CredentialStores, KeyringIdentityStore, NativeIdentity};
 use crate::account::reporting;
 use crate::account::server::{ProfileServer, ServerConfig};
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 use crate::platform::presence;
 
 #[derive(Clone)]
@@ -95,7 +95,7 @@ impl Drop for DeviceRuntime {
 
 impl DeviceHandle {
     pub(crate) fn publishes_locally(&self) -> bool {
-        #[cfg(feature = "host")]
+        #[cfg(all(windows, feature = "host"))]
         if presence::managed() {
             return false;
         }
@@ -163,7 +163,7 @@ impl Initializer {
                         let _ = reply.send(self.registration.startup_retry_delay());
                     }
                     Some(Command::Policy(value, reply)) => {
-                        #[cfg(feature = "host")]
+                        #[cfg(all(windows, feature = "host"))]
                         if presence::managed() {
                             let result = presence::set_policy(value).await;
                             let _ = self.registration.reload();
@@ -173,7 +173,7 @@ impl Initializer {
                         let _ = reply.send(self.registration.set_policy(value));
                     }
                     Some(Command::Name(expected_id, value, reply)) => {
-                        #[cfg(feature = "host")]
+                        #[cfg(all(windows, feature = "host"))]
                         if presence::managed() {
                             let result = presence::set_device_name(expected_id, value).await;
                             let _ = self.registration.reload();
@@ -183,7 +183,7 @@ impl Initializer {
                         let _ = reply.send(self.registration.set_name(&expected_id, value));
                     }
                     Some(Command::Ensure { force, result }) => {
-                        #[cfg(feature = "host")]
+                        #[cfg(all(windows, feature = "host"))]
                         if presence::managed() {
                             let value = presence::initialize(force).await;
                             if let Ok(identity) = &value {
