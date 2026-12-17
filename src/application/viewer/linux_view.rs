@@ -437,10 +437,10 @@ struct Pane {
     menu: stream_menu::StreamControlUi,
     annotation: AnnotationUi,
     control: StreamControlHandle,
-    remote_input_region: Arc<Mutex<Option<Rect>>>,
+    remote_input_region: Arc<Mutex<Option<egui_winit::RemoteInputRegion>>>,
     annotating: bool,
     presence: participants::Presence,
-    modifiers: [bool; 4],
+    modifiers: [bool; 3],
     shortcuts: WindowShortcuts,
     cursor: Option<(Arc<CursorImage>, Option<egui::TextureHandle>)>,
     _repaint: Arc<dyn Fn() + Send + Sync>,
@@ -463,12 +463,12 @@ impl Pane {
             error: None,
             closed: false,
             control: control.clone(),
-            remote_input_region: egui_winit::clipboard_shortcut_passthrough(ctx, viewport),
+            remote_input_region: egui_winit::remote_input_region(ctx, viewport),
             menu: Default::default(),
             annotation: AnnotationUi::new(control.clone(), owner),
             annotating: false,
             presence: participants::Presence::new(control, ctx),
-            modifiers: [false; 4],
+            modifiers: [false; 3],
             shortcuts: WindowShortcuts::new(),
             cursor: None,
             _repaint: control
@@ -484,7 +484,7 @@ impl Pane {
     fn select(&mut self, screen: i32, control: &StreamControlHandle) {
         if self.screen != screen {
             control.mouse().pause_owner(self.owner());
-            self.modifiers = [false; 4];
+            self.modifiers = [false; 3];
             self.annotation.finish();
             self.reset_picture();
             self.error = None;
@@ -561,13 +561,13 @@ impl Pane {
         let focused = ctx.input(|i| i.focused);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
         let region = *mutex_lock(&self.remote_input_region);
-        isolate_remote_keyboard(&ctx, region);
+        isolate_remote_keyboard(&ctx, region.map(|r| r.rect));
         let mut toggle_performance = false;
         for action in self.shortcuts.take(&ctx) {
             match action {
                 Action::ReleaseMouse => {
                     control.mouse().pause_owner(self.owner());
-                    self.modifiers = [false; 4];
+                    self.modifiers = [false; 3];
                     self.menu.local_error = control
                         .set_mouse_mode(MouseMode::View)
                         .err()
@@ -721,7 +721,7 @@ impl Pane {
         let mut options = stream_menu::LocalViewSettings {
             performance_mode: preferences.performance_mode,
             performance_always_visible: preferences.performance_always_visible ^ toggle_performance,
-            intercept_shortcuts: false,
+            intercept_shortcuts: preferences.intercept_shortcuts,
             system_command: None,
         };
         let local_size = local_monitor_size(&ctx);
@@ -734,6 +734,9 @@ impl Pane {
             local_size,
             vec2(-12.0, theme::WINDOW_TITLE_CONTENT_HEIGHT + 8.0),
         );
+        if options.intercept_shortcuts != preferences.intercept_shortcuts {
+            control.set_intercept_shortcuts(options.intercept_shortcuts);
+        }
         control.set_performance_mode(options.performance_mode);
         control.set_performance_always_visible(options.performance_always_visible);
         if let Some(command) = options.system_command {
@@ -821,6 +824,7 @@ impl Pane {
                     control,
                     rect.filter(|_| !camera && !blocked && !overlay && !self.annotating),
                     focused,
+                    options.intercept_shortcuts,
                 );
             });
         close
@@ -832,6 +836,7 @@ impl Pane {
         control: &StreamControlHandle,
         rect: Option<Rect>,
         focused: bool,
+        intercept_shortcuts: bool,
     ) {
         let mouse = control.mouse();
         let owner = self.owner();
@@ -844,10 +849,13 @@ impl Pane {
             mouse.fail(error.to_string());
         }
         let rect = rect.filter(|_| mouse.mode() != MouseMode::View);
-        *mutex_lock(&self.remote_input_region) = rect;
+        *mutex_lock(&self.remote_input_region) = rect.map(|rect| egui_winit::RemoteInputRegion {
+            rect,
+            intercept_shortcuts: intercept_shortcuts && mouse.keyboard_supported(),
+        });
         let Some(rect) = rect else {
             mouse.pause_owner(owner);
-            self.modifiers = [false; 4];
+            self.modifiers = [false; 3];
             return;
         };
         let (mods, pointer, neutral, events) = ui.input(|i| {
@@ -881,7 +889,7 @@ impl Pane {
             for (i, (held, next)) in self
                 .modifiers
                 .iter_mut()
-                .zip([mods.ctrl, mods.shift, mods.alt, mods.mac_cmd])
+                .zip([mods.ctrl, mods.shift, mods.alt])
                 .enumerate()
             {
                 if *held != next && (!next || in_picture) {
@@ -1133,7 +1141,7 @@ async fn focused_picture_resumes_input_after_transport_recovery() {
         let mut input = egui::RawInput::default();
         input.events.push(Event::ModifiersChanged(modifiers));
         let _ = ctx.run_ui(input, |ui| {
-            pane.input(ui, &control, Some(ui.max_rect()), focused);
+            pane.input(ui, &control, Some(ui.max_rect()), focused, true);
         });
     };
     frame(true, egui::Modifiers::NONE);

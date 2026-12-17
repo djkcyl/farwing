@@ -335,6 +335,8 @@ fn key_usage(key: Key) -> Option<u32> {
         ArrowLeft => 0x50,
         ArrowDown => 0x51,
         ArrowUp => 0x52,
+        SuperLeft => 0xe3,
+        SuperRight => 0xe7,
         _ => return None,
     };
     Some(crate::platform::keyboard::KEYBOARD | usage)

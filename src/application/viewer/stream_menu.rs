@@ -1268,8 +1268,8 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                     if menu_row(ui, t().viewer.mouse_mode, mode_label, None, true, true).clicked() {
                                         state.page = Page::Mouse;
                                     }
-                                    switch_row(ui, t().viewer.intercept_shortcuts, &mut view.intercept_shortcuts);
                                 }
+                                switch_row(ui, t().viewer.intercept_shortcuts, &mut view.intercept_shortcuts);
                                 #[cfg(target_os = "linux")]
                                 draw_mouse_throttle(ui, handle, &mut state.local_error);
                                 // Pointing while not controlling: shown to the host and the others.
