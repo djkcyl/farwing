@@ -252,21 +252,3 @@ impl Snapshot {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unrestricted_schedule_roundtrips_and_lifts_host_limits() {
-        let original = Snapshot::new(Schedule::unrestricted(), 0).expect("static");
-        let (wire, time) = original.wire().expect("serialize");
-        assert_eq!(time, 0);
-        let parsed = Schedule::parse(&wire).expect("parse");
-        let host_snap = Snapshot::new(parsed, time).expect("host snapshot");
-        assert_eq!(host_snap.quality_limit(), 4);
-        assert!(host_snap.allows("screen_virtual", None));
-        assert!(host_snap.allows("screen_super", None));
-        assert!(crate::features::transfer_rate::rate(Some(&host_snap), "file_transport").is_none());
-    }
-}

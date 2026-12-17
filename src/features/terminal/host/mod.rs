@@ -3,6 +3,7 @@
 pub(crate) mod agent;
 mod auth;
 mod conpty;
+pub(crate) mod daemon;
 pub(crate) mod store;
 
 use crate::features::host::Lease;

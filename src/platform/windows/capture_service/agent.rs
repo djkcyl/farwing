@@ -39,7 +39,7 @@ pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
     let mut generation = 0u64;
     let mut native_generation = 0u64;
     let mut surface = None::<Surface>;
-    let mut pending: Option<((i32, bool, bool, (u32, u32)), Frame)> = None;
+    let mut pending: Option<((i32, bool, bool, (u32, u32), Option<crate::features::host::assist::WindowProtection>), Frame)> = None;
     let reply = Reply {
         screen: selected.clone(),
         generation,
@@ -72,6 +72,7 @@ pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
             hdr,
             maximum,
             surface: offered,
+            mask_policy,
         } = request
         else {
             anyhow::bail!("重复采集握手")
@@ -116,15 +117,15 @@ pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
                 capture = Some(Desktop::open_local(&selected)?);
             }
             let capture = capture.as_mut().unwrap();
-            let request_key = (quality, cursor, hdr, maximum);
+            let request_key = (quality, cursor, hdr, maximum, mask_policy.clone());
             let frame = if let Some((key, saved)) = pending.take() {
-                if key == request_key {
+                if key == request_key && mask_policy.is_none() {
                     Some(saved)
                 } else {
-                    capture.next(timeout, quality, cursor, hdr, maximum)?
+                    capture.next(timeout, quality, cursor, hdr, maximum, mask_policy.as_ref())?
                 }
             } else {
-                capture.next(timeout, quality, cursor, hdr, maximum)?
+                capture.next(timeout, quality, cursor, hdr, maximum, mask_policy.as_ref())?
             };
             if native_generation != capture.generation {
                 native_generation = capture.generation;

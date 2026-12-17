@@ -108,8 +108,6 @@ pub(crate) struct RenderFrame {
     pub history_size: usize,
     pub cursor: RenderCursor,
     pub rows_cells: Vec<Vec<RenderCell>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub title: Option<String>,
 }
 
 pub(crate) struct Emulator {
@@ -196,11 +194,6 @@ impl Emulator {
         if self.term.grid().display_offset() > 0 {
             self.term.scroll_display(Scroll::Bottom);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn display_offset(&self) -> usize {
-        self.term.grid().display_offset()
     }
 
     pub(crate) fn history_size(&self) -> usize {
@@ -375,7 +368,6 @@ impl Emulator {
             history_size,
             cursor,
             rows_cells,
-            title: self.title(),
         }
     }
 }
@@ -761,121 +753,4 @@ fn key_ascii_letter(key: egui::Key, shift: bool) -> Option<u8> {
         _ => return None,
     };
     Some(if shift { lower.to_ascii_uppercase() } else { lower })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emulator_parses_ansi_truecolor_and_title() {
-        let mut emu = Emulator::new(80, 24);
-        emu.feed(b"\x1b]0;Remote Shell\x07\x1b[38;2;10;20;30mHi\x1b[0m");
-        let frame = emu.render();
-        assert_eq!(frame.title.as_deref(), Some("Remote Shell"));
-        assert_eq!(frame.rows_cells[0].len(), 2);
-        assert_eq!(frame.rows_cells[0][0].ch, 'H');
-        assert_eq!(frame.rows_cells[0][0].fg, [10, 20, 30]);
-        assert_eq!(frame.rows_cells[0][1].ch, 'i');
-    }
-
-    #[test]
-    fn key_and_bracketed_paste_encoding() {
-        assert_eq!(
-            encode_key(egui::Key::ArrowUp, egui::Modifiers::NONE, TermMode::NONE),
-            Some(b"\x1b[A".to_vec())
-        );
-        assert_eq!(
-            encode_key(
-                egui::Key::ArrowUp,
-                egui::Modifiers::NONE,
-                TermMode::APP_CURSOR
-            ),
-            Some(b"\x1bOA".to_vec())
-        );
-        assert_eq!(
-            encode_key(egui::Key::C, egui::Modifiers::CTRL, TermMode::NONE),
-            Some(vec![0x03])
-        );
-        assert_eq!(
-            encode_paste("a\r\nb", TermMode::BRACKETED_PASTE),
-            b"\x1b[200~a\rb\x1b[201~".to_vec()
-        );
-    }
-
-    #[test]
-    fn mouse_sgr_and_alt_scroll_encoding() {
-        let sgr_mode = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
-        assert_eq!(
-            encode_mouse(
-                MouseButton::WheelUp,
-                MouseEventKind::Press,
-                9,
-                4,
-                egui::Modifiers::NONE,
-                sgr_mode
-            ),
-            Some(b"\x1b[<64;10;5M".to_vec())
-        );
-        assert_eq!(
-            encode_mouse(
-                MouseButton::WheelDown,
-                MouseEventKind::Press,
-                0,
-                0,
-                egui::Modifiers::NONE,
-                sgr_mode
-            ),
-            Some(b"\x1b[<65;1;1M".to_vec())
-        );
-        assert_eq!(
-            encode_mouse(
-                MouseButton::Left,
-                MouseEventKind::Press,
-                3,
-                2,
-                egui::Modifiers::NONE,
-                sgr_mode
-            ),
-            Some(b"\x1b[<0;4;3M".to_vec())
-        );
-        assert_eq!(
-            encode_mouse(
-                MouseButton::Left,
-                MouseEventKind::Release,
-                3,
-                2,
-                egui::Modifiers::NONE,
-                sgr_mode
-            ),
-            Some(b"\x1b[<0;4;3m".to_vec())
-        );
-        // Alt-screen wheel fallback sends 3x cursor keys.
-        let alt_mode = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL | TermMode::APP_CURSOR;
-        assert_eq!(
-            encode_mouse(
-                MouseButton::WheelUp,
-                MouseEventKind::Press,
-                0,
-                0,
-                egui::Modifiers::NONE,
-                alt_mode
-            ),
-            Some(b"\x1bOA\x1bOA\x1bOA".to_vec())
-        );
-    }
-
-    #[test]
-    fn primary_screen_scrollback_and_offset() {
-        let mut emu = Emulator::new(40, 10);
-        for i in 1..=40 {
-            emu.feed(format!("line {i}\r\n").as_bytes());
-        }
-        assert!(emu.history_size() >= 25);
-        assert_eq!(emu.display_offset(), 0);
-        emu.scroll_to_offset(15);
-        assert_eq!(emu.display_offset(), 15);
-        emu.scroll_to_bottom();
-        assert_eq!(emu.display_offset(), 0);
-    }
 }

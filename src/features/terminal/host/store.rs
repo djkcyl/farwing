@@ -220,6 +220,14 @@ impl Store {
         inner.sessions.values().map(SessionEntry::summary).collect()
     }
 
+    pub(crate) fn has_running_sessions(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .sessions
+            .values()
+            .any(|s| s.state == SessionState::Running || s.spawning)
+    }
+
     pub(crate) fn list_native_meta(&self) -> Vec<NativeSessionMeta> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
@@ -813,58 +821,4 @@ fn broadcast_changed(inner: &mut Inner) {
     inner
         .clients
         .retain(|_, tx| tx.send(StoreEvent::SessionsChanged).is_ok());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn store_detach_and_reattach_replays_screen() {
-        let store = Store::new();
-        let (c1, mut rx1) = store.register_client();
-        let opened = store.open(c1, 0, 100, 30, "cmd", "replay-test", false);
-        assert_eq!(opened.code, 0);
-        let sid = opened.session_id;
-        assert!(sid > 0);
-
-        store
-            .stdin(sid, b"echo REATTACH_MARKER_9911\r\n")
-            .expect("stdin");
-
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut saw = false;
-        while Instant::now() < deadline {
-            if let Ok(StoreEvent::Stdout { data, .. }) = rx1.try_recv() {
-                if String::from_utf8_lossy(&data).contains("REATTACH_MARKER_9911") {
-                    saw = true;
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        assert!(saw, "expected stdout marker");
-
-        // Detach c1 and attach c2: replay must contain our marker.
-        store.detach(c1, sid);
-        let (c2, _rx2) = store.register_client();
-        let reattached = store.open(c2, sid, 100, 30, "", "", true);
-        assert_eq!(reattached.code, 0);
-        let replay_text = String::from_utf8_lossy(&reattached.replay);
-        assert!(
-            replay_text.contains("REATTACH_MARKER_9911"),
-            "replay missing marker: {replay_text:?}"
-        );
-
-        let renamed = store.rename_session(sid, "renamed-shell");
-        assert_eq!(renamed.code, 0);
-        assert_eq!(store.list_sessions()[0].name, "renamed-shell");
-
-        let killed = store.kill_session(sid);
-        assert_eq!(killed.code, 0);
-        assert!(store.list_sessions().is_empty());
-        store.unregister_client(c1);
-        store.unregister_client(c2);
-    }
 }

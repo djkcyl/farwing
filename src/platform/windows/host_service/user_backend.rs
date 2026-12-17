@@ -302,7 +302,8 @@ impl Drop for Server {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        crate::features::terminal::host::store::Store::global().kill_all();
+        // Active remote terminal sessions live in the detached `terminal-daemon`
+        // process so updating or restarting OpenUUYC never kills running shell tasks.
     }
 }
 impl Drop for Lease {

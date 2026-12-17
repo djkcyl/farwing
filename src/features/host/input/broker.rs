@@ -28,6 +28,7 @@ enum Request {
     Alive,
     Sync(Geometry),
     Configure(super::config::Configuration),
+    WindowProtection(Option<crate::features::host::assist::WindowProtection>),
     Close,
 }
 #[derive(Serialize, Deserialize)]
@@ -162,6 +163,12 @@ impl Remote {
     pub fn configure(&mut self, configuration: super::config::Configuration) -> Result<()> {
         self.request(Request::Configure(configuration), || true)
     }
+    pub fn set_window_protection(
+        &mut self,
+        protection: Option<crate::features::host::assist::WindowProtection>,
+    ) -> Result<()> {
+        self.request(Request::WindowProtection(protection), || true)
+    }
     pub fn mouse_policy(&self) -> super::config::MousePolicy {
         self.mouse_policy.clone()
     }
@@ -281,6 +288,13 @@ pub(crate) fn agent(name: &str, parent: u32) -> Result<()> {
                 engine.synchronize(geometry)
             }
             Request::Configure(configuration) => engine.configure(configuration),
+            Request::WindowProtection(protection) => {
+                if let Some(p) = &protection {
+                    p.validate()?;
+                }
+                engine.set_window_protection(protection);
+                Ok(())
+            }
             Request::Hello { .. } | Request::SecureAttention { .. } => {
                 anyhow::bail!("输入会话请求无效")
             }

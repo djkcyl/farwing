@@ -96,6 +96,7 @@ impl Client {
         cursor: bool,
         hdr: bool,
         maximum: (u32, u32),
+        mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<Frame>> {
         for _ in 0..2 {
             let offered = self
@@ -111,6 +112,7 @@ impl Client {
                     hdr,
                     maximum,
                     surface: offered,
+                    mask_policy: mask_policy.cloned(),
                 },
                 &|| true,
             )?;

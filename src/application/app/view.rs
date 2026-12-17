@@ -78,6 +78,7 @@ pub(super) struct CenterUi {
     wol_setup: wol_setup::ViewState,
     startup: startup::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
+    host_assist_window_protection: Option<host_assist::WindowProtectionEditor>,
     host_assist_settings_open: bool,
     host_assist_show_code: bool,
     pub(super) guest_assist_open: bool,
@@ -100,6 +101,7 @@ enum EditAction {
 impl CenterUi {
     pub(super) fn clear_host_assist(&mut self) {
         self.host_assist_password = None;
+        self.host_assist_window_protection = None;
         self.host_assist_settings_open = false;
         self.host_assist_show_code = false;
     }

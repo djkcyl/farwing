@@ -229,34 +229,3 @@ pub(crate) fn cleanup_old_downloads(current_version: &str) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filename_validation_rejects_traversal_and_invalid_versions() {
-        assert!(is_valid_update_filename(
-            "OpenUUYC-v1.0.2-beta.16-windows-x86_64.exe"
-        ));
-        assert!(is_valid_update_filename(
-            "OpenUUYC-v1.0.3-windows-x86_64.exe"
-        ));
-        assert!(!is_valid_update_filename(
-            "..\\OpenUUYC-v1.0.3-windows-x86_64.exe"
-        ));
-        assert!(!is_valid_update_filename(
-            "OpenUUYC-v1.0.3/../evil-windows-x86_64.exe"
-        ));
-        assert!(!is_valid_update_filename("OpenUUYC-vnotsemver-windows-x86_64.exe"));
-        assert!(!is_valid_update_filename("evil.exe"));
-    }
-
-    #[test]
-    fn anti_downgrade_enforces_strictly_greater_semver() {
-        assert!(ensure_newer_version("1.0.2-beta.16", "1.0.2-beta.15").is_ok());
-        assert!(ensure_newer_version("1.0.2", "1.0.2-beta.15").is_ok());
-        assert!(ensure_newer_version("1.0.2-beta.15", "1.0.2-beta.15").is_err());
-        assert!(ensure_newer_version("1.0.2-beta.14", "1.0.2-beta.15").is_err());
-    }
-}

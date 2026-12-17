@@ -101,6 +101,8 @@ enum Commands {
         parent: u32,
     },
     #[command(hide = true)]
+    TerminalDaemon,
+    #[command(hide = true)]
     Component {
         #[arg(value_enum)]
         component: openuuyc::application::ComponentKind,
@@ -212,6 +214,7 @@ fn main() -> Result<()> {
                     | Commands::HostResident { .. }
                     | Commands::InputAgent { .. }
                     | Commands::CaptureAgent { .. }
+                    | Commands::TerminalDaemon
             )
         )
     }) {
@@ -398,6 +401,7 @@ fn main() -> Result<()> {
         Commands::CaptureAgent { pipe, parent } => {
             openuuyc::application::capture_agent(&pipe, parent)
         }
+        Commands::TerminalDaemon => openuuyc::application::terminal_daemon(),
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
         Commands::ProbeEncoders { .. } => {
             unreachable!("encoder probe worker is handled before application startup")

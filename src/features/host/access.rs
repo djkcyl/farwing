@@ -1270,6 +1270,16 @@ impl Lease {
     pub(crate) fn clipboard_settings(&self) -> super::clipboard::Settings {
         self.handle.clipboard_settings()
     }
+    /// Active sensitive-window protection policy for the current session.
+    /// Always applies to Remote Assistance when active; applies to ordinary
+    /// non-assistance sessions only when `apply_to_all_sessions` is enabled.
+    pub(crate) fn window_protection(&self) -> Option<super::assist::WindowProtection> {
+        if !self.requested() {
+            return None;
+        }
+        let policy = self.handle.assistance.window_protection();
+        policy.applies_to(self.is_assistance()).then_some(policy)
+    }
     pub(crate) fn port_changes(&self) -> watch::Receiver<u64> {
         self.handle.port_changed.subscribe()
     }

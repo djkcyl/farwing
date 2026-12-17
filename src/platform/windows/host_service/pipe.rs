@@ -72,6 +72,48 @@ impl Pipe {
             first,
         )
     }
+    /// Creates a named pipe accessible strictly to the single specified Windows user SID.
+    pub fn user_listener(name: &str, sid: &str, instances: u32, first: bool) -> Result<Self> {
+        ensure!(
+            sid.starts_with("S-1-")
+                && sid.len() <= 128
+                && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S'),
+            "无效的用户 SID"
+        );
+        let sddl_wide = wide(&format!("D:P(A;;GA;;;{sid})"));
+        Self::listener_with_sddl(name, PCWSTR(sddl_wide.as_ptr()), instances, first)
+    }
+    pub fn client_retry_busy(name: &str, timeout: Duration) -> Result<Option<Self>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match unsafe {
+                CreateFileW(
+                    PCWSTR(wide(name).as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    None,
+                )
+            } {
+                Ok(handle) => {
+                    return Ok(Some(Self {
+                        handle: Handle(handle),
+                        reader: Default::default(),
+                    }));
+                }
+                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(None),
+                Err(e)
+                    if e.code() == ERROR_PIPE_BUSY.to_hresult() && Instant::now() < deadline =>
+                {
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(wide(name).as_ptr()), 50) };
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     fn listener_with_sddl(
         name: &str,
         sddl: PCWSTR,

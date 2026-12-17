@@ -81,12 +81,14 @@ pub(crate) enum CommandResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct PipeReply {
-    result: CommandResult,
-    events: Vec<StoreEvent>,
+pub(super) struct PipeReply {
+    pub(super) result: CommandResult,
+    pub(super) events: Vec<StoreEvent>,
 }
 
 /// Runs inside the ordinary user's `user_backend` process when invoked by `SYSTEM`.
+/// Forwards all terminal operations to the detached per-user `terminal-daemon` so
+/// updating or restarting OpenUUYC never interrupts active terminal tasks.
 pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
     ensure!(
         name.starts_with(PREFIX) && name.len() < 150,
@@ -108,37 +110,52 @@ pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
             && pipe.queued_bytes().is_ok()
     };
 
-    let store = Store::global();
-    let (client_id, mut events_rx) = store.register_client();
-    let _unregister = crate::lifecycle::OnDrop::new(move || {
-        store.unregister_client(client_id);
-    });
+    let cancel = CancellationToken::new();
+    let mut daemon: Option<super::daemon::DaemonClient> = None;
 
-    while permitted() {
-        let cmd: AgentCommand = pipe.receive_timeout(Duration::from_secs(10), permitted)?;
-        let shutdown = matches!(cmd, AgentCommand::Shutdown);
-        let result = execute_local(store, client_id, cmd);
-        let mut events = Vec::new();
-        let mut raw_bytes: usize = 0;
-        const MAX_DRAIN_BYTES: usize = 256 * 1024;
-        while let Ok(ev) = events_rx.try_recv() {
-            if let StoreEvent::Stdout { ref data, .. } = ev {
-                raw_bytes += data.len();
-            }
-            events.push(ev);
-            if events.len() >= 64 || raw_bytes >= MAX_DRAIN_BYTES {
+    let result = (|| -> Result<()> {
+        while permitted() {
+            let cmd: AgentCommand = pipe.receive_timeout(Duration::from_secs(10), permitted)?;
+            let shutdown = matches!(cmd, AgentCommand::Shutdown);
+            if shutdown {
+                if let Some(d) = daemon.take() {
+                    d.shutdown();
+                }
+                let _ = pipe.send(
+                    &PipeReply {
+                        result: CommandResult::None,
+                        events: Vec::new(),
+                    },
+                    || true,
+                );
                 break;
             }
+            if daemon.is_none() {
+                daemon = Some(super::daemon::DaemonClient::connect_or_spawn(&cancel)?);
+            }
+            let reply = match daemon
+                .as_ref()
+                .unwrap()
+                .exchange(&cmd, Duration::from_secs(10), permitted)
+            {
+                Ok(reply) => reply,
+                Err(error) => {
+                    daemon = None;
+                    return Err(error);
+                }
+            };
+            pipe.send(&reply, permitted)?;
         }
-        pipe.send(&PipeReply { result, events }, permitted)?;
-        if shutdown {
-            break;
-        }
+        Ok(())
+    })();
+
+    if let Some(d) = daemon.take() {
+        d.shutdown();
     }
-    Ok(())
+    result
 }
 
-fn execute_local(store: &Store, client_id: u64, cmd: AgentCommand) -> CommandResult {
+pub(super) fn execute_local(store: &Store, client_id: u64, cmd: AgentCommand) -> CommandResult {
     match cmd {
         AgentCommand::Open {
             session_id,
@@ -222,19 +239,11 @@ struct PendingCall {
 }
 
 /// Async handle used by `host::Receiver` to execute terminal operations in the
-/// interactive user context (directly in portable mode, via `user_backend` in service mode).
+/// interactive user context (via `terminal-daemon` directly in portable mode, or
+/// via `user_backend` -> `terminal-daemon` in installed SYSTEM service mode).
 pub(crate) struct Backend {
-    mode: BackendMode,
-}
-
-enum BackendMode {
-    Local {
-        client_id: u64,
-    },
-    Remote {
-        tx: std::sync::mpsc::Sender<PendingCall>,
-        stop: CancellationToken,
-    },
+    tx: std::sync::mpsc::Sender<PendingCall>,
+    stop: CancellationToken,
 }
 
 impl Backend {
@@ -243,75 +252,52 @@ impl Backend {
         // never spawn interactive shells in-process.
         let is_system = crate::platform::windows::host_service::resident::is_owner()
             || vault::sid(std::process::id()).context("无法确认当前进程安全身份")? == "S-1-5-18";
-        if !is_system {
-            let (client_id, events_rx) = Store::global().register_client();
-            return Ok((
-                Self {
-                    mode: BackendMode::Local { client_id },
-                },
-                events_rx,
-            ));
-        }
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (call_tx, call_rx) = std::sync::mpsc::channel::<PendingCall>();
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
+        let thread_name = if is_system {
+            "terminal-user-bridge"
+        } else {
+            "terminal-daemon-bridge"
+        };
         std::thread::Builder::new()
-            .name("terminal-user-bridge".into())
+            .name(thread_name.into())
             .spawn(move || {
-                remote_bridge_loop(call_rx, events_tx, worker_stop);
+                if is_system {
+                    remote_bridge_loop(call_rx, events_tx, worker_stop);
+                } else {
+                    daemon_bridge_loop(call_rx, events_tx, worker_stop);
+                }
             })
-            .context("启动终端用户桥接线程失败")?;
+            .context("启动终端桥接线程失败")?;
 
-        Ok((
-            Self {
-                mode: BackendMode::Remote { tx: call_tx, stop },
-            },
-            events_rx,
-        ))
+        Ok((Self { tx: call_tx, stop }, events_rx))
     }
 
     pub(crate) async fn call(&self, cmd: AgentCommand) -> Result<CommandResult> {
-        match &self.mode {
-            BackendMode::Local { client_id } => {
-                let id = *client_id;
-                tokio::task::spawn_blocking(move || execute_local(Store::global(), id, cmd))
-                    .await
-                    .context("本地终端执行任务中断")
-            }
-            BackendMode::Remote { tx, .. } => {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                tx.send(PendingCall {
-                    cmd,
-                    reply: reply_tx,
-                })
-                .map_err(|_| anyhow::anyhow!("终端用户桥接已关闭"))?;
-                reply_rx
-                    .await
-                    .context("终端用户桥接未返回响应")?
-            }
-        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(PendingCall {
+                cmd,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("终端桥接已关闭"))?;
+        reply_rx.await.context("终端桥接未返回响应")?
     }
 }
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        match &mut self.mode {
-            BackendMode::Local { client_id } => {
-                Store::global().unregister_client(*client_id);
-            }
-            BackendMode::Remote { tx, stop } => {
-                // Non-blocking teardown so Drop never stalls Tokio async workers:
-                // enqueue Shutdown first; bridge thread drains Shutdown and exits cleanly.
-                let (reply_tx, _) = oneshot::channel();
-                let _ = tx.send(PendingCall {
-                    cmd: AgentCommand::Shutdown,
-                    reply: reply_tx,
-                });
-                stop.cancel();
-            }
-        }
+        // Non-blocking teardown so Drop never stalls Tokio async workers:
+        // enqueue Shutdown first; bridge thread drains Shutdown and exits cleanly.
+        let (reply_tx, _) = oneshot::channel();
+        let _ = self.tx.send(PendingCall {
+            cmd: AgentCommand::Shutdown,
+            reply: reply_tx,
+        });
+        self.stop.cancel();
     }
 }
 
@@ -449,5 +435,83 @@ fn remote_bridge_loop(
 
     if let Some(r) = remote.take() {
         shutdown_remote(r);
+    }
+}
+
+fn daemon_bridge_loop(
+    calls: std::sync::mpsc::Receiver<PendingCall>,
+    events: mpsc::UnboundedSender<StoreEvent>,
+    stop: CancellationToken,
+) {
+    let mut daemon: Option<super::daemon::DaemonClient> = None;
+    loop {
+        let next = if stop.is_cancelled() {
+            match calls.try_recv() {
+                Ok(c) => Ok(c),
+                Err(_) => break,
+            }
+        } else if daemon.is_some() {
+            calls.recv_timeout(Duration::from_millis(8))
+        } else {
+            calls.recv_timeout(Duration::from_millis(50))
+        };
+        let call = match next {
+            Ok(call) => Some(call),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        if let Some(call) = call {
+            if matches!(call.cmd, AgentCommand::Shutdown) {
+                if let Some(d) = daemon.take() {
+                    d.shutdown();
+                }
+                let _ = call.reply.send(Ok(CommandResult::None));
+                break;
+            }
+            if stop.is_cancelled() {
+                let _ = call.reply.send(Err(anyhow::anyhow!("终端连接已取消")));
+                break;
+            }
+            if daemon.is_none() {
+                match super::daemon::DaemonClient::connect_or_spawn(&stop) {
+                    Ok(d) => daemon = Some(d),
+                    Err(error) => {
+                        let _ = call.reply.send(Err(error));
+                        continue;
+                    }
+                }
+            }
+            let d = daemon.as_ref().unwrap();
+            match d.exchange(&call.cmd, Duration::from_secs(10), || !stop.is_cancelled()) {
+                Ok(reply) => {
+                    for ev in reply.events {
+                        let _ = events.send(ev);
+                    }
+                    let _ = call.reply.send(Ok(reply.result));
+                }
+                Err(error) => {
+                    daemon = None;
+                    let _ = call.reply.send(Err(error));
+                }
+            }
+        } else if let Some(d) = &daemon {
+            match d.exchange(&AgentCommand::Poll, Duration::from_secs(10), || {
+                !stop.is_cancelled()
+            }) {
+                Ok(reply) => {
+                    for ev in reply.events {
+                        let _ = events.send(ev);
+                    }
+                }
+                Err(_) => {
+                    daemon = None;
+                }
+            }
+        }
+    }
+
+    if let Some(d) = daemon.take() {
+        d.shutdown();
     }
 }

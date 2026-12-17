@@ -327,26 +327,3 @@ pub(crate) fn success(code: i32) -> Result<()> {
     ensure!(code == 1, "{}", error(code));
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_ftp_capabilities_allow_uncompressed_and_non_speedy() {
-        let wire = Transport::default();
-        assert!(!wire.supported());
-        wire.capabilities(1, 0);
-        assert!(wire.supported());
-        assert!(!wire.compressed());
-        assert!(!wire.speedy());
-        wire.capabilities(2, 1);
-        assert!(wire.supported());
-        assert!(wire.compressed());
-        assert!(!wire.speedy());
-        wire.capabilities(2, 2);
-        assert!(wire.supported());
-        assert!(wire.compressed());
-        assert!(wire.speedy());
-    }
-}

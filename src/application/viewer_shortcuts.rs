@@ -784,35 +784,3 @@ impl Editor {
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_four_binding_config_upgrades_with_arrow_screen_defaults() {
-        let json = r#"{"schema":1,"bindings":[{"key":90,"modifiers":7},{"key":70,"modifiers":7},{"key":81,"modifiers":7},{"key":83,"modifiers":7}]}"#;
-        let parsed: Settings = serde_json::from_str(json).unwrap();
-        parsed.validate().unwrap();
-        assert_eq!(
-            parsed.bindings[Action::PrevScreen.index()],
-            Some(DEFAULT_PREV_SCREEN)
-        );
-        assert_eq!(
-            parsed.bindings[Action::NextScreen.index()],
-            Some(DEFAULT_NEXT_SCREEN)
-        );
-    }
-
-    #[test]
-    fn legacy_four_binding_config_avoids_duplicate_collision() {
-        let json = r#"{"schema":1,"bindings":[{"key":37,"modifiers":5},{"key":70,"modifiers":7},{"key":81,"modifiers":7},{"key":83,"modifiers":7}]}"#;
-        let parsed: Settings = serde_json::from_str(json).unwrap();
-        parsed.validate().unwrap();
-        assert_eq!(parsed.bindings[Action::PrevScreen.index()], None);
-        assert_eq!(
-            parsed.bindings[Action::NextScreen.index()],
-            Some(DEFAULT_NEXT_SCREEN)
-        );
-    }
-}

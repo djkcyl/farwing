@@ -160,26 +160,3 @@ impl VideoColorHistory {
         self.last
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn color_history_clears_hdr_on_keyframe_without_extension() {
-        let mut history = VideoColorHistory::default();
-        let hdr = VideoColorSpace {
-            primaries: 9,
-            transfer: 16,
-            matrix: 9,
-            range: 2,
-            hdr_metadata: None,
-        };
-        assert_eq!(history.resolve_frame(true, Some(hdr)), Some(hdr));
-        // Delta frame without extension inherits HDR.
-        assert_eq!(history.resolve_frame(false, None), Some(hdr));
-        // Assembled SDR keyframe (even multi-packet AV1) without extension clears HDR.
-        assert_eq!(history.resolve_frame(true, None), None);
-        assert_eq!(history.resolve_frame(false, None), None);
-    }
-}

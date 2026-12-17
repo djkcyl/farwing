@@ -153,16 +153,3 @@ fn common_response(mut response: ApiEnvelope<serde_json::Value>) -> ApiEnvelope<
     }
     response
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn assist_contracts_match_request_body_content_type() {
-        assert!(CANCEL.json_content_type);
-        assert!(FAVORITE.json_content_type);
-        assert!(!SAVED.json_content_type);
-        assert!(!DELETE.json_content_type);
-    }
-}

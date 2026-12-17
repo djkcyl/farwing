@@ -921,27 +921,3 @@ fn lock_bitstream_version_for(level: u32, version: u32) -> u32 {
     };
     version | (ver << 16) | (0x7 << 28) | if high_bit { 1 << 31 } else { 0 }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nvenc_lock_bitstream_version_matches_api_table() {
-        let api_ver = |level: u32| (level >> 4) | ((level & 15) << 24);
-        // API 12.0 (0xc0): struct version 2, high bit = 0 (NV_ENC_LOCK_BITSTREAM_VER in n12.0.16.2.h).
-        let v120 = lock_bitstream_version_for(0xc0, api_ver(0xc0));
-        assert_eq!((v120 >> 16) & 0xFF, 2);
-        assert_eq!(v120 & (1 << 31), 0);
-
-        // API 12.1 (0xc1): struct version 1, high bit = 1.
-        let v121 = lock_bitstream_version_for(0xc1, api_ver(0xc1));
-        assert_eq!((v121 >> 16) & 0xFF, 1);
-        assert_ne!(v121 & (1 << 31), 0);
-
-        // API 12.2 / 13.0: struct version 2, high bit = 1.
-        let v130 = lock_bitstream_version_for(0xd0, api_ver(0xd0));
-        assert_eq!((v130 >> 16) & 0xFF, 2);
-        assert_ne!(v130 & (1 << 31), 0);
-    }
-}

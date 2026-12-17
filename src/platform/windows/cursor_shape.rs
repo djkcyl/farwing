@@ -21,9 +21,39 @@ pub(crate) struct Snapshot {
 pub(crate) struct Sampler {
     handle: usize,
     image: Option<Image>,
+    forbidden: Option<Image>,
     sampled: Option<std::time::Instant>,
 }
 impl Sampler {
+    /// Returns a cached native Windows `IDC_NO` (prohibited) cursor image for
+    /// remote feedback over masked sensitive windows without altering the host's real cursor.
+    pub fn forbidden_image(&mut self) -> Result<Image> {
+        if let Some(image) = &self.forbidden {
+            return Ok(image.clone());
+        }
+        use base64::Engine;
+        use image::ImageEncoder;
+        let handle = unsafe { LoadCursorW(None, IDC_NO) }?.0 as usize;
+        let shape = shape(handle)?;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(
+            &shape.rgba,
+            shape.width,
+            shape.height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
+        let image = Image {
+            width: shape.width,
+            height: shape.height,
+            hotspot: shape.hotspot,
+            kind: IDC_NO.0 as usize as i32,
+            png: base64::engine::general_purpose::STANDARD.encode(png),
+        };
+        self.forbidden = Some(image.clone());
+        Ok(image)
+    }
+
     pub fn sample(&mut self) -> Result<Snapshot> {
         use base64::Engine;
         use image::ImageEncoder;

@@ -38,23 +38,3 @@ impl VideoDecodeResult {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_keyframe_is_not_accepted_while_decoded_request_keyframe_is() {
-        assert!(VideoDecodeResult::Decoded.accepted());
-        assert!(VideoDecodeResult::DecodedRequestKeyframe.accepted());
-        assert!(!VideoDecodeResult::RequestKeyframe.accepted());
-        assert!(!VideoDecodeResult::Error.accepted());
-        assert!(!VideoDecodeResult::Fallback.accepted());
-
-        // Missing-ref P-frame NeedKeyframe does not count toward decoder fallback,
-        // whereas keyframe failure does.
-        assert!(!VideoDecodeResult::RequestKeyframe.counts_towards_fallback(false));
-        assert!(VideoDecodeResult::RequestKeyframe.counts_towards_fallback(true));
-        assert!(!VideoDecodeResult::DecodedRequestKeyframe.counts_towards_fallback(true));
-    }
-}

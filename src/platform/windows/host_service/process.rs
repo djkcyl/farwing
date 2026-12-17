@@ -213,7 +213,7 @@ impl Agent {
         let job = Handle(unsafe { CreateJobObjectW(None, None)? });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = if role == "user-background" {
-            JOB_OBJECT_LIMIT(0)
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK
         } else {
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         };

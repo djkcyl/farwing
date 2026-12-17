@@ -193,6 +193,36 @@ impl DeviceCenterApp {
                 host.audio_devices_failed();
             }
             self.host_access_settings(ui, host);
+            {
+                let wp = host.assistance.window_protection();
+                let saving = host.status().saving;
+                let scope = if wp.apply_to_all_sessions {
+                    "全部连接生效"
+                } else {
+                    "仅远程协助生效"
+                };
+                let subtitle = if wp.enabled && !wp.processes.is_empty() {
+                    format!(
+                        "{scope} · 已保护 {} 个进程 · {}",
+                        wp.processes.len(),
+                        wp.style.label()
+                    )
+                } else if wp.enabled {
+                    format!("已开启（{scope}），请添加需保护的进程")
+                } else if !wp.processes.is_empty() {
+                    format!("未启用 · 已选 {} 个进程（{scope}）", wp.processes.len())
+                } else {
+                    "遮罩所选敏感进程的远程画面，并拦截其远程键鼠与剪贴板传出".into()
+                };
+                form_row(ui, "敏感窗口保护", &subtitle, |ui| {
+                    if ui
+                        .add_enabled(!saving, crate::ui::controls::secondary("管理窗口"))
+                        .clicked()
+                    {
+                        self.open_window_protection();
+                    }
+                });
+            }
             if !host.is_guest() {
                 self.wol_setup_entry(ui);
             }

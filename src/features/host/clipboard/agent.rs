@@ -20,6 +20,8 @@ struct Policy {
     settings: Settings,
     drag: HostPolicy,
     official_drop: bool,
+    #[serde(default)]
+    window_protection: Option<crate::features::host::assist::WindowProtection>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -32,6 +34,7 @@ impl Default for Policy {
                 enabled: false,
                 files: false,
             },
+            window_protection: None,
         }
     }
 }
@@ -130,14 +133,17 @@ impl Backend {
         drag: HostPolicy,
         official_drop: bool,
         file_rate: crate::features::transfer_rate::Rate,
+        window_protection: Option<crate::features::host::assist::WindowProtection>,
     ) {
         let mut p = super::super::lock(&self.policy);
         let changed = p.drag != drag
             || p.settings != settings
             || p.official_drop != official_drop
-            || p.file_rate != file_rate;
+            || p.file_rate != file_rate
+            || p.window_protection != window_protection;
         p.file_rate = file_rate;
         p.drag = drag;
+        p.window_protection = window_protection;
         if p.settings != settings || p.official_drop != official_drop {
             p.revision = p.revision.wrapping_add(1);
             p.settings = settings;
@@ -202,17 +208,30 @@ struct Local {
     sender: tokio::task::JoinHandle<()>,
     checked: std::cell::Cell<Option<std::time::Instant>>,
 }
+fn clipboard_source_blocked(policy: &Arc<Mutex<Policy>>) -> bool {
+    let protection = super::super::lock(policy).window_protection.clone();
+    protection.as_ref().is_some_and(|p| {
+        crate::platform::windows::window_mask::is_clipboard_source_protected(p)
+    })
+}
+
 impl Local {
     fn new(platform: PeerPlatform, wake: Arc<Wake>) -> Result<Self> {
+        let policy = Arc::new(Mutex::new(Policy::default()));
+        let guard_policy = policy.clone();
         Self::with_clipboard(
             platform,
             wake,
-            Clipboard::guarded(Some(Arc::new(desktop_available))),
+            policy,
+            Clipboard::guarded(Some(Arc::new(move || {
+                desktop_available() && !clipboard_source_blocked(&guard_policy)
+            }))),
         )
     }
     fn with_clipboard(
         platform: PeerPlatform,
         wake: Arc<Wake>,
+        policy: Arc<Mutex<Policy>>,
         clipboard: Clipboard,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -226,7 +245,6 @@ impl Local {
             PeerPlatform::Linux => 0,
             other => other.account_code().unwrap_or(0),
         });
-        let policy = Arc::new(Mutex::new(Policy::default()));
         let state = policy.clone();
         let rates = policy.clone();
         clipboard.set_file_limiter(crate::features::transfer_rate::Limiter::new(move || {
@@ -235,10 +253,15 @@ impl Local {
         let (send, output) = tokio::sync::mpsc::channel(32);
         let sent = wake.clone();
         let future = clipboard.sender(move |epoch, packet| {
+            let blocked = clipboard_source_blocked(&state);
             let revision = super::super::lock(&state).revision;
             let send = send.clone();
             let sent = sent.clone();
             async move {
+                if blocked {
+                    tracing::debug!("skipping outbound clipboard update from protected process");
+                    return Ok(());
+                }
                 send.send((revision, epoch, packet))
                     .await
                     .map_err(|_| anyhow::anyhow!("剪贴板发送队列已关闭"))?;
@@ -271,6 +294,7 @@ impl Local {
             && !drag_changed
             && old.file_rate == policy.file_rate
             && old.official_drop == policy.official_drop
+            && old.window_protection == policy.window_protection
             && self
                 .checked
                 .get()

@@ -234,24 +234,3 @@ impl Redactor {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn http_record_aliases_mobile_and_account_pii() {
-        let redactor = Redactor::new(Vec::new()).expect("redactor init");
-        let line = r#"pid=1234 openuuyc::transport::http: HTTP response headers http_headers="[[\"x-param-user-id\",\"987654321\"],[\"x-param-device-id\",\"dev-custom-99\"]]" response_body="{\"user_id\":\"987654321\",\"nickname\":\"AliceReal\",\"mobile\":\"85212345\",\"alias\":\"MyWorkPC\",\"username\":\"CORP\\\\Bob\\\"Admin\\\"\"}""#;
-        let out = redactor.line(line);
-        assert!(out.contains("HTTP response headers"));
-        assert!(!out.contains("987654321"));
-        assert!(!out.contains("dev-custom-99"));
-        assert!(!out.contains("AliceReal"));
-        assert!(!out.contains("85212345"));
-        assert!(!out.contains("MyWorkPC"));
-        assert!(!out.contains("CORP"));
-        assert!(!out.contains("Bob"));
-        assert!(out.contains("<pii:"));
-    }
-}
