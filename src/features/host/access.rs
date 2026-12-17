@@ -153,6 +153,9 @@ struct Ownership {
     stream_generations: std::collections::BTreeMap<usize, u64>,
     allowed: bool,
     policies: super::policy::DevicePolicies,
+    /// 远程协助的开关。单独存一份是为了让上线判定不必再进去拿协助那边的锁
+    /// （那条路径是反方向加锁的）。
+    assist_enabled: bool,
     active: bool,
     dirty: bool,
     last_controlled: Option<std::time::Instant>,
@@ -169,10 +172,9 @@ fn control_online(state: &Ownership) -> bool {
     state.active && (state.allowed || super::policy::any_allowed(&state.policies))
 }
 
-/// 本机要不要对服务端保持「可被控」。总开关关掉之后，被单独放行的设备
-/// 仍然要靠这条线上线才能连进来，否则主控那边只会看到「未开放连接」。
+/// 本机要不要对服务端保持「可被控」。远程协助开着也得在线，否则协助根本连不进来。
 fn want_online(state: &Ownership) -> bool {
-    control_online(state)
+    control_online(state) || (state.active && state.assist_enabled)
 }
 
 #[derive(Clone)]
@@ -225,6 +227,7 @@ impl Default for Handle {
                 stream_generations: Default::default(),
                 allowed: false,
                 policies: Default::default(),
+                assist_enabled: false,
                 active: true,
                 dirty: false,
                 last_controlled: None,
@@ -375,6 +378,7 @@ impl Handle {
         }
         state.allowed = snapshot.allowed;
         state.policies = snapshot.device_policies;
+        state.assist_enabled = snapshot.assistance.settings.enabled;
         state.encoding = snapshot.encoding;
         state.audio_device.send_replace(snapshot.audio_device);
         state.audio_defaults = snapshot.audio_defaults;
@@ -434,22 +438,26 @@ impl Handle {
         self.media.invalidate().await;
     }
     pub(crate) fn load(account: &str, device: &str) -> Self {
-        Self::load_store(account, device, settings::Store::new(account, device))
+        Self::load_store(account, device, false, settings::Store::new(account, device))
     }
     pub(crate) fn load_guest(device: &str) -> Self {
-        let mut handle = Self::load_store("guest", device, settings::Store::guest(device));
-        handle.guest = true;
-        handle
+        Self::load_store("guest", device, true, settings::Store::guest(device))
     }
     pub(crate) fn is_guest(&self) -> bool {
         self.guest
     }
-    fn load_store(account: &str, device: &str, store: anyhow::Result<settings::Store>) -> Self {
+    fn load_store(
+        account: &str,
+        device: &str,
+        guest: bool,
+        store: anyhow::Result<settings::Store>,
+    ) -> Self {
         use sha2::{Digest, Sha256};
         let mut handle = Self::default();
         handle.scope = format!("{:x}", Sha256::digest(format!("{account}\0{device}")));
         handle.account = account.to_owned();
         handle.device = device.to_owned();
+        handle.guest = guest;
         let result = store.and_then(|store| {
             handle.store = Some(store.clone());
             store.load()
@@ -470,11 +478,15 @@ impl Handle {
                 wol,
                 policies,
             )) => {
+                let assist_enabled = assistance.enabled;
                 let _ = handle.assistance.configure(assistance);
                 let request = {
                     let mut state = lock(&handle.ownership);
-                    state.allowed = allowed;
-                    state.policies = policies;
+                    // 游客模式以前会把协助开关映射写进 allow_control，加载时忽略遗留值，
+                    // 避免升级后关闭协助时本机仍然挂在线上。
+                    state.allowed = if guest { false } else { allowed };
+                    state.policies = if guest { Default::default() } else { policies };
+                    state.assist_enabled = assist_enabled;
                     state.encoding = encoding;
                     // An unavailable encoder choice must remain editable without
                     // discarding unrelated saved permissions and device settings.
@@ -947,13 +959,37 @@ impl Handle {
         Ok(())
     }
     pub(crate) fn set_assistance(&self, settings: super::assist::Settings) -> anyhow::Result<()> {
+        let active = lock(&self.ownership).active;
+        anyhow::ensure!(active, "账号会话已结束");
+        let enabled = settings.enabled;
+        // 协助那边的锁不在这把锁里拿：它的后台线程恰好是反方向加锁的。
+        let changed = self.assistance.configure(settings)?;
         let mut state = lock(&self.ownership);
         anyhow::ensure!(state.active, "账号会话已结束");
-        if self.assistance.configure(settings)? {
+        let was_online = want_online(&state);
+        state.assist_enabled = enabled;
+        if changed {
             state.settings_revision = state.settings_revision.wrapping_add(1);
             state.dirty = true;
             state.status.saving = true;
             state.status.settings_error = None;
+        }
+        // 协助开关自己就能把本机拉上线，反过来也要能放下去。
+        let online = want_online(&state);
+        if online != was_online {
+            state.permission = state.permission.wrapping_add(1);
+            finish_session(&mut state);
+            state.status.ready = false;
+            state.status.error = None;
+            state.status.message = if online {
+                "正在启用被控…"
+            } else {
+                "已禁止被控"
+            }
+            .into();
+            self.desired.send_replace(online.then_some(AccessRequest {
+                generation: state.permission,
+            }));
         }
         Ok(())
     }
@@ -1316,7 +1352,7 @@ impl Lease {
     }
     fn current_owner(&self, state: &Ownership) -> bool {
         let permitted = if self.is_assistance() {
-            state.active && want_online(state)
+            state.active && state.assist_enabled
         } else if self.admitted {
             control_online(state)
         } else {
@@ -1664,5 +1700,46 @@ mod tests {
         assert!(!handle.remotely_controllable());
         assert!(handle.subscribe().borrow().is_none());
         assert!(!handle.status().session_active);
+    }
+
+    #[test]
+    fn assistance_works_without_control_switch() {
+        let handle = Handle::default();
+        assert!(!handle.requested());
+        assert!(!handle.remotely_controllable());
+
+        let mut assist = handle.assistance.settings();
+        assist.enabled = true;
+        assist.refresh_code();
+        handle.set_assistance(assist).unwrap();
+
+        assert!(handle.requested());
+        assert!(!handle.remotely_controllable());
+
+        let request = handle
+            .subscribe()
+            .borrow()
+            .clone()
+            .expect("assistance must request host room");
+        let lease = handle.lease(&request);
+        assert!(lease.requested());
+        lease.update(true, false, "等待连接");
+        assert!(handle.status().ready);
+
+        let mut snapshot = handle.assistance.snapshot();
+        snapshot.ready = true;
+        handle.assistance.replace(snapshot);
+
+        assert!(lease.admit(ALLOWED_ID).is_err());
+        let assist_lease = lease.for_assistance().expect("assistance admission");
+        let session = assist_lease.peer_lease().expect("assistance peer lease");
+        assert!(session.requested());
+        drop(session);
+
+        let mut off = handle.assistance.settings();
+        off.enabled = false;
+        handle.set_assistance(off).unwrap();
+        assert!(!handle.requested());
+        assert!(handle.subscribe().borrow().is_none());
     }
 }
