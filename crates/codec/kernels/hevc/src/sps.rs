@@ -823,19 +823,27 @@ impl SeqParameterSet {
         }
         let num_short_term_ref_pic_sets = num_short_term_ref_pic_sets_raw;
         let mut short_term_ref_pic_sets = Vec::with_capacity(num_short_term_ref_pic_sets as usize);
+        let mut materialized_rps = Vec::with_capacity(num_short_term_ref_pic_sets as usize);
         for st_rps_idx in 0..num_short_term_ref_pic_sets as usize {
-            let prev = if st_rps_idx == 0 {
-                None
-            } else {
-                short_term_ref_pic_sets.last()
-            };
             let rps = ShortTermRefPicSet::parse(
                 br,
                 st_rps_idx as u32,
                 num_short_term_ref_pic_sets,
-                prev,
-                &short_term_ref_pic_sets,
+                &materialized_rps,
             )?;
+            let source = if rps.inter_ref_pic_set_prediction_flag {
+                let ref_idx = st_rps_idx.checked_sub(rps.delta_idx_minus1 as usize + 1);
+                ref_idx.and_then(|idx| materialized_rps.get(idx))
+            } else {
+                None
+            };
+            let materialized = rps
+                .materialize(source)
+                .map_err(|_| SpsError::ValueOutOfRange {
+                    field: "short_term_ref_pic_set",
+                    got: st_rps_idx as u32,
+                })?;
+            materialized_rps.push(materialized);
             short_term_ref_pic_sets.push(rps);
         }
 
@@ -1039,12 +1047,27 @@ impl ShortTermRefPicSet {
         br: &mut BitReader<'_>,
         sps: &SeqParameterSet,
     ) -> Result<Self, SpsError> {
+        let mut materialized = Vec::with_capacity(sps.short_term_ref_pic_sets.len());
+        for (idx, rps) in sps.short_term_ref_pic_sets.iter().enumerate() {
+            let source = if rps.inter_ref_pic_set_prediction_flag {
+                idx.checked_sub(rps.delta_idx_minus1 as usize + 1)
+                    .and_then(|ref_idx| materialized.get(ref_idx))
+            } else {
+                None
+            };
+            let mat = rps
+                .materialize(source)
+                .map_err(|_| SpsError::ValueOutOfRange {
+                    field: "short_term_ref_pic_set",
+                    got: idx as u32,
+                })?;
+            materialized.push(mat);
+        }
         Self::parse(
             br,
             sps.num_short_term_ref_pic_sets,
             sps.num_short_term_ref_pic_sets,
-            sps.short_term_ref_pic_sets.last(),
-            &sps.short_term_ref_pic_sets,
+            &materialized,
         )
     }
 
@@ -1052,8 +1075,7 @@ impl ShortTermRefPicSet {
         br: &mut BitReader<'_>,
         st_rps_idx: u32,
         num_short_term_ref_pic_sets: u32,
-        prev: Option<&ShortTermRefPicSet>,
-        all_rps: &[ShortTermRefPicSet],
+        materialized_rps: &[MaterializedShortTermRefPicSet],
     ) -> Result<Self, SpsError> {
         let inter_ref_pic_set_prediction_flag = if st_rps_idx != 0 {
             br.u1()? != 0
@@ -1086,16 +1108,12 @@ impl ShortTermRefPicSet {
             }
             // RefRpsIdx = stRpsIdx − (delta_idx_minus1 + 1)
             let ref_rps_idx = (st_rps_idx as i64) - (delta_idx_minus1 as i64 + 1);
-            let ref_rps = if ref_rps_idx >= 0 && (ref_rps_idx as usize) < all_rps.len() {
-                Some(&all_rps[ref_rps_idx as usize])
+            let num_delta_pocs = if ref_rps_idx >= 0 && (ref_rps_idx as usize) < materialized_rps.len()
+            {
+                materialized_rps[ref_rps_idx as usize].num_delta_pocs()
             } else {
-                // For SPS entries we expect ref_rps_idx in-range; the
-                // only legal use of an out-of-range RefRpsIdx is when
-                // st_rps_idx == num_short_term_ref_pic_sets, which is
-                // the slice-header in-line case (handled elsewhere).
-                prev
+                materialized_rps.last().map_or(0, |r| r.num_delta_pocs())
             };
-            let num_delta_pocs = ref_rps.map(|r| r.num_delta_pocs()).unwrap_or(0);
             let entries = num_delta_pocs as usize + 1;
             let mut used_by_curr_pic_flag = Vec::with_capacity(entries);
             let mut use_delta_flag = Vec::with_capacity(entries);

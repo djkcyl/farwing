@@ -558,19 +558,42 @@ mod tests {
 
     #[test]
     fn repeated_poller_cycles_do_not_leak_file_descriptors() {
+        // Count only unix sockets attached to a D-Bus bus so parallel unit
+        // tests opening ptys, pipes, or temp files do not add noise.
+        let count_dbus_fds = || {
+            let dbus_inodes: std::collections::HashSet<String> =
+                std::fs::read_to_string("/proc/net/unix")
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| line.contains("dbus") || line.contains("/bus"))
+                    .filter_map(|line| line.split_whitespace().nth(6))
+                    .map(str::to_owned)
+                    .collect();
+            std::fs::read_dir("/proc/self/fd")
+                .expect("read /proc/self/fd")
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| {
+                    target
+                        .to_str()
+                        .and_then(|s| s.strip_prefix("socket:["))
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(|inode| dbus_inodes.contains(inode))
+                })
+                .count()
+        };
         let Ok(first) = Poller::new() else {
             return;
         };
         drop(first);
-        let baseline = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let baseline = count_dbus_fds();
         for _ in 0..20 {
             let poller = Poller::new().expect("reacquire SDL2 poller");
             drop(poller);
         }
-        let after = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let after = count_dbus_fds();
         assert!(
-            after <= baseline + 10,
-            "Poller init/drop leaked file descriptors: baseline={baseline}, after={after}"
+            after <= baseline + 2,
+            "Poller init/drop leaked D-Bus sockets: baseline={baseline}, after={after}"
         );
     }
 }

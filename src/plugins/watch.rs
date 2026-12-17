@@ -10,7 +10,6 @@ use std::{
 };
 
 pub(crate) struct Update {
-    pub revision: String,
     pub result: std::result::Result<Compiled, String>,
 }
 pub(crate) struct Watcher {
@@ -33,30 +32,24 @@ impl Watcher {
                     if let Ok(metadata) = std::fs::metadata(&source) {
                         let stamp = (metadata.modified().ok(), metadata.len());
                         if previous != Some(stamp) {
-                            let result = (|| -> Result<(String, Compiled)> {
+                            let result = (|| -> Result<Compiled> {
                                 ensure!(metadata.len() <= 1024 * 1024, "节点图文件过大");
                                 let publication: Publication =
                                     serde_json::from_slice(&std::fs::read(&source)?)?;
                                 ensure!(publication.document.graph_id == id, "节点图身份不匹配");
                                 let catalog = Catalog::load()?;
-                                let plan =
-                                    compile(&publication.document, &catalog).map_err(|d| {
-                                        anyhow::anyhow!(
-                                            d.into_iter()
-                                                .map(|d| d.message)
-                                                .collect::<Vec<_>>()
-                                                .join("\n")
-                                        )
-                                    })?;
-                                Ok((publication.revision, plan))
+                                compile(&publication.document, &catalog).map_err(|d| {
+                                    anyhow::anyhow!(
+                                        d.into_iter()
+                                            .map(|d| d.message)
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    )
+                                })
                             })();
                             let update = match result {
-                                Ok((revision, plan)) => Update {
-                                    revision,
-                                    result: Ok(plan),
-                                },
+                                Ok(plan) => Update { result: Ok(plan) },
                                 Err(error) => Update {
-                                    revision: String::new(),
                                     result: Err(format!("{error:#}")),
                                 },
                             };
@@ -72,7 +65,6 @@ impl Watcher {
                     } else if !missing_reported
                         && sender
                             .try_send(Update {
-                                revision: String::new(),
                                 result: Err("此图尚未发布，请在编辑器中点击应用".into()),
                             })
                             .is_ok()

@@ -1,18 +1,19 @@
 //! Viewer caption and window geometry.
 use super::screen_windows::ScreenTabBar;
-use crate::application::viewer::StreamControlUi;
 use crate::application::viewer::connection_tabs::{ConnectionTabState, ConnectionTabs};
+use crate::application::viewer::{PrivacyPanelUi, StreamControlUi};
 use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 use crate::diagnostics::performance::PerformanceMonitor;
-use crate::features::stream_control::StreamControlHandle;
+use crate::features::stream_control::{ClipboardStatus, StreamControlHandle};
 use crate::platform::graphics::window_hwnd;
 use crate::ui::chrome::{
-    WindowMoveState, WindowResizeState, handle_title_drag, paint_brand_logo,
-    title_bar_height_pixels, update_nonmodal_window_move, update_nonmodal_window_resize,
-    window_buttons,
+    WindowMoveState, WindowResizeState, paint_brand_logo, title_bar_height_pixels,
+    update_nonmodal_window_move, update_nonmodal_window_resize, window_buttons,
 };
 use crate::ui::controls::{
-    ViewerCaptionIcon as TitleIcon, viewer_caption_button as title_icon_button,
+    ViewerCaptionIcon as TitleIcon, ViewerCaptionState as TitleIconState,
+    viewer_caption_button as title_icon_button,
+    viewer_caption_button_state as title_icon_button_state,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
@@ -29,7 +30,9 @@ pub(in crate::application::viewer) struct PlayerTitleBar<'a> {
     pub(in crate::application::viewer) performance: &'a PerformanceMonitor,
     pub(in crate::application::viewer) stream_control: &'a StreamControlHandle,
     pub(in crate::application::viewer) stream_control_ui: &'a mut StreamControlUi,
+    pub(in crate::application::viewer) privacy_panel: &'a mut PrivacyPanelUi,
     pub(in crate::application::viewer) plugin_menu_open: &'a mut bool,
+    pub(in crate::application::viewer) annotation_panel_open: bool,
     pub(in crate::application::viewer) move_state: Option<&'a mut WindowMoveState>,
 }
 
@@ -60,7 +63,12 @@ pub(super) fn draw_connection_tabs(
                     let (response, close_clicked) = ui
                         .push_id(("connection-tab", tab.key.as_str()), |ui| {
                             crate::ui::controls::screen_tab(
-                                ui, &label, selected, pending, true, true,
+                                ui,
+                                &label,
+                                selected,
+                                pending,
+                                true,
+                                Some("断开并关闭设备标签"),
                             )
                         })
                         .inner;
@@ -87,11 +95,13 @@ pub(super) fn draw_connection_tabs(
                     if response.drag_started()
                         && let Ok(hwnd) = window_hwnd(window)
                     {
+                        connections.set_dragging(Some(tab.key.clone()));
                         unsafe {
                             windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                         }
                     }
                     if response.drag_stopped() {
+                        connections.set_dragging(None);
                         let mut point = windows::Win32::Foundation::POINT::default();
                         if unsafe {
                             windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point)
@@ -127,6 +137,9 @@ pub(super) fn draw_connection_tabs(
                 }
             });
         });
+    if connections.release_stale_drag(ui.ctx().input(|input| input.pointer.primary_down())) {
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+    }
 }
 
 pub(in crate::application::viewer) fn player_title_bar(
@@ -228,12 +241,10 @@ pub(in crate::application::viewer) fn player_title_bar(
         ui.id().with("player-title-drag"),
         egui::Sense::click_and_drag(),
     );
-    if bar.window.fullscreen().is_some() {
-        // Floating fullscreen chrome must not move/maximize the playback window.
-    } else if let Some(state) = bar.move_state.as_deref_mut() {
+    if bar.window.fullscreen().is_none()
+        && let Some(state) = bar.move_state.as_deref_mut()
+    {
         update_nonmodal_window_move(ui.ctx(), bar.window, &drag, state);
-    } else {
-        action.drag_window = handle_title_drag(bar.window, &drag);
     }
 
     let mut identity = ui.new_child(
@@ -277,6 +288,8 @@ pub(in crate::application::viewer) fn player_title_bar(
         );
         tabs_ui.set_clip_rect(connection_tabs_rect);
         draw_connection_tabs(&mut tabs_ui, bar.window, bar.connections);
+    } else if bar.connections.release_stale_drag(false) {
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
     }
     if !bar.screens.tabs.is_empty() {
         let mut tabs = ui.new_child(
@@ -286,6 +299,8 @@ pub(in crate::application::viewer) fn player_title_bar(
         );
         tabs.set_clip_rect(display_tabs_rect);
         bar.screens.draw(&mut tabs, bar.window, bar.stream_control);
+    } else {
+        bar.screens.cancel_drag();
     }
     let codec_info = if stats.video_format.contains("264") || stats.video_format.contains("265") {
         &stats.video_format
@@ -355,6 +370,62 @@ pub(in crate::application::viewer) fn player_title_bar(
         bar.stream_control_ui.open = !bar.stream_control_ui.open;
         if bar.stream_control_ui.open {
             *bar.plugin_menu_open = false;
+            bar.privacy_panel.open = false;
+        }
+    }
+    let control = bar.stream_control.snapshot();
+    let privacy_active = control.privacy.mode.is_active();
+    let privacy_visual = if bar.privacy_panel.open {
+        TitleIconState::Active
+    } else if control.privacy.error.is_some() {
+        TitleIconState::Standby { warning: true }
+    } else if privacy_active {
+        TitleIconState::Active
+    } else if control.privacy.pending.is_some()
+        || control.remote_mute_system
+        || control.remote_auto_lock
+    {
+        TitleIconState::Standby { warning: false }
+    } else {
+        TitleIconState::Off
+    };
+    let privacy_hint = if let Some(pending) = control.privacy.pending {
+        format!("隐私与安全：正在切换到{}…", pending.label())
+    } else if let Some(error) = control.privacy.error.as_deref() {
+        if privacy_active {
+            format!(
+                "隐私与安全：已开启{} · {error}（点击管理）",
+                control.privacy.mode.label()
+            )
+        } else {
+            format!("隐私与安全：{error}（点击管理）")
+        }
+    } else if privacy_active {
+        format!(
+            "隐私与安全：已开启{}（点击管理）",
+            control.privacy.mode.label()
+        )
+    } else if control.remote_mute_system && control.remote_auto_lock {
+        "隐私与安全：被控端已静音 · 断开自动锁屏（点击管理）".to_owned()
+    } else if control.remote_mute_system {
+        "隐私与安全：被控端已静音（点击管理）".to_owned()
+    } else if control.remote_auto_lock {
+        "隐私与安全：已开启断开自动锁屏（点击管理）".to_owned()
+    } else {
+        "隐私屏、屏保、被控端静音与自动锁屏".to_owned()
+    };
+    if title_icon_button_state(
+        &mut actions,
+        TitleIcon::Privacy,
+        privacy_visual,
+        &privacy_hint,
+    )
+    .clicked()
+    {
+        bar.privacy_panel.open = !bar.privacy_panel.open;
+        if bar.privacy_panel.open {
+            bar.stream_control_ui.open = false;
+            *bar.plugin_menu_open = false;
         }
     }
     if title_icon_button(
@@ -368,20 +439,47 @@ pub(in crate::application::viewer) fn player_title_bar(
         *bar.plugin_menu_open = !*bar.plugin_menu_open;
         if *bar.plugin_menu_open {
             bar.stream_control_ui.open = false;
+            bar.privacy_panel.open = false;
         }
     }
     let annotation = bar.stream_control.annotation_snapshot();
+    let annotation_blocking = annotation.enabled || annotation.toggling;
+    let annotation_hint = if annotation.toggling {
+        "正在切换批注状态…"
+    } else if !annotation.enabled && annotation.uncertain {
+        "批注状态未确认：点击展开工具栏以结束并重置批注"
+    } else if annotation.enabled && bar.annotation_panel_open {
+        "批注中：点击隐藏工具栏（结束批注请点工具栏结束按钮）"
+    } else if annotation.enabled {
+        "批注中：点击展开工具栏"
+    } else {
+        "开启批注（将暂停键鼠控制）"
+    };
+    let annotation_disabled_hint = if annotation.toggling {
+        "正在切换批注状态…"
+    } else if !control.ready {
+        "正在等待连接就绪"
+    } else {
+        "当前设备暂不支持批注"
+    };
     action.toggle_annotation = actions
         .add_enabled_ui(
             !annotation.toggling
                 && (annotation.enabled
+                    || annotation.uncertain
                     || annotation.supported
-                    || bar.stream_control.snapshot().ready
-                        && bar.stream_control.remote_upgrade().is_some()),
-            |ui| title_icon_button(ui, TitleIcon::Annotation, annotation.enabled, "批注"),
+                    || control.ready && bar.stream_control.remote_upgrade().is_some()),
+            |ui| {
+                title_icon_button(
+                    ui,
+                    TitleIcon::Annotation,
+                    annotation.enabled,
+                    annotation_hint,
+                )
+            },
         )
         .inner
-        .on_disabled_hover_text("当前设备暂不支持批注，或仍在连接中")
+        .on_disabled_hover_text(annotation_disabled_hint)
         .clicked();
     action.one_to_one = actions
         .add_enabled_ui(
@@ -398,7 +496,6 @@ pub(in crate::application::viewer) fn player_title_bar(
         .inner
         .on_disabled_hover_text("请先还原窗口")
         .clicked();
-    let control = bar.stream_control.snapshot();
     let mic = bar.stream_control.microphone().snapshot();
     let mic_hint = if mic.pending {
         "麦克风：等待远端确认"
@@ -414,30 +511,53 @@ pub(in crate::application::viewer) fn player_title_bar(
 
     // 动作区是从右往左排的，先加的落在右边，所以这里的代码顺序和屏幕上的左右
     // 顺序相反：剪贴板写在麦克风前头，显示出来才在麦克风右边。
-    // 剪贴板按设备记住开没开，顶栏只是让你不用钻进串流设置的高级页。
-    let clip = bar.stream_control.clipboard().snapshot();
-    let clip_hint = if !clip.enabled {
-        "同步剪贴板：把本机剪贴板发送到远端，并把远端剪贴板取回本机".to_owned()
-    } else if let Some(error) = clip.error.as_deref() {
-        error.to_owned()
-    } else if clip.active {
-        "剪贴板同步中，点击关闭".to_owned()
-    } else {
-        "剪贴板同步已开启，等待通道就绪，点击关闭".to_owned()
+    // 剪贴板按设备记住偏好，随时可切换；同步仅在开启键鼠控制且通道/对端就绪时生效。
+    let clip_status = bar.stream_control.clipboard_status();
+    let clip_enabled = !matches!(clip_status, ClipboardStatus::Disabled { .. });
+    let (clip_visual, clip_hint) = match &clip_status {
+        ClipboardStatus::Disabled {
+            control_active: true,
+        } => (
+            TitleIconState::Off,
+            "剪贴板同步已关闭；点击开启，把本机剪贴板发送到远端并取回远端剪贴板".to_owned(),
+        ),
+        ClipboardStatus::Disabled {
+            control_active: false,
+        } => (
+            TitleIconState::Off,
+            "剪贴板同步已关闭；点击开启（开启键鼠控制后生效）".to_owned(),
+        ),
+        ClipboardStatus::Active => (TitleIconState::Active, "剪贴板同步中，点击关闭".to_owned()),
+        ClipboardStatus::WaitingForControl => (
+            TitleIconState::Standby { warning: false },
+            "剪贴板同步已开启，开启键鼠控制后生效，点击关闭".to_owned(),
+        ),
+        ClipboardStatus::PausedByAnnotation => (
+            TitleIconState::Standby { warning: false },
+            "剪贴板同步已开启，批注期间已暂停（关闭批注并恢复键鼠控制后生效），点击关闭".to_owned(),
+        ),
+        ClipboardStatus::RemoteUnsupported => (
+            TitleIconState::Standby { warning: true },
+            "剪贴板同步已开启，但远端未开启或不支持剪贴板同步，点击关闭".to_owned(),
+        ),
+        ClipboardStatus::WaitingForChannel => (
+            TitleIconState::Standby { warning: false },
+            "剪贴板同步已开启，等待通道就绪，点击关闭".to_owned(),
+        ),
+        ClipboardStatus::Error { active, message } => (
+            TitleIconState::Standby { warning: true },
+            if *active {
+                format!("剪贴板同步异常：{message}（点击关闭）")
+            } else {
+                format!("剪贴板同步失败：{message}（点击关闭）")
+            },
+        ),
     };
-    if actions
-        .add_enabled_ui(
-            clip.enabled
-                || (control.ready
-                    && control.mouse_mode != crate::features::remote_input::MouseMode::View),
-            |ui| title_icon_button(ui, TitleIcon::Clipboard, clip.enabled, &clip_hint),
-        )
-        .inner
-        .on_disabled_hover_text("请先连接并开启键鼠控制")
+    if title_icon_button_state(&mut actions, TitleIcon::Clipboard, clip_visual, &clip_hint)
         .clicked()
     {
         crate::ui::controls::clear_notice(actions.ctx(), "clipboard-request-error");
-        match bar.stream_control.set_clipboard_enabled(!clip.enabled) {
+        match bar.stream_control.set_clipboard_enabled(!clip_enabled) {
             Ok(()) => crate::ui::controls::clear_notice(actions.ctx(), "clipboard-error"),
             Err(error) => crate::ui::controls::notice(
                 actions.ctx(),
@@ -449,16 +569,35 @@ pub(in crate::application::viewer) fn player_title_bar(
         }
     }
 
+    let mic_available = bar.stream_control.microphone_available();
+    let mic_visual = if !mic.enabled {
+        TitleIconState::Off
+    } else if mic.error.is_some() {
+        TitleIconState::Standby { warning: true }
+    } else if mic.capturing {
+        TitleIconState::Active
+    } else {
+        TitleIconState::Standby { warning: false }
+    };
+    let mic_disabled_hint = if !control.ready {
+        "正在等待连接就绪"
+    } else if !mic_available {
+        "当前设备不支持或未协商麦克风"
+    } else if annotation_blocking {
+        "批注期间已暂停键鼠控制，请先结束批注"
+    } else {
+        "请先开启键鼠控制"
+    };
     if actions
         .add_enabled_ui(
             mic.enabled
-                || (bar.stream_control.microphone_available()
+                || (mic_available
                     && control.ready
                     && control.mouse_mode != crate::features::remote_input::MouseMode::View),
-            |ui| title_icon_button(ui, TitleIcon::Microphone, mic.enabled, mic_hint),
+            |ui| title_icon_button_state(ui, TitleIcon::Microphone, mic_visual, mic_hint),
         )
         .inner
-        .on_disabled_hover_text("请先连接支持麦克风的 Windows 设备并开启键鼠控制")
+        .on_disabled_hover_text(mic_disabled_hint)
         .clicked()
     {
         crate::ui::controls::clear_notice(actions.ctx(), "microphone-request-error");
@@ -478,8 +617,13 @@ pub(in crate::application::viewer) fn player_title_bar(
     }
     let enabled = control.mouse_mode != crate::features::remote_input::MouseMode::View
         || control.mouse_pending;
+    let mouse_disabled_hint = if annotation_blocking {
+        "批注期间已暂停键鼠控制，请先结束批注"
+    } else {
+        "正在等待连接就绪"
+    };
     action.toggle_mouse = actions
-        .add_enabled_ui(enabled || control.ready, |ui| {
+        .add_enabled_ui(enabled || (control.ready && !annotation_blocking), |ui| {
             let hint = if bar.stream_control.mouse().transport_recovering() {
                 "键鼠控制正在自动恢复；点击取消".into()
             } else if bar.stream_control.mouse().waiting_for_neutral() {
@@ -503,6 +647,7 @@ pub(in crate::application::viewer) fn player_title_bar(
             title_icon_button(ui, TitleIcon::Mouse, enabled, &hint)
         })
         .inner
+        .on_disabled_hover_text(mouse_disabled_hint)
         .clicked();
 
     let mut controls = ui.new_child(
@@ -541,7 +686,6 @@ pub(in crate::application::viewer) struct PlayerChromeAction {
     pub(in crate::application::viewer) one_to_one: bool,
     pub(in crate::application::viewer) toggle_mouse: bool,
     pub(in crate::application::viewer) toggle_annotation: bool,
-    pub(in crate::application::viewer) drag_window: bool,
 }
 
 pub(in crate::application::viewer) fn monitor_work_area(window: &Window) -> Option<RECT> {
@@ -804,12 +948,15 @@ pub(in crate::application::viewer) fn borderless_resize(
 ) -> Option<ResizeDirection> {
     let ctx = ui.ctx().clone();
     let mut requested = None;
-    crate::ui::chrome::resize_regions(ui, window, |response, direction| {
+    let active = crate::ui::chrome::resize_regions(ui, window, |response, direction| {
         if let Some((state, aspect)) = manual.as_mut() {
             update_nonmodal_window_resize(&ctx, window, response, direction, state, *aspect);
         } else if response.drag_started() {
             requested = Some(direction);
         }
     });
+    if !active && let Some((state, _)) = manual.as_mut() {
+        state.cancel();
+    }
     requested
 }

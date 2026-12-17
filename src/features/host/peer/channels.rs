@@ -4,10 +4,13 @@ use super::screens::{Inventory, ModeList};
 use super::{ReportRoutes, ReportTarget};
 use anyhow::Result;
 use bytes::Bytes;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 
 pub(super) async fn bind_channel(
     channel: Arc<RTCDataChannel>,
@@ -22,6 +25,8 @@ pub(super) async fn bind_channel(
     files: crate::features::host::files::Receiver,
     ports: crate::features::port_mapping::host::Receiver,
     annotation: crate::features::host::annotation::Receiver,
+    system_controls: crate::features::host::system_controls::SystemControls,
+    privacy_screen: crate::features::host::privacy_screen::PrivacyScreen,
     control_ingress: crate::transport::uu_kcp::ControlReceiver,
 ) {
     if cancel.is_cancelled() {
@@ -49,6 +54,19 @@ pub(super) async fn bind_channel(
     } else {
         None
     };
+    let text_generation = if text {
+        let mut generation = 0u64;
+        report_target.send_modify(|routes| {
+            routes.text_generation = routes.text_generation.wrapping_add(1);
+            generation = routes.text_generation;
+        });
+        Some(generation)
+    } else {
+        None
+    };
+    let text_closed = Arc::new(AtomicBool::new(false));
+    let closing_text_closed = text_closed.clone();
+    let opening_text_closed = text_closed;
     let input_generation = if control {
         report_target.send_modify(|routes| {
             routes.control = None;
@@ -77,7 +95,13 @@ pub(super) async fn bind_channel(
     let closing_clipboard = clipboard.clone();
     let closing_ports = ports.clone();
     let closing_annotation = annotation.clone();
+    let channel_cancel = cancel.child_token();
+    let closing_channel_cancel = channel_cancel.clone();
     channel.on_close(Box::new(move || {
+        closing_channel_cancel.cancel();
+        if text {
+            closing_text_closed.store(true, Ordering::Release);
+        }
         if let Some(channel) = close_channel.upgrade() {
             closing_files.close(&channel);
             if text {
@@ -121,6 +145,26 @@ pub(super) async fn bind_channel(
         });
         Box::pin(async {})
     }));
+    if text
+        && !opening_text_closed.load(Ordering::Acquire)
+        && channel.ready_state() == RTCDataChannelState::Open
+    {
+        // Register routes.text after on_close is armed so early on_message
+        // callbacks do not race the async on_open task and a close before
+        // registration cannot leave routes.text stale.
+        let my_gen = text_generation.unwrap_or(0);
+        report_target.send_if_modified(|routes| {
+            if routes.text_generation != my_gen
+                || opening_text_closed.load(Ordering::Acquire)
+                || channel.ready_state() != RTCDataChannelState::Open
+            {
+                return false;
+            }
+            routes.text = Some(Arc::downgrade(&channel));
+            routes.revision = routes.revision.wrapping_add(1);
+            true
+        });
+    }
     let opening_target = report_target.clone();
     let opening_annotation = annotation.clone();
     let opening_input = input.clone();
@@ -135,17 +179,46 @@ pub(super) async fn bind_channel(
             if control && opening_input.generation(channel.id()) != input_generation {
                 return;
             }
+            if text
+                && (opening_text_closed.load(Ordering::Acquire)
+                    || channel.ready_state() != RTCDataChannelState::Open)
+            {
+                return;
+            }
             if file {
                 return;
             }
-            opening_target.send_modify(|routes| {
-                if control {
+            if control {
+                opening_target.send_modify(|routes| {
                     routes.control = Some(Arc::downgrade(&channel));
-                } else {
+                    routes.revision = routes.revision.wrapping_add(1);
+                });
+            } else {
+                let my_gen = text_generation.unwrap_or(0);
+                let mut active = false;
+                opening_target.send_if_modified(|routes| {
+                    if routes.text_generation != my_gen
+                        || opening_text_closed.load(Ordering::Acquire)
+                        || channel.ready_state() != RTCDataChannelState::Open
+                    {
+                        return false;
+                    }
+                    active = true;
+                    if routes
+                        .text
+                        .as_ref()
+                        .is_some_and(|current| current.ptr_eq(&weak))
+                    {
+                        return false;
+                    }
                     routes.text = Some(Arc::downgrade(&channel));
+                    routes.revision = routes.revision.wrapping_add(1);
+                    true
+                });
+                if !active {
+                    return;
                 }
-                routes.revision = routes.revision.wrapping_add(1);
-            });
+            }
             // KCP can beat DCEP/on_open. Release its queued first message only
             // after this channel's handshake state and response route exist.
             if control {
@@ -159,9 +232,6 @@ pub(super) async fn bind_channel(
                 }
                 return;
             }
-            if file {
-                return;
-            }
             // PB readiness belongs to this channel, not the input executor.
             // Input continues to enforce its own binding/desktop readiness.
             tracing::info!(channel = channel.label(), "host business channel opened");
@@ -173,8 +243,90 @@ pub(super) async fn bind_channel(
         })
     }));
     let weak = Arc::downgrade(&channel);
+    let (text_privacy_tx, text_screensaver_tx) = if text {
+        let (p_tx, mut p_rx) = tokio::sync::mpsc::channel::<
+            crate::features::stream_control::publisher::PrivateScreenRequest,
+        >(4);
+        let (s_tx, mut s_rx) = tokio::sync::mpsc::channel::<
+            crate::features::stream_control::publisher::UpdateScreenSaverRequest,
+        >(8);
+        let p_privacy = privacy_screen.clone();
+        let p_weak = weak.clone();
+        let p_target = report_target.clone();
+        let p_cancel = channel_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let req = tokio::select! {
+                    _ = p_cancel.cancelled() => break,
+                    req = p_rx.recv() => req,
+                };
+                let Some(req) = req else {
+                    break;
+                };
+                // Never drop an in-flight display transition mid-CCD-switch;
+                // handle_setting_request checks `closed` after each await and rolls back cleanly.
+                let (code, req_type, cur_type) = p_privacy
+                    .handle_setting_request(req.privacy_type, &req.setting_source)
+                    .await;
+                if p_cancel.is_cancelled()
+                    || !p_target
+                        .borrow()
+                        .text
+                        .as_ref()
+                        .is_some_and(|current| current.ptr_eq(&p_weak))
+                {
+                    continue;
+                }
+                if let Some(channel) = p_weak.upgrade() {
+                    let response = req.response(code, req_type, cur_type);
+                    if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
+                        tracing::debug!(%error, "host privacy screen response failed");
+                    }
+                }
+            }
+        });
+        let s_privacy = privacy_screen.clone();
+        let s_weak = weak.clone();
+        let s_target = report_target.clone();
+        let s_cancel = channel_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let req = tokio::select! {
+                    _ = s_cancel.cancelled() => break,
+                    req = s_rx.recv() => req,
+                };
+                let Some(req) = req else {
+                    break;
+                };
+                let code = tokio::select! {
+                    _ = s_cancel.cancelled() => break,
+                    code = s_privacy.handle_update_screensaver() => code,
+                };
+                if s_cancel.is_cancelled()
+                    || !s_target
+                        .borrow()
+                        .text
+                        .as_ref()
+                        .is_some_and(|current| current.ptr_eq(&s_weak))
+                {
+                    continue;
+                }
+                if let Some(channel) = s_weak.upgrade() {
+                    let response = req.response(code);
+                    if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
+                        tracing::debug!(%error, "host update screensaver response failed");
+                    }
+                }
+            }
+        });
+        (Some(p_tx), Some(s_tx))
+    } else {
+        (None, None)
+    };
     channel.on_message(Box::new(move |message| {
         let weak = weak.clone();
+        let text_privacy_tx = text_privacy_tx.clone();
+        let text_screensaver_tx = text_screensaver_tx.clone();
         let control_ingress = control_ingress.clone();
         let screens = screens.clone();
         let cancel = cancel.clone();
@@ -185,6 +337,8 @@ pub(super) async fn bind_channel(
         let files = files.clone();
         let ports = ports.clone();
         let annotation = annotation.clone();
+        let system_controls = system_controls.clone();
+        let privacy_screen = privacy_screen.clone();
         let clipboard = clipboard.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
@@ -299,6 +453,53 @@ pub(super) async fn bind_channel(
                         return;
                     }
                 }
+                match crate::features::stream_control::publisher::system_control_action(
+                    &message.data,
+                ) {
+                    Ok(Some((action, value))) => {
+                        let _ = system_controls.handle_action(action, value).await;
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "rejected malformed host system control action");
+                        return;
+                    }
+                }
+                match crate::features::stream_control::publisher::private_screen_request(
+                    &message.data,
+                ) {
+                    Ok(Some(req)) => {
+                        if let Some(tx) = &text_privacy_tx
+                            && let Err(error) = tx.try_send(req)
+                        {
+                            tracing::warn!(%error, "host TEXT privacy screen queue full or closed");
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "invalid privacy screen request envelope");
+                        return;
+                    }
+                }
+                match crate::features::stream_control::publisher::update_screen_saver_request(
+                    &message.data,
+                ) {
+                    Ok(Some(req)) => {
+                        if let Some(tx) = &text_screensaver_tx
+                            && let Err(error) = tx.try_send(req)
+                        {
+                            tracing::warn!(%error, "host TEXT screensaver queue full or closed");
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "invalid update screensaver envelope");
+                        return;
+                    }
+                }
                 match crate::features::stream_control::publisher::microphone_policy(&message.data) {
                     Ok(Some(policy)) => {
                         let result = microphone.policy(policy.enabled).await;
@@ -336,20 +537,60 @@ pub(super) async fn bind_channel(
                 tag = message.data.first().copied(),
                 "host business message received"
             );
-            let responses = crate::features::stream_control::publisher::receive_session(
-                &mut *screens.lock().await,
-                &message.data,
-                false,
-            )
-            .await;
+            if crate::features::stream_control::publisher::is_quit_capture(&message.data) {
+                // Exit privacy screen BEFORE receive_session invokes screens.quit_capture()
+                // / displays.rollback_preparation() so overlays and physical monitors tear down in order.
+                privacy_screen.on_capture_quit().await;
+            }
+            let (responses, cursor_capture, latest_entitlements) = {
+                let mut guard = screens.lock().await;
+                let responses = crate::features::stream_control::publisher::receive_session(
+                    &mut guard,
+                    &message.data,
+                    false,
+                )
+                .await;
+                (
+                    responses,
+                    guard.cursor_capture(),
+                    guard.current_entitlements(),
+                )
+            };
+            privacy_screen.on_cursor_capture_changed(cursor_capture);
+            privacy_screen.update_entitlements(latest_entitlements);
             match responses {
                 Ok(responses) => {
                     if let Some(caps) = responses.files {
                         files.capabilities(caps);
                     }
+                    if let Some(level) = responses.private_screen_level {
+                        privacy_screen.set_peer_level(level);
+                    }
                     if let Some(active) = responses.media_active {
                         audio.set_media_allowed(active);
                         annotation.viewing(active);
+                        microphone.set_viewing(active);
+                        privacy_screen.set_viewing_active(active);
+                        if active {
+                            system_controls.on_capture_started();
+                            let privacy = privacy_screen.clone();
+                            tokio::spawn(async move {
+                                privacy.on_viewing_ready().await;
+                            });
+                        }
+                    }
+                    if responses.video_paused {
+                        // Video -> Audio-Only (STOP_CAPTURE -1): exit active privacy screen
+                        // without muting audio, and reset auto_restored so returning to Video re-syncs.
+                        annotation.viewing(false);
+                        privacy_screen.on_capture_quit().await;
+                    }
+                    if responses.quit_capture {
+                        microphone.set_viewing(false);
+                        microphone.transport_lost();
+                        input.transport_lost();
+                        privacy_screen.on_capture_quit().await;
+                        system_controls.on_capture_quit();
                     }
                     report_target.send_if_modified(|routes| routes.received(&responses));
                     if let Some(channel) = weak.upgrade() {
@@ -408,6 +649,8 @@ pub(super) async fn publish_state(
     >,
     audio: super::super::audio::Audio,
     mut microphone: tokio::sync::watch::Receiver<super::super::microphone::Status>,
+    privacy_screen: crate::features::host::privacy_screen::PrivacyScreen,
+    initial_viewing: bool,
     display_geometry: bool,
 ) {
     use crate::features::stream_control::publisher;
@@ -423,8 +666,10 @@ pub(super) async fn publish_state(
     let mut last_microphone = None;
     let mut last_virtual_speaker = None;
     let mut last_audio_quality = None;
+    let mut last_private_screen = None::<i32>;
     let mut revision = None;
     let mut secure_revision = None;
+    let mut privacy_restore_triggered = false;
     let mut inventory_error = None::<String>;
     let mut inventory_reads = tokio::task::JoinSet::new();
     let sequence = &reports.sequence;
@@ -498,6 +743,7 @@ pub(super) async fn publish_state(
             last_microphone = None;
             last_virtual_speaker = None;
             last_audio_quality = None;
+            last_private_screen = None;
         }
         if secure_revision != Some(routes.secure_revision) {
             secure_revision = Some(routes.secure_revision);
@@ -632,6 +878,25 @@ pub(super) async fn publish_state(
         // its reconnect/UI initialization.
         if last_screen.is_some() && last_capture.is_some() {
             reports.media_ready.store(true, Ordering::Release);
+            if initial_viewing && !privacy_restore_triggered {
+                privacy_restore_triggered = true;
+                let privacy = privacy_screen.clone();
+                tokio::spawn(async move {
+                    privacy.on_viewing_ready().await;
+                });
+            }
+        }
+        let cur_privacy = privacy_screen.current_type();
+        if last_private_screen != Some(cur_privacy)
+            && (cur_privacy != crate::features::host::privacy_screen::PS_NOT_SET
+                || last_private_screen.is_some())
+            && send(
+                false,
+                publisher::private_screen_state(0, cur_privacy, cur_privacy),
+            )
+            .await
+        {
+            last_private_screen = Some(cur_privacy);
         }
         let visible = media.iter().any(|(_, s)| s.capturing && s.visible);
         let permission = (visible, audio.allowed());

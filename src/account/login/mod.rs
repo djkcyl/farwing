@@ -184,9 +184,22 @@ where
         if Instant::now() >= deadline {
             return Err(QrExpired.into());
         }
+        let started = Instant::now();
         let response = match api.get_login_qr_status(&state).await {
             Ok(response) => response,
-            Err(error) if is_retryable_poll_error(&error) => continue,
+            Err(error) if is_retryable_poll_error(&error) => {
+                // Normal long-poll timeouts take several seconds; fast connect/DNS
+                // failures must back off instead of spinning CPU and flooding logs.
+                let min_interval = Duration::from_secs(1);
+                if let Some(delay) = min_interval.checked_sub(started.elapsed()) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(QrExpired.into());
+                    }
+                    tokio::time::sleep(delay.min(remaining)).await;
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let status = response.into_data()?.resolved_status()?;

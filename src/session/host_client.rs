@@ -58,6 +58,12 @@ impl HostClient {
     pub fn is_guest(&self) -> bool {
         matches!(self.identity, Identity::Guest(_))
     }
+    pub async fn restoration_failed(&self) -> bool {
+        match &self.identity {
+            Identity::Account(client) => client.restoration_failed().await,
+            Identity::Guest(_) => false,
+        }
+    }
     pub(crate) fn membership(&self) -> Option<&crate::account::membership::Membership> {
         match &self.identity {
             Identity::Account(client) => Some(&client.membership),
@@ -73,7 +79,8 @@ impl HostClient {
         loop {
             tokio::select! {
                 _ = client.membership.refresh_profile.notified() => {
-                    *client.membership.rights.lock().await = None;
+                    // Keep the last verified rights cached while re-fetching so
+                    // transient errors do not downgrade active sessions to free.
                 }
                 _ = async {
                     match refresh_after {
@@ -110,11 +117,15 @@ impl HostClient {
                     }
                     Err(error) => {
                         tracing::warn!(%error, "account entitlements query failed");
-                        if retry == 3
-                            || error
-                                .downcast_ref::<crate::account::api::ApiFailure>()
-                                .is_some_and(|e| e.invalid_saved_credentials())
+                        if error
+                            .downcast_ref::<crate::account::api::ApiFailure>()
+                            .is_some_and(|e| e.invalid_saved_credentials())
                         {
+                            break;
+                        }
+                        if retry == 3 {
+                            // Schedule a slow background retry instead of giving up permanently.
+                            refresh_after = Some(std::time::Duration::from_secs(30));
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_secs([1, 2, 4][retry])).await;
@@ -306,6 +317,12 @@ impl HostClient {
             .await?;
         crate::account::assist::normalize_connect_id(&value.connect_id)
     }
+    pub async fn host_assist_refresh_identity(&self) -> Result<String> {
+        let value = self
+            .request(|api| async move { api.host_assist_refresh_identity().await })
+            .await?;
+        crate::account::assist::normalize_connect_id(&value.connect_id)
+    }
     pub async fn host_assist_mode(
         &self,
         id: &str,
@@ -348,5 +365,24 @@ impl HostClient {
             })
             .await?;
         host::input::config::Configuration::from_response(configs)
+    }
+    pub(crate) async fn screensaver_detail(
+        &self,
+    ) -> Result<crate::account::api::screensaver::ScreensaverDetail> {
+        match &self.identity {
+            Identity::Account(client) => {
+                let result = client.own_screensaver_detail().await;
+                if result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<crate::account::api::ApiFailure>())
+                    .is_some_and(|e| e.code == 1120)
+                {
+                    client.retire();
+                }
+                result
+            }
+            Identity::Guest(_) => bail!("游客模式不支持云端隐私屏保"),
+        }
     }
 }

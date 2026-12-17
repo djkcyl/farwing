@@ -94,6 +94,9 @@ pub struct FieldTrials {
 
     /// WebRTC-Bwe-ReceiverLimitCapsOnly
     pub receiver_limit_caps_only: bool,
+
+    /// UU 4.51: `LossObservationBand` (`loss_observation_band.cc` `0x18074DCBA`).
+    pub loss_observation_band: bool,
 }
 
 impl Default for FieldTrials {
@@ -125,6 +128,7 @@ impl Default for FieldTrials {
             bwe_throughput_window_config: BitrateEstimatorConfig::default(),
             loss_experiment: BweLossExperiment::default(),
             receiver_limit_caps_only: false,
+            loss_observation_band: false,
         }
     }
 }

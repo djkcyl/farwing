@@ -120,6 +120,7 @@ pub(crate) fn probe(
         target: 2_000_000,
         peak: 2_000_000,
         fps: 30,
+        observed_fps: 30,
         quality: 1,
         quality_target: QualityTarget {
             bitrate: 2_000_000,
@@ -429,6 +430,7 @@ mod throughput_tests {
             target: 20_000_000,
             peak: 20_000_000,
             fps: 60,
+            observed_fps: 60,
             quality: QUALITY,
             quality_target: crate::media::encoding::QualityTarget {
                 bitrate: 20_000_000,

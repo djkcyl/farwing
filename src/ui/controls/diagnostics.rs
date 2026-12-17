@@ -35,6 +35,13 @@ pub(crate) fn diagnostics_label(ui: &mut egui::Ui, label: &str) -> egui::Respons
     )
 }
 
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Only the Windows decoding-diagnostics tab uses this action button."
+    )
+)]
 pub(crate) fn diagnostics_action(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
         ui.add_sized(

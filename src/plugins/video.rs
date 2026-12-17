@@ -104,7 +104,6 @@ pub(crate) fn validate_programs(nodes: &[VideoNode]) -> Result<()> {
         let mut rate = *rates
             .get(&node.input)
             .context("视频输入节点不存在或顺序无效")?;
-        let delay = delays[&node.input] + node.program.delay_frames;
         let program = &node.program;
         ensure!(
             program.backend == "d3d11-rgba16f"
@@ -112,6 +111,7 @@ pub(crate) fn validate_programs(nodes: &[VideoNode]) -> Result<()> {
                 && program.delay_frames <= 2,
             "视频插件后端或延迟不兼容"
         );
+        let delay = delays[&node.input].saturating_add(program.delay_frames);
         ensure!(delay <= 2, "视频路径延迟预算超限");
         for pass in &program.passes {
             count += 1;
@@ -159,7 +159,8 @@ pub fn host() -> Result<()> {
         read_packet(&mut input, 64)? == b"OpenUUYC video protocol 1",
         "invalid video handshake"
     );
-    let requests: Vec<VideoRequest> = serde_json::from_slice(&read_packet(&mut input, 65536)?)?;
+    let requests: Vec<VideoRequest> =
+        serde_json::from_slice(&read_packet(&mut input, 1024 * 1024)?)?;
     ensure!(requests.len() <= 8, "too many video nodes");
     let mut nodes = Vec::new();
     for request in requests {
@@ -182,17 +183,14 @@ pub fn host() -> Result<()> {
             header[0] == sdk::ABI_VERSION && header[1] as usize == size_of::<sdk::VideoApi>(),
             "video ABI mismatch"
         );
-        if let Some(type_id) = &request.type_id {
-            ensure!(
-                manifest.nodes.iter().any(|n| &n.type_id == type_id
-                    && n.implementation == sdk::NodeImplementation::VideoShader),
-                "视频节点类型不匹配"
-            );
-        }
+        ensure!(
+            manifest.nodes.iter().any(|n| n.type_id == type_id
+                && n.implementation == sdk::NodeImplementation::VideoShader),
+            "视频节点类型不匹配"
+        );
         let mut config = request.config.unwrap_or(manifest.config);
-        if let Some(type_id) = request.type_id {
-            config["$node_type"] = serde_json::Value::String(type_id);
-        }
+        ensure!(config.is_object(), "视频节点参数格式无效");
+        config["$node_type"] = serde_json::Value::String(type_id.to_owned());
         let config = serde_json::to_vec(&config)?;
         let mut data = vec![0; sdk::MAX_RENDER_BYTES];
         let mut len = 0;

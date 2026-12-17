@@ -62,7 +62,9 @@ impl Session {
             result
         };
         if result.is_err() {
-            let _ = self.reset();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.reset();
+            }));
         }
         result
     }
@@ -99,13 +101,14 @@ impl Session {
             }
         }
         let visible = openuuyc_av1::bitstream::visible::declared(data).unwrap_or(self.visible);
-        match self
+        let mut has_pending = match self
             .decoder
             .send_data(data.to_vec().into_boxed_slice(), None, Some(token), None)
         {
-            Ok(()) | Err(Rav1dError::TryAgain) => {}
+            Ok(()) => false,
+            Err(Rav1dError::TryAgain) => true,
             Err(e) => return Err(error(e)),
-        }
+        };
         let mut output = None;
         loop {
             match self.decoder.get_picture() {
@@ -119,12 +122,25 @@ impl Session {
                         (frame.width, frame.height),
                     );
                     output = Some(frame);
-                    match self.decoder.send_pending_data() {
-                        Ok(()) | Err(Rav1dError::TryAgain) => {}
-                        Err(e) => return Err(error(e)),
+                    if has_pending {
+                        has_pending = match self.decoder.send_pending_data() {
+                            Ok(()) => false,
+                            Err(Rav1dError::TryAgain) => true,
+                            Err(e) => return Err(error(e)),
+                        };
                     }
                 }
-                Err(Rav1dError::TryAgain) => break,
+                Err(Rav1dError::TryAgain) => {
+                    if has_pending {
+                        has_pending = match self.decoder.send_pending_data() {
+                            Ok(()) => false,
+                            Err(Rav1dError::TryAgain) => true,
+                            Err(e) => return Err(error(e)),
+                        };
+                        continue;
+                    }
+                    break;
+                }
                 Err(e) => return Err(error(e)),
             }
         }

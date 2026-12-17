@@ -409,9 +409,9 @@ pub(crate) fn resize_regions(
     ui: &mut egui::Ui,
     window: &Window,
     mut handle: impl FnMut(&egui::Response, ResizeDirection),
-) {
+) -> bool {
     if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
-        return;
+        return false;
     }
     let rect = ui.max_rect();
     // Page panels own the background layer. Keep the narrow resize handles
@@ -493,6 +493,7 @@ pub(crate) fn resize_regions(
             .on_hover_cursor(cursor);
         handle(&response, direction);
     }
+    true
 }
 
 pub(crate) fn title_bar_height_pixels(window: &Window) -> u32 {

@@ -146,8 +146,13 @@ pub(crate) fn registered_client(candidate: &Path) -> Result<bool> {
     let directory = host_service::install::directory()?;
     application::verify_directory(&directory)?;
     let path = directory.join("images.json");
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
     files::reject_reparse(&path)?;
-    ensure!(std::fs::metadata(&path)?.len() < 4096, "旧程序身份记录过大");
+    ensure!(metadata.len() < 4096, "旧程序身份记录过大");
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let expected = value
         .get("client")

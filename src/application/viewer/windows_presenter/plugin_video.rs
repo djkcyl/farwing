@@ -245,7 +245,7 @@ impl Engine {
         };
         let normalized = self.pool.get(device, size)?;
         self.normalizer
-            .draw(device, context, &normalized.rtv, texture, input, size, 0)?;
+            .draw(device, context, &normalized.rtv, texture, input, size)?;
         let mut frames = std::collections::BTreeMap::from([(
             0,
             vec![Picture {
@@ -317,7 +317,6 @@ impl Engine {
                             &picture.target.texture,
                             view(&picture.target, input.color),
                             size,
-                            0,
                         );
                         unsafe {
                             context.PSSetShaderResources(2, Some(&[None]));
@@ -353,7 +352,6 @@ impl Engine {
                     view(&real.target, input.color),
                     taps,
                     real.at,
-                    true,
                 );
             }
             frames.insert(node.id, pictures);
@@ -411,7 +409,6 @@ impl Captures {
         view: VideoTextureView,
         taps: &[Tap],
         at: Instant,
-        new_frame: bool,
     ) {
         self.entries.retain(|(id, src, revision, _)| {
             taps.iter().any(|tap| {
@@ -446,7 +443,7 @@ impl Captures {
                 }
                 self.entries[index]
                     .3
-                    .tick(device, context, texture, view, &tap.state, at, new_frame)
+                    .tick(device, context, texture, view, &tap.state, at)
             })();
             if let Err(error) = result {
                 tap.state.fail(format!("取帧失败：{error}"));

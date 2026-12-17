@@ -1,5 +1,9 @@
 //! NetworkManager input and identity, separate from Port/Connection lifetime.
 //! UU 78678/76DE2/7773A/7789E, allocator filtering 93FD2/966BA.
+#[cfg(test)]
+#[path = "network_catalog_test.rs"]
+mod network_catalog_test;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -242,7 +246,21 @@ impl NetworkCatalog {
         default_v4: Option<IpAddr>,
         default_v6: Option<IpAddr>,
     ) -> Vec<LocalInterface> {
-        if self.active.is_empty() {
+        let networks = self
+            .active
+            .iter()
+            .map(|key| &self.networks[key])
+            .filter(|network| {
+                let ip = network.local.ip;
+                (include_loopback || !ip.is_loopback())
+                    && network_types
+                        .iter()
+                        .any(|kind| kind.is_ipv4() == ip.is_ipv4())
+            })
+            .collect::<Vec<_>>();
+        // Decide fallback before caller filters so an explicitly rejected
+        // interface is not reopened through an Any-address bind.
+        if networks.is_empty() {
             // 93FD2 -> 76AA8: Any networks exist independently of numbered
             // native Network objects, with id/preference zero and type ANY.
             return [
@@ -269,20 +287,14 @@ impl NetworkCatalog {
             })
             .collect();
         }
-        let networks = self
-            .active
-            .iter()
-            .map(|key| &self.networks[key])
+        let networks = networks
+            .into_iter()
             .filter(|network| {
                 let local = &network.local;
-                (include_loopback || !local.ip.is_loopback())
-                    && !interface_filter
-                        .as_ref()
-                        .is_some_and(|filter| !filter(&local.name))
+                !interface_filter
+                    .as_ref()
+                    .is_some_and(|filter| !filter(&local.name))
                     && !ip_filter.as_ref().is_some_and(|filter| !filter(local.ip))
-                    && network_types
-                        .iter()
-                        .any(|kind| kind.is_ipv4() == local.ip.is_ipv4())
             })
             .collect::<Vec<_>>();
         let mut groups = HashMap::<(&str, bool), Vec<usize>>::new();

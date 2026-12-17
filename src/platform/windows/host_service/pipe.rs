@@ -57,14 +57,26 @@ impl Pipe {
         Self::listener(name, interactive, 1, true)
     }
     pub fn listener(name: &str, interactive: bool, instances: u32, first: bool) -> Result<Self> {
+        let sddl = if interactive {
+            w!("D:P(A;;GA;;;SY)(A;;GRGW;;;IU)")
+        } else {
+            w!("D:P(A;;GA;;;SY)")
+        };
+        Self::listener_with_sddl(name, sddl, instances, first)
+    }
+    pub fn control_listener(name: &str, instances: u32, first: bool) -> Result<Self> {
+        Self::listener_with_sddl(
+            name,
+            w!("D:P(A;;GA;;;SY)(A;;GRGW;;;IU)(A;;GRGW;;;BA)"),
+            instances,
+            first,
+        )
+    }
+    fn listener_with_sddl(name: &str, sddl: PCWSTR, instances: u32, first: bool) -> Result<Self> {
         unsafe {
             let mut descriptor = PSECURITY_DESCRIPTOR::default();
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                if interactive {
-                    w!("D:P(A;;GA;;;SY)(A;;GRGW;;;IU)")
-                } else {
-                    w!("D:P(A;;GA;;;SY)")
-                },
+                sddl,
                 SDDL_REVISION_1,
                 &mut descriptor,
                 None,
@@ -156,6 +168,13 @@ impl Pipe {
         match unsafe { ConnectNamedPipe(self.handle.0, Some(&mut op)) } {
             Ok(()) => Ok(()),
             Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(()),
+            Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => {
+                // Client opened and closed the pipe before ConnectNamedPipe ran;
+                // reset the instance from Closing back to Disconnected so the next
+                // accept does not spin forever returning ERROR_NO_DATA.
+                let _ = unsafe { DisconnectNamedPipe(self.handle.0) };
+                Err(e.into())
+            }
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => self
                 .pending(
                     &mut op,

@@ -992,6 +992,8 @@ fn process(state: &mut State, command: Command) {
                 let _ = session.emit(
                     epoch,
                     Envelope {
+                        seq: 0,
+                        timestamp: 0,
                         request: None,
                         response: Some(Response {
                             header: Some(Header { id }),

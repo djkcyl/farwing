@@ -21,9 +21,16 @@ impl Worker {
                 let mut last = None;
                 let mut retry = Instant::now();
                 while !shared.cancel.is_cancelled() {
-                    if !shared.permitted() {
+                    if !shared.permitted() || !shared.viewing() {
                         defaults = Routing::default();
                         last = None;
+                        let mut current = lock(&shared.routing_error);
+                        if current.is_some() {
+                            *current = None;
+                            shared
+                                .routing_changed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
                     } else if Instant::now() >= retry {
                         let selected = shared.lease.audio_defaults();
                         let result = if last != Some(selected) {

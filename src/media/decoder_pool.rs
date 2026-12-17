@@ -42,6 +42,7 @@ impl DecoderPool {
     pub(crate) fn new(
         decoder: NativeVideoDecoder,
         codec: VideoCodec,
+        format: Option<VideoFormatSignature>,
         width: u32,
         height: u32,
         frame_rate: u32,
@@ -66,7 +67,7 @@ impl DecoderPool {
             candidates,
             active,
             codec,
-            format: None,
+            format,
             width,
             height,
             frame_rate,
@@ -122,8 +123,8 @@ impl DecoderPool {
         );
     }
 
-    pub(crate) fn callback_result(&self) -> Option<VideoDecodeResult> {
-        self.callback_result
+    pub(crate) fn take_callback_result(&mut self) -> Option<VideoDecodeResult> {
+        self.callback_result.take()
     }
 
     pub(crate) fn prepare(
@@ -211,6 +212,13 @@ impl DecoderPool {
             return DecoderTransition {
                 replaced: false,
                 result: Some(result),
+            };
+        }
+        if self.candidates.is_empty() || self.active >= self.candidates.len() {
+            self.release();
+            return DecoderTransition {
+                replaced: false,
+                result: Some(VideoDecodeResult::Error),
             };
         }
         let enabled_count = self.candidates.iter().filter(|entry| entry.enabled).count();
@@ -365,4 +373,32 @@ fn same_configuration(a: VideoFormatSignature, b: VideoFormatSignature) -> bool 
         && a.coded_height == b.coded_height
         && a.visible_width == b.visible_width
         && a.visible_height == b.visible_height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_with_empty_candidates_returns_error_without_panicking() {
+        let mut pool = DecoderPool {
+            decoder: None,
+            candidates: Vec::new(),
+            active: 0,
+            codec: VideoCodec::H265,
+            format: None,
+            width: 1920,
+            height: 1080,
+            frame_rate: 60,
+            preference: crate::media::selection::DecoderPreference::from_hardware(false),
+            extra_data: Bytes::new(),
+            error_count: 0,
+            notification: crate::media::decode_api::DecoderNotification::default(),
+            callback_result: None,
+            writer: None,
+        };
+        let transition = pool.complete(VideoDecodeResult::Fallback, true, None);
+        assert!(!transition.replaced);
+        assert_eq!(transition.result, Some(VideoDecodeResult::Error));
+    }
 }

@@ -14,29 +14,45 @@ use webrtc::rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, SymbolTypeTcc, TransportLayerCc,
 };
 
-/// Configure the effective GoogCC parameters for the verified UU sender path.
+/// Configure the effective GoogCC parameters for the verified UU 4.51 sender path
+/// (`streamer.dll` active FieldTrials at `0x181260ff0`).
 fn field_trials() -> FieldTrials {
     let mut field_trials = FieldTrials::default();
-    // T541A30 defaults robust estimator OFF in this UU SDK.
+    // Robust throughput estimator stays OFF; Bayesian BitrateEstimator uses 500ms initial window.
     field_trials.robust_throughput_estimator_settings.enabled = false;
     field_trials.rapid_recovery_experiment = true;
     field_trials.no_bitrate_increase_in_alr = false;
     field_trials.add_pacing_to_congestion_window_pushback = true;
-    // UU 4.41.2.2602: T53D277 parses screenshare 85/95/-60 into the
-    // detector ratios consumed by T53D536/T53D61A. This Rust port reads
-    // alr_detector_parameters directly; alr_experiment_settings is unused.
+    // UU 4.51.0.7252: `WebRTC-ProbingScreenshareBwe/1.6,6,80,95,-60,3/`.
     field_trials.alr_detector_parameters = AlrDetectorConfig {
-        bandwidth_usage_ratio: 0.85,
+        bandwidth_usage_ratio: 0.80,
         start_budget_level_ratio: 0.95,
         stop_budget_level_ratio: -0.60,
     };
+    // UU 4.51.0.7252: `WebRTC-VideoRateControl/probe_max_allocation:true/`,
+    // `WebRTC-Bwe-SkipInitialProbing/Enabled/`, `WebRTC-Bwe-SkipMidCallProbing/Enabled/`.
     field_trials.probing_configuration.probe_max_allocation = true;
+    field_trials.probing_configuration.skip_initial_probing = true;
+    field_trials.probing_configuration.skip_mid_call_probing = true;
+    field_trials.probing_configuration.probe_initial_allocation = true;
+    // Controlled non-ALR recovery probing: gentle 1.6x single micro-burst every 4s
+    // ONLY when clean (no delay overuse, no link pressure, low queue & low loss)
+    // and well below ceiling (<75%), avoiding 40s 1.08x/s crawls on continuous motion.
+    field_trials.probing_configuration.recovery_probe_interval = TimeDelta::from_seconds(4);
+    field_trials.probing_configuration.recovery_probe_scale = 1.6;
+    field_trials
+        .probing_configuration
+        .recovery_probe_max_fraction = 0.75;
     field_trials.min_alloc_as_lower_bound = false;
     field_trials.ignore_probes_lower_than_network_state_estimate = false;
     field_trials.limit_probes_lower_than_throughput_estimate = false;
-    field_trials.safe_reset_on_route_change.enabled = false;
+    // UU 4.51.0.7252: `WebRTC-Bwe-SafeResetOnRouteChange/Enabled,ack/`.
+    field_trials.safe_reset_on_route_change.enabled = true;
+    field_trials.safe_reset_on_route_change.ack = true;
     field_trials.loss_based_control.enabled = false;
     field_trials.loss_based_bwe_v2.enabled = false;
+    // UU 4.51.0.7252: `LossObservationBand` (`loss_observation_band.cc` `0x18074DCBA`).
+    field_trials.loss_observation_band = true;
     field_trials
 }
 
@@ -313,6 +329,18 @@ impl Controller {
     }
     pub fn tick(&mut self, queued_bytes: usize) {
         self.burst.tick(self.now().us(), self.rtt.us().max(0));
+        let queue_ms = if self.pacing > 0 {
+            queued_bytes as f64 * 8_000.0 / f64::from(self.pacing)
+        } else {
+            0.0
+        };
+        let loss_ok = self.loss <= 0.04;
+        let recovery_probe_allowed = self.available
+            && self.pressure.state == 0
+            && !self.delay_overuse()
+            && loss_ok
+            && queue_ms <= 20.0;
+        self.core.set_recovery_probe_allowed(recovery_probe_allowed);
         let update = self.core.on_process_interval(ProcessInterval {
             at_time: self.now(),
             pacer_queue: Some(DataSize::from_bytes(queued_bytes as i64)),
@@ -332,6 +360,9 @@ impl Controller {
     }
     pub fn link_pressure(&self) -> bool {
         self.pressure.state == 2
+    }
+    pub fn congested(&self) -> bool {
+        self.pressure.state != 0 || self.delay_overuse()
     }
     pub fn feedback(&mut self, feedback: &TransportLayerCc) {
         if feedback.packet_status_count == 0 {
@@ -370,18 +401,41 @@ impl Controller {
         if delta_count != feedback.recv_deltas.len() {
             return;
         }
+        let base = unwrap(feedback.base_sequence_number.into(), 16, self.sequence - 1);
+        let has_match = statuses.iter().enumerate().any(|(index, status)| {
+            let received = *status != SymbolTypeTcc::PacketNotReceived;
+            self.history
+                .get(&(base + index as i64))
+                .is_some_and(|stored| {
+                    stored.reported != Some(true) && stored.reported != Some(received)
+                })
+        });
+        if !has_match {
+            return;
+        }
         let reference = unwrap(
             feedback.reference_time as i64,
             24,
             self.reference.unwrap_or(feedback.reference_time as i64),
         );
         self.reference = Some(reference);
-        let delta_sum: i64 = feedback.recv_deltas.iter().map(|d| d.delta).sum();
-        let offset = *self
-            .remote_offset
-            .get_or_insert(now.us() - reference * 64_000 - delta_sum);
-        let mut received_at = reference * 64_000 + offset;
-        let base = unwrap(feedback.base_sequence_number.into(), 16, self.sequence - 1);
+        let mut delta_sum: i64 = 0;
+        let mut min_delta: i64 = 0;
+        for d in &feedback.recv_deltas {
+            delta_sum = delta_sum.saturating_add(d.delta);
+            min_delta = min_delta.min(delta_sum);
+        }
+        let min_offset =
+            0i64.saturating_sub(reference.saturating_mul(64_000).saturating_add(min_delta));
+        let anchor = (now.us() - reference.saturating_mul(64_000) - delta_sum).max(min_offset);
+        let offset = match self.remote_offset {
+            Some(existing) if existing >= min_offset => existing,
+            _ => {
+                self.remote_offset = Some(anchor);
+                anchor
+            }
+        };
+        let mut received_at = reference.saturating_mul(64_000).saturating_add(offset);
         let mut deltas = feedback.recv_deltas.iter();
         let mut packets = Vec::new();
         for (index, status) in statuses.into_iter().enumerate() {
@@ -423,6 +477,28 @@ impl Controller {
         }
         if packets.is_empty() {
             return;
+        }
+        // Expire unacknowledged packets covered by earlier lost TWCC reports
+        // once a newer feedback window has moved past them beyond reorder
+        // tolerance; otherwise lost RTCP feedback inflates self.flight for 10s
+        // and trips false CWND frame drops.
+        let max_reported_send = packets
+            .iter()
+            .map(|p| p.sent_packet.send_time)
+            .max()
+            .unwrap_or(now);
+        let reorder_tolerance = self.rtt.max(TimeDelta::from_millis(500));
+        let seq_cutoff = base.saturating_sub(64);
+        for (&seq, stored) in self.history.range_mut(..base) {
+            if stored.reported.is_none()
+                && (seq < seq_cutoff
+                    || max_reported_send - stored.packet.send_time >= reorder_tolerance)
+            {
+                self.flight = self
+                    .flight
+                    .saturating_sub(stored.packet.size.bytes() as usize);
+                stored.reported = Some(false);
+            }
         }
         self.feedback_count = self.feedback_count.saturating_add(1);
         packets.sort_by_key(|p| p.sent_packet.send_time);
@@ -507,10 +583,20 @@ impl Pressure {
             return;
         }
         let now = end * 100_000;
-        let valid: Vec<(u32, u32)> = self
+        // Official 4.51 `LinkPressureDetector` (`0x180546C8C`) defaults:
+        // PressureEnterThreshold=0.6, PressureKeepThreshold=0.5,
+        // MinPressureLossRate=0.015, MinObservations=20, MinSentStdPackets=2.5,
+        // MinLossVariance=2.5e-5, MinGroupSentCount=10, MinPearsonGroups=14,
+        // MinWindowTotalSentCount=200.
+        const MIN_PRESSURE_LOSS_RATE: f64 = 0.015;
+        const MIN_SENT_STD_PACKETS: f64 = 2.5;
+        const MIN_LOSS_VARIANCE: f64 = 2.5e-5;
+        const PRESSURE_ENTER_THRESHOLD: f64 = 0.6;
+        const PRESSURE_KEEP_THRESHOLD: f64 = 0.5;
+
+        let window_stats: Vec<(u32, u32)> = self
             .groups
             .range(end - 20..end)
-            .filter(|(_, packets)| packets.len() >= 10)
             .map(|(_, packets)| {
                 (
                     packets.len() as u32,
@@ -518,9 +604,16 @@ impl Pressure {
                 )
             })
             .collect();
+        let all_sent: u32 = window_stats.iter().map(|(s, _)| *s).sum();
+        let all_lost: u32 = window_stats.iter().map(|(_, l)| *l).sum();
+        let valid: Vec<(u32, u32)> = window_stats.into_iter().filter(|(s, _)| *s >= 10).collect();
         let total: u32 = valid.iter().map(|(s, _)| *s).sum();
         let mut correlation = None;
-        let mut loss = 0.0;
+        let mut loss = if all_sent > 0 {
+            all_lost as f64 / all_sent as f64
+        } else {
+            0.0
+        };
         if valid.len() >= 14 && total >= 200 {
             let n = valid.len() as f64;
             let sent_mean = total as f64 / n;
@@ -537,16 +630,17 @@ impl Pressure {
                 yy += y * y;
                 xy += x * y;
             }
-            if xx / n / (sent_mean * sent_mean) >= 0.01
-                && yy / n >= 0.000001
+            if (xx / n).sqrt() >= MIN_SENT_STD_PACKETS
+                && yy / n >= MIN_LOSS_VARIANCE
                 && xx > 0.0
                 && yy > 0.0
             {
                 correlation = Some(xy / (xx * yy).sqrt());
             }
         }
-        let low_loss = valid.len() >= 20 && loss < 0.03;
-        let over = !low_loss && correlation.is_some_and(|r| r > 0.6);
+        let low_loss =
+            (valid.len() >= 14 && total >= 200 || all_sent >= 200) && loss < MIN_PRESSURE_LOSS_RATE;
+        let over = !low_loss && correlation.is_some_and(|r| r > PRESSURE_ENTER_THRESHOLD);
         match self.state {
             0 if over => {
                 self.state = 1;
@@ -565,10 +659,8 @@ impl Pressure {
             }
             1 => {
                 self.confirmations = 0;
-                if low_loss || self.candidate.is_some_and(|at| now - at >= 1_000_000) {
-                    self.state = 0;
-                    self.candidate = None;
-                }
+                self.candidate = None;
+                self.state = 0;
             }
             2 => {
                 if low_loss {
@@ -580,7 +672,7 @@ impl Pressure {
                 } else {
                     self.clear_at = None;
                     self.clear_count = 0;
-                    if correlation.is_some_and(|r| r > 0.5) {
+                    if correlation.is_some_and(|r| r > PRESSURE_KEEP_THRESHOLD) {
                         self.last_pressure = Some(now);
                     }
                 }
@@ -590,10 +682,210 @@ impl Pressure {
             }
             _ => {}
         }
-        if self.state == 2 {
+        if self.state == 2 || low_loss || loss < MIN_PRESSURE_LOSS_RATE {
             self.random_loss = false;
         } else if let Some(r) = correlation {
-            self.random_loss = loss >= 0.03 && r < 0.6;
+            self.random_loss = loss >= MIN_PRESSURE_LOSS_RATE && r < PRESSURE_ENTER_THRESHOLD;
+        } else if loss >= 0.10 {
+            self.random_loss = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_bucket(group: i64, seq_start: i64, sent: usize, lost: usize) -> Vec<PacketResult> {
+        let mut out = Vec::with_capacity(sent);
+        for i in 0..sent {
+            let received = i >= lost;
+            out.push(PacketResult {
+                sent_packet: SentPacket {
+                    audio: false,
+                    send_time: Timestamp::from_micros(group * 100_000 + (i as i64) * 500),
+                    sequence_number: seq_start + i as i64,
+                    ..Default::default()
+                },
+                receive_time: if received {
+                    Timestamp::from_micros(group * 100_000 + 20_000 + (i as i64) * 500)
+                } else {
+                    Timestamp::plus_infinity()
+                },
+                ..Default::default()
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn pressure_clears_random_loss_when_loss_returns_to_zero() {
+        let mut p = Pressure::default();
+        let mut seq = 1i64;
+        // Feed 22 buckets with uncorrelated loss (~5% on small buckets, ~2% on large buckets -> r < 0)
+        for g in 1..=22 {
+            let (sent, lost) = if g % 2 == 0 { (25, 1) } else { (12, 1) };
+            let pkts = make_bucket(g, seq, sent, lost);
+            seq += sent as i64;
+            p.update(&pkts);
+        }
+        assert_ne!(p.state, 2);
+        assert!(
+            p.random_loss,
+            "uncorrelated >=1.5% loss should mark random_loss"
+        );
+
+        // Now feed clean 0% loss buckets; random_loss MUST clear even though loss variance == 0.
+        for g in 23..=45 {
+            let pkts = make_bucket(g, seq, 18, 0);
+            seq += 18;
+            p.update(&pkts);
+        }
+        assert!(
+            !p.random_loss,
+            "random_loss must clear when packet loss drops back to zero"
+        );
+    }
+
+    #[test]
+    fn pressure_enters_on_correlated_loss_and_clears_even_with_one_sparse_bucket() {
+        let mut p = Pressure::default();
+        let mut seq = 1i64;
+        // Strongly positively correlated sent vs loss (small=12/0 lost, large=28/3 lost).
+        for g in 1..=30 {
+            let (sent, lost) = if g % 2 == 0 { (28, 3) } else { (12, 0) };
+            let pkts = make_bucket(g, seq, sent, lost);
+            seq += sent as i64;
+            p.update(&pkts);
+        }
+        assert_eq!(
+            p.state, 2,
+            "correlated burst loss should enter link pressure"
+        );
+
+        // Feed clean 0% loss buckets, including one sparse bucket (<10 pkts) so valid.len() < 20.
+        for g in 31..=65 {
+            let sent = if g == 45 { 5 } else { 18 };
+            let pkts = make_bucket(g, seq, sent, 0);
+            seq += sent as i64;
+            p.update(&pkts);
+        }
+        assert_eq!(
+            p.state, 0,
+            "link pressure should clear on sustained low loss even when one bucket is sparse"
+        );
+    }
+
+    #[test]
+    fn lost_twcc_report_expires_old_inflight_bytes() {
+        use webrtc::rtcp::transport_feedbacks::transport_layer_cc::{
+            RecvDelta, RunLengthChunk, StatusChunkTypeTcc,
+        };
+        let mut ctrl = Controller::new(super::super::parameters::Bounds {
+            initial: 4_000_000,
+            maximum: 20_000_000,
+            reservation: 0,
+            probe: 0,
+        });
+        // Send 100 packets, each 1200 bytes.
+        let first_seq = ctrl.next_sequence();
+        ctrl.sent(first_seq, 1200, PacedPacketInfo::default(), None, false);
+        for _ in 1..100 {
+            let seq = ctrl.next_sequence();
+            ctrl.sent(seq, 1200, PacedPacketInfo::default(), None, false);
+        }
+        assert_eq!(ctrl.flight, 100 * 1200);
+
+        // Simulate TWCC feedback for the first 70 packets being lost on the return path;
+        // the next feedback arrives starting at base = first_seq + 70 (30 received packets).
+        let fb = TransportLayerCc {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+            base_sequence_number: (first_seq + 70) as u16,
+            packet_status_count: 30,
+            reference_time: 100,
+            fb_pkt_count: 2,
+            packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
+                run_length: 30,
+            })],
+            recv_deltas: (0..30)
+                .map(|_| RecvDelta {
+                    type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
+                    delta: 250,
+                })
+                .collect(),
+        };
+        ctrl.feedback(&fb);
+        // The oldest 6 packets (< base - 64) must have expired from flight, and
+        // the 30 packets in [base..base+30) were reported -> remaining flight is 64 packets.
+        assert_eq!(
+            ctrl.flight,
+            64 * 1200,
+            "packets older than base-64 from a lost TWCC report must expire from in-flight accounting"
+        );
+    }
+
+    #[test]
+    fn unmatched_twcc_does_not_poison_remote_offset_and_large_deltas_stay_non_negative() {
+        use webrtc::rtcp::transport_feedbacks::transport_layer_cc::{
+            RecvDelta, RunLengthChunk, StatusChunkTypeTcc,
+        };
+        let mut ctrl = Controller::new(super::super::parameters::Bounds {
+            initial: 4_000_000,
+            maximum: 20_000_000,
+            reservation: 0,
+            probe: 0,
+        });
+        let seq = ctrl.next_sequence();
+        ctrl.sent(seq, 1200, PacedPacketInfo::default(), None, false);
+
+        // Unmatched TWCC sequence must not initialize reference or remote_offset.
+        let unmatched = TransportLayerCc {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+            base_sequence_number: seq.wrapping_add(500) as u16,
+            packet_status_count: 1,
+            reference_time: 50_000,
+            fb_pkt_count: 1,
+            packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
+                run_length: 1,
+            })],
+            recv_deltas: vec![RecvDelta {
+                type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
+                delta: 250,
+            }],
+        };
+        ctrl.feedback(&unmatched);
+        assert!(ctrl.reference.is_none());
+        assert!(ctrl.remote_offset.is_none());
+
+        // Matched TWCC with a large delta exceeding initial clock (> 1s) must clamp offset
+        // so receive_time stays non-negative.
+        let large_delta = TransportLayerCc {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+            base_sequence_number: seq as u16,
+            packet_status_count: 1,
+            reference_time: 100,
+            fb_pkt_count: 2,
+            packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                packet_status_symbol: SymbolTypeTcc::PacketReceivedLargeDelta,
+                run_length: 1,
+            })],
+            recv_deltas: vec![RecvDelta {
+                type_tcc_packet: SymbolTypeTcc::PacketReceivedLargeDelta,
+                delta: 5_000_000,
+            }],
+        };
+        ctrl.feedback(&large_delta);
+        assert!(ctrl.remote_offset.is_some());
+        let received_at =
+            ctrl.reference.unwrap() * 64_000 + ctrl.remote_offset.unwrap() + 5_000_000;
+        assert!(received_at >= 0);
     }
 }

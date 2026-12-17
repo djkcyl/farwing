@@ -1,7 +1,11 @@
 //! Process-bound recovery guard primitives. No display policy lives here.
 use anyhow::{Context, Result, ensure};
 use windows::{
-    Win32::{Foundation::*, System::Threading::*},
+    Win32::{
+        Foundation::*,
+        Security::{Authorization::*, *},
+        System::Threading::*,
+    },
     core::{PCWSTR, w},
 };
 
@@ -14,8 +18,47 @@ impl Drop for Handle {
 pub(crate) struct Serial(Handle);
 impl Serial {
     pub fn acquire() -> Result<Self> {
-        let handle =
-            Handle(unsafe { CreateMutexW(None, false, w!("Local\\OpenUUYC.DisplayMutation")) }?);
+        let handle = unsafe {
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            // Grant SYSTEM and Administrators full access and Authenticated Users
+            // SYNCHRONIZE | MUTEX_MODIFY_STATE (0x00100001) so portable user processes
+            // and the SYSTEM host resident serialize cleanly without ERROR_ACCESS_DENIED.
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)"),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )?;
+            let security = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: false.into(),
+            };
+            // Request only SYNCHRONIZE | MUTEX_MODIFY_STATE (0x00100001) so opening an
+            // existing mutex created by SYSTEM succeeds for Authenticated Users under
+            // the DACL above (CreateMutexW implicitly asks for MUTEX_ALL_ACCESS).
+            const MUTEX_LOCK_ACCESS: u32 = 0x0010_0001;
+            let created = CreateMutexExW(
+                Some(&security),
+                w!("Global\\OpenUUYC.DisplayMutation"),
+                0,
+                MUTEX_LOCK_ACCESS,
+            )
+            .or_else(|error| {
+                if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    CreateMutexExW(
+                        Some(&security),
+                        w!("Local\\OpenUUYC.DisplayMutation"),
+                        0,
+                        MUTEX_LOCK_ACCESS,
+                    )
+                } else {
+                    Err(error)
+                }
+            });
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            Handle(created?)
+        };
         let result = unsafe { WaitForSingleObject(handle.0, INFINITE) };
         ensure!(
             result == WAIT_OBJECT_0 || result == WAIT_ABANDONED,

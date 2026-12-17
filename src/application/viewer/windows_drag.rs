@@ -83,8 +83,10 @@ impl WindowDrag {
         });
         use crate::features::clipboard::drag::SubmissionState;
         state.official.retain(|(ticket, at)| {
-            !matches!(ticket.state(), SubmissionState::HandedOff)
-                || at.elapsed() < std::time::Duration::from_secs(3)
+            !matches!(
+                ticket.state(),
+                SubmissionState::HandedOff | SubmissionState::Complete { .. }
+            ) || at.elapsed() < std::time::Duration::from_secs(3)
         });
         if state.preview.is_none()
             && state.transfers.is_empty()

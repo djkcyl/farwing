@@ -142,7 +142,12 @@ pub(crate) fn reject(bytes: &[u8], code: i32) -> Result<Option<Packet>> {
             file_error: code,
             err_msg: super::error(code),
         }),
-        Req::ClearSendTemp(_) | Req::DirSizeRead(_) => return Ok(None),
+        Req::DirSizeRead(_) => return Ok(None),
+        Req::ClearSendTemp(_) => Res::OperationResult(FileOperationResult {
+            file_error: code,
+            err_msg: String::new(),
+            path: String::new(),
+        }),
         _ => Res::OperationResult(FileOperationResult {
             file_error: code,
             err_msg: super::error(code),
@@ -275,6 +280,20 @@ impl Engine {
                 task.discard
                     .store(true, std::sync::atomic::Ordering::Release);
                 task.stop.cancel();
+                let reply = response(
+                    message.header,
+                    Res::OperationResult(FileOperationResult {
+                        file_error: 1,
+                        err_msg: String::new(),
+                        path: String::new(),
+                    }),
+                );
+                let output = self.output.clone();
+                let stop = self.stop.child_token();
+                self.work.spawn(async move {
+                    tokio::select! { _ = stop.cancelled() => {}, _ = output.send(reply) => {} }
+                    None
+                });
                 return Ok(());
             }
         }

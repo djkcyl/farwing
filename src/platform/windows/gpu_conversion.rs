@@ -19,6 +19,9 @@ enum Engine {
     Compute {
         shader: ID3D11ComputeShader,
         views: Vec<Option<ID3D11UnorderedAccessView>>,
+        /// Pixel span per thread group: 16 for 2x2-quad planar 4:2:0 shaders,
+        /// 8 for per-pixel 4:4:4 shaders.
+        dispatch_step: u32,
     },
     Pixel {
         vertex: ID3D11VertexShader,
@@ -97,37 +100,26 @@ impl Conversion {
                 && size.1 % 2 == 0,
             "无效编码纹理参数"
         );
-        let (storage, planes, shader): (_, Vec<_>, &[u8]) = match (format.chroma, format.depth) {
-            (1, 8) => (
-                DXGI_FORMAT_NV12,
-                vec![DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM],
-                include_bytes!("encode_nv12.cso"),
-            ),
-            (1, 10) => (
-                DXGI_FORMAT_P010,
-                vec![DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM],
-                if color.is_hdr() {
-                    include_bytes!("encode_p010.cso")
-                } else {
-                    include_bytes!("encode_p010_sdr.cso")
-                },
-            ),
-            (3, 8) => (
-                DXGI_FORMAT_AYUV,
-                vec![DXGI_FORMAT_R8G8B8A8_UNORM],
-                include_bytes!("encode_ayuv.cso"),
-            ),
-            (3, 10) => (
-                DXGI_FORMAT_Y410,
-                vec![DXGI_FORMAT_R10G10B10A2_UNORM],
-                if color.is_hdr() {
-                    include_bytes!("encode_y410.cso")
-                } else {
-                    include_bytes!("encode_y410_sdr.cso")
-                },
-            ),
-            _ => unreachable!(),
-        };
+        let (storage, planes, shader): (_, Vec<_>, Option<&[u8]>) =
+            match (format.chroma, format.depth) {
+                (1, 8) => (
+                    DXGI_FORMAT_NV12,
+                    vec![DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM],
+                    Some(include_bytes!("encode_nv12.cso")),
+                ),
+                (1, 10) => (
+                    DXGI_FORMAT_P010,
+                    vec![DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM],
+                    Some(if color.is_hdr() {
+                        include_bytes!("encode_p010.cso")
+                    } else {
+                        include_bytes!("encode_p010_sdr.cso")
+                    }),
+                ),
+                (3, 8) => (DXGI_FORMAT_AYUV, vec![DXGI_FORMAT_R8G8B8A8_UNORM], None),
+                (3, 10) => (DXGI_FORMAT_Y410, vec![DXGI_FORMAT_R10G10B10A2_UNORM], None),
+                _ => unreachable!(),
+            };
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: size.0.div_ceil(alignment) * alignment,
@@ -145,6 +137,7 @@ impl Conversion {
             };
             let compute = (|| -> Result<(ID3D11Texture2D, Engine)> {
                 ensure!(prefer_compute, "pixel conversion selected");
+                let shader = shader.context("pixel conversion selected")?;
                 let mut output = None;
                 device.CreateTexture2D(&desc, None, Some(&mut output))?;
                 let output = output.context("创建硬件编码输入纹理")?;
@@ -171,6 +164,7 @@ impl Conversion {
                     Engine::Compute {
                         shader: compute.context("创建编码色彩转换器")?,
                         views,
+                        dispatch_step: 16,
                     },
                 ))
             })();
@@ -310,6 +304,7 @@ impl Conversion {
                 engine: Engine::Compute {
                     shader: shader.context("创建44410转换器")?,
                     views: vec![view],
+                    dispatch_step: 8,
                 },
                 output,
                 size,
@@ -344,7 +339,11 @@ impl Conversion {
                 Some(view)
             };
             match &self.engine {
-                Engine::Compute { shader, views } => {
+                Engine::Compute {
+                    shader,
+                    views,
+                    dispatch_step,
+                } => {
                     self.context.CSSetShader(shader, None);
                     self.context.CSSetShaderResources(0, Some(&[view]));
                     self.context.CSSetUnorderedAccessViews(
@@ -353,8 +352,11 @@ impl Conversion {
                         Some(views.as_ptr()),
                         None,
                     );
-                    self.context
-                        .Dispatch(self.size.0.div_ceil(8), self.size.1.div_ceil(8), 1);
+                    self.context.Dispatch(
+                        self.size.0.div_ceil(*dispatch_step),
+                        self.size.1.div_ceil(*dispatch_step),
+                        1,
+                    );
                     self.context.CSSetShaderResources(0, Some(&[None]));
                     let empty = [None, None];
                     self.context.CSSetUnorderedAccessViews(

@@ -59,6 +59,9 @@ pub(crate) enum Request {
         account: String,
         session: String,
     },
+    DisablePrivacyAndLock {
+        account: String,
+    },
     Retry {
         account: String,
     },

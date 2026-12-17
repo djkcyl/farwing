@@ -37,6 +37,7 @@ struct ConnectionTabsState {
     tabs: Vec<ConnectionTab>,
     active: Option<String>,
     commands: VecDeque<ConnectionTabCommand>,
+    dragging: Option<String>,
 }
 
 /// Shared model for the device tabs rendered by the UI thread.
@@ -213,6 +214,29 @@ impl ConnectionTabs {
             state.active = Some(tab.key.clone());
         }
         state.tabs.push(tab);
+    }
+
+    pub fn set_dragging(&self, key: Option<String>) {
+        self.lock().dragging = key;
+    }
+
+    /// Clears a tracked tab drag and returns true when Win32 mouse capture must
+    /// be released because the pointer was released, tab count dropped to <= 1,
+    /// or the dragged tab disappeared mid-drag.
+    pub fn release_stale_drag(&self, primary_down: bool) -> bool {
+        let mut state = self.lock();
+        let Some(dragged) = state.dragging.as_deref() else {
+            return false;
+        };
+        if !primary_down
+            || state.tabs.len() <= 1
+            || !state.tabs.iter().any(|tab| tab.key == dragged)
+        {
+            state.dragging = None;
+            true
+        } else {
+            false
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionTabsState> {

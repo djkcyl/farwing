@@ -111,6 +111,44 @@ impl Converter {
         Ok(self.input.save(device, context, texture, desc)?.0.clone())
     }
 
+    pub(crate) fn convert_borrowed(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        desc: D3D11_TEXTURE2D_DESC,
+        rotation: DXGI_MODE_ROTATION,
+        white: f32,
+        source_hdr: Option<crate::media::video_color::HdrMetadata>,
+        request: Request,
+    ) -> Result<ID3D11Texture2D> {
+        let rotated = if matches!(
+            rotation,
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
+        ) {
+            (desc.Height, desc.Width)
+        } else {
+            (desc.Width, desc.Height)
+        };
+        let size = super::output_size(rotated.0, rotated.1, request.quality);
+        let size = super::fit_size(size.0, size.1, request.maximum);
+        // Caller already owns an immutable leased ring slot; avoid an extra full-frame
+        // 4K CopyResource when no scaling, rotation, HDR, or cursor composition is needed.
+        if size == (desc.Width, desc.Height)
+            && matches!(
+                rotation,
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+            )
+            && !request.hdr
+            && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+        {
+            return Ok(texture.clone());
+        }
+        self.convert(
+            device, context, texture, desc, rotation, white, source_hdr, request, None,
+        )
+    }
+
     pub(crate) fn convert(
         &mut self,
         device: &ID3D11Device,

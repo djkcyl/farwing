@@ -13,6 +13,13 @@ pub(crate) mod polling;
 mod recovery;
 pub(crate) mod touch;
 pub(crate) use recovery::{InputRecovery, InputWork};
+#[cfg_attr(
+    windows,
+    allow(
+        unused_imports,
+        reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+    )
+)]
 pub(crate) use touch::{Phase, Spot};
 
 const MAX_EVENTS: usize = 512;
@@ -60,6 +67,32 @@ pub enum MouseMode {
     Remote,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TouchPoint {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub radius_x: f32,
+    pub radius_y: f32,
+    pub angle: f32,
+    pub pressure: f32,
+}
+
+impl From<TouchPoint> for Point {
+    fn from(p: TouchPoint) -> Self {
+        Self {
+            id: p.id,
+            x: f64::from(p.x),
+            y: f64::from(p.y),
+            radius_x: f64::from(p.radius_x),
+            radius_y: f64::from(p.radius_y),
+            angle: f64::from(p.angle),
+            pressure: f64::from(p.pressure),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum InputEvent {
     Correction {
@@ -102,8 +135,8 @@ pub(crate) enum InputEvent {
         enabled: bool,
     },
     Gamepad(GamepadEvent),
-    /// Native touch, the only binary inhabitant: `kind` plus a full
-    /// contact-set snapshot per the host wire, never JSON.
+    /// Native touch, the only binary inhabitant: `kind` (`1=DOWN, 2=MOVE, 3=UP, 4=CANCEL`)
+    /// plus a full contact-set snapshot per the host wire, never JSON.
     Touch {
         kind: u8,
         points: Vec<Point>,
@@ -115,7 +148,10 @@ impl InputEvent {
     fn movement(&self) -> bool {
         matches!(
             self,
-            Self::Absolute { .. } | Self::Relative { .. } | Self::Correction { .. }
+            Self::Absolute { .. }
+                | Self::Relative { .. }
+                | Self::Correction { .. }
+                | Self::Touch { kind: 2, .. }
         )
     }
     fn input_boundary(&self) -> bool {
@@ -127,7 +163,10 @@ impl InputEvent {
                 | Self::Wheel { .. }
                 | Self::AssistButton { .. }
                 | Self::Gamepad(_)
-                | Self::Touch { .. }
+                | Self::Touch {
+                    kind: 1 | 3 | 4,
+                    ..
+                }
         )
     }
     pub fn send_timeout(&self) -> std::time::Duration {
@@ -241,8 +280,8 @@ struct State {
     // Marked before handing DOWN to transport. A concurrent stop must release
     // even an in-flight press, not just messages whose send() already returned.
     remote_held: [bool; 5],
-    keys: BTreeMap<u16, Option<u8>>,
-    remote_keys: BTreeMap<KeyboardKey, Option<u8>>,
+    keys: BTreeSet<u16>,
+    remote_keys: BTreeSet<KeyboardKey>,
     gamepads: BTreeMap<u8, GamepadState>,
     // Marked before handing CONNECT to transport, just like remote key presses.
     remote_gamepads: BTreeSet<u8>,
@@ -269,6 +308,8 @@ struct State {
     next_motion_at: Option<Instant>,
     deadline_timer: Option<crate::platform::deadline::Timer>,
     polling_warning: Option<polling::Warning>,
+    touch_passthrough: bool,
+    remote_touch_active: bool,
     listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
 }
 
@@ -284,6 +325,7 @@ impl Default for RemoteInput {
         Self {
             state: Arc::new(Mutex::new(State {
                 power_epoch: crate::platform::suspend::state().epoch,
+                touch_passthrough: true,
                 ..Default::default()
             })),
             wake: Arc::new(Notify::new()),
@@ -293,6 +335,72 @@ impl Default for RemoteInput {
 }
 
 impl RemoteInput {
+    pub fn touch_passthrough(&self) -> bool {
+        self.lock().touch_passthrough
+    }
+
+    pub fn set_touch_passthrough(&self, enabled: bool) {
+        let mut s = self.lock();
+        s.touch_passthrough = enabled;
+        let mut wake = false;
+        if !enabled && s.ready && !s.stopping {
+            if let Some((kind, points)) = s.touch.clear() {
+                s.queue.push_back(InputEvent::Touch { kind, points });
+                wake = true;
+            }
+            if s.remote_touch_active {
+                if Self::push(
+                    &mut s,
+                    InputEvent::Touch {
+                        kind: 4,
+                        points: Vec::new(),
+                    },
+                ) {
+                    s.remote_touch_active = false;
+                }
+                wake = true;
+            }
+        }
+        drop(s);
+        if wake {
+            self.wake.notify_one();
+        }
+        self.repaint();
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn cancel_touch(&self, owner: u64) {
+        let mut s = self.lock();
+        if !s.ready || s.stopping {
+            s.remote_touch_active = false;
+            let _ = s.touch.clear();
+            return;
+        }
+        if s.owner.is_some() && s.owner != Some(owner) {
+            return;
+        }
+        let mut wake = false;
+        if let Some((kind, points)) = s.touch.clear() {
+            s.queue.push_back(InputEvent::Touch { kind, points });
+            wake = true;
+        }
+        if s.remote_touch_active {
+            if Self::push(
+                &mut s,
+                InputEvent::Touch {
+                    kind: 4,
+                    points: Vec::new(),
+                },
+            ) {
+                s.remote_touch_active = false;
+            }
+            wake = true;
+        }
+        drop(s);
+        if wake {
+            self.wake.notify_one();
+        }
+    }
     pub(crate) fn set_host_input_allowed(&self, allowed: bool) {
         self.lock().accept_host_input = allowed;
     }
@@ -390,7 +498,7 @@ impl RemoteInput {
     }
 
     pub fn keyboard_supported(&self) -> bool {
-        matches!(self.lock().keyboard_platform, 1 | 4)
+        matches!(self.lock().keyboard_platform, 1 | 4 | 8)
     }
 
     pub fn supports_ctrl_alt_del(&self) -> bool {
@@ -466,11 +574,11 @@ impl RemoteInput {
             if !Self::claim(&mut s, owner) {
                 return false;
             }
-        } else if s.owner != Some(owner) || !s.keys.contains_key(&key) {
+        } else if s.owner != Some(owner) || !s.keys.contains(&key) {
             return false;
         }
         // The Mac host toggles Caps Lock on every DOWN, including repeats.
-        if down && remote_key == KeyboardKey::Mac(0x39) && s.keys.contains_key(&key) {
+        if down && remote_key == KeyboardKey::Mac(0x39) && s.keys.contains(&key) {
             return true;
         }
         let lock = lock.filter(|v| matches!(key, 20 | 144 | 145) && matches!(v, 0 | 128));
@@ -498,7 +606,7 @@ impl RemoteInput {
             );
         if accepted {
             if down {
-                s.keys.insert(key, lock);
+                s.keys.insert(key);
             } else {
                 s.keys.remove(&key);
             }
@@ -742,7 +850,7 @@ impl RemoteInput {
 
     pub fn owner_holds_key(&self, owner: u64, key: u16) -> bool {
         let s = self.lock();
-        s.owner == Some(owner) && s.keys.contains_key(&key)
+        s.owner == Some(owner) && s.keys.contains(&key)
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -763,9 +871,11 @@ impl RemoteInput {
             s.in_flight = false;
             s.in_flight_motion = false;
             s.in_flight_assist = None;
+            s.error = None;
         } else if !s.ready && !s.stopping {
             // A transport send can have accepted DOWN before a disconnect.
             // Retire that uncertainty with UP before any newly enabled input.
+            s.error = None;
             Self::release_locked(&mut s);
         }
         s.ready = ready && !s.stopping;
@@ -855,10 +965,10 @@ impl RemoteInput {
         // already given to transport. Never replay an obsolete click on resume.
         s.queue.clear();
         s.keyboard_generation = s.keyboard_generation.wrapping_add(1);
-        s.release_checkpoint.extend(s.remote_keys.keys().copied());
+        s.release_checkpoint.extend(s.remote_keys.iter().copied());
         // Release ordinary keys before modifiers; never synthesize new downs.
         for modifier in [false, true] {
-            for &key in s.remote_keys.keys() {
+            for &key in &s.remote_keys {
                 if key.is_modifier() == modifier {
                     s.queue.push_back(InputEvent::Key {
                         key,
@@ -885,6 +995,13 @@ impl RemoteInput {
         if let Some((kind, points)) = s.touch.clear() {
             s.queue.push_back(InputEvent::Touch { kind, points });
         }
+        if s.remote_touch_active {
+            s.remote_touch_active = false;
+            s.queue.push_back(InputEvent::Touch {
+                kind: 4,
+                points: Vec::new(),
+            });
+        }
         Self::release_gamepads_locked(s);
         s.owner = None;
     }
@@ -903,7 +1020,7 @@ impl RemoteInput {
             if !s.keys.is_empty() || s.held[1..].iter().any(|v| *v) {
                 s.queue.clear();
                 s.keyboard_generation = s.keyboard_generation.wrapping_add(1);
-                let keys: Vec<_> = s.remote_keys.keys().copied().collect();
+                let keys: Vec<_> = s.remote_keys.iter().copied().collect();
                 s.release_checkpoint.extend(keys.iter().copied());
                 for modifier in [false, true] {
                     for &key in &keys {
@@ -995,7 +1112,7 @@ impl RemoteInput {
                     {
                         continue;
                     }
-                    s.remote_keys.entry(key).or_insert(None);
+                    s.remote_keys.insert(key);
                     let event = InputEvent::Key {
                         key,
                         down: false,
@@ -1023,6 +1140,7 @@ impl RemoteInput {
         let mut s = self.lock();
         s.mode = MouseMode::View;
         s.waiting_for_neutral = false;
+        s.error = None;
         Self::release_locked(&mut s);
         if !s.ready {
             s.queue.clear();
@@ -1162,6 +1280,13 @@ impl RemoteInput {
     /// (decided by the gesture's first contact), otherwise as the emulated
     /// left button. Returns false when the event belongs to the local UI or
     /// control is unavailable, leaving it for egui to handle.
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+        )
+    )]
     pub fn touch(
         &self,
         owner: u64,
@@ -1247,6 +1372,67 @@ impl RemoteInput {
         self.wake.notify_one();
     }
 
+    /// Queue a native `gv_pb::TouchEvent` (`1=DOWN, 2=MOVE, 3=UP, 4=CANCEL`) on CONTROL.
+    /// Returns `true` if the event was accepted and queued for transmission.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn touch_frame(&self, owner: u64, kind: u8, points: Vec<TouchPoint>) -> bool {
+        if !(1..=4).contains(&kind) || (kind != 4 && points.is_empty()) || points.len() > 10 {
+            return false;
+        }
+        let valid = points.iter().all(|p| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.radius_x.is_finite()
+                && p.radius_y.is_finite()
+                && p.angle.is_finite()
+                && p.pressure.is_finite()
+                && (0.0..=1.0).contains(&p.x)
+                && (0.0..=1.0).contains(&p.y)
+                && (0.0..=65536.0).contains(&p.radius_x)
+                && (0.0..=65536.0).contains(&p.radius_y)
+                && (0.0..=360.0).contains(&p.angle)
+                && (0.0..=1.0).contains(&p.pressure)
+        });
+        if !valid {
+            return false;
+        }
+        let points: Vec<Point> = points.into_iter().map(Point::from).collect();
+        let mut s = self.lock();
+        let pushed = if matches!(kind, 1 | 2) {
+            if s.relative || !Self::claim(&mut s, owner) {
+                return false;
+            }
+            s.remote_touch_active = true;
+            if kind == 2
+                && let Some(InputEvent::Touch {
+                    kind: 2,
+                    points: old_points,
+                }) = s.queue.back_mut()
+            {
+                *old_points = points;
+                true
+            } else {
+                Self::push(&mut s, InputEvent::Touch { kind, points })
+            }
+        } else {
+            if !s.ready || s.stopping {
+                s.remote_touch_active = false;
+                return false;
+            }
+            if s.owner.is_some() && s.owner != Some(owner) {
+                return false;
+            }
+            let pushed = Self::push(&mut s, InputEvent::Touch { kind, points });
+            if pushed {
+                s.remote_touch_active = false;
+            }
+            pushed
+        };
+        drop(s);
+        self.wake.notify_one();
+        pushed
+    }
+
     pub async fn next(&self) -> InputWork {
         loop {
             let wake = self.wake.notified();
@@ -1315,13 +1501,10 @@ impl RemoteInput {
                         s.remote_held[0] = true;
                     }
                     if let InputEvent::Key {
-                        key,
-                        down: true,
-                        lock,
-                        ..
+                        key, down: true, ..
                     } = event
                     {
-                        s.remote_keys.insert(key, lock);
+                        s.remote_keys.insert(key);
                         s.release_checkpoint.remove(&key);
                     }
                     if let InputEvent::Gamepad(GamepadEvent::Connect { index }) = event {
@@ -1376,6 +1559,7 @@ impl RemoteInput {
             InputEvent::Key { down: false, .. }
                 | InputEvent::Button { down: false, .. }
                 | InputEvent::AssistButton { down: false, .. }
+                | InputEvent::Touch { kind: 3 | 4, .. }
         );
         if !release && !crate::platform::suspend::valid(s.power_epoch) {
             return false;
@@ -1438,6 +1622,15 @@ impl RemoteInput {
                     };
                     *x = nx;
                     *y = ny;
+                }
+                (
+                    InputEvent::Touch { kind: 2, points },
+                    Some(InputEvent::Touch {
+                        kind: 2,
+                        points: next,
+                    }),
+                ) => {
+                    *points = next.clone();
                 }
                 (InputEvent::Heartbeat, Some(InputEvent::Heartbeat)) => {}
                 (
@@ -2600,10 +2793,7 @@ mod caps_lock_tests {
         assert!(input.key_with_caps_lock(OWNER, 65, Some(true)));
         submitted(&input).await;
         assert!(
-            input
-                .lock()
-                .remote_keys
-                .contains_key(&KeyboardKey::Windows(20)),
+            input.lock().remote_keys.contains(&KeyboardKey::Windows(20)),
             "a state assignment must not acknowledge a physical Caps Lock release"
         );
         input.pause_owner(OWNER);
@@ -2675,6 +2865,57 @@ mod caps_lock_tests {
                 key: KeyboardKey::Windows(actual), down: true, lock: None, ..
             } if actual == key));
             assert!(input.lock().queue.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod touch_roundtrip_tests {
+    use super::*;
+
+    #[test]
+    fn touch_event_roundtrips_through_host_wire_decoder() {
+        let event = InputEvent::Touch {
+            kind: 1,
+            points: vec![
+                Point::from(TouchPoint {
+                    id: 0,
+                    x: 0.25,
+                    y: 0.75,
+                    radius_x: 4.0,
+                    radius_y: 5.0,
+                    angle: 15.0,
+                    pressure: 0.8,
+                }),
+                Point::from(TouchPoint {
+                    id: 1,
+                    x: 0.6,
+                    y: 0.4,
+                    radius_x: 0.0,
+                    radius_y: 0.0,
+                    angle: 0.0,
+                    pressure: 0.5,
+                }),
+            ],
+        };
+        let bytes = event.encode();
+        assert_ne!(bytes.first(), Some(&b'{'));
+        let inner = crate::features::stream_control::publisher::input_event(&bytes)
+            .unwrap()
+            .expect("PbPayload::InputEvent");
+        let decoded = crate::features::host::input::wire::touch(&inner)
+            .unwrap()
+            .expect("host wire touch");
+        match decoded {
+            crate::features::host::input::wire::Event::Touch { kind, points } => {
+                assert_eq!(kind, 1);
+                assert_eq!(points.len(), 2);
+                assert_eq!(points[0].id, 0);
+                assert!((points[0].x - 0.25).abs() < 1e-5);
+                assert!((points[0].y - 0.75).abs() < 1e-5);
+                assert_eq!(points[1].id, 1);
+            }
+            _ => panic!("unexpected decoded event"),
         }
     }
 }

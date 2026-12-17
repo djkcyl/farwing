@@ -25,6 +25,7 @@ pub(crate) mod loopback;
 pub(crate) mod notifications;
 pub(crate) mod nvenc;
 pub(crate) mod power_request;
+pub(crate) mod privacy_screen;
 mod software_encoder;
 pub(crate) mod startup_notify;
 pub(crate) mod surface;

@@ -171,7 +171,15 @@ pub(super) async fn observe_remote_ntp(
     estimator: Arc<StdMutex<RemoteNtpEstimator>>,
     rtcp_timing: RtcpTiming,
 ) {
-    while receiver.read_rtcp().await.is_ok() {
+    loop {
+        match receiver.read_rtcp().await {
+            Ok(_) => {}
+            Err(webrtc::Error::Interceptor(webrtc::interceptor::Error::Rtcp(error))) => {
+                tracing::debug!(%error, media_ssrc, "discarded malformed remote RTCP packet");
+                continue;
+            }
+            Err(_) => break,
+        }
         if let Some((report, rtt)) = rtcp_timing.fresh_sender_clock(media_ssrc) {
             let mapping_established = estimator
                 .lock()
@@ -188,7 +196,6 @@ pub(super) async fn observe_remote_ntp(
 pub(super) fn frame_sender_timing(
     capture_at: Option<Instant>,
     timing: Option<crate::transport::official_receiver::VideoSendTiming>,
-    frame_sending_delay_ms: Option<u16>,
     last_received_at: Instant,
 ) -> FrameSenderTiming {
     // UU ReceiveStatisticsProxy::OnTimingFrameInfoUpdated (323C4C) admits
@@ -211,9 +218,7 @@ pub(super) fn frame_sender_timing(
             .checked_sub(timing.packetization_finish_delta_ms)
             .map(millis)
     });
-    let sending_delay = frame_sending_delay_ms
-        .map(millis)
-        .or_else(|| timing.map(|timing| millis(timing.pacer_exit_delta_ms)));
+    let sending_delay = timing.map(|timing| millis(timing.pacer_exit_delta_ms));
     let transport_delay = capture_at
         .zip(sending_delay)
         .and_then(|(capture_at, sending_delay)| capture_at.checked_add(sending_delay))

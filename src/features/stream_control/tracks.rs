@@ -1,6 +1,6 @@
 //! Capture activation and negotiated video-track registration.
 use super::wire::{
-    PbControlMessage, PbPayload, PbRequestHeader, PbRpcRequest, PbRpcRequestPayload,
+    self, PbControlMessage, PbPayload, PbRequestHeader, PbRpcRequest, PbRpcRequestPayload,
     PbSendVideoTrackRequest, PbSimpleAction, encode_envelope,
 };
 use super::{
@@ -17,7 +17,6 @@ impl StreamControlHandle {
             self.set_viewing_enabled(false);
         }
         if enabled {
-            self.set_viewing_enabled(true);
             self.ensure_video_tracks_registered().await?;
         }
         let (complete, done) = tokio::sync::oneshot::channel();
@@ -169,6 +168,95 @@ impl StreamControlHandle {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Official 4.51 `ACTION_TYPE_QUIT_CAPTURE (21)` when closing viewing while
+    /// another business (file transfer / port mapping) retains the shared peer.
+    pub async fn quit_capture(&self) -> Result<()> {
+        let (complete, done) = tokio::sync::oneshot::channel();
+        {
+            let mut state = lock(&self.shared);
+            ensure_business_ready(&state)?;
+            let sequence = state.next_sequence;
+            state.next_sequence += 1;
+            let payload = PbControlMessage {
+                seq: sequence,
+                timestamp: 0,
+                payload: Some(PbPayload::SimpleAction(PbSimpleAction {
+                    action: 21,
+                    args: String::new(),
+                    params: None,
+                })),
+            }
+            .encode_to_vec();
+            self.outgoing
+                .send(OutgoingControlMessage {
+                    annotation_generation: None,
+                    sequence,
+                    payload,
+                    protocol: protocol(&state),
+                    completion: Some(complete),
+                })
+                .map_err(|_| anyhow!("观看连接已关闭"))?;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), done)
+            .await
+            .map_err(|_| anyhow!("退出画面采集请求发送超时"))?
+            .map_err(|_| anyhow!("观看连接已关闭"))?
+            .map_err(anyhow::Error::msg)
+    }
+
+    pub(crate) fn supports_feature(
+        &self,
+        feature: crate::account::feature_ability::Feature,
+    ) -> bool {
+        feature_supported(&lock(&self.shared), feature)
+    }
+
+    /// Sends a fire-and-forget `SimpleAction` on TEXT (quick system actions 2/3/10/13,
+    /// remote mute 14/16/17/18, disconnect auto-lock 19).
+    pub fn send_simple_action(&self, action: i32, value: Option<u32>) -> Result<()> {
+        let mut state = lock(&self.shared);
+        ensure_business_ready(&state)?;
+        let sequence = state.next_sequence;
+        state.next_sequence += 1;
+        let payload = wire::encode_envelope(
+            sequence,
+            PbPayload::SimpleAction(PbSimpleAction {
+                action,
+                args: String::new(),
+                params: value.map(wire::PbSimpleActionParams::Value),
+            }),
+        );
+        self.outgoing
+            .send(OutgoingControlMessage {
+                annotation_generation: None,
+                sequence,
+                payload,
+                protocol: protocol(&state),
+                completion: None,
+            })
+            .map_err(|_| anyhow!("观看连接已关闭"))?;
+        // Official 4.51 GameViewerServer does not push SettingMetric back after
+        // SimpleAction 14/16/17/18/19; update local mirrored UI state immediately.
+        let mut ui_changed = true;
+        match action {
+            14 => state.remote_mute_system = true,
+            16 => state.remote_mute_system = false,
+            17 => state.remote_mute_permanent = true,
+            18 => state.remote_mute_permanent = false,
+            19 => match value {
+                Some(2) => state.remote_auto_lock = true,
+                Some(1) => state.remote_auto_lock = false,
+                _ => ui_changed = false,
+            },
+            _ => ui_changed = false,
+        }
+        drop(state);
+        if ui_changed {
+            self.mouse.repaint();
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_available_video_tracks(&self, mut tracks: Vec<i32>) {
         tracks.retain(|index| *index >= 0);
         tracks.sort_unstable();
@@ -196,7 +284,7 @@ impl StreamControlHandle {
                 bail!("被控端未协商可用的视频轨道");
             }
             state.track_registration_error = None;
-            self.maybe_register_video_tracks(&mut state);
+            self.register_video_tracks_locked(&mut state);
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -225,8 +313,14 @@ impl StreamControlHandle {
     }
 
     pub(super) fn maybe_register_video_tracks(&self, state: &mut StreamControlState) {
-        if !state.viewing_enabled
-            || !state.pb_connected
+        if !state.viewing_enabled {
+            return;
+        }
+        self.register_video_tracks_locked(state);
+    }
+
+    fn register_video_tracks_locked(&self, state: &mut StreamControlState) {
+        if !state.pb_connected
             || !state.text_channel_open
             || state.available_video_tracks.is_empty()
             || state.available_video_tracks == state.registered_video_tracks

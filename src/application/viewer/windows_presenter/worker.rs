@@ -49,6 +49,7 @@ impl RenderWorker {
         let plugins = crate::plugins::Controller::new(context.clone());
         let plugin_state = plugins.shared.clone();
         let frame_queue = Arc::clone(&session.frame_queue);
+        let worker_visible = Arc::clone(&session.frame_wake.visible);
         let performance = session.performance.clone();
         let worker_shutdown = Arc::clone(&session.shutdown);
         let (commands, command_receiver) = std_mpsc::channel();
@@ -70,6 +71,7 @@ impl RenderWorker {
                 let mut current_frame = None::<DecodedVideoFrame>;
                 let mut redraw = false;
                 let mut occluded = false;
+                let mut was_hidden = false;
                 let mut display_aspect = initial_display_aspect;
                 'render: loop {
                     while let Ok(command) = command_receiver.try_recv() {
@@ -80,11 +82,15 @@ impl RenderWorker {
                             }
                             RenderCommand::Resize(new_size) => {
                                 size = new_size;
-                                redraw = true;
+                                let visible = !occluded && size.width > 0 && size.height > 0;
+                                worker_visible.store(visible, Ordering::Release);
+                                redraw = visible;
                             }
                             RenderCommand::Occluded(value) => {
                                 occluded = value;
-                                redraw = !value;
+                                let visible = !occluded && size.width > 0 && size.height > 0;
+                                worker_visible.store(visible, Ordering::Release);
+                                redraw = visible;
                                 performance.pause_presentation();
                             }
                             RenderCommand::Stop => break 'render,
@@ -95,25 +101,26 @@ impl RenderWorker {
                     }
                     if occluded || size.width == 0 || size.height == 0 {
                         current_frame = None;
-                        if let Some(p) = presenter.as_mut() {
-                            if let Some(effects) = p.effects.as_mut() {
-                                effects.clear_history();
+                        if !was_hidden {
+                            was_hidden = true;
+                            if let Some(p) = presenter.as_mut() {
+                                if let Some(effects) = p.effects.as_mut() {
+                                    effects.clear_history();
+                                }
+                                p.captures = plugin_video::Captures::default();
+                                p.reset_video_resources();
                             }
-                            p.captures = plugin_video::Captures::default();
                         }
-                        let dropped = {
+                        {
                             let mut queue = mutex_lock(&frame_queue);
-                            let count = usize::from(queue.take().is_some());
+                            queue.clear();
                             performance.set_presentation_queue_frames(0);
-                            count
-                        };
-                        for _ in 0..dropped {
-                            performance.record_dropped_present_frame();
                         }
                         // Continue draining on decoded-frame notifications while minimized.
                         std::thread::park();
                         continue;
                     }
+                    was_hidden = false;
                     let chain_changed = presenter.as_ref().is_some_and(|p| {
                         p.effect_revision != plugin_state.revision.load(Ordering::Acquire)
                     });
@@ -154,9 +161,11 @@ impl RenderWorker {
                                     presenter = Some(p);
                                     if let Some(frame) = replacement {
                                         let mut queue = mutex_lock(&frame_queue);
-                                        if queue.is_none() {
-                                            *queue = Some(frame);
-                                            performance.set_presentation_queue_frames(1);
+                                        if queue.len()
+                                            < crate::application::viewer::PRESENTATION_QUEUE_CAPACITY
+                                        {
+                                            queue.push_front(frame);
+                                            performance.set_presentation_queue_frames(queue.len());
                                         } else {
                                             performance.record_dropped_present_frame();
                                         }
@@ -229,7 +238,7 @@ impl RenderWorker {
                         }
                     }
                     redraw = false;
-                    if mutex_lock(&frame_queue).is_none() {
+                    if mutex_lock(&frame_queue).is_empty() {
                         if let Some(due) = presenter
                             .as_ref()
                             .and_then(|p| p.effects.as_ref())
@@ -253,7 +262,7 @@ impl RenderWorker {
                         context.ClearState();
                     }
                 }
-                mutex_lock(&frame_queue).take();
+                mutex_lock(&frame_queue).clear();
                 performance.set_presentation_queue_frames(0);
             })
             .context("create Video Render thread")?;
@@ -347,6 +356,12 @@ pub(in crate::application::viewer) fn render_thread_frame(
             transport: frame.sender_timing.transport_delay,
         },
     });
+    if presenter
+        .check_occluded()
+        .map_err(VideoRenderError::prepare)?
+    {
+        return Ok(());
+    }
     let result = if !presenter.analysis_new && presenter.effects.is_some() {
         presenter.draw_effect_output(frame.color, true)
     } else {
@@ -370,10 +385,21 @@ pub(in crate::application::viewer) fn render_thread_frame(
     }
     let wait = presenter.submission_wait;
     let transfer = started.elapsed().saturating_sub(wait);
-    presenter.present().map_err(|error| VideoRenderError {
-        release_resources: is_device_lost(&error),
-        error,
+    let occluded = presenter.present().map_err(|error| {
+        const DXGI_ERROR_WAS_STILL_DRAWING: windows::core::HRESULT =
+            windows::core::HRESULT(0x887A_000A_u32 as i32);
+        let transient_busy = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<windows::core::Error>())
+            .any(|err| err.code() == DXGI_ERROR_WAS_STILL_DRAWING);
+        VideoRenderError {
+            release_resources: is_device_lost(&error) || !transient_busy,
+            error,
+        }
     })?;
+    if occluded {
+        return Ok(());
+    }
     if presenter.effect_generated {
         if let Some(state) = &presenter.plugin_state {
             state.generated.fetch_add(1, Ordering::Relaxed);

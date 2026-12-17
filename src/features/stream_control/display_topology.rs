@@ -581,8 +581,9 @@ impl StreamControlHandle {
                                 .and_then(|v| v.get("error_code").and_then(|c| c.as_i64()))
                                 .filter(|code| (0..=5).contains(code))
                                 .map(|code| matches!(code, 0 | 3 | 4));
+                    } else if !matches!(item.error_code, 0 | -3) {
+                        error = Some(format!("超级屏转换失败：{}", format_pb_error(item.clone())));
                     }
-                    // Ordinary -2/-3 do not become a new recovery/retry policy here.
                 }
                 error.map_or(Ok(0), Err)
             }

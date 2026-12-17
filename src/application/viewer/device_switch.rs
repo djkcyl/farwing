@@ -32,6 +32,7 @@ struct PickerState {
     switching: bool,
     error: Option<String>,
     takeover: Option<(WindowId, DeviceInfo)>,
+    notice_window: Option<WindowId>,
 }
 
 impl DeviceSwitcher {
@@ -80,6 +81,9 @@ impl DeviceSwitcher {
         {
             state.takeover = None;
         }
+        if state.notice_window == Some(window) {
+            state.notice_window = None;
+        }
     }
 
     fn request_switch(
@@ -94,6 +98,7 @@ impl DeviceSwitcher {
         }
         state.switching = true;
         state.error = None;
+        state.notice_window = Some(window);
         if self
             .sender
             .try_send(SwitchRequest {
@@ -114,7 +119,7 @@ impl DeviceSwitcher {
         state.switching || state.takeover.is_some()
     }
 
-    fn refresh(&self, ctx: &egui::Context) {
+    fn refresh(&self, ctx: &egui::Context, window: WindowId) {
         {
             let mut state = super::mutex_lock(&self.state);
             if state.loading || state.switching {
@@ -122,6 +127,7 @@ impl DeviceSwitcher {
             }
             state.loading = true;
             state.error = None;
+            state.notice_window = Some(window);
         }
         let this = self.clone();
         let ctx = ctx.clone();
@@ -136,7 +142,7 @@ impl DeviceSwitcher {
                 Ok(Ok(list)) => {
                     state.devices = list.my_binded_devices.into_iter().filter(|device| {
                         device.is_connected()
-                            && matches!(device.platform, 1 | 4)
+                            && matches!(device.platform, 1 | 4 | 8)
                             && device.device_id != list.current_device.device_id
                             && device.validated_device_id().is_ok()
                     }).collect();
@@ -154,8 +160,8 @@ impl DeviceSwitcher {
     }
 
     pub(super) fn menu(&self, response: &egui::Response, window: WindowId) {
-        let takeover = super::mutex_lock(&self.state).takeover.clone();
-        if let Some((owner, device)) = takeover
+        let snapshot = super::mutex_lock(&self.state).clone();
+        if let Some((owner, device)) = snapshot.takeover
             && owner == window
             && let Some(confirmed) =
                 crate::session::controller::takeover::confirmation(&response.ctx, &device)
@@ -166,8 +172,23 @@ impl DeviceSwitcher {
                 self.request_switch(device, window, Some(approval));
             }
         }
+        if snapshot.notice_window.is_none_or(|owner| owner == window) {
+            crate::ui::controls::observe_notice(
+                &response.ctx,
+                "viewer-device-switch",
+                "切换设备失败",
+                crate::ui::controls::DialogIcon::Error,
+                snapshot.error.as_deref(),
+            );
+            crate::ui::controls::progress_notice(
+                &response.ctx,
+                "switch-device-progress",
+                "切换设备",
+                snapshot.switching.then_some("正在检查目标设备…"),
+            );
+        }
         if response.clicked() {
-            self.refresh(&response.ctx);
+            self.refresh(&response.ctx, window);
         }
         egui::Popup::menu(response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -178,22 +199,9 @@ impl DeviceSwitcher {
                 ui.set_width(crate::ui::theme::DEVICE_MENU_WIDTH);
                 let state = super::mutex_lock(&self.state).clone();
                 if crate::ui::controls::device_menu_header(ui, state.loading || state.switching) {
-                    self.refresh(ui.ctx());
+                    self.refresh(ui.ctx(), window);
                 }
                 ui.add_space(4.0);
-                crate::ui::controls::observe_notice(
-                    ui.ctx(),
-                    "viewer-device-switch",
-                    "切换设备失败",
-                    crate::ui::controls::DialogIcon::Error,
-                    state.error.as_deref(),
-                );
-                crate::ui::controls::progress_notice(
-                    ui.ctx(),
-                    "switch-device-progress",
-                    "切换设备",
-                    state.switching.then_some("正在检查目标设备…"),
-                );
                 if state.devices.is_empty() && !state.loading {
                     ui.weak("没有其他在线电脑");
                 }

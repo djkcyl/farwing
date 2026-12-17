@@ -298,6 +298,7 @@ impl Handle {
         state.pending_room = None;
         state.snapshot.attempt = None;
         state.attempt_deadline = None;
+        state.snapshot.error = None;
     }
     pub fn admission(&self) -> Result<CancellationToken> {
         let state = self.lock();
@@ -452,6 +453,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
     let mut replies = Vec::<(String, &'static str, AbortHandle)>::new();
     let mut identity_attempted = false;
     let mut identity_pending = false;
+    let mut refresh_requested = false;
     let mut requested_revision = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -470,7 +472,10 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                         let mut state = handle.lock();
                         if revision == state.revision {
                             match result {
-                                Some(Ok(id)) => state.snapshot.connect_id = id,
+                                Some(Ok(id)) => {
+                                    state.snapshot.connect_id = id;
+                                    state.snapshot.error = None;
+                                }
                                 Some(Err(error)) => report_failure(&mut state, &error),
                                 None => (),
                             }
@@ -533,6 +538,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
             }
             requested_revision = revision;
             identity_attempted = false;
+            refresh_requested = false;
         }
         if event.as_ref().is_some_and(|event| !event.current(revision)) {
             continue;
@@ -541,16 +547,20 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
             event.as_ref().map(|event| &event.event),
             Some(Push::Refresh)
         ) {
+            refresh_requested = true;
             identity_attempted = false;
             handle.lock().snapshot.error = None;
         }
+        let has_connect_id = !handle.lock().snapshot.connect_id.is_empty();
         if allowed
             && settings.enabled
-            && !identity_attempted
+            && (!identity_attempted || refresh_requested)
             && !identity_pending
             && jobs.len() < 8
-            && handle.lock().snapshot.connect_id.is_empty()
+            && (!has_connect_id || refresh_requested)
         {
+            let force_rotate = refresh_requested && has_connect_id;
+            refresh_requested = false;
             identity_attempted = true;
             identity_pending = true;
             let current = client.clone();
@@ -559,7 +569,13 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                 let result = tokio::select! {
                     biased;
                     _=guard.cancelled()=>None,
-                    result=current.host_assist_identity()=>Some(result),
+                    result = async {
+                        if force_rotate {
+                            current.host_assist_refresh_identity().await
+                        } else {
+                            current.host_assist_identity().await
+                        }
+                    } => Some(result),
                 };
                 Completion::Identity { revision, result }
             });

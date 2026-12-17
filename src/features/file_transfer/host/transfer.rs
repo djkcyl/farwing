@@ -330,6 +330,10 @@ async fn receive(
                         .context("文件序号越界")?
                         .clone();
                     contract::metadata(&info, &v)?;
+                    let conflicting_partial = record
+                        .partial
+                        .iter()
+                        .any(|p| !p.done && !p.skipped && p.info.rel_path != info.rel_path);
                     let old = record
                         .partial
                         .iter()
@@ -341,12 +345,16 @@ async fn receive(
                     let item = info.clone();
                     let stopped = rpc.stop.clone();
                     let epoch = rpc.power_epoch;
-                    let prepared = tokio::task::spawn_blocking(move || {
-                        storage::prepare(&root, &key, &item, policy, old.as_ref(), || {
-                            !stopped.is_cancelled() && crate::platform::suspend::valid(epoch)
+                    let prepared = if conflicting_partial {
+                        Err(anyhow::anyhow!("存在其他未完成的续传文件，请先继续原文件"))
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            storage::prepare(&root, &key, &item, policy, old.as_ref(), || {
+                                !stopped.is_cancelled() && crate::platform::suspend::valid(epoch)
+                            })
                         })
-                    })
-                    .await?;
+                        .await?
+                    };
                     let prepared = match prepared {
                         Ok(p) => p,
                         Err(e) => {

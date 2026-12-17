@@ -47,29 +47,38 @@ pub(crate) struct Submission {
 impl Submission {
     pub fn state(&self) -> SubmissionState {
         use SubmissionState::*;
-        let state = lock(&self.state);
-        match &*state {
-            Complete { total, saved } => Complete {
-                total: *total,
-                saved: *saved,
-            },
-            HandedOff
-                if self.auto_save
-                    && !self
-                        .session
-                        .upgrade()
-                        .is_some_and(|s| s.valid(self.epoch) && s.file_allowed()) =>
-            {
-                Failed("连接或文件权限已结束".into())
+        let resolved = {
+            let state = lock(&self.state);
+            match &*state {
+                Complete { total, saved } => Some(Complete {
+                    total: *total,
+                    saved: *saved,
+                }),
+                HandedOff
+                    if self.auto_save
+                        && !self
+                            .session
+                            .upgrade()
+                            .is_some_and(|s| s.valid(self.epoch) && s.file_allowed()) =>
+                {
+                    Some(Failed("连接或文件权限已结束".into()))
+                }
+                HandedOff => Some(HandedOff),
+                Failed(e) => Some(Failed(e.clone())),
+                _ if !self.valid() => None,
+                Preparing => Some(Preparing),
+                Waiting => Some(Waiting),
             }
-            HandedOff => HandedOff,
-            Failed(e) => Failed(e.clone()),
-            _ if !self.valid() => {
+        };
+        match resolved {
+            Some(state) => state,
+            None => {
+                // Release `self.state` before touching `session.auto_save` so
+                // lock order never inverts `Clipboard::auto_save_complete()`.
                 self.release();
+                self.clear_auto_save_slot();
                 Failed("文件拖放已结束或等待超时".into())
             }
-            Preparing => Preparing,
-            Waiting => Waiting,
         }
     }
     pub fn cancel(&self) {
@@ -95,10 +104,10 @@ impl Submission {
     pub(super) fn fail(&self, message: String) {
         *lock(&self.state) = SubmissionState::Failed(message);
         self.release();
-        // Before publication a preparation failure has no remote side effect.
-        // Release the slot so an explicitly edited draft can be sent again.
+        self.clear_auto_save_slot();
+    }
+    fn clear_auto_save_slot(&self) {
         if self.auto_save
-            && !self.published.load(Ordering::Acquire)
             && let Some(session) = self.session.upgrade()
         {
             let mut pending = lock(&session.auto_save);
@@ -120,6 +129,15 @@ impl Drop for Submission {
         self.release();
     }
 }
+impl super::Inner {
+    pub(super) fn cancel_auto_save(&self, reason: String) {
+        let ticket = lock(&self.auto_save).take();
+        if let Some(ticket) = ticket {
+            ticket.fail(reason);
+        }
+    }
+}
+
 impl Clipboard {
     pub(crate) fn drop_available(&self) -> bool {
         self.0.file_offers.is_none()
@@ -181,7 +199,7 @@ impl Clipboard {
             *lock(&self.0.auto_save) = Some(ticket.clone());
         }
         let working = ticket.clone();
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("file drop preparation".into())
             .spawn(move || {
                 let result = (|| -> Result<()> {
@@ -197,7 +215,11 @@ impl Clipboard {
                 if let Err(error) = result {
                     working.fail(error.to_string());
                 }
-            })?;
+            })
+        {
+            ticket.fail(error.to_string());
+            return Err(error.into());
+        }
         Ok(ticket)
     }
     pub(super) fn auto_save_complete(&self, report: &DragDropAutoSaveComplete) {
@@ -232,8 +254,9 @@ pub(super) fn receive(
     ensure!(
         session
             .incoming_drops
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 4)
-                .then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 4).then_some(n + 1)
+            })
             .is_ok(),
         "正在接收的拖放过多"
     );

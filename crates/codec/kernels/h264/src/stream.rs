@@ -470,7 +470,15 @@ fn decode_slice_sized<const FULL: bool, const CABAC: bool>(
 ) -> Result<()> {
     let weights = std::array::from_fn(|i| inter::weights(header, i as u8));
     let mut address = header.first_mb_in_slice as usize;
-    let mut qp = 26 + pps.pic_init_qp_minus26 + header.slice_qp_delta;
+    if !(-26..=25).contains(&pps.pic_init_qp_minus26) {
+        return Err(Error::Invalid(crate::Fault::SliceQuantizer));
+    }
+    let Some(mut qp) = 26i32
+        .checked_add(pps.pic_init_qp_minus26)
+        .and_then(|v| v.checked_add(header.slice_qp_delta))
+    else {
+        return Err(Error::Invalid(crate::Fault::SliceQuantizer));
+    };
     if !(0..=51).contains(&qp) {
         return Err(Error::Invalid(crate::Fault::SliceQuantizer));
     }
@@ -558,6 +566,9 @@ fn decode_slice_sized<const FULL: bool, const CABAC: bool>(
             let count = if FULL { 768 } else { 384 };
             let pcm = entropy.pcm(count)?;
             output.submit_pcm(address, &pcm, slice)?;
+            // ITU-T H.264 §7.4.5: QPY_prev resets to 0 after an I_PCM macroblock.
+            qp = 0;
+            entropy.no_delta();
             neighbour.nnz = [[16; 16]; 3];
             neighbour.dc = [true; 3];
             neighbour.pcm = true;

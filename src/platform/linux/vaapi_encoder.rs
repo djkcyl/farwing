@@ -762,6 +762,7 @@ mod tests {
             target: 4_000_000,
             peak: 4_000_000,
             fps: 30,
+            observed_fps: 30,
             quality: 4,
             quality_target: crate::media::encoding::QualityTarget {
                 bitrate: 4_000_000,
@@ -832,6 +833,7 @@ mod tests {
             target: 20_000_000,
             peak: 20_000_000,
             fps: 30,
+            observed_fps: 30,
             quality: 4,
             quality_target: crate::media::encoding::QualityTarget {
                 bitrate: 20_000_000,

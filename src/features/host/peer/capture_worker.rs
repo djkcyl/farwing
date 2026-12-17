@@ -22,6 +22,91 @@ mod cadence;
 mod metrics;
 mod pipeline;
 
+#[cfg(target_os = "windows")]
+struct TimerResolutionGuard {
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl TimerResolutionGuard {
+    fn acquire_1ms() -> Self {
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        Self {
+            active: unsafe { timeBeginPeriod(1) } == 0,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe extern "system" {
+                fn timeEndPeriod(period: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// Sliding 1-second frame rate estimator feeding 4.51's `observed_fps` / `buffer_fps`.
+#[derive(Default)]
+struct ObservedFps {
+    stamps: std::collections::VecDeque<Instant>,
+}
+impl ObservedFps {
+    fn reset(&mut self) {
+        self.stamps.clear();
+    }
+    fn record(&mut self, now: Instant) -> u32 {
+        self.stamps.push_back(now);
+        while self
+            .stamps
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) > Duration::from_secs(1))
+        {
+            self.stamps.pop_front();
+        }
+        let count = self.stamps.len();
+        if count < 2 {
+            return 0;
+        }
+        let span = now
+            .saturating_duration_since(*self.stamps.front().unwrap())
+            .as_secs_f64();
+        if span < 0.1 {
+            return 0;
+        }
+        (((count - 1) as f64) / span).round().clamp(1.0, 240.0) as u32
+    }
+    fn current(&self, now: Instant, fallback: u32) -> u32 {
+        let count = self
+            .stamps
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) <= Duration::from_secs(1))
+            .count();
+        if count < 2 {
+            return fallback;
+        }
+        let Some(first) = self
+            .stamps
+            .iter()
+            .find(|at| now.saturating_duration_since(**at) <= Duration::from_secs(1))
+        else {
+            return fallback;
+        };
+        let span = now.saturating_duration_since(*first).as_secs_f64();
+        if span < 0.1 {
+            return fallback;
+        }
+        (((count - 1) as f64) / span).round().clamp(1.0, 240.0) as u32
+    }
+}
+
 pub(super) fn capture_loop(
     mut screen: capture::Screen,
     handle: Lease,
@@ -39,6 +124,10 @@ pub(super) fn capture_loop(
     pointer: Arc<Mutex<Option<crate::platform::cursor_shape::Snapshot>>>,
 ) -> Result<()> {
     let _activity = crate::platform::host_service::activity::Work::new();
+    // Standalone OpenUUYCHost.exe does not run the viewer's 1ms timer guard;
+    // without it, Windows quantizes AcquireNextFrame/sleep waits to 15.625ms.
+    #[cfg(target_os = "windows")]
+    let _timer_resolution = TimerResolutionGuard::acquire_1ms();
     let mut runtime = encoder::Runtime::new()?;
     let mut desktop = None;
     let mut encoder = None::<encoder::Encoder>;
@@ -47,11 +136,13 @@ pub(super) fn capture_loop(
     let mut pending_new = false;
     let mut pending_raw = None::<capture::RawCapture>;
     let mut cadence = cadence::Cadence::default();
+    let mut observed_fps = ObservedFps::default();
     let mut last_frame = None::<Instant>;
     let mut failed = std::collections::HashSet::new();
     let mut encode_errors = 0u32;
     let mut requested = None;
-    let mut automatic = None::<crate::features::host::parameters::AutoQuality>;
+    let mut tier_requested = None;
+    let mut tier_policy = None::<crate::features::host::parameters::TierPolicy>;
     let mut initial_auto = true;
     let mut admission = crate::features::host::parameters::WindowAdmission::default();
     let mut generation = 0;
@@ -135,16 +226,29 @@ pub(super) fn capture_loop(
             wanted.bitrate,
             wanted.fps,
         );
+        let tier_settings = (
+            wanted.quality,
+            wanted.auto_quality,
+            wanted.bitrate,
+            wanted.fps,
+        );
         let changed = requested != Some(settings);
         if changed {
-            automatic = (wanted.quality == 5).then(|| {
-                crate::features::host::parameters::AutoQuality::new(
+            requested = Some(settings);
+        }
+        // Only reset TierPolicy & BitrateRamp when quality/fps/bitrate settings actually change;
+        // unrelated CaptureSetting revisions (e.g. toggling cursor capture) preserve tier state.
+        if tier_requested != Some(tier_settings) {
+            tier_policy = (wanted.quality != 6).then(|| {
+                crate::features::host::parameters::TierPolicy::new(
+                    wanted.quality,
                     wanted.auto_quality,
                     wanted.maximum_quality,
+                    wanted.fps,
                 )
             });
             initial_auto = true;
-            requested = Some(settings);
+            tier_requested = Some(tier_settings);
         }
         let candidate = negotiated
             .candidate(
@@ -166,13 +270,12 @@ pub(super) fn capture_loop(
             wanted.color = crate::features::host::format::Color::Sdr;
         }
         wanted.maximum = candidate.maximum_for(wanted.requested_maximum);
-        wanted.fps = wanted.fps.min(candidate.fps).min(screen.fps).max(1);
-        cadence.configure(wanted.fps);
+        let max_fps = wanted.fps.min(candidate.fps).min(screen.fps).max(1);
+        wanted.fps = max_fps;
         if let Some(active) = pipeline.as_mut() {
             let stats = active.stats();
             metrics.absorb(stats);
         }
-        metrics.report(wanted.fps, screen.adapter, candidate.capability.adapter);
         let maximum_quality = negotiated.maximum_quality(
             wanted.format,
             (screen.width, screen.height),
@@ -180,40 +283,52 @@ pub(super) fn capture_loop(
         );
         let budget_size =
             crate::media::geometry::fit_size(screen.width, screen.height, wanted.maximum);
-        if let Some(auto) = automatic.as_mut() {
-            auto.limit(maximum_quality.min(wanted.entitlement_quality_limit));
+        let automatic_mode = tier_policy.as_ref().is_some_and(|p| p.is_automatic());
+        if let Some(policy) = tier_policy.as_mut() {
+            let quality_cap = if policy.is_automatic() {
+                maximum_quality.min(wanted.entitlement_quality_limit)
+            } else {
+                maximum_quality
+            };
+            policy.limits(quality_cap, max_fps);
             let sample = transport.automatic_rates();
             if wanted.sending
                 && wanted.capturing
                 && connected.load(Ordering::Acquire)
-                && auto
-                    .observe(
-                        Instant::now(),
-                        wanted.format,
-                        budget_size,
-                        wanted.fps,
-                        last_frame.is_some_and(|at| at.elapsed() < Duration::from_secs(1)),
-                        sample,
-                    )
-                    .is_some()
+                && let Some((next_quality, next_fps, reason)) = policy.observe(
+                    Instant::now(),
+                    wanted.format,
+                    budget_size,
+                    last_frame.is_some_and(|at| at.elapsed() < Duration::from_secs(1)),
+                    sample,
+                )
             {
+                tracing::info!(
+                    automatic = policy.is_automatic(),
+                    quality = next_quality,
+                    fps = next_fps,
+                    ?reason,
+                    probe_bps = sample.probe,
+                    lower_bps = sample.lower,
+                    loss = sample.loss,
+                    "host video tier changed"
+                );
+                metrics.tier_changes += 1;
                 initial_auto = false;
             }
-            wanted.quality = auto.quality();
-        } else if wanted.quality != 6 {
-            // The fallback encoder's real size limit also limits the fixed
-            // quality budget and QoS label, not only the GPU texture size.
-            wanted.quality = wanted.quality.min(maximum_quality);
+            wanted.quality = policy.quality();
+            wanted.fps = policy.fps();
         }
+        cadence.configure(wanted.fps, screen.fps);
+        metrics.report(
+            wanted.fps,
+            observed_fps.current(Instant::now(), 0),
+            screen.adapter,
+            candidate.capability.adapter,
+        );
         transport.fps(wanted.fps);
-        let bounds = if automatic.is_some() {
-            crate::features::host::parameters::automatic(
-                wanted.format,
-                wanted.quality,
-                budget_size,
-                wanted.fps,
-                initial_auto,
-            )
+        let bounds = if let Some(policy) = tier_policy.as_ref() {
+            policy.bounds(wanted.format, budget_size, wanted.bitrate, initial_auto)
         } else {
             crate::features::host::parameters::fixed(
                 wanted.format,
@@ -228,7 +343,7 @@ pub(super) fn capture_loop(
             fps: wanted.fps,
         };
         if wanted.sending && wanted.capturing {
-            transport.quality(automatic.is_some(), wanted.quality, changed);
+            transport.quality(automatic_mode, wanted.quality, changed);
             transport.configure(bounds);
         } else {
             transport.pause();
@@ -264,6 +379,7 @@ pub(super) fn capture_loop(
             pending_new = false;
             pending_raw = None;
             cadence.reset();
+            observed_fps.reset();
             if !wanted.capturing {
                 runtime.end_gpu_work();
             }
@@ -361,6 +477,7 @@ pub(super) fn capture_loop(
             pending_new = false;
             pending_raw = None;
             cadence.reset();
+            observed_fps.reset();
             last_frame = None;
 
             // 进出流水线都等于换了一个编码器会话：串行那个会话要么让位给流水线，
@@ -387,10 +504,12 @@ pub(super) fn capture_loop(
                                 target: initial_peak,
                                 peak: initial_peak,
                                 fps: wanted.fps,
+                                observed_fps: wanted.fps,
                                 quality: wanted.quality,
                                 quality_target,
                             },
                             wanted.color,
+                            negotiated.av1_visible_size,
                             sender.clone(),
                             keyframe.clone(),
                             encode_cancel.clone(),
@@ -425,9 +544,15 @@ pub(super) fn capture_loop(
                 }
             }
         }
+        let keyframe_due = keyframe.load(Ordering::Acquire);
+        cadence.wait_before_capture(
+            Instant::now(),
+            pending_new || pending_raw.is_some(),
+            keyframe_due,
+        );
         let now = Instant::now();
         let repeat_at = cached.as_ref().map(|_| {
-            if keyframe.load(Ordering::Acquire) {
+            if keyframe_due {
                 now
             } else {
                 last_frame.map_or(now, |at| {
@@ -523,7 +648,11 @@ pub(super) fn capture_loop(
             }
             let raw = pending_raw.take().expect("pending raw frame");
             let size = pipeline_key.context("流水线缺少编码尺寸")?.0;
-            let peak = transport.media_rate().min(bounds.maximum);
+            let delivered_at = Instant::now();
+            let raw_peak = transport.media_rate().min(bounds.maximum);
+            let peak = tier_policy
+                .as_mut()
+                .map_or(raw_peak, |p| p.smooth_bitrate(delivered_at, raw_peak));
             let codec_minimum = crate::features::host::parameters::MIN_ENCODER_RATE;
             if peak < codec_minimum {
                 continue;
@@ -534,14 +663,15 @@ pub(super) fn capture_loop(
                 metrics.admission_drops += 1;
                 continue;
             }
+            let live_fps = observed_fps.current(delivered_at, wanted.fps);
             let rate = crate::features::host::format::Rate {
                 target: media_rate,
                 peak,
                 fps: wanted.fps,
+                observed_fps: live_fps,
                 quality: wanted.quality,
                 quality_target,
             };
-            let delivered_at = Instant::now();
             let submit_started = Instant::now();
             let accepted = pipeline
                 .as_mut()
@@ -551,6 +681,7 @@ pub(super) fn capture_loop(
             metrics.work.record(iteration_started.elapsed());
             match accepted {
                 Ok(true) => {
+                    observed_fps.record(delivered_at);
                     last_frame = Some(delivered_at);
                     let diagnostics = super::super::ActiveEncoding {
                         preferred_gpu: negotiated.preference().0,
@@ -565,7 +696,7 @@ pub(super) fn capture_loop(
                         target_bps: media_rate,
                     };
                     if last_diagnostics.as_ref() != Some(&diagnostics) {
-                        handle.video(Some(diagnostics.clone()));
+                        handle.video(Some(diagnostics));
                         last_diagnostics = Some(diagnostics);
                     }
                     let mut active = lock(&config);
@@ -594,13 +725,17 @@ pub(super) fn capture_loop(
                 }
                 Ok(false) => metrics.transfer_busy += 1,
                 Err(error) => {
-                    let detail = pipeline
-                        .as_ref()
-                        .and_then(|pipeline| pipeline.error())
-                        .unwrap_or_default();
-                    tracing::warn!(%error, %detail, ?candidate_id, "host encode pipeline submit failed; rebuilding");
-                    failed.insert(candidate_id);
-                    pipeline = None;
+                    let (detail, blacklist, reconfigure) = pipeline
+                        .take()
+                        .map(pipeline::Pipeline::finish)
+                        .unwrap_or((None, false, false));
+                    let detail = detail.unwrap_or_default();
+                    tracing::warn!(%error, %detail, blacklist, reconfigure, ?candidate_id, "host encode pipeline submit failed; rebuilding");
+                    if blacklist {
+                        failed.insert(candidate_id);
+                    } else if !reconfigure {
+                        pipeline_unavailable = true;
+                    }
                     pipeline_key = None;
                     encoder = None;
                     current = None;
@@ -629,6 +764,7 @@ pub(super) fn capture_loop(
             pending_new = false;
             pending_raw = None;
             cadence.reset();
+            observed_fps.reset();
             current = None;
             last_frame = None;
 
@@ -657,6 +793,7 @@ pub(super) fn capture_loop(
             pending_new = false;
             pending_raw = None;
             cadence.reset();
+            observed_fps.reset();
             continue;
         }
         if !capture_state.available {
@@ -664,6 +801,7 @@ pub(super) fn capture_loop(
             pending_new = false;
             pending_raw = None;
             cadence.reset();
+            observed_fps.reset();
             publication.send_if_modified(|state| {
                 if state.visible {
                     state.visible = false;
@@ -703,7 +841,10 @@ pub(super) fn capture_loop(
             frame.is_new = false;
             metrics.repeated_inputs += 1;
         }
-        let peak = transport.media_rate().min(bounds.maximum);
+        let raw_peak = transport.media_rate().min(bounds.maximum);
+        let peak = tier_policy
+            .as_mut()
+            .map_or(raw_peak, |p| p.smooth_bitrate(delivered_at, raw_peak));
         // A zero/tiny allocation is a transport pause, not an encoder failure.
         // Do not fabricate bandwidth by clamping it back to a quality floor.
         let codec_minimum = crate::features::host::parameters::MIN_ENCODER_RATE;
@@ -724,7 +865,27 @@ pub(super) fn capture_loop(
             metrics.send_drops += 1;
             continue;
         }
-        let size = output_size(frame.width, frame.height, wanted.quality);
+        let (width, height) = output_size(screen.width, screen.height, wanted.quality);
+        let size = crate::media::geometry::fit_size(width, height, wanted.maximum);
+        #[cfg(windows)]
+        {
+            let mut tex_desc =
+                windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                frame.image.GetDesc(&mut tex_desc);
+            }
+            if (frame.width, frame.height) != size || (tex_desc.Width, tex_desc.Height) != size {
+                cached = None;
+                pending_new = false;
+                continue;
+            }
+        }
+        #[cfg(not(windows))]
+        if (frame.width, frame.height) != size {
+            cached = None;
+            pending_new = false;
+            continue;
+        }
         // 采集源可能刚被换掉（GDI↔DXGI 恢复），设备要按这一帧所属的采集源取。
         let (source_adapter, source_handle) = {
             let source = desktop.as_ref().context("缺少采集源")?;
@@ -749,6 +910,7 @@ pub(super) fn capture_loop(
                 target: media_rate,
                 peak,
                 fps: wanted.fps,
+                observed_fps: observed_fps.current(delivered_at, wanted.fps),
                 quality: wanted.quality,
                 quality_target,
             };
@@ -789,6 +951,7 @@ pub(super) fn capture_loop(
                         target: media_rate,
                         peak,
                         fps: wanted.fps,
+                        observed_fps: observed_fps.current(delivered_at, wanted.fps),
                         quality: wanted.quality,
                         quality_target,
                     },
@@ -803,6 +966,7 @@ pub(super) fn capture_loop(
                         target: media_rate,
                         peak,
                         fps: wanted.fps,
+                        observed_fps: observed_fps.current(delivered_at, wanted.fps),
                         quality: wanted.quality,
                         quality_target,
                     },
@@ -876,11 +1040,13 @@ pub(super) fn capture_loop(
             // Delivery failures share the source-loss/candidate-recovery exits.
             let delivery = prepared?;
             let rate_started = Instant::now();
+            let live_fps = observed_fps.record(delivered_at);
             let reconfigured = active_encoder.configure_rate(
                 crate::features::host::format::Rate {
                     target: media_rate,
                     peak,
                     fps: wanted.fps,
+                    observed_fps: if live_fps > 0 { live_fps } else { wanted.fps },
                     quality: wanted.quality,
                     quality_target,
                 },
@@ -917,6 +1083,9 @@ pub(super) fn capture_loop(
             metrics.encode.record(encode_started.elapsed());
             let encoded = encoded?;
             for output in &encoded {
+                if !output.keyframe {
+                    continue;
+                }
                 if let Some(actual) = crate::media::video_format::parse_stream_format(
                     output.format.codec.media(),
                     &output.data,
@@ -991,6 +1160,8 @@ pub(super) fn capture_loop(
                     continue;
                 }
                 encode_errors += 1;
+                cached = None;
+                pending_new = false;
                 tracing::warn!(%error,hardware,consecutive=encode_errors,"host encoding failed");
                 keyframe.store(true, Ordering::Release);
                 std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(wanted.fps)));

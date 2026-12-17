@@ -26,9 +26,23 @@ pub(crate) struct VideoShaderRenderer {
     sampler: ID3D11SamplerState,
     point_sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
-    color_buffer: Option<(RenderColor, u8, bool, ID3D11Buffer)>,
+    color_buffer: Option<(VideoColorKey, ID3D11Buffer)>,
     geometry: Option<VideoShaderGeometry>,
     views: VecDeque<CachedVideoShaderViews>,
+    views_coded_size: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct VideoColorKey {
+    color: RenderColor,
+    bit_depth: u8,
+    hdr_output: bool,
+    visible_x: u32,
+    visible_y: u32,
+    coded_width: u32,
+    coded_height: u32,
+    width: u32,
+    height: u32,
 }
 
 struct VideoShaderGeometry {
@@ -47,7 +61,6 @@ struct VideoGeometryKey {
     height: u32,
     output_width: u32,
     output_height: u32,
-    content_top: u32,
     rotation: u16,
 }
 
@@ -55,6 +68,7 @@ struct CachedVideoShaderViews {
     texture_key: usize,
     array_slice: u32,
     format: DXGI_FORMAT,
+    is_array: bool,
     plane_0: ID3D11ShaderResourceView,
     plane_1: Option<ID3D11ShaderResourceView>,
 }
@@ -71,6 +85,8 @@ struct VideoVertex {
 struct VideoColorTransform {
     rows: [[f32; 4]; 3],
     hdr: [f32; 4],
+    uv_bounds_0: [f32; 4],
+    uv_bounds_1: [f32; 4],
 }
 
 pub(crate) const OFFICIAL_SHARED_TEXTURE_CACHE_SIZE: usize = 32;
@@ -92,6 +108,9 @@ pub(crate) struct VideoTextureView {
 impl VideoShaderRenderer {
     pub(crate) fn set_display_aspect(&mut self, aspect: Option<(u32, u32)>) {
         self.display_aspect = aspect;
+    }
+    pub(crate) fn display_aspect(&self) -> Option<(u32, u32)> {
+        self.display_aspect
     }
     pub(crate) fn set_rgba_shader(&mut self, shader: ID3D11PixelShader) {
         self.rgba_pixel_shader = shader;
@@ -223,6 +242,7 @@ impl VideoShaderRenderer {
             display_aspect: None,
             geometry: None,
             views: VecDeque::with_capacity(OFFICIAL_SHARED_TEXTURE_CACHE_SIZE),
+            views_coded_size: None,
         })
     }
 
@@ -235,13 +255,12 @@ impl VideoShaderRenderer {
         texture: &ID3D11Texture2D,
         view: VideoTextureView,
         output_size: PhysicalSize<u32>,
-        content_top: u32,
     ) -> Result<()> {
         // A former render target must be unbound before it becomes an input.
         unsafe {
             context.OMSetRenderTargets(None, None);
         }
-        let (plane_0, plane_1) = self.shader_views(device, texture, &view)?;
+        let (plane_0, plane_1, is_array) = self.shader_views(device, texture, &view)?;
         let geometry_key = VideoGeometryKey {
             display_aspect: self.display_aspect,
             visible_x: view.visible_x,
@@ -252,7 +271,6 @@ impl VideoShaderRenderer {
             height: view.height,
             output_width: output_size.width,
             output_height: output_size.height,
-            content_top,
             rotation: view.rotation,
         };
         if self
@@ -272,46 +290,64 @@ impl VideoShaderRenderer {
             .context("video shader geometry was not created")?;
         let yuv =
             plane_1.is_some() || matches!(view.input_format, DXGI_FORMAT_AYUV | DXGI_FORMAT_Y410);
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { texture.GetDesc(&raw mut desc) };
         let pixel_shader = if view.input_format == DXGI_FORMAT_AYUV {
-            if desc.ArraySize > 1 {
+            if is_array {
                 &self.ayuv_array_pixel_shader
             } else {
                 &self.ayuv_pixel_shader
             }
         } else if view.input_format == DXGI_FORMAT_Y410 {
-            if desc.ArraySize > 1 {
+            if is_array {
                 &self.y410_array_pixel_shader
             } else {
                 &self.y410_pixel_shader
             }
-        } else if yuv && desc.ArraySize > 1 {
+        } else if yuv && is_array {
             &self.yuv_array_pixel_shader
         } else if yuv {
             &self.yuv_pixel_shader
         } else {
             &self.rgba_pixel_shader
         };
-        let color_buffer = if yuv || view.color.hdr_peak_nits.is_some() {
+        let color_buffer = {
             let bit_depth = if matches!(view.input_format, DXGI_FORMAT_P010 | DXGI_FORMAT_Y410) {
                 10
             } else {
                 8
             };
-            let target_texture: ID3D11Texture2D = unsafe { render_target.GetResource() }?.cast()?;
-            let mut target_desc = D3D11_TEXTURE2D_DESC::default();
+            let mut rtv_desc = D3D11_RENDER_TARGET_VIEW_DESC::default();
             unsafe {
-                target_texture.GetDesc(&mut target_desc);
+                render_target.GetDesc(&raw mut rtv_desc);
             }
-            let hdr_output = target_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let target_format = if rtv_desc.Format != DXGI_FORMAT_UNKNOWN {
+                rtv_desc.Format
+            } else {
+                let target_texture: ID3D11Texture2D =
+                    unsafe { render_target.GetResource() }?.cast()?;
+                let mut target_desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    target_texture.GetDesc(&mut target_desc);
+                }
+                target_desc.Format
+            };
+            let hdr_output = target_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let color_key = VideoColorKey {
+                color: view.color,
+                bit_depth,
+                hdr_output,
+                visible_x: view.visible_x,
+                visible_y: view.visible_y,
+                coded_width: view.coded_width,
+                coded_height: view.coded_height,
+                width: view.width,
+                height: view.height,
+            };
             if self
                 .color_buffer
                 .as_ref()
-                .is_none_or(|(color, depth, output, _)| {
-                    *color != view.color || *depth != bit_depth || *output != hdr_output
-                })
+                .is_none_or(|(key, _)| *key != color_key)
             {
+                let (uv_bounds_0, uv_bounds_1) = video_uv_bounds(&view);
                 let buffer = create_video_constant_buffer(
                     device,
                     VideoColorTransform {
@@ -324,16 +360,14 @@ impl VideoShaderRenderer {
                             0.0,
                             0.0,
                         ],
+                        uv_bounds_0,
+                        uv_bounds_1,
                     },
                 )?;
-                tracing::info!(color = ?view.color, bit_depth, "updated video YUV color transform");
-                self.color_buffer = Some((view.color, bit_depth, hdr_output, buffer));
+                tracing::debug!(color = ?view.color, bit_depth, "updated video shader constant buffer");
+                self.color_buffer = Some((color_key, buffer));
             }
-            self.color_buffer
-                .as_ref()
-                .map(|(_, _, _, buffer)| buffer.clone())
-        } else {
-            None
+            self.color_buffer.as_ref().map(|(_, buffer)| buffer.clone())
         };
         let stride = std::mem::size_of::<VideoVertex>() as u32;
         let offset = 0_u32;
@@ -345,8 +379,9 @@ impl VideoShaderRenderer {
         } else {
             (view.width, view.height)
         };
-        let sampler = if display_width.abs_diff(output_size.width) <= 1
-            && display_height.abs_diff(output_size.height.saturating_sub(content_top)) <= 1
+        let sampler = if self.display_aspect.is_none()
+            && display_width.abs_diff(output_size.width) <= 1
+            && display_height.abs_diff(output_size.height) <= 1
         {
             &self.point_sampler
         } else {
@@ -387,7 +422,18 @@ impl VideoShaderRenderer {
         device: &ID3D11Device,
         texture: &ID3D11Texture2D,
         view: &VideoTextureView,
-    ) -> Result<(ID3D11ShaderResourceView, Option<ID3D11ShaderResourceView>)> {
+    ) -> Result<(
+        ID3D11ShaderResourceView,
+        Option<ID3D11ShaderResourceView>,
+        bool,
+    )> {
+        // Drop old-resolution SRV references promptly on resolution changes so
+        // retired decoder texture pools are not pinned in VRAM for 32 frames.
+        let coded_size = (view.coded_width, view.coded_height);
+        if self.views_coded_size != Some(coded_size) {
+            self.views.clear();
+            self.views_coded_size = Some(coded_size);
+        }
         let texture_key = texture.as_raw() as usize;
         if let Some(index) = self.views.iter().position(|cached| {
             cached.texture_key == texture_key
@@ -395,7 +441,11 @@ impl VideoShaderRenderer {
                 && cached.format == view.input_format
         }) {
             let cached = self.views.remove(index).expect("checked SRV cache index");
-            let result = (cached.plane_0.clone(), cached.plane_1.clone());
+            let result = (
+                cached.plane_0.clone(),
+                cached.plane_1.clone(),
+                cached.is_array,
+            );
             self.views.push_back(cached);
             return Ok(result);
         }
@@ -408,6 +458,9 @@ impl VideoShaderRenderer {
             DXGI_FORMAT_R16G16B16A16_FLOAT => (DXGI_FORMAT_R16G16B16A16_FLOAT, None),
             format => bail!("unsupported D3D11 shader input format {format:?}"),
         };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&raw mut desc) };
+        let is_array = desc.ArraySize > 1;
         let plane_0 =
             create_video_shader_resource_view(device, texture, y_format, view.array_slice)?;
         let plane_1 = uv_format
@@ -419,13 +472,14 @@ impl VideoShaderRenderer {
             texture_key,
             array_slice: view.array_slice,
             format: view.input_format,
+            is_array,
             plane_0: plane_0.clone(),
             plane_1: plane_1.clone(),
         });
         while self.views.len() > OFFICIAL_SHARED_TEXTURE_CACHE_SIZE {
             self.views.pop_front();
         }
-        Ok((plane_0, plane_1))
+        Ok((plane_0, plane_1, is_array))
     }
 
     pub(crate) fn reset_geometry(&mut self) {
@@ -435,7 +489,30 @@ impl VideoShaderRenderer {
     pub(crate) fn reset_input_cache(&mut self) {
         self.geometry = None;
         self.views.clear();
+        self.views_coded_size = None;
     }
+}
+
+fn video_uv_bounds(view: &VideoTextureView) -> ([f32; 4], [f32; 4]) {
+    let coded_w = view.coded_width.max(1) as f32;
+    let coded_h = view.coded_height.max(1) as f32;
+    let end_x = view.visible_x.saturating_add(view.width);
+    let end_y = view.visible_y.saturating_add(view.height);
+    let min_u0 = (view.visible_x as f32 + 0.5) / coded_w;
+    let min_v0 = (view.visible_y as f32 + 0.5) / coded_h;
+    let max_u0 = ((end_x as f32 - 0.5) / coded_w).max(min_u0);
+    let max_v0 = ((end_y as f32 - 0.5) / coded_h).max(min_v0);
+
+    let chroma_w = (view.coded_width / 2).max(1) as f32;
+    let chroma_h = (view.coded_height / 2).max(1) as f32;
+    let min_u1 = ((view.visible_x / 2) as f32 + 0.5) / chroma_w;
+    let min_v1 = ((view.visible_y / 2) as f32 + 0.5) / chroma_h;
+    let max_u1 = ((end_x.div_ceil(2) as f32 - 0.5) / chroma_w).max(min_u1);
+    let max_v1 = ((end_y.div_ceil(2) as f32 - 0.5) / chroma_h).max(min_v1);
+    (
+        [min_u0, min_v0, max_u0, max_v0],
+        [min_u1, min_v1, max_u1, max_v1],
+    )
 }
 
 fn create_video_vertex_buffer(
@@ -542,14 +619,12 @@ fn video_vertices(key: VideoGeometryKey) -> [VideoVertex; 4] {
     let (display_width, display_height) = key
         .display_aspect
         .unwrap_or((display_width, display_height));
-    let mut destination = fit_rect(
+    let destination = fit_rect(
         display_width,
         display_height,
         key.output_width,
-        key.output_height.saturating_sub(key.content_top).max(1),
+        key.output_height.max(1),
     );
-    destination.top += key.content_top as i32;
-    destination.bottom += key.content_top as i32;
     let left = destination.left as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0;
     let right = destination.right as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0;
     let top = 1.0 - destination.top as f32 / key.output_height.max(1) as f32 * 2.0;

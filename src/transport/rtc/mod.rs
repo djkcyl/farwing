@@ -14,7 +14,10 @@ mod workers;
 
 pub use channels::DATA_CHANNEL_LABELS;
 pub(crate) use core::ConnectionCore;
-pub(crate) use negotiation::negotiated_mixed_kcp_version;
+pub(crate) use feedback::{encode_iwq_app_packet, parse_iwq_app_packet};
+pub(crate) use negotiation::{
+    VIDEO_CAPTURE_STALL_MS_URI, negotiated_mixed_kcp_version, parse_remote_max_message_size,
+};
 pub use peer::{IceServer, NativePeer};
 pub(crate) use tracks::{
     EncodedVideoFrame, FrameSenderTiming, PlayoutDelay, VideoFrameSink, VideoReceiverFeedback,

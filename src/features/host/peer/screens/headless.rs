@@ -344,10 +344,6 @@ impl Screens {
                 probe.close().await;
             }
             r.probe = None;
-            // QuitSuper must still be able to restore its saved running layout.
-            if self.before_super.is_some() {
-                return Ok(false);
-            }
             // Do not destroy a manually retained/paused fallback screen. A new
             // selection must actually deliver a frame before automatic cleanup.
             if self.active_slot(r.fallback).is_none()
@@ -452,14 +448,25 @@ impl Screens {
         Ok(false)
     }
     async fn remove_fallback(&mut self, id: i32) -> Result<bool> {
-        let replacement = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.delivered(*i))
-            .filter_map(|(_, slot)| slot.screen.as_ref())
-            .filter(|s| s.id != id)
-            .find_map(|s| s.identity.clone());
+        let replacement = {
+            let catalog = lock(&self.reports.catalog);
+            self.slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.delivered(*i))
+                .filter_map(|(_, slot)| slot.screen.as_ref())
+                .filter(|s| s.id != id)
+                .filter(|s| {
+                    !catalog.iter().any(|info| {
+                        info.screen.id == s.id
+                            && info.target.as_ref().is_some_and(|t| {
+                                t.virtual_provider
+                                    == Some(crate::platform::display::topology::VirtualProvider::Uu)
+                            })
+                    })
+                })
+                .find_map(|s| s.identity.clone())
+        };
         let replacement = replacement.or_else(|| {
             if self
                 .slots

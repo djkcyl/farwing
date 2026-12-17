@@ -70,19 +70,40 @@ impl AnnotationUi {
             self.control = control;
             self.open = false;
             self.error = None;
+            self.clear_confirm = false;
+            self.panel_drag = None;
+            self.generation = 0;
         }
+    }
+    pub fn is_open(&self) -> bool {
+        self.open
     }
     pub fn toggle(&mut self) {
         self.finish();
         self.clear_confirm = false;
         self.panel_drag = None;
-        self.open = !self.open;
-        if self.open && !self.control.annotation_snapshot().enabled {
-            self.error = self
-                .control
-                .annotation_toggle(true)
-                .err()
-                .map(|e| e.to_string());
+        if self.open {
+            self.open = false;
+            return;
+        }
+        let snapshot = self.control.annotation_snapshot();
+        if !snapshot.enabled && snapshot.uncertain {
+            self.open = true;
+            return;
+        }
+        if !snapshot.enabled {
+            match self.control.annotation_toggle(true) {
+                Ok(()) => {
+                    self.error = None;
+                    self.open = true;
+                }
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    self.open = false;
+                }
+            }
+        } else {
+            self.open = true;
         }
     }
     pub fn finish(&mut self) {
@@ -126,9 +147,10 @@ impl AnnotationUi {
             "annotation-error",
             "批注操作失败",
             crate::ui::controls::DialogIcon::Error,
-            self.error
+            self.error.as_deref().or(snapshot
+                .error
                 .as_deref()
-                .or(snapshot.error.as_deref().filter(|_| self.open)),
+                .filter(|_| self.open || snapshot.enabled || snapshot.uncertain)),
         );
         crate::ui::controls::progress_notice(
             &ctx,
@@ -150,6 +172,9 @@ impl AnnotationUi {
         }
         if !snapshot.enabled {
             self.finish();
+            if !snapshot.toggling && !snapshot.uncertain {
+                self.open = false;
+            }
         }
         if snapshot.toggling || snapshot.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -356,7 +381,8 @@ impl AnnotationUi {
             || !focused
             || self.clear_confirm
             || ctx.any_popup_open()
-            || ctx.text_edit_focused();
+            || ctx.text_edit_focused()
+            || ctx.memory(|m| m.top_modal_layer().is_some());
         if input_blocked
             || !snapshot.enabled
             || snapshot.toggling

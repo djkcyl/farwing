@@ -21,7 +21,7 @@ unsafe impl Send for PresenceReservation {}
 pub(crate) fn reserve_presence(device: &str) -> anyhow::Result<Option<PresenceReservation>> {
     use windows::{
         Win32::{
-            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::CreateMutexW,
         },
         core::PCWSTR,
@@ -30,10 +30,18 @@ pub(crate) fn reserve_presence(device: &str) -> anyhow::Result<Option<PresenceRe
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let handle = PresenceReservation(pipe::Handle(unsafe {
-        CreateMutexW(None, false, PCWSTR(name.as_ptr()))?
-    }));
-    Ok((unsafe { GetLastError() } != ERROR_ALREADY_EXISTS).then_some(handle))
+    match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
+        Ok(raw) => {
+            let handle = PresenceReservation(pipe::Handle(raw));
+            Ok((unsafe { GetLastError() } != ERROR_ALREADY_EXISTS).then_some(handle))
+        }
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            // Another instance (e.g. SYSTEM resident or elevated process) holds
+            // the global reservation mutex; wait for it to release on handoff.
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Saved host settings reach the resident through `Request::Settings`, so

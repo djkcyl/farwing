@@ -46,12 +46,14 @@ impl Config {
         );
         ensure!(
             (1..=maximum_fps(self.format.codec)).contains(&self.fps)
-                && (1..=500_000_000).contains(&self.bitrate),
+                && (self.fps..=288_000_000).contains(&self.bitrate),
             "invalid software encoding rate"
         );
         Ok(())
     }
 }
+pub const MAXIMUM_BITRATE: u32 = 288_000_000;
+
 pub struct Packet {
     pub data: Vec<u8>,
     pub keyframe: bool,

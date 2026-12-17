@@ -140,6 +140,17 @@ enum Commands {
         via_gui: bool,
     },
     #[command(hide = true)]
+    ProbeEncoders {
+        #[arg(long)]
+        adapter: u64,
+        #[arg(long)]
+        vendor: u32,
+        #[arg(long)]
+        gpu_compatibility: bool,
+        #[arg(long)]
+        software: bool,
+    },
+    #[command(hide = true)]
     PluginVideoHost,
 
     #[command(hide = true)]
@@ -148,6 +159,8 @@ enum Commands {
     Gui {
         #[arg(long)]
         background: bool,
+        #[arg(long, hide = true)]
+        service_launched: bool,
         /// 初始码流帧率：auto、144、90、60 或 30
         #[arg(long)]
         fps: Option<media::FrameRateChoice>,
@@ -279,6 +292,7 @@ fn main() -> Result<()> {
     let link = cli.link.clone();
     let command = cli.command.unwrap_or(Commands::Gui {
         background: false,
+        service_launched: false,
         fps: None,
         codec: None,
         hardware_decode: None,
@@ -288,6 +302,20 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
+    }
+    if let Commands::ProbeEncoders {
+        adapter,
+        vendor,
+        gpu_compatibility,
+        software,
+    } = &command
+    {
+        return openuuyc::application::probe_encoders(
+            *adapter,
+            *vendor,
+            *gpu_compatibility,
+            *software,
+        );
     }
     if matches!(command, Commands::Gui { .. }) && openuuyc::application::route_installed_gui()? {
         openuuyc::application::bootstrap::handoff();
@@ -306,9 +334,18 @@ fn main() -> Result<()> {
             (None, _) => app::instance::Activation::Show,
         };
         match app::instance::acquire(activation)? {
-            Some(instance) => Some(instance),
-            None => {
+            app::instance::Acquired::Primary(instance) => Some(instance),
+            app::instance::Acquired::Existing => {
                 openuuyc::application::bootstrap::handoff();
+                return Ok(());
+            }
+            app::instance::Acquired::ElevatedPresent => {
+                openuuyc::application::bootstrap::handoff();
+                if matches!(activation, app::instance::Activation::Quiet) {
+                    let _logging =
+                        logging::init(cli.log_level.as_deref(), cli.log_file.as_deref())?;
+                    app::instance::run_elevated_companion_user_backend();
+                }
                 return Ok(());
             }
         }
@@ -445,6 +482,9 @@ fn main() -> Result<()> {
                 openuuyc::application::terminal_attach(session.as_deref(), list, new)
             }
         }
+        Commands::ProbeEncoders { .. } => {
+            unreachable!("encoder probe worker is handled before application startup")
+        }
         Commands::PluginVideoHost => openuuyc::plugins::video::host(),
         #[cfg(windows)]
         Commands::Notification { .. } => {
@@ -454,6 +494,7 @@ fn main() -> Result<()> {
         Commands::PluginHost { manifest } => openuuyc::plugins::host(&manifest),
         Commands::Gui {
             background,
+            service_launched,
             fps,
             codec,
             hardware_decode,
@@ -481,6 +522,7 @@ fn main() -> Result<()> {
             }
             app::run(app::GuiOptions {
                 background,
+                resume_resident: !service_launched,
                 media: options,
                 startup_warning,
                 link,
@@ -540,7 +582,7 @@ fn main() -> Result<()> {
     }
     #[cfg(windows)]
     if result.is_ok() && openuuyc::application::take_installed_handoff() {
-        openuuyc::application::launch_installed(std::env::args_os().skip(1))?;
+        openuuyc::application::launch_installed([std::ffi::OsString::from("gui")])?;
     }
     result
 }
@@ -551,7 +593,8 @@ fn internal_role(command: &Commands) -> bool {
     match command {
         Commands::PluginHost { .. }
         | Commands::PluginVideoHost
-        | Commands::DisplayRecovery { .. } => true,
+        | Commands::DisplayRecovery { .. }
+        | Commands::ProbeEncoders { .. } => true,
         #[cfg(target_os = "linux")]
         Commands::Service { .. } | Commands::GreeterGrant => true,
         #[cfg(windows)]
@@ -593,7 +636,16 @@ fn parse_cli() -> std::result::Result<Cli, clap::Error> {
                 error
             }
         })?;
-    Cli::from_arg_matches(&matches)
+    let cli = Cli::from_arg_matches(&matches)?;
+    if let Some(link) = cli.link.as_deref()
+        && !link.to_ascii_lowercase().starts_with("uuremote:")
+    {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::InvalidSubcommand,
+            format!("未知命令或无效协助链接：{link}\n使用 `OpenUUYC --help` 查看可用命令\n"),
+        ));
+    }
+    Ok(cli)
 }
 
 fn attach_parent_console() {

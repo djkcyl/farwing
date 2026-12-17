@@ -28,13 +28,14 @@ pub(super) fn depacketize_h265(
         let original = payload[2] & 63;
         packet_keyframe = (19..=21).contains(&original);
         if first {
-            let mut unit = vec![(payload[0] & 0x81) | (original << 1), payload[1]];
-            unit.extend_from_slice(&payload[3..]);
-            nalus.push(h265_nalu_info(&unit, true));
+            output.reserve(START_CODE.len() + 2 + payload.len() - 3);
             output.extend_from_slice(&START_CODE);
-            output.extend(unit);
-        } else {
+            output.push((payload[0] & 0x81) | (original << 1));
+            output.push(payload[1]);
             output.extend_from_slice(&payload[3..]);
+            nalus.push(h265_nalu_info(&output[START_CODE.len()..], true));
+        } else {
+            output = payload[3..].to_vec();
         }
     } else {
         let mut units = Vec::new();
@@ -134,7 +135,6 @@ pub(super) fn parsed_packet(
         video_capture_index: None,
         is_new_picture: None,
         video_timing: None,
-        frame_sending_delay_ms: None,
         playout_delay: None,
         nack_count: 0,
         payload,
@@ -210,13 +210,13 @@ pub(super) fn depacketize_h264(
         packet_keyframe = original == 5;
         packet_idr = original == 5;
         if first {
-            let mut unit = vec![(payload[0] & 0xe0) | original];
-            unit.extend_from_slice(&payload[2..]);
-            nalus.push(h264_nalu_info(&unit, true));
+            output.reserve(START_CODE.len() + 1 + payload.len() - 2);
             output.extend_from_slice(&START_CODE);
-            output.extend(unit);
-        } else {
+            output.push((payload[0] & 0xe0) | original);
             output.extend_from_slice(&payload[2..]);
+            nalus.push(h264_nalu_info(&output[START_CODE.len()..], true));
+        } else {
+            output = payload[2..].to_vec();
         }
     } else {
         let mut units = Vec::new();

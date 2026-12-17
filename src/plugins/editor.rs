@@ -238,6 +238,7 @@ impl Editor {
                                 .min_size(Vec2::new(56.0, crate::ui::controls::HEIGHT)),
                         )
                         .on_hover_text("撤销上一步")
+                        .on_disabled_hover_text("没有可撤销的操作")
                         .clicked()
                     {
                         self.undo();
@@ -249,6 +250,7 @@ impl Editor {
                                 .min_size(Vec2::new(56.0, crate::ui::controls::HEIGHT)),
                         )
                         .on_hover_text("重做上一步")
+                        .on_disabled_hover_text("没有可重做的操作")
                         .clicked()
                     {
                         self.redo();
@@ -1153,6 +1155,7 @@ impl Editor {
                             if ui
                                 .add_enabled(i > 0, egui::Button::new("↑"))
                                 .on_hover_text("上移一层")
+                                .on_disabled_hover_text("已是顶层")
                                 .clicked()
                             {
                                 swap = Some((i, i - 1));
@@ -1160,6 +1163,7 @@ impl Editor {
                             if ui
                                 .add_enabled(i + 1 < layers.len(), egui::Button::new("↓"))
                                 .on_hover_text("下移一层")
+                                .on_disabled_hover_text("已是底层")
                                 .clicked()
                             {
                                 swap = Some((i, i + 1));
@@ -1478,9 +1482,10 @@ impl Editor {
             self.wire = None;
             self.reroute_selection = None;
         }
-        if rect.contains(pointer.unwrap_or(Pos2::new(-1.0, -1.0)))
+        if pointer.is_some_and(|p| rect.contains(p))
             && !ui.ctx().egui_wants_keyboard_input()
             && !super::parameters::capturing(ui.ctx())
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
         {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.wire = None;

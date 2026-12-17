@@ -8,10 +8,14 @@ pub(crate) fn transfer_preferences(to_service: bool) -> anyhow::Result<()> {
     store::transfer_preferences(to_service)
 }
 use super::{Lease, capture, lock};
-use crate::platform::display::{
-    self,
-    topology::{SavedTarget, SavedTopology, Target, Topology},
-    virtual_driver::Driver,
+use crate::platform::{
+    display::{
+        self,
+        direct_display::{DirectContent, DirectDisplaySession, PhysicalTarget, TakeoverTier},
+        topology::{SavedTarget, SavedTopology, Target, Topology},
+        virtual_driver::Driver,
+    },
+    privacy_screen::ScreensaverBitmaps,
 };
 // 合成器那条路和 `topology::identity` / `output_name` 一样只在 Linux 上有：
 // Windows 的输出是驱动管的，不需要（也没有）这层。
@@ -93,6 +97,8 @@ struct State {
     driver: Option<Heartbeat>,
     fallback_pin: Option<Driver>,
     render_adapter: Option<u64>,
+    direct_display: Option<DirectDisplaySession>,
+    privacy_bitmaps: ScreensaverBitmaps,
     dirty: bool,
     restoring: bool,
     /// Linux 上的虚拟屏：一条到 root 辅助程序的连接，连接在，租约就在。
@@ -144,6 +150,10 @@ impl Session {
                     owned: Vec::new(),
                     super_baseline: None,
                     super_dpi: Vec::new(),
+                    enhanced_privacy_active: false,
+                    privacy_baseline: None,
+                    privacy_dpi: Vec::new(),
+                    specialized_targets: Vec::new(),
                     applied: None,
                     desired: None,
                     applied_dpi: Vec::new(),
@@ -155,6 +165,8 @@ impl Session {
                 driver: None,
                 fallback_pin: None,
                 render_adapter: None,
+                direct_display: None,
+                privacy_bitmaps: ScreensaverBitmaps::default(),
                 dirty: false,
                 restoring: false,
                 #[cfg(not(windows))]
@@ -336,6 +348,10 @@ impl Session {
                 state.journal.super_baseline.is_none(),
                 "超级屏内不能添加扩展屏"
             );
+            ensure!(
+                !state.journal.enhanced_privacy_active,
+                "关闭显示屏模式下不能添加扩展屏"
+            );
             let screens = capture::screens()?;
             ensure!(
                 screens.len() < 5
@@ -349,7 +365,11 @@ impl Session {
                 "显示器数量已达上限"
             );
             let primary = screens.iter().find(|s| s.primary).or(screens.first());
-            let size = primary.map_or((1920, 1080), |s| (s.width, s.height));
+            let size = resolutions
+                .first()
+                .copied()
+                .filter(|&(w, h)| (2..=16384).contains(&w) && (2..=16384).contains(&h))
+                .unwrap_or_else(|| primary.map_or((1920, 1080), |s| (s.width, s.height)));
             let dpi = primary.and_then(|s| s.dpi_scale).unwrap_or(100);
             let mut modes = resolutions;
             modes.push(size);
@@ -410,14 +430,17 @@ impl Session {
             ensure!(lease.requested(), "显示操作已取消");
             state.save()?;
             let current = Topology::query(true)?.snapshot()?;
-            if current.targets.len() == 1
-                && current.targets[0].identity == identity
-                && !state.journal.baseline.targets.is_empty()
-            {
-                state.restore_initial_layout()?;
+            if current.targets.len() == 1 && current.targets[0].identity == identity {
+                ensure!(
+                    !state.journal.enhanced_privacy_active,
+                    "关闭显示屏模式下不能删除唯一活动虚拟屏"
+                );
+                if !state.journal.baseline.targets.is_empty() {
+                    state.restore_initial_layout()?;
+                }
             }
-            let guid = uuid::Uuid::parse_str(&state.journal.owned[index].guid)?;
-            lock(&state.driver()?.driver).remove(guid)?;
+            let driver = state.driver()?.driver.clone();
+            remove_owned(&lock(&driver), &state.journal.owned[index].guid)?;
             if state.journal.owned[index].kind == 3 {
                 state.preferences.default_virtual = false;
             }
@@ -500,6 +523,7 @@ impl Session {
         let state = lock(&self.state);
         state.journal.owned.is_empty()
             && state.journal.super_baseline.is_none()
+            && !state.journal.enhanced_privacy_active
             && state.fallback_pin.as_ref().is_some_and(|driver| {
                 driver
                     .fallback_state()
@@ -516,7 +540,10 @@ impl Session {
     #[cfg(windows)]
     pub(crate) async fn retire_fallback(&self, replacement: String) -> Result<bool> {
         self.run(move |state, _| {
-            if !state.journal.owned.is_empty() || state.journal.super_baseline.is_some() {
+            if !state.journal.owned.is_empty()
+                || state.journal.super_baseline.is_some()
+                || state.journal.enhanced_privacy_active
+            {
                 return Ok(false);
             }
             let retiring = fallback::screen(state.fallback_driver()?)?.and_then(|s| s.identity);
@@ -598,7 +625,46 @@ impl Session {
 
     #[cfg(windows)]
     pub(crate) async fn quit_super(&self) -> Result<()> {
-        self.run(|state, _| state.quit_super(true)).await
+        let res = self.run(|state, _| state.quit_super(true)).await;
+        if res.is_ok() && !self.is_enhanced_privacy_active() {
+            self.lease.direct_display_status(Default::default());
+        }
+        res
+    }
+    pub(crate) fn is_enhanced_privacy_active(&self) -> bool {
+        lock(&self.state).journal.enhanced_privacy_active
+    }
+    pub(crate) fn is_super_active(&self) -> bool {
+        lock(&self.state).journal.super_baseline.is_some()
+    }
+    pub(crate) async fn enter_enhanced_privacy(&self, bitmaps: ScreensaverBitmaps) -> Result<()> {
+        self.run(move |state, lease| state.enter_enhanced_privacy(lease, bitmaps))
+            .await
+    }
+    pub(crate) fn update_privacy_bitmaps(&self, bitmaps: ScreensaverBitmaps) {
+        let mut state = lock(&self.state);
+        state.privacy_bitmaps = bitmaps.clone();
+        if state.journal.enhanced_privacy_active
+            && let Some(dd) = state.direct_display.as_ref()
+        {
+            dd.update_content(DirectContent::enhanced_privacy(bitmaps));
+        }
+    }
+    pub(crate) async fn exit_enhanced_privacy(&self) -> Result<()> {
+        let state = self.state.clone();
+        let activity = crate::platform::host_service::activity::Work::new();
+        let res = tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            let _serial = display::recovery::Serial::acquire()?;
+            let mut state = lock(&state);
+            state.exit_enhanced_privacy()
+        })
+        .await
+        .context("关闭显示屏退出工作线程中断")?;
+        if res.is_ok() && !self.is_super_active() {
+            self.lease.direct_display_status(Default::default());
+        }
+        res
     }
     pub(crate) async fn resolution_choice(&self, identity: String, kind: i32) -> Result<()> {
         ensure!((2..=4).contains(&kind), "无效分辨率选择");
@@ -909,7 +975,9 @@ impl State {
             );
         }
         self.begin()?;
-        self.journal.super_baseline = Some(Topology::query(true)?.snapshot()?);
+        let super_before = Topology::query(true)?.snapshot()?;
+        let super_before_meta = Topology::query(true)?.metadata()?;
+        self.journal.super_baseline = Some(super_before.clone());
         self.journal.super_dpi = current_dpi()?;
         self.save()?;
         let spec = Virtual {
@@ -943,6 +1011,39 @@ impl State {
                 return Err(error);
             }
         };
+        if self.journal.enhanced_privacy_active {
+            // V2 (kind=2) now owns the virtual-only topology; clean up any earlier
+            // kind=4 privacy virtual displays so a later quit_super never orphans them.
+            let stale_privacy: Vec<_> = self
+                .journal
+                .owned
+                .iter()
+                .filter(|o| o.kind == 4)
+                .cloned()
+                .collect();
+            if !stale_privacy.is_empty()
+                && let Ok(hb) = self.driver()
+            {
+                let driver = hb.driver.clone();
+                for owned in &stale_privacy {
+                    if remove_owned(&lock(&driver), &owned.guid).is_ok() {
+                        self.journal.owned.retain(|o| o.guid != owned.guid);
+                    }
+                }
+                let _ = self.save();
+            }
+        }
+        let dd_content = if self.journal.enhanced_privacy_active {
+            DirectContent::enhanced_privacy(self.privacy_bitmaps.clone())
+        } else {
+            DirectContent::SuperScreen
+        };
+        self.start_or_update_direct_display(
+            &super_before,
+            &super_before_meta,
+            dd_content,
+            Some(lease),
+        );
         self.preferences.super_enabled = true;
         self.preferences.super_size = Some(size);
         self.preferences.super_dpi = screen.dpi_scale.unwrap_or(dpi);
@@ -1009,7 +1110,6 @@ impl State {
         {
             return Ok(());
         }
-        let screen = find_screen(identity)?;
         let resolution_type = choice.unwrap_or_else(|| {
             self.preferences
                 .physical
@@ -1020,9 +1120,6 @@ impl State {
         self.preferences.physical.retain(|p| p.identity != identity);
         self.preferences.physical.push(store::Physical {
             identity: identity.into(),
-            width: screen.width,
-            height: screen.height,
-            dpi: screen.dpi_scale.unwrap_or(0),
             resolution_type,
         });
         Ok(())
@@ -1082,7 +1179,21 @@ impl State {
                 }
                 change.pending = false;
             }
-            changes.retain(|c| !recovery::same_target(c.before.as_ref(), c.after.as_ref()));
+            let preserve_owned_disabled =
+                self.journal.super_baseline.is_some() || self.journal.enhanced_privacy_active;
+            let owned_ids: Vec<&str> = self
+                .journal
+                .owned
+                .iter()
+                .filter_map(|o| o.identity.as_deref())
+                .collect();
+            changes.retain(|c| {
+                !recovery::same_target(c.before.as_ref(), c.after.as_ref())
+                    || (preserve_owned_disabled
+                        && c.before.is_none()
+                        && c.after.is_none()
+                        && owned_ids.contains(&c.identity.as_str()))
+            });
         }
         // Observation is not ownership: unrelated game/local changes must not
         // become our expected modes merely because another operation completed.
@@ -1105,6 +1216,13 @@ impl State {
     fn driver(&mut self) -> Result<&Heartbeat> {
         if self.driver.is_none() {
             let instance = Driver::device_instance()?;
+            #[cfg(windows)]
+            let fallback_output = self
+                .fallback_driver()
+                .ok()
+                .and_then(|d| d.fallback().ok().flatten());
+            #[cfg(not(windows))]
+            let fallback_output: Option<crate::platform::display::topology::Target> = None;
             let targets = Topology::query(false)?.metadata()?;
             for target in targets.iter().filter(|t| t.available) {
                 ensure!(!target.adapter_path.is_empty(), "无法核实显示器的驱动归属");
@@ -1115,15 +1233,9 @@ impl State {
                 let owner = path.split("#{").next().unwrap_or(path).replace('#', r"\");
                 ensure!(
                     owner != instance
-                        || self
-                            .fallback_pin
-                            .as_ref()
-                            .map(|d| d.fallback())
-                            .transpose()?
-                            .flatten()
-                            .is_some_and(
-                                |o| o.adapter == target.adapter && o.target == target.target
-                            )
+                        || fallback_output.as_ref().is_some_and(
+                            |o| o.adapter == target.adapter && o.target == target.target
+                        )
                         || self
                             .journal
                             .owned
@@ -1531,12 +1643,27 @@ impl State {
             screen.render_adapter = self.render_adapter;
             return Ok(screen);
         }
+        let prev_super_baseline = self.journal.super_baseline.clone();
+        let prev_privacy_baseline = self.journal.privacy_baseline.clone();
+        let keep_alive = self.journal.enhanced_privacy_active
+            || self.journal.super_baseline.is_some()
+            || before.targets.len() <= 1;
+        let new_guid = if keep_alive {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            original.guid.clone()
+        };
+        let mut old_removed = false;
         let result = (|| -> Result<capture::Screen> {
             ensure!(lease.requested(), "显示操作已取消");
             self.save()?;
-            remove_owned(&lock(&self.driver()?.driver), &original.guid)?;
-            self.journal.owned.remove(index);
+            if !keep_alive {
+                remove_owned(&lock(&self.driver()?.driver), &original.guid)?;
+                self.journal.owned.remove(index);
+                old_removed = true;
+            }
             let mut spec = original.clone();
+            spec.guid = new_guid.clone();
             spec.identity = None;
             spec.width = width;
             spec.height = height;
@@ -1549,11 +1676,45 @@ impl State {
             let screen = self.create(spec, lease, false)?;
             self.restore_recreated_layout(&before, &identity, &screen, width, height)?;
             self.applied()?;
+            if keep_alive {
+                // Only remove the old virtual monitor AFTER the new one is active and committed
+                // so a failure in restore_recreated_layout/applied never leaves 0 virtual monitors.
+                let drv = self.driver()?.driver.clone();
+                if remove_owned(&lock(&drv), &original.guid).is_ok() {
+                    self.journal.owned.retain(|o| o.guid != original.guid);
+                    old_removed = true;
+                    let _ = self.save();
+                }
+            }
             self.update_preferences()?;
             Ok(screen)
         })();
         if result.is_err() && lease.requested() {
             let rollback = (|| -> Result<()> {
+                if keep_alive {
+                    if old_removed {
+                        // Old monitor was already removed after new_guid became active; keep new_guid alive!
+                        let _ = self.save();
+                        return Ok(());
+                    }
+                    // Restore original topology BEFORE removing new_guid so active displays never drop to 0.
+                    self.journal.super_baseline = prev_super_baseline;
+                    self.journal.privacy_baseline = prev_privacy_baseline;
+                    let _ = apply_topology_with_retry(&before);
+                    let _ = restore_dpi(&before_dpi);
+                    if let Ok(hb) = self.driver() {
+                        let drv = hb.driver.clone();
+                        if self.journal.owned.iter().any(|o| o.guid == new_guid)
+                            && remove_owned(&lock(&drv), &new_guid).is_ok()
+                        {
+                            self.journal.owned.retain(|o| o.guid != new_guid);
+                        }
+                    }
+                    self.applied()?;
+                    return Ok(());
+                }
+                self.journal.super_baseline = prev_super_baseline;
+                self.journal.privacy_baseline = prev_privacy_baseline;
                 remove_owned(&lock(&self.driver()?.driver), &original.guid)?;
                 self.journal.owned.retain(|o| o.guid != original.guid);
                 let mut spec = original.clone();
@@ -1608,6 +1769,13 @@ impl State {
                 }
             }
         }
+        if let Some(saved) = self.journal.privacy_baseline.as_mut() {
+            for target in &mut saved.targets {
+                if target.identity == identity {
+                    target.identity = next.clone();
+                }
+            }
+        }
         self.intend_layout(&layout)?;
         layout.apply()?;
         Ok(())
@@ -1616,6 +1784,31 @@ impl State {
     #[cfg(windows)]
     fn quit_super(&mut self, explicit: bool) -> Result<()> {
         if let Some(layout) = self.journal.super_baseline.clone() {
+            if self.journal.enhanced_privacy_active {
+                // Enhanced privacy is still active: keep physical monitors disabled
+                // by transferring super_baseline to privacy_baseline and converting
+                // the virtual super monitor (kind 2) to a privacy monitor (kind 4).
+                if self.journal.privacy_baseline.is_none() {
+                    self.journal.privacy_baseline = Some(layout);
+                    self.journal.privacy_dpi = self.journal.super_dpi.clone();
+                }
+                for owned in &mut self.journal.owned {
+                    if owned.kind == 2 {
+                        owned.kind = 4;
+                    }
+                }
+                self.journal.super_baseline = None;
+                self.journal.super_dpi.clear();
+                self.save()?;
+                if explicit {
+                    self.preferences.super_enabled = false;
+                    self.save_preferences()?;
+                }
+                return Ok(());
+            }
+            if let Err(error) = self.release_direct_display() {
+                tracing::warn!(%error, "releasing direct display takeover before quitting super screen failed");
+            }
             if !layout.targets.is_empty() {
                 let dpi = self.journal.super_dpi.clone();
                 let restored = self.restore_layout(&layout, &dpi, true)?;
@@ -1631,18 +1824,57 @@ impl State {
                             .cloned();
                         change.pending = false;
                     }
-                    changes.retain(|c| !recovery::same_target(c.before.as_ref(), c.after.as_ref()));
+                    let preserve_owned_disabled = self.journal.super_baseline.is_some()
+                        || self.journal.enhanced_privacy_active;
+                    let owned_ids: Vec<&str> = self
+                        .journal
+                        .owned
+                        .iter()
+                        .filter_map(|o| o.identity.as_deref())
+                        .collect();
+                    changes.retain(|c| {
+                        !recovery::same_target(c.before.as_ref(), c.after.as_ref())
+                            || (preserve_owned_disabled
+                                && c.before.is_none()
+                                && c.after.is_none()
+                                && owned_ids.contains(&c.identity.as_str()))
+                    });
                 }
             }
-            let guids: Vec<_> = self
+            let super_owned: Vec<_> = self
                 .journal
                 .owned
                 .iter()
                 .filter(|o| o.kind == 2)
-                .map(|o| o.guid.clone())
+                .cloned()
                 .collect();
-            for guid in &guids {
-                lock(&self.driver()?.driver).remove(uuid::Uuid::parse_str(guid)?)?;
+            let leaving: Vec<_> = super_owned
+                .iter()
+                .filter_map(|o| o.identity.clone())
+                .collect();
+            let needs_fallback = Topology::query(true)
+                .and_then(|t| t.metadata())
+                .map(|targets| {
+                    !targets.iter().any(|t| {
+                        t.available
+                            && t.virtual_provider != Some(display::topology::VirtualProvider::Uu)
+                            && !leaving.contains(&t.identity)
+                    })
+                })
+                .unwrap_or(layout.targets.is_empty());
+            if needs_fallback {
+                let (w, h) = super_owned
+                    .first()
+                    .map_or((1920, 1080), |o| (o.width, o.height));
+                if let Ok(driver) = self.fallback_driver() {
+                    fallback::ensure(driver, w, h, &leaving, false)?;
+                }
+            }
+            if !super_owned.is_empty() {
+                let driver = self.driver()?.driver.clone();
+                for owned in &super_owned {
+                    remove_owned(&lock(&driver), &owned.guid)?;
+                }
             }
             self.journal.owned.retain(|o| o.kind != 2);
             self.journal.super_baseline = None;
@@ -1655,6 +1887,434 @@ impl State {
         }
         Ok(())
     }
+    fn start_or_update_direct_display(
+        &mut self,
+        baseline: &SavedTopology,
+        baseline_meta: &[Target],
+        content: DirectContent,
+        lease: Option<&Lease>,
+    ) {
+        if let Some(dd) = self.direct_display.as_ref() {
+            dd.update_content(content);
+            return;
+        }
+        let physical_targets: Vec<PhysicalTarget> = baseline
+            .targets
+            .iter()
+            .filter_map(|saved| {
+                baseline_meta
+                    .iter()
+                    .find(|m| m.identity == saved.identity && m.virtual_provider.is_none())
+                    .map(|m| PhysicalTarget {
+                        identity: m.identity.clone(),
+                        adapter: m.adapter,
+                        target: m.target,
+                    })
+            })
+            .collect();
+        if physical_targets.is_empty() {
+            return;
+        }
+        let path = self.path.clone();
+        let journal = &mut self.journal;
+        let outcome = DirectDisplaySession::try_acquire(&physical_targets, content, |spec| {
+            journal.specialized_targets = spec.to_vec();
+            store::write(&path, journal)
+        });
+        if let Some(session) = outcome.session {
+            let tier = session.tier();
+            let count = session.active_target_count();
+            if tier != TakeoverTier::None {
+                tracing::info!(
+                    ?tier,
+                    targets = count,
+                    "physical display direct takeover engaged"
+                );
+                if let Some(lease) = lease {
+                    let tier_num = match tier {
+                        TakeoverTier::Tier1Specialization => 1,
+                        TakeoverTier::None => 0,
+                    };
+                    lease.direct_display_status(super::access::DirectDisplayStatus {
+                        tier: tier_num,
+                        target_count: count as u32,
+                        note: None,
+                    });
+                }
+                self.direct_display = Some(session);
+            }
+        } else if let Some(lease) = lease {
+            lease.direct_display_status(super::access::DirectDisplayStatus {
+                tier: 0,
+                target_count: 0,
+                note: outcome.fallback_reason,
+            });
+        }
+    }
+
+    fn release_direct_display(&mut self) -> Result<()> {
+        if let Some(mut dd) = self.direct_display.take() {
+            match dd.release() {
+                Ok(()) => {
+                    self.journal.specialized_targets.clear();
+                    if self.dirty {
+                        let _ = self.save();
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    return Err(recovery::incomplete(error));
+                }
+            }
+        }
+        if !self.journal.specialized_targets.is_empty() {
+            display::direct_display::recover_persisted(&self.journal.specialized_targets)
+                .map_err(recovery::incomplete)?;
+            self.journal.specialized_targets.clear();
+            if self.dirty {
+                let _ = self.save();
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_enhanced_privacy(&mut self, lease: &Lease, bitmaps: ScreensaverBitmaps) -> Result<()> {
+        #[cfg(not(windows))]
+        {
+            let _ = (lease, bitmaps);
+            anyhow::bail!("Linux 被控端不支持「关闭显示屏」隐私模式：物理显示器无法独立下线并隔离");
+        }
+        #[cfg(windows)]
+        {
+            self.privacy_bitmaps = bitmaps.clone();
+            if self.journal.enhanced_privacy_active {
+                if let Some(dd) = self.direct_display.as_ref() {
+                    dd.update_content(DirectContent::enhanced_privacy(bitmaps));
+                }
+                return Ok(());
+            }
+            if self.journal.super_baseline.is_some() {
+                // Super screen already disabled all physical monitors and runs on a virtual display.
+                self.journal.enhanced_privacy_active = true;
+                self.save()?;
+                if let Some(dd) = self.direct_display.as_ref() {
+                    dd.update_content(DirectContent::enhanced_privacy(bitmaps));
+                } else if let Some(baseline) = self.journal.super_baseline.clone()
+                    && let Ok(meta) = Topology::query(false).and_then(|t| t.metadata())
+                {
+                    self.start_or_update_direct_display(
+                        &baseline,
+                        &meta,
+                        DirectContent::enhanced_privacy(bitmaps),
+                        Some(lease),
+                    );
+                }
+                return Ok(());
+            }
+            let current = Topology::query(true)?.snapshot()?;
+            ensure!(!current.targets.is_empty(), "当前没有可用的活动显示器");
+            let meta = Topology::query(true)?.metadata()?;
+            let is_openuuyc_virtual = |id: &str| {
+                meta.iter().find(|m| m.identity == id).is_some_and(|m| {
+                    m.virtual_provider == Some(display::topology::VirtualProvider::OpenUuyc)
+                })
+            };
+            let has_non_openuuyc_display = current
+                .targets
+                .iter()
+                .any(|t| !is_openuuyc_virtual(&t.identity));
+            if !has_non_openuuyc_display {
+                // Already running exclusively on OpenUUYC virtual display(s); nothing physical to disable.
+                self.journal.enhanced_privacy_active = true;
+                if self.dirty {
+                    self.save()?;
+                }
+                return Ok(());
+            }
+
+            let before_dpi = current_dpi()?;
+            self.begin()?;
+
+            // Only reuse OpenUUYC-owned virtual displays (never unowned Official UU virtual displays).
+            let mut virtual_targets: Vec<SavedTarget> = current
+                .targets
+                .iter()
+                .filter(|t| is_openuuyc_virtual(&t.identity))
+                .cloned()
+                .collect();
+
+            let mut created_privacy_guid: Option<String> = None;
+            if virtual_targets.is_empty() {
+                let screens = capture::screens()?;
+                let primary = screens.iter().find(|s| s.primary).or(screens.first());
+                let size = primary.map_or((1920, 1080), |s| (s.width, s.height));
+                let dpi = primary.and_then(|s| s.dpi_scale).unwrap_or(100);
+                let guid = uuid::Uuid::new_v4().to_string();
+                let spec = Virtual {
+                    guid: guid.clone(),
+                    identity: None,
+                    width: size.0,
+                    height: size.1,
+                    hz: 144,
+                    dpi,
+                    kind: 4,
+                    resolution_type: 1,
+                    modes: vec![size],
+                    layout: None,
+                };
+                let screen = self.create(spec, lease, false)?;
+                created_privacy_guid = Some(guid);
+                let target_result = (|| -> Result<SavedTarget> {
+                    let created_id = screen.identity.context("隐私虚拟屏缺少显示目标标识")?;
+                    let after_create = Topology::query(true)?.snapshot()?;
+                    let mut target = after_create
+                        .targets
+                        .into_iter()
+                        .find(|t| t.identity == created_id)
+                        .context("隐私虚拟屏尚未激活")?;
+                    target.left = 0;
+                    target.top = 0;
+                    Ok(target)
+                })();
+                match target_result {
+                    Ok(target) => virtual_targets.push(target),
+                    Err(error) => {
+                        if let Some(guid) = created_privacy_guid.as_deref()
+                            && let Ok(hb) = self.driver()
+                        {
+                            let drv = hb.driver.clone();
+                            if remove_owned(&lock(&drv), guid).is_ok() {
+                                self.journal.owned.retain(|o| o.guid != guid);
+                            }
+                        }
+                        let _ = self.applied();
+                        return Err(error);
+                    }
+                }
+            } else {
+                // Pin persistent fallback driver if we are reusing the persistent fallback display
+                // so `fallback::Maintainer::tick()` cannot retire it if a physical monitor hotplugs.
+                if virtual_targets.iter().any(|vt| {
+                    !self
+                        .journal
+                        .owned
+                        .iter()
+                        .any(|o| o.identity.as_deref() == Some(vt.identity.as_str()))
+                }) {
+                    let _ = self.fallback_driver();
+                }
+                // Re-anchor virtual targets so the first virtual display starts at (0, 0).
+                let dx = virtual_targets[0].left;
+                let dy = virtual_targets[0].top;
+                for target in &mut virtual_targets {
+                    target.left -= dx;
+                    target.top -= dy;
+                }
+            }
+
+            let virtual_only = SavedTopology {
+                targets: virtual_targets,
+            };
+            let prev_mode_changes = self.journal.mode_changes.clone();
+            let prev_desired = self.journal.desired.clone();
+
+            let switch_result = (|| -> Result<()> {
+                self.intend_layout(&virtual_only)?;
+                self.journal.privacy_baseline = Some(current.clone());
+                self.journal.privacy_dpi = before_dpi.clone();
+                self.journal.enhanced_privacy_active = true;
+                self.save()?;
+                apply_topology_with_retry(&virtual_only)
+            })();
+
+            if let Err(error) = switch_result {
+                tracing::warn!(%error, "enhanced privacy CCD switch failed; rolling back");
+                let _ = apply_topology_with_retry(&current);
+                let _ = restore_dpi(&before_dpi);
+                if let Some(guid) = created_privacy_guid
+                    && let Ok(hb) = self.driver()
+                {
+                    let drv = hb.driver.clone();
+                    if remove_owned(&lock(&drv), &guid).is_ok() {
+                        self.journal.owned.retain(|o| o.guid != guid);
+                    }
+                }
+                self.journal.mode_changes = prev_mode_changes;
+                self.journal.desired = prev_desired;
+                self.journal.privacy_baseline = None;
+                self.journal.privacy_dpi.clear();
+                self.journal.enhanced_privacy_active = false;
+                let _ = self.save();
+                return Err(error);
+            }
+            self.applied()?;
+            self.start_or_update_direct_display(
+                &current,
+                &meta,
+                DirectContent::enhanced_privacy(bitmaps),
+                Some(lease),
+            );
+            tracing::info!("host enhanced privacy screen enabled (physical monitors isolated)");
+            Ok(())
+        }
+    }
+
+    fn exit_enhanced_privacy(&mut self) -> Result<()> {
+        if !self.journal.enhanced_privacy_active {
+            return Ok(());
+        }
+        if self.journal.super_baseline.is_some() {
+            // Super screen still owns the virtual-only topology; transfer privacy_baseline
+            // (which holds the original physical monitors) into super_baseline if present,
+            // and clean up any orphaned kind == 4 privacy virtual display.
+            if let Some(privacy_base) = self.journal.privacy_baseline.take() {
+                self.journal.super_baseline = Some(privacy_base);
+                self.journal.super_dpi = std::mem::take(&mut self.journal.privacy_dpi);
+            }
+            let privacy_owned: Vec<_> = self
+                .journal
+                .owned
+                .iter()
+                .filter(|o| o.kind == 4)
+                .cloned()
+                .collect();
+            if !privacy_owned.is_empty()
+                && let Ok(hb) = self.driver()
+            {
+                let driver = hb.driver.clone();
+                for owned in &privacy_owned {
+                    if remove_owned(&lock(&driver), &owned.guid).is_ok() {
+                        self.journal.owned.retain(|o| o.guid != owned.guid);
+                    }
+                }
+            }
+            self.journal.enhanced_privacy_active = false;
+            let _ = self.save();
+            if let Some(dd) = self.direct_display.as_ref() {
+                dd.update_content(DirectContent::SuperScreen);
+            }
+            return Ok(());
+        }
+
+        if let Err(error) = self.release_direct_display() {
+            tracing::warn!(%error, "releasing direct display takeover before exiting enhanced privacy failed");
+        }
+
+        let privacy_owned: Vec<_> = self
+            .journal
+            .owned
+            .iter()
+            .filter(|o| o.kind == 4)
+            .cloned()
+            .collect();
+        let leaving: Vec<_> = privacy_owned
+            .iter()
+            .filter_map(|o| o.identity.clone())
+            .collect();
+
+        let mut restored_ok = true;
+        let mut restore_err = None;
+        if let Some(layout) = self.journal.privacy_baseline.clone() {
+            let dpi = self.journal.privacy_dpi.clone();
+            if let Err(error) = self.release_direct_display() {
+                tracing::warn!(%error, "releasing direct display takeover before quitting super screen failed");
+            }
+            if !layout.targets.is_empty() {
+                let mut last_err = None;
+                for (attempt, delay_ms) in [0u64, 600, 1200].into_iter().enumerate() {
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    match self.restore_layout(&layout, &dpi, true) {
+                        Ok(restored) => {
+                            if let Some(changes) = self.journal.mode_changes.as_mut() {
+                                for change in changes
+                                    .iter_mut()
+                                    .filter(|c| restored.contains(&c.identity))
+                                {
+                                    change.after = layout
+                                        .targets
+                                        .iter()
+                                        .find(|t| t.identity == change.identity)
+                                        .cloned();
+                                    change.pending = false;
+                                }
+                                changes.retain(|c| {
+                                    !recovery::same_target(c.before.as_ref(), c.after.as_ref())
+                                });
+                            }
+                            last_err = None;
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(attempt, %error, "enhanced privacy baseline restore retry");
+                            last_err = Some(error);
+                        }
+                    }
+                }
+                if let Some(error) = last_err {
+                    tracing::error!(%error, "enhanced privacy baseline restore failed; invoking physical monitor fallback");
+                    if enable_all_physical_monitors_fallback(&leaving) {
+                        // Verified at least one non-leaving physical/other display became active.
+                        restored_ok = true;
+                        restore_err = None;
+                    } else {
+                        restored_ok = false;
+                        restore_err = Some(error);
+                    }
+                }
+            }
+        }
+
+        if !restored_ok {
+            // Physical monitors could NOT be re-enabled (e.g., transient Winlogon desktop or driver error).
+            // Preserve enhanced_privacy_active, privacy_baseline, and kind == 4 virtual monitor for retry/cleanup!
+            let _ = self.save();
+            return Err(restore_err.unwrap_or_else(|| anyhow::anyhow!("无法恢复物理显示器")));
+        }
+
+        let has_replacement = Topology::query(true)
+            .and_then(|t| t.metadata())
+            .map(|targets| {
+                targets.iter().any(|t| {
+                    t.available
+                        && t.virtual_provider != Some(display::topology::VirtualProvider::Uu)
+                        && !leaving.contains(&t.identity)
+                })
+            })
+            .context("退出关闭显示屏前校验活动显示器失败")?;
+        #[cfg(windows)]
+        if !has_replacement {
+            let (w, h) = privacy_owned
+                .first()
+                .map_or((1920, 1080), |o| (o.width, o.height));
+            let driver = self.fallback_driver()?;
+            fallback::ensure(driver, w, h, &leaving, false)?;
+        }
+        #[cfg(not(windows))]
+        let _ = has_replacement;
+        if !privacy_owned.is_empty()
+            && let Ok(hb) = self.driver()
+        {
+            let driver = hb.driver.clone();
+            for owned in &privacy_owned {
+                if remove_owned(&lock(&driver), &owned.guid).is_ok() {
+                    self.journal.owned.retain(|o| o.guid != owned.guid);
+                } else {
+                    tracing::warn!(guid = %owned.guid, "failed to remove privacy virtual display; retaining in journal");
+                }
+            }
+        }
+        self.journal.enhanced_privacy_active = false;
+        self.journal.privacy_baseline = None;
+        self.journal.privacy_dpi.clear();
+        if self.dirty {
+            let _ = self.applied();
+        }
+        tracing::info!("host enhanced privacy screen disabled (physical monitors restored)");
+        Ok(())
+    }
+
     fn cleanup(&mut self) -> Result<()> {
         // 虚拟屏和 X11 的布局恢复没关系，所以放在最前面：`dirty` 为假时下面会直接
         // 返回，而那些连接器还是得还回去。
@@ -1692,32 +2352,118 @@ impl State {
             // 维护在别的屏回来后收掉。
             fallback::release(&self.journal.token);
         }
+        let dd_release_err = self.release_direct_display().err();
+        if let Some(error) = &dd_release_err {
+            tracing::error!(%error, "direct display recovery during cleanup failed");
+        }
         if !self.dirty {
+            self.journal.enhanced_privacy_active = false;
+            self.journal.privacy_baseline = None;
+            self.journal.privacy_dpi.clear();
             self.driver.take();
+            if let Some(error) = dd_release_err {
+                return Err(error);
+            }
             return Ok(());
         }
-        self.restore_initial_layout()?;
-        #[cfg(windows)]
-        if !self.journal.owned.is_empty() && self.fallback_pin.is_some() {
-            let leaving: Vec<_> = self
-                .journal
-                .owned
-                .iter()
-                .filter_map(|o| o.identity.clone())
-                .collect();
-            // A manual/super screen may be the last output after the physical
-            // monitor was unplugged. Establish the persistent replacement first.
-            fallback::ensure(self.fallback_driver()?, 1920, 1080, &leaving, false)?;
+        let disabled_physical =
+            self.journal.enhanced_privacy_active || self.journal.super_baseline.is_some();
+        let leaving: Vec<_> = self
+            .journal
+            .owned
+            .iter()
+            .filter_map(|o| o.identity.clone())
+            .collect();
+        let restore_error = self.restore_initial_layout().err();
+        let fallback_ok = if restore_error.is_some() && disabled_physical {
+            tracing::error!(
+                "initial layout restore failed while physical monitors were disabled; forcing physical monitor recovery"
+            );
+            enable_all_physical_monitors_fallback(&leaving)
+        } else {
+            true
+        };
+        if disabled_physical && restore_error.is_some() && !fallback_ok {
+            // Do NOT write permanent fallback.json or delete the sole active virtual display
+            // while physical monitors remain disabled (e.g. Winlogon desktop); keep journal intact for recovery.
+            let _ = self.save();
+            return Err(restore_error.unwrap_or_else(|| anyhow::anyhow!("无法恢复物理显示器")));
         }
+        #[cfg(windows)]
         if !self.journal.owned.is_empty() {
-            let driver = self.driver()?.driver.clone();
-            for owned in &self.journal.owned {
-                remove_owned(&lock(&driver), &owned.guid)?;
+            let has_replacement = Topology::query(true)
+                .and_then(|t| t.metadata())
+                .map(|targets| {
+                    targets.iter().any(|t| {
+                        t.available
+                            && t.virtual_provider != Some(display::topology::VirtualProvider::Uu)
+                            && !leaving.contains(&t.identity)
+                    })
+                })
+                .unwrap_or(false);
+            if !has_replacement {
+                // A manual/super screen may be the last output after the physical
+                // monitor was unplugged. Establish the persistent replacement first;
+                // if that fails, do NOT delete the sole active virtual display.
+                let ensured = match self.fallback_driver() {
+                    Ok(driver) => fallback::ensure(driver, 1920, 1080, &leaving, false),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = ensured {
+                    tracing::warn!(%error, "headless fallback ensure during cleanup failed; retaining virtual display");
+                    let _ = self.save();
+                    return Err(recovery::incomplete(format!(
+                        "无其他可用显示器且无法建立兜底虚拟屏，暂不删除当前虚拟屏：{error:#}"
+                    )));
+                }
+            }
+            let driver = match self.driver() {
+                Ok(hb) => hb.driver.clone(),
+                Err(error) => {
+                    let _ = self.save();
+                    return Err(recovery::incomplete(format!(
+                        "清理自有虚拟屏时无法打开驱动：{error:#}"
+                    )));
+                }
+            };
+            let mut remaining = Vec::new();
+            let mut remove_error = None;
+            for owned in std::mem::take(&mut self.journal.owned) {
+                if remove_error.is_some() {
+                    remaining.push(owned);
+                    continue;
+                }
+                if let Err(error) = remove_owned(&lock(&driver), &owned.guid) {
+                    remove_error = Some(error);
+                    remaining.push(owned);
+                }
+            }
+            self.journal.owned = remaining;
+            if let Some(error) = remove_error {
+                self.driver.take();
+                let _ = self.save();
+                return Err(recovery::incomplete(format!(
+                    "清理自有虚拟屏未完成：{error:#}"
+                )));
             }
         }
         self.journal.owned.clear();
         self.journal.super_baseline = None;
+        self.journal.super_dpi.clear();
+        self.preferences.physical.clear();
         self.driver.take();
+        if let Some(error) = restore_error.or(dd_release_err) {
+            if fallback_ok && self.journal.specialized_targets.is_empty() {
+                self.journal.enhanced_privacy_active = false;
+                self.journal.privacy_baseline = None;
+                self.journal.privacy_dpi.clear();
+            }
+            let _ = self.save();
+            return Err(error);
+        }
+        self.journal.enhanced_privacy_active = false;
+        self.journal.privacy_baseline = None;
+        self.journal.privacy_dpi.clear();
         self.dirty = false;
         self.journal.mode_changes = Some(Vec::new());
         self.journal.desired = None;
@@ -1727,8 +2473,94 @@ impl State {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
+        if let Some(parent) = self.path.parent() {
+            let next_token = uuid::Uuid::new_v4().to_string();
+            self.path = parent.join(format!("{next_token}.json"));
+            self.journal.token = next_token;
+        }
         Ok(())
     }
+}
+
+/// Applies a CCD topology with official-style backoff retries (0ms, 600ms, 1200ms)
+/// to survive transient `ERROR_BAD_CONFIGURATION` / driver re-enumeration races.
+fn apply_topology_with_retry(layout: &SavedTopology) -> Result<()> {
+    let mut last_err = None;
+    for delay_ms in [0u64, 600, 1200] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match layout.apply() {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(delay_ms, %error, "SetDisplayConfig retry");
+                last_err = Some(error);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("显示拓扑切换失败")))
+}
+
+/// Last-resort safety net matching official `enableAllPhysicalMonitors` (4 attempts):
+/// re-enables extended/external/clone/internal displays via `SetDisplayConfig` and verifies via
+/// `Topology::query(true)` that at least one non-leaving display actually became active.
+#[cfg(windows)]
+fn enable_all_physical_monitors_fallback(leaving: &[String]) -> bool {
+    use windows::Win32::Devices::Display::{
+        SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL,
+        SDC_TOPOLOGY_INTERNAL, SetDisplayConfig,
+    };
+    let flags_list = [
+        SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+        SDC_TOPOLOGY_EXTERNAL | SDC_APPLY,
+        SDC_TOPOLOGY_CLONE | SDC_APPLY,
+        SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
+    ];
+    for (attempt, flags) in flags_list.into_iter().enumerate() {
+        let code = unsafe { SetDisplayConfig(None, None, flags) };
+        if code == 0 {
+            let verified = Topology::query(true)
+                .and_then(|t| t.metadata())
+                .map(|targets| {
+                    targets.iter().any(|t| {
+                        t.available
+                            && !matches!(
+                                t.virtual_provider,
+                                Some(
+                                    display::topology::VirtualProvider::Uu
+                                        | display::topology::VirtualProvider::OpenUuyc
+                                )
+                            )
+                            && !leaving.contains(&t.identity)
+                    })
+                })
+                .unwrap_or(false);
+            if verified {
+                tracing::info!(
+                    attempt,
+                    "emergency physical monitor fallback succeeded and verified"
+                );
+                return true;
+            }
+            tracing::warn!(
+                attempt,
+                "emergency physical monitor fallback returned 0 but no non-leaving display became active"
+            );
+        } else {
+            tracing::warn!(
+                attempt,
+                code,
+                "emergency physical monitor fallback attempt failed"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn enable_all_physical_monitors_fallback(_leaving: &[String]) -> bool {
+    false
 }
 
 #[cfg(all(test, not(windows)))]

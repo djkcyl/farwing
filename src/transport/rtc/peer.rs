@@ -465,6 +465,7 @@ impl NativePeer {
             bail!("unsupported official ICE transport type {transport_type}");
         }
         let tls_only = transport_type != 3 && attempt_switch_type == 2;
+        let relay_only = transport_type != 3;
         let selected_servers = if tls_only {
             self.ice_servers
                 .iter()
@@ -476,13 +477,25 @@ impl NativePeer {
                     (!selected.urls.is_empty()).then_some(selected)
                 })
                 .collect::<Vec<_>>()
+        } else if relay_only {
+            self.ice_servers
+                .iter()
+                .filter_map(|server| {
+                    let mut selected = server.clone();
+                    selected.urls.retain(|url| {
+                        let lower = url.to_ascii_lowercase();
+                        lower.contains("turn:") || lower.contains("turns:")
+                    });
+                    (!selected.urls.is_empty()).then_some(selected)
+                })
+                .collect::<Vec<_>>()
         } else {
             self.ice_servers.clone()
         };
-        if selected_servers.is_empty() && transport_type != 3 {
+        if selected_servers.is_empty() && relay_only {
             bail!(
                 "control ACK did not provide a {} server",
-                if tls_only { "TURNS" } else { "usable ICE" }
+                if tls_only { "TURNS" } else { "TURN" }
             );
         }
         let policy = if transport_type == 3 {
@@ -728,6 +741,7 @@ impl NativePeer {
                     let (video_keyframe_tx, keyframes) = watch::channel(0_u64);
                     let (feedback, feedback_rx) = mpsc::unbounded_channel();
                     let receiver_feedback = (media_kind == MediaKind::Video).then_some(feedback_rx);
+                    let mut video_track_guard = None;
                     if media_kind == MediaKind::Video {
                         let Some(index) = id.strip_prefix("video_").and_then(|id| id.parse::<i32>().ok()).filter(|id| *id >= 0) else {
                             tracing::warn!(track_id = %id, "unrecognized UU video track identifier");
@@ -749,26 +763,37 @@ impl NativePeer {
                                 tracing::warn!(index, "duplicate live UU video track ignored");
                                 return;
                             }
-                            entries.insert(index, source);
+                            entries.insert(index, Arc::clone(&source));
                         }
                         tracks.changed.notify_waiters();
+                        video_track_guard = Some(RegisteredVideoTrackGuard {
+                            tracks: tracks.clone(),
+                            index,
+                            source,
+                        });
                     }
                     // TrackRemote narrows its mutable params to the payload type of
                     // the first media packet. RTX apt belongs to the negotiated
                     // receiver codec table and must be captured from the receiver
                     // itself, before packet-driven track updates can erase it.
                     let parameters = receiver.get_parameters().await;
+                    // Our wire Offer always emits `a=extmap-allow-mixed` (after
+                    // `set_local_description`), so RFC 8285 mixed 1/2-byte headers
+                    // are negotiated iff the remote Answer also includes it.
+                    let has_extmap_mixed = |description: Option<
+                        webrtc::peer_connection::sdp::session_description::RTCSessionDescription,
+                    >| {
+                        description.is_some_and(|description| {
+                            description
+                                .sdp
+                                .lines()
+                                .take_while(|line| !line.starts_with("m="))
+                                .any(|line| line == "a=extmap-allow-mixed")
+                        })
+                    };
                     let extmap_allow_mixed =
-                        connection
-                            .local_description()
-                            .await
-                            .is_some_and(|description| {
-                                description
-                                    .sdp
-                                    .lines()
-                                    .take_while(|line| !line.starts_with("m="))
-                                    .any(|line| line == "a=extmap-allow-mixed")
-                            });
+                        has_extmap_mixed(connection.remote_description().await)
+                            || has_extmap_mixed(connection.local_description().await);
                     let rsfec_config = parameters
                         .codecs
                         .iter()
@@ -868,9 +893,16 @@ impl NativePeer {
                                 Arc::clone(&receiver),
                                 ssrc,
                                 Arc::clone(&remote_ntp),
-                                rtcp_timing,
+                                rtcp_timing.clone(),
                             ),
                         );
+                    } else if media_kind == MediaKind::Audio {
+                        // Drain audio RTCP so ReceiverReport observes incoming SR NTP
+                        // timestamps (last_sender_report) and SRTCP buffer never fills.
+                        let receiver = Arc::clone(&receiver);
+                        let _ = owner.spawn_in(stop.clone(), async move {
+                            while receiver.read_rtcp().await.is_ok() {}
+                        });
                     }
                     tracing::info!(
                         ?media_kind,
@@ -893,6 +925,7 @@ impl NativePeer {
                     });
 
                     let _ = owner.spawn_in(stop.clone(), async move {
+                        let _video_track_guard = video_track_guard;
                         forward_remote_track(
                             track,
                             forwarding_ready,
@@ -917,6 +950,7 @@ impl NativePeer {
                                 performance,
                                 nack_rtt_micros,
                                 remote_ntp,
+                                rtcp_timing,
                                 receiver_feedback,
                                 receiver_feedback_sender: feedback,
                             },
@@ -960,5 +994,17 @@ impl Drop for NativePeer {
         // Normal paths await close(). This also retires application tasks on
         // an exceptional owner drop instead of leaving them to hold the peer.
         self.data_channels.workers.shutdown.cancel();
+    }
+}
+
+struct RegisteredVideoTrackGuard {
+    tracks: VideoTrackRegistry,
+    index: i32,
+    source: Arc<VideoTrackSource>,
+}
+
+impl Drop for RegisteredVideoTrackGuard {
+    fn drop(&mut self) {
+        self.tracks.remove_if_same(self.index, &self.source);
     }
 }

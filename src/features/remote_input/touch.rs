@@ -14,6 +14,13 @@ use std::collections::BTreeMap;
 
 use crate::features::host::input::wire::{MAX_TOUCH_POINTS, Point};
 
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+    )
+)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Phase {
     Start,
@@ -24,9 +31,23 @@ pub(crate) enum Phase {
 
 /// A contact on the video: the remote screen and its normalized position,
 /// as pointer input maps it.
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+    )
+)]
 pub(crate) type Spot = (i32, f64, f64);
 
 /// What one contact event becomes.
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+    )
+)]
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum Step {
     /// The local UI's contact; the event must reach egui untouched.
@@ -69,6 +90,13 @@ impl Forwarder {
     /// Turns one winit contact event into what goes out. `spot` is the
     /// contact on the video, or `None` when it falls outside; `native` says
     /// whether a gesture opened by this contact goes out as native touch.
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+        )
+    )]
     pub(crate) fn step(
         &mut self,
         phase: Phase,
@@ -161,6 +189,13 @@ impl Forwarder {
         Some((3, Vec::new()))
     }
 
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+        )
+    )]
     fn lift(&mut self, id: u32, last_kind: u8) -> Step {
         self.active.remove(&id);
         if self.active.is_empty() {
@@ -170,6 +205,13 @@ impl Forwarder {
         }
     }
 
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+        )
+    )]
     fn snapshot(&self) -> Vec<Point> {
         self.active
             .iter()

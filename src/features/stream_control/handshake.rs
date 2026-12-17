@@ -6,13 +6,13 @@ use super::settings::{
     viewing_quality_label,
 };
 use super::wire::{
-    ClipboardPermissionState, PbControlMessage, PbPayload, PbRpcResponsePayload,
-    PbSimpleActionParams, encode_pb_echo_response,
+    self, PbControlMessage, PbPayload, PbRpcResponsePayload, PbSimpleActionParams,
+    encode_pb_echo_response,
 };
 use super::{
-    ACTION_TYPE_ECHO_REQUEST, ACTION_TYPE_ECHO_RESPONSE, PbHandshakeStatus, PbMessageSource,
-    StreamControlHandle, StreamControlProtocol, StreamControlState, VIDEO_QUALITY_AUTO,
-    ViewingPreferenceUpdate, lock, microphone, protocol,
+    ACTION_TYPE_ECHO_REQUEST, ACTION_TYPE_ECHO_RESPONSE, OutgoingControlMessage, PbHandshakeStatus,
+    PbMessageSource, StreamControlHandle, StreamControlProtocol, StreamControlState,
+    VIDEO_QUALITY_AUTO, ViewingPreferenceUpdate, lock, microphone, protocol,
 };
 use crate::media::VideoCodec;
 use crate::protocol::capability::DualCapability;
@@ -25,9 +25,13 @@ use tokio::sync::Notify;
 impl StreamControlHandle {
     pub(crate) fn poll_timeouts(&self) {
         let mut state = lock(&self.shared);
-        self.drive_display_changes(&mut state);
+        let changed = self.drive_display_changes(&mut state) | state.privacy.expire_timeouts();
         expire_cursor_request(&mut state);
         self.refresh_mouse_policy(&mut state);
+        drop(state);
+        if changed {
+            self.mouse.repaint();
+        }
     }
 
     pub(crate) fn set_data_channel_open(&self, label: &str, open: bool) {
@@ -45,6 +49,7 @@ impl StreamControlHandle {
                     state.protocol_generation = state.protocol_generation.wrapping_add(1);
                     state.pb_connected = false;
                     state.initial_capture_sync_sent = false;
+                    state.system_metrics_queried = false;
                 }
                 state.control_channel_open = open;
             }
@@ -52,6 +57,7 @@ impl StreamControlHandle {
                 state.text_channel_open = open;
                 if !open {
                     state.initial_capture_sync_sent = false;
+                    state.system_metrics_queried = false;
                 }
             }
             _ => return,
@@ -64,7 +70,12 @@ impl StreamControlHandle {
                 && !state.annotation.toggling();
             self.microphone.disconnect();
             self.clipboard.suspend();
-            state.peer_clipboard = 0;
+            self.drag_drop.enable(false);
+            if label == "CONTROL_DATA_CHANNEL" {
+                state.peer_clipboard = 0;
+                state.peer_system_metrics = 0;
+                state.peer_private_screen = 0;
+            }
             state.annotation.disconnect();
             state.annotation_extension = None;
             state.topology.disconnect();
@@ -90,14 +101,23 @@ impl StreamControlHandle {
             }
             state.pending_sequences.clear();
             state.pending_capture_preferences.clear();
+            state.remote_support_touch = None;
+            state.remote_mute_system = false;
+            state.remote_mute_permanent = false;
+            state.remote_auto_lock = false;
+            state.privacy.disconnect();
         }
         self.maybe_send_initial_capture_sync(&mut state);
+        self.maybe_query_system_metrics(&mut state);
         if open
             && protocol(&state) == StreamControlProtocol::CaptureSetting
             && state.control_channel_open
             && state.text_channel_open
         {
             state.mouse.set_ready(state.mouse_transport_connected);
+        }
+        if open {
+            self.refresh_mouse_policy(&mut state);
         }
         let membership_changed = membership_before
             != (
@@ -112,7 +132,8 @@ impl StreamControlHandle {
         if !open {
             self.cursor.clear();
         }
-        self.protocol_changed.notify_one();
+        self.protocol_changed.notify_waiters();
+        self.mouse.repaint();
     }
 
     pub(crate) fn set_video_stream(&self, codec: VideoCodec, video_track_index: i32) {
@@ -160,6 +181,11 @@ impl StreamControlHandle {
         if state.display_changes.send_failed(sequence, error) {
             return;
         }
+        if state.privacy.send_failed(sequence, error) {
+            drop(state);
+            self.mouse.repaint();
+            return;
+        }
         state
             .pending_capture_preferences
             .retain(|pending| pending.sequence != sequence);
@@ -182,6 +208,8 @@ impl StreamControlHandle {
         state.last_error = Some(error.to_owned());
         restore_confirmed_capture(&mut state);
         state.performance.fail_stream_switch(sequence, error);
+        drop(state);
+        self.mouse.repaint();
     }
 
     pub(crate) fn protocol_notifications(&self) -> Arc<Notify> {
@@ -192,6 +220,7 @@ impl StreamControlHandle {
         let mut state = lock(&self.shared);
         if enabled && !state.viewing_enabled {
             state.initial_capture_sync_sent = false;
+            state.system_metrics_queried = false;
             state.restore_input_pending = state.device_preferences.control_enabled;
         }
         state.viewing_enabled = enabled;
@@ -199,10 +228,16 @@ impl StreamControlHandle {
             state.restore_input_pending = false;
             self.disable_microphone_locked(&mut state);
             self.clipboard.suspend();
+            self.drag_drop.enable(false);
+            state.privacy.disconnect();
         }
         if enabled {
             self.maybe_send_initial_capture_sync(&mut state);
+            self.maybe_query_system_metrics(&mut state);
+            self.refresh_mouse_policy(&mut state);
         }
+        drop(state);
+        self.mouse.repaint();
     }
 
     pub(crate) fn handshake_status(&self) -> PbHandshakeStatus {
@@ -220,6 +255,8 @@ impl StreamControlHandle {
             // D4C410 only stops retrying. No ECHO response means no negotiated
             // feature version; no protocol is selected without a response.
             state.last_error = Some("PB 特性协商超时；画面继续播放，串流设置尚未就绪".to_owned());
+            drop(state);
+            self.mouse.repaint();
         }
     }
 
@@ -233,6 +270,7 @@ impl StreamControlHandle {
         }
         if payload.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
             if source == PbMessageSource::Text && self.handle_audio_quality(payload)? {
+                self.mouse.repaint();
                 return Ok(());
             }
             return self.handle_mouse_command(payload, source);
@@ -241,10 +279,45 @@ impl StreamControlHandle {
             .map_err(|error| anyhow!("decode UU protobuf domain message: {error}"))?;
         if let Some(PbPayload::SystemMetrics(bytes)) = &message.payload {
             self.files.metrics(bytes)?;
+            if let Ok(metrics) = wire::PbSystemMetrics::decode(bytes.as_slice()) {
+                let mut ui_changed = false;
+                {
+                    let mut state = lock(&self.shared);
+                    if let Some(general) = metrics.general {
+                        state.remote_support_touch = Some(general.support_touch);
+                        ui_changed = true;
+                        tracing::debug!(
+                            support_touch = general.support_touch,
+                            system_sound_support = general.system_sound_support,
+                            win_os_ver = general.win_os_ver,
+                            "received remote METRIC_GENERAL"
+                        );
+                    }
+                    if let Some(setting) = metrics.setting {
+                        state.remote_mute_system = setting.keep_mute;
+                        state.remote_mute_permanent = setting.mute_permanent;
+                        state.remote_auto_lock = setting.auto_lock;
+                        state.privacy.apply_setting_metric(
+                            setting.private_screen,
+                            setting.private_screen_type,
+                        );
+                        ui_changed = true;
+                    }
+                }
+                if ui_changed {
+                    self.mouse.repaint();
+                }
+            }
         }
         if let Some(PbPayload::SystemStateChange(bytes)) = &message.payload {
-            if let Some(files) = ClipboardPermissionState::decode(bytes.as_slice())?.files {
-                lock(&self.shared).clipboard_files_allowed = files.enabled;
+            if let Ok(state_change) = wire::PbSystemStateChange::decode(bytes.as_slice()) {
+                let mut state = lock(&self.shared);
+                if let Some(files) = state_change.clipboard_files {
+                    state.clipboard_files_allowed = files.enabled;
+                }
+                if let Some(privacy_state) = state_change.private_screen_state {
+                    state.privacy.apply_state_change(privacy_state);
+                }
             }
             let was_hidden = self.cursor.hidden();
             let result = self.cursor.receive(bytes);
@@ -264,11 +337,13 @@ impl StreamControlHandle {
         }
         let mut echo_response = None;
         let mut handshake_changed = false;
+        let mut ui_repaint = false;
         let mut state = lock(&self.shared);
         let membership_ready_before = state.pb_connected && state.text_channel_open;
         match message.payload {
             Some(PbPayload::SimpleAction(action)) if matches!(action.action, 23..=27) => {
                 self.microphone.event(action.action);
+                ui_repaint = true;
             }
             Some(PbPayload::SimpleAction(action)) if source == PbMessageSource::Control => {
                 // F91D10 dispatches CONTROL SimpleAction to the ECHO handler;
@@ -280,6 +355,8 @@ impl StreamControlHandle {
                                 .capabilities(flags.file_transfer_ftp, flags.file_transfer_ftp2);
                             state.peer_clipboard = flags.clipboard;
                             state.peer_capture_setting = flags.capture_setting.max(0) as u32;
+                            state.peer_system_metrics = flags.system_metrics;
+                            state.peer_private_screen = flags.private_screen;
                         }
                         if action.action == ACTION_TYPE_ECHO_REQUEST {
                             echo_response =
@@ -306,6 +383,7 @@ impl StreamControlHandle {
                                 protocol = protocol(&state).label(),
                                 "official protobuf feature negotiation completed"
                             );
+                            self.maybe_query_system_metrics(&mut state);
                         }
                     }
                     _ => {}
@@ -328,6 +406,7 @@ impl StreamControlHandle {
                         "被控端系统会话发生变化，画面会有短暂卡顿，请稍候",
                     ));
                 }
+                ui_repaint = true;
                 tracing::debug!(
                     action = report.action,
                     code = report.error_code,
@@ -359,7 +438,10 @@ impl StreamControlHandle {
                     fast_bitrate = qos.fast_bitrate, general_bitrate = qos.general_bitrate, hd_bitrate = qos.hd_bitrate, bluray_bitrate = qos.bluray_bitrate,
                     "official QoS quality status received");
             }
-            Some(PbPayload::Screens(screens)) => update_screen_baseline(&mut state, screens),
+            Some(PbPayload::Screens(screens)) => {
+                update_screen_baseline(&mut state, screens);
+                ui_repaint = true;
+            }
             Some(PbPayload::CaptureSettingSync(bytes)) => {
                 // 4.40 F6B150/F62360 -> 1410F2780 (ordinary video) has no
                 // tag-25 state consumer. EC6650 is SecondScreenSettingsModel.
@@ -373,11 +455,13 @@ impl StreamControlHandle {
             }
             Some(PbPayload::RpcResponse(response)) => {
                 if let Some(header) = response.response_header {
-                    if !self.handle_topology_response(
+                    if self.handle_topology_response(
                         &mut state,
                         header.request_id,
                         response.payload.as_ref(),
                     ) {
+                        ui_repaint = true;
+                    } else {
                         match response.payload {
                             Some(PbRpcResponsePayload::UserEntitlementSyncRsp(reply)) => {
                                 if state
@@ -394,16 +478,35 @@ impl StreamControlHandle {
                                     microphone::PolicyResponse::decode(bytes.as_slice())?;
                                 self.microphone
                                     .response(header.request_id, response.error_code);
+                                ui_repaint = true;
                             }
                             Some(PbRpcResponsePayload::DrawResp(draw)) => {
-                                state.annotation.response(header.request_id, draw)
+                                state.annotation.response(header.request_id, draw);
+                                ui_repaint = true;
                             }
                             Some(PbRpcResponsePayload::CaptureSetting(capture)) => {
                                 apply_capture_setting_response(
                                     &mut state,
                                     header.request_id,
                                     capture,
-                                )
+                                );
+                                ui_repaint = true;
+                            }
+                            Some(PbRpcResponsePayload::PrivateScreenSetting(reply)) => {
+                                if state
+                                    .privacy
+                                    .apply_setting_response(header.request_id, reply)
+                                {
+                                    ui_repaint = true;
+                                }
+                            }
+                            Some(PbRpcResponsePayload::UpdateScreenSaverRsp(reply)) => {
+                                if state
+                                    .privacy
+                                    .apply_screensaver_response(header.request_id, reply)
+                                {
+                                    ui_repaint = true;
+                                }
                             }
                             Some(PbRpcResponsePayload::SendVideoTrackRsp(result))
                                 if state
@@ -427,6 +530,15 @@ impl StreamControlHandle {
                                         result.error_code
                                     ));
                                 }
+                                ui_repaint = true;
+                            }
+                            Some(PbRpcResponsePayload::FlipScreenRsp(reply)) => {
+                                if reply.error_code != 0 {
+                                    tracing::debug!(
+                                        error_code = reply.error_code,
+                                        "remote FlipScreen RPC rejected"
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -436,7 +548,7 @@ impl StreamControlHandle {
             _ => {}
         }
         self.maybe_send_initial_capture_sync(&mut state);
-        self.drive_display_changes(&mut state);
+        ui_repaint |= self.drive_display_changes(&mut state);
         self.refresh_mouse_policy(&mut state);
         let membership_changed =
             membership_ready_before != (state.pb_connected && state.text_channel_open);
@@ -446,7 +558,10 @@ impl StreamControlHandle {
         }
         drop(state);
         if handshake_changed {
-            self.protocol_changed.notify_one();
+            self.protocol_changed.notify_waiters();
+        }
+        if handshake_changed || ui_repaint {
+            self.mouse.repaint();
         }
         if let Some(response) = echo_response {
             self.echo_responses
@@ -471,5 +586,36 @@ impl StreamControlHandle {
             }
         };
         let _ = self.send_locked(state, outgoing, None, false);
+    }
+
+    fn maybe_query_system_metrics(&self, state: &mut StreamControlState) {
+        if !state.pb_connected || !state.text_channel_open || state.system_metrics_queried {
+            return;
+        }
+        let metrics_seq = state.next_sequence;
+        state.next_sequence += 1;
+        let metrics_query = wire::encode_envelope(
+            metrics_seq,
+            PbPayload::SystemMetrics(
+                wire::PbSystemMetrics {
+                    metrics: vec![1, 2],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+        );
+        if self
+            .outgoing
+            .send(OutgoingControlMessage {
+                annotation_generation: None,
+                sequence: metrics_seq,
+                payload: metrics_query,
+                protocol: protocol(state),
+                completion: None,
+            })
+            .is_ok()
+        {
+            state.system_metrics_queried = true;
+        }
     }
 }

@@ -22,6 +22,7 @@ pub(super) struct WindowContext {
     pub client: Arc<AuthenticatedClient>,
     pub cancel: CancellationToken,
     pub monitor: watch::Sender<Option<crate::diagnostics::performance::PerformanceMonitor>>,
+    pub stream_control: watch::Sender<Option<crate::features::stream_control::StreamControlHandle>>,
     pub target: watch::Sender<Option<ViewerTarget>>,
     pub key: String,
     pub window_mode: crate::application::viewer::ViewerWindowMode,
@@ -35,6 +36,7 @@ pub(crate) struct ViewerHandle {
     result: Arc<Mutex<Option<std::result::Result<ViewerEnd, String>>>>,
     key: String,
     target: watch::Receiver<Option<ViewerTarget>>,
+    stream_control: watch::Receiver<Option<crate::features::stream_control::StreamControlHandle>>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +73,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 impl ViewerHandle {
     pub fn request_audio_only(&self, enabled: bool) {
+        if let Some(handle) = self.stream_control.borrow().as_ref() {
+            handle.request_audio_only(enabled);
+            return;
+        }
         if let Some(target) = self.target.borrow().as_ref()
             && let Some(session) =
                 super::shared::get(&super::shared::key(&self.controller_id, &target.device_id))
@@ -143,6 +149,8 @@ pub(crate) fn start(
     }
     let (monitor, monitor_rx) =
         watch::channel(None::<crate::diagnostics::performance::PerformanceMonitor>);
+    let (stream_control, stream_control_rx) =
+        watch::channel(None::<crate::features::stream_control::StreamControlHandle>);
     let (target, target_rx) = watch::channel(id.as_ref().map(|id| ViewerTarget {
         device_id: id.clone(),
         alias: alias.clone(),
@@ -181,6 +189,7 @@ pub(crate) fn start(
         client,
         cancel: cancel.clone(),
         monitor,
+        stream_control,
         target,
         key: key.clone(),
         window_mode,
@@ -202,5 +211,6 @@ pub(crate) fn start(
         result,
         key,
         target: handle_target,
+        stream_control: stream_control_rx,
     }
 }

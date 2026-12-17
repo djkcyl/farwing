@@ -3,20 +3,33 @@
 /// 第二个进程要不要把已经在跑的控制中心叫到前台，以及顺带交给它的东西。
 #[derive(Clone, Copy)]
 pub enum Activation<'a> {
-    /// 再点一次图标：把窗口叫出来就行。
+    /// 用户再点了一次图标：把已开窗口叫到前台。
     Show,
-    /// 系统按 `uuremote://` 协议注册拉起的协助链接。链接原样转发，由接手的
-    /// 那个进程解析——窗口消息只负责搬运。
+    /// 通过 `uuremote://` 链接启动：把链接交给已有实例，并让它切到前台。
     Link(&'a str),
-    /// 后台启动，不打扰已经在跑的实例。
+    /// 静默后台启动（例如开机自启）：已有实例在跑就悄悄退出，不打扰用户。
     Quiet,
+}
+
+pub enum Acquired {
+    Primary(Instance),
+    Existing,
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Only Windows UAC elevates a separate control center instance."
+        )
+    )]
+    ElevatedPresent,
 }
 
 #[cfg(windows)]
 mod platform {
     use anyhow::{Context, Result};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+        LRESULT, WPARAM,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -27,7 +40,7 @@ mod platform {
     };
     use windows::core::{BOOL, PCWSTR, w};
 
-    use super::Activation;
+    use super::{Acquired, Activation};
 
     pub struct Instance(HANDLE);
     const SHOW_SUBCLASS: usize = 0x4f554943;
@@ -55,29 +68,74 @@ mod platform {
         }
     }
 
-    fn acquire_named(name: PCWSTR) -> Result<Option<Instance>> {
+    enum NamedAcquire {
+        Primary(Instance),
+        Existing,
+        AccessDenied,
+    }
+
+    impl NamedAcquire {
+        fn into_option(self) -> Option<Instance> {
+            match self {
+                Self::Primary(instance) => Some(instance),
+                Self::Existing | Self::AccessDenied => None,
+            }
+        }
+    }
+
+    fn acquire_named(name: PCWSTR) -> Result<NamedAcquire> {
         // Object lifetime is the reservation; no thread ownership or abandoned lock remains.
-        let handle = unsafe { CreateMutexW(None, false, name) }.context("创建程序实例保护失败")?;
+        let handle = match unsafe { CreateMutexW(None, false, name) } {
+            Ok(handle) => handle,
+            Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                return Ok(NamedAcquire::AccessDenied);
+            }
+            Err(error) => return Err(error).context("创建程序实例保护失败"),
+        };
         let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let instance = Instance(handle);
         if exists {
             drop(instance);
-            Ok(None)
+            Ok(NamedAcquire::Existing)
         } else {
-            Ok(Some(instance))
+            Ok(NamedAcquire::Primary(instance))
+        }
+    }
+
+    pub fn run_elevated_companion_user_backend() {
+        if let Ok(Some(_server)) =
+            crate::platform::windows::host_service::user_backend::Server::start()
+        {
+            tracing::info!("running headless user-backend while elevated GUI owns control center");
+            while (!matches!(
+                crate::platform::windows::host_service::resident::paused(),
+                Ok(true)
+            ) && !matches!(
+                crate::platform::windows::host_service::vault::applies(),
+                Ok(false)
+            ) && matches!(
+                acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1")),
+                Ok(NamedAcquire::AccessDenied)
+            )) || !crate::platform::windows::host_service::user_backend::local_idle()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
     }
 
     /// 抢实例锁。抢不到就把这次启动的来意交给已经在跑的那个实例，然后自己去退出。
-    pub fn acquire(activation: Activation<'_>) -> Result<Option<Instance>> {
+    pub fn acquire(activation: Activation<'_>) -> Result<Acquired> {
         // The confirmed updater owns startup until replacement or recovery finishes.
-        if acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?.is_none() {
-            return Ok(None);
+        if !matches!(
+            acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?,
+            NamedAcquire::Primary(_)
+        ) {
+            return Ok(Acquired::Existing);
         }
         let result = acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1"));
-        let message = match &result {
-            Ok(Some(_)) => return result,
-            Ok(None) => {
+        let (message, outcome) = match result {
+            Ok(NamedAcquire::Primary(instance)) => return Ok(Acquired::Primary(instance)),
+            Ok(NamedAcquire::Existing) => {
                 match activation {
                     // A second start and a protocol activation both hand the
                     // foreground grant to the window that already owns the UI.
@@ -85,9 +143,23 @@ mod platform {
                     Activation::Show => activate_existing()?,
                     Activation::Link(uri) => deliver_uri(uri)?,
                 }
-                return result;
+                return Ok(Acquired::Existing);
             }
-            Err(error) => format!("无法启动 OpenUUYC：{error:#}"),
+            Ok(NamedAcquire::AccessDenied) => {
+                if matches!(activation, Activation::Quiet) {
+                    return Ok(Acquired::ElevatedPresent);
+                }
+                (
+                    "检测到以管理员权限运行的 OpenUUYC 控制中心实例，请直接切换到该窗口或关闭后再启动。".to_owned(),
+                    Ok(Acquired::ElevatedPresent),
+                )
+            }
+            Err(error) => {
+                if matches!(activation, Activation::Quiet) {
+                    return Err(error);
+                }
+                (format!("无法启动 OpenUUYC：{error:#}"), Err(error))
+            }
         };
         let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
         unsafe {
@@ -98,7 +170,7 @@ mod platform {
                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
             );
         }
-        result
+        outcome
     }
 
     pub(crate) fn register_window(window: &winit::window::Window) -> Result<()> {
@@ -173,7 +245,6 @@ mod platform {
             // Zero retains the update behavior of existing senders. Removal closes
             // sessions normally instead of asking remote viewers to wait for an update.
             UPDATE_EXIT.store(wparam.0 != 1, std::sync::atomic::Ordering::Release);
-            tracing::info!(removal = wparam.0 == 1, "另一个进程请求控制中心退出");
             return LRESULT(
                 if crate::ui::window_manager::send(crate::ui::window_manager::Request::Exit).is_ok()
                 {
@@ -198,7 +269,7 @@ mod platform {
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
     pub(crate) fn reserve_after_exit() -> Result<Option<Instance>> {
-        acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1"))
+        Ok(acquire_named(w!("Local\\OpenUUYC.ControlCenter.v1"))?.into_option())
     }
 
     fn activate_existing() -> Result<()> {
@@ -236,10 +307,13 @@ mod platform {
     }
     pub(crate) fn reserve_installer() -> Result<Instance> {
         acquire_named(w!("Local\\OpenUUYC.Installer.v1"))?
+            .into_option()
             .context("已有安装或卸载窗口，请先完成该操作")
     }
     pub(crate) fn reserve_update() -> Result<Instance> {
-        acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?.context("已有程序更新正在进行")
+        acquire_named(w!("Local\\OpenUUYC.Updating.v1"))?
+            .into_option()
+            .context("已有程序更新正在进行")
     }
     pub(crate) struct Running {
         window: HWND,
@@ -275,7 +349,11 @@ mod platform {
         unsafe {
             EnumWindows(Some(collect), LPARAM(&mut candidates as *mut _ as isize))?;
         }
-        let image = std::fs::canonicalize(expected)?;
+        let image = match std::fs::canonicalize(expected) {
+            Ok(path) => Some(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         let own = std::process::id();
         let sid = vault::sid(own)?;
         let session = process::session(own)?;
@@ -301,13 +379,17 @@ mod platform {
             let Ok(path) = process::image(pid).and_then(|p| Ok(std::fs::canonicalize(p)?)) else {
                 continue;
             };
-            if process::session(pid)? != session || vault::sid(pid)? != sid {
+            let (Ok(proc_session), Ok(proc_sid)) = (process::session(pid), vault::sid(pid)) else {
+                continue;
+            };
+            if proc_session != session || proc_sid != sid {
                 continue;
             }
-            let same_image = path
-                .as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&image.as_os_str().to_string_lossy());
+            let same_image = image.as_ref().is_some_and(|image| {
+                path.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&image.as_os_str().to_string_lossy())
+            });
             if !same_image
                 && !(migrating
                     && crate::platform::windows::components::migration::registered_client(&path)?)
@@ -443,7 +525,7 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::Activation;
+    use super::{Acquired, Activation};
     use anyhow::{Context, Result};
     use std::fs::{File, OpenOptions};
     use std::path::PathBuf;
@@ -463,7 +545,7 @@ mod platform {
     }
 
     /// 抢实例锁。抢不到就把这次启动的来意交给已经在跑的那个实例，然后自己去退出。
-    pub fn acquire(activation: Activation<'_>) -> Result<Option<Instance>> {
+    pub fn acquire(activation: Activation<'_>) -> Result<Acquired> {
         let path = lock_path();
         let file = OpenOptions::new()
             .read(true)
@@ -473,19 +555,21 @@ mod platform {
             .open(&path)
             .with_context(|| format!("创建程序实例保护失败：{}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Instance(file))),
+            Ok(()) => Ok(Acquired::Primary(Instance(file))),
             Err(std::fs::TryLockError::WouldBlock) => match activation {
                 // 运行的实例可能是服务，也可能只是收在托盘里，先把它的窗口叫出来；
                 // 叫不动（旧版本、通道不可用）就保持沉默，别假装又起了一份。
-                Activation::Show if crate::ui::control::activate().is_ok() => Ok(None),
+                Activation::Show if crate::ui::control::activate().is_ok() => {
+                    Ok(Acquired::Existing)
+                }
                 Activation::Show | Activation::Quiet => {
                     eprintln!("OpenUUYC 已在运行，请勿重复启动。");
-                    Ok(None)
+                    Ok(Acquired::Existing)
                 }
                 // 链接是用户点出来的，交不出去就得说出来，不能悄悄丢掉。
                 Activation::Link(uri) => {
                     crate::ui::control::deliver_link(uri)?;
-                    Ok(None)
+                    Ok(Acquired::Existing)
                 }
             },
             Err(std::fs::TryLockError::Error(error)) => {
@@ -505,9 +589,12 @@ mod platform {
     pub(crate) fn take_update_exit() -> bool {
         false
     }
+
+    /// Linux does not run a UAC-elevated companion control center.
+    pub fn run_elevated_companion_user_backend() {}
 }
 
-pub use platform::{Instance, acquire};
+pub use platform::{Instance, acquire, run_elevated_companion_user_backend};
 #[cfg(windows)]
 pub(crate) use platform::{
     deliver_uri, reserve_after_exit, reserve_installer, reserve_update, running_installed,

@@ -80,11 +80,8 @@ impl RtcpFeedbackBuffer {
             if let Err(error) = pli {
                 tracing::warn!(%error, "buffered keyframe request failed");
             }
-            let fir = send_full_intra_request(connection, media_ssrc).await;
-            if let Err(error) = fir {
-                tracing::warn!(%error, "buffered FIR request failed");
-            }
-        } else if !nack_sequences.is_empty()
+        }
+        if !nack_sequences.is_empty()
             && let Err(error) =
                 send_transport_layer_nack(connection, media_ssrc, &nack_sequences).await
         {
@@ -122,7 +119,7 @@ impl NackRequester {
     }
 
     pub(super) fn set_rtt(&mut self, rtt: Duration) {
-        self.rtt = rtt;
+        self.rtt = rtt.clamp(Duration::from_millis(5), Duration::from_millis(1_000));
     }
 
     pub(super) fn on_received(
@@ -131,7 +128,6 @@ impl NackRequester {
         starts_keyframe: bool,
         recovered: bool,
     ) -> NackReceiveResult {
-        let now = Instant::now();
         if !self.initialized {
             self.initialized = true;
             self.newest_sequence_number = sequence_number;
@@ -148,7 +144,7 @@ impl NackRequester {
                     sequence_number,
                 );
             }
-            let batch = self.get_batch(NackFilter::Sequence, now);
+            let batch = self.get_batch(NackFilter::Sequence, Instant::now());
             return NackReceiveResult {
                 batch,
                 nack_count: 0,
@@ -174,7 +170,9 @@ impl NackRequester {
         if starts_keyframe && !self.keyframes.contains(&sequence_number) {
             self.keyframes.push(sequence_number);
         }
-        Self::erase_before_cutoff(&mut self.keyframes, sequence_number);
+        if !self.keyframes.is_empty() {
+            Self::erase_before_cutoff(&mut self.keyframes, sequence_number);
+        }
         if recovered {
             if !self.recovered.contains(&sequence_number) {
                 self.recovered.push(sequence_number);
@@ -187,9 +185,17 @@ impl NackRequester {
         }
 
         let missing_start = self.newest_sequence_number.wrapping_add(1);
-        let request_keyframe = self.add_missing(missing_start, sequence_number);
+        let request_keyframe = if missing_start != sequence_number {
+            self.add_missing(missing_start, sequence_number)
+        } else {
+            false
+        };
         self.newest_sequence_number = sequence_number;
-        let mut batch = self.get_batch(NackFilter::Sequence, now);
+        let mut batch = if !self.entries.is_empty() && missing_start != sequence_number {
+            self.get_batch(NackFilter::Sequence, Instant::now())
+        } else {
+            NackBatch::default()
+        };
         batch.request_keyframe |= request_keyframe;
         NackReceiveResult {
             batch,
@@ -219,26 +225,39 @@ impl NackRequester {
     }
 
     pub(super) fn clear_up_to(&mut self, sequence_number: u16) {
-        let before = self.entries.len();
-        self.entries
-            .retain(|sequence, _| sequence_ahead_or_at(*sequence, sequence_number));
-        self.final_lost_packets = self
-            .final_lost_packets
-            .saturating_add((before - self.entries.len()) as u64);
-        self.keyframes
-            .retain(|sequence| sequence_ahead_or_at(*sequence, sequence_number));
-        self.recovered
-            .retain(|sequence| sequence_ahead_or_at(*sequence, sequence_number));
+        if self.initialized && sequence_ahead_of(sequence_number, self.newest_sequence_number) {
+            // Stale continuous sequence wrapped past half-space (> 32768 behind newest);
+            // ignore instead of wiping active NACK entries.
+            return;
+        }
+        if !self.entries.is_empty() {
+            let before = self.entries.len();
+            self.entries
+                .retain(|sequence, _| sequence_ahead_or_at(*sequence, sequence_number));
+            self.final_lost_packets = self
+                .final_lost_packets
+                .saturating_add((before - self.entries.len()) as u64);
+        }
+        if !self.keyframes.is_empty() {
+            self.keyframes
+                .retain(|sequence| sequence_ahead_or_at(*sequence, sequence_number));
+        }
+        if !self.recovered.is_empty() {
+            self.recovered
+                .retain(|sequence| sequence_ahead_or_at(*sequence, sequence_number));
+        }
     }
 
     pub(super) fn add_missing(&mut self, start: u16, end: u16) -> bool {
-        let before_age_cleanup = self.entries.len();
-        let cutoff = end.wrapping_sub(RTP_MAX_PACKET_AGE);
-        self.entries
-            .retain(|sequence, _| sequence_ahead_or_at(*sequence, cutoff));
-        self.final_lost_packets = self
-            .final_lost_packets
-            .saturating_add((before_age_cleanup - self.entries.len()) as u64);
+        if !self.entries.is_empty() {
+            let before_age_cleanup = self.entries.len();
+            let cutoff = end.wrapping_sub(RTP_MAX_PACKET_AGE);
+            self.entries
+                .retain(|sequence, _| sequence_ahead_or_at(*sequence, cutoff));
+            self.final_lost_packets = self
+                .final_lost_packets
+                .saturating_add((before_age_cleanup - self.entries.len()) as u64);
+        }
         let count = usize::from(end.wrapping_sub(start));
         while self.entries.len().saturating_add(count) > RTP_MAX_NACK_PACKETS
             && self.remove_until_keyframe()
@@ -302,20 +321,25 @@ impl NackRequester {
     }
 
     pub(super) fn get_batch(&mut self, filter: NackFilter, now: Instant) -> NackBatch {
+        if self.entries.is_empty() {
+            return NackBatch::default();
+        }
         let newest = self.newest_sequence_number;
         let rtt = self.rtt;
         let mut sequences = Vec::new();
         let before = self.entries.len();
         self.entries.retain(|_, entry| {
-            let retry_delay = nack_retry_delay(rtt, entry.retries);
             let should_send = match filter {
                 NackFilter::Sequence => {
                     entry.sent_at.is_none()
                         && sequence_ahead_or_at(newest, entry.send_at_sequence_number)
                 }
-                NackFilter::Time => entry
-                    .sent_at
-                    .is_none_or(|sent_at| now.duration_since(sent_at) >= retry_delay),
+                NackFilter::Time => {
+                    let retry_delay = nack_retry_delay(rtt, entry.retries);
+                    entry
+                        .sent_at
+                        .is_none_or(|sent_at| now.duration_since(sent_at) >= retry_delay)
+                }
             };
             if should_send {
                 sequences.push(entry.sequence_number);
@@ -394,12 +418,13 @@ pub(super) fn sequence_order(left: &u16, right: &u16) -> std::cmp::Ordering {
 }
 
 pub(super) fn nack_retry_delay(rtt: Duration, retries: u8) -> Duration {
-    // 1D84C3..1D8510: RTT rounded to milliseconds, exponential retry term
-    // truncated to milliseconds; compare their minimum, not sub-ms floats.
-    let rtt_ms = ((rtt.as_micros() + 500) / 1_000) as u64;
+    // Enforce a 1-RTT floor (matching the host's 1-RTT RTX cooldown) so high-RTT
+    // WAN links do not emit premature duplicate NACKs before the first RTX can
+    // return, while keeping low-RTT LAN retries fast (5ms floor).
+    let rtt_ms = ((rtt.as_micros() + 500) / 1_000).clamp(5, 1_000) as u64;
     let backoff_ms = (RTP_NACK_BACKOFF_START.as_millis() as f64
         * RTP_NACK_BACKOFF_BASE.powi(i32::from(retries))) as u64;
-    Duration::from_millis(rtt_ms.min(backoff_ms))
+    Duration::from_millis(rtt_ms.max(backoff_ms.min(rtt_ms.saturating_mul(2))))
 }
 
 pub(super) async fn send_picture_loss_indication(
@@ -482,4 +507,108 @@ pub(super) async fn send_transport_layer_nack(
             write_us = start.elapsed().as_micros(), "packet-repair request write completed");
     }
     Ok(())
+}
+
+/// Official 4.51 RTCP APP `"iw-q"` (`0x69772D71`) playback-progress packet:
+/// 16 bytes (RFC 3550 §6.7: V=2, P=0, subtype=0, PT=204, len=3, SSRC BE,
+/// name `b"iw-q"`, 4-byte LE RTP timestamp).
+pub(crate) fn encode_iwq_app_packet(sender_ssrc: u32, rtp_timestamp: u32) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0] = 0x80; // V=2, P=0, subtype=0
+    buf[1] = 204; // PT=APP
+    buf[2..4].copy_from_slice(&3u16.to_be_bytes());
+    buf[4..8].copy_from_slice(&sender_ssrc.to_be_bytes());
+    buf[8..12].copy_from_slice(b"iw-q");
+    buf[12..16].copy_from_slice(&rtp_timestamp.to_le_bytes());
+    buf
+}
+
+pub(crate) fn parse_iwq_app_packet(raw: &[u8]) -> Option<(u32, u32)> {
+    if raw.len() < 16 || (raw[0] >> 6) != 2 || raw[1] != 204 || &raw[8..12] != b"iw-q" {
+        return None;
+    }
+    let sender_ssrc = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let rtp_timestamp = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    Some((sender_ssrc, rtp_timestamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nack_retry_delay_respects_wan_rtt_floor_and_lan_fast_retry() {
+        // 250ms WAN RTT: retries wait at least 1 RTT (250ms), not 50ms backoff.
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(250), 0),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(250), 1),
+            Duration::from_millis(250)
+        );
+        // 40ms regional WAN RTT: retry 0 starts at 50ms, later retries cap at 2*RTT (80ms).
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(40), 0),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(40), 10),
+            Duration::from_millis(80)
+        );
+        // 2ms LAN RTT: clamped to 5ms floor, capped at 2*5=10ms.
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(2), 0),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            nack_retry_delay(Duration::from_millis(2), 5),
+            Duration::from_millis(10)
+        );
+    }
+
+    #[test]
+    fn iwq_app_packet_roundtrip() {
+        let pkt = encode_iwq_app_packet(0x1122_3344, 0xAABB_CCDD);
+        assert_eq!(pkt.len(), 16);
+        assert_eq!(pkt[0], 0x80);
+        assert_eq!(pkt[1], 204);
+        assert_eq!(&pkt[8..12], b"iw-q");
+        assert_eq!(parse_iwq_app_packet(&pkt), Some((0x1122_3344, 0xAABB_CCDD)));
+
+        // Verify compound [RR, APP("iw-q")] routes to media_ssrc in webrtc-srtp
+        // (standalone RawPacket returns empty destination_ssrc and gets dropped).
+        let rr: Box<dyn RtcpPacket + Send + Sync> =
+            Box::new(webrtc::rtcp::receiver_report::ReceiverReport {
+                ssrc: 0,
+                reports: vec![webrtc::rtcp::reception_report::ReceptionReport {
+                    ssrc: 0x1122_3344,
+                    ..Default::default()
+                }],
+                profile_extensions: bytes::Bytes::new(),
+            });
+        let app: Box<dyn RtcpPacket + Send + Sync> = Box::new(webrtc::rtcp::raw_packet::RawPacket(
+            bytes::Bytes::copy_from_slice(&pkt),
+        ));
+        let compound = webrtc::rtcp::packet::marshal(&[rr, app]).expect("marshal compound");
+        let mut compound_slice: &[u8] = &compound;
+        let unpacked =
+            webrtc::rtcp::packet::unmarshal(&mut compound_slice).expect("unmarshal compound");
+        assert_eq!(unpacked.len(), 2);
+        let dest_ssrcs: Vec<u32> = unpacked.iter().flat_map(|p| p.destination_ssrc()).collect();
+        assert!(dest_ssrcs.contains(&0x1122_3344));
+        let raw = unpacked[1]
+            .as_any()
+            .downcast_ref::<webrtc::rtcp::raw_packet::RawPacket>()
+            .expect("PT=204 unmarshals as RawPacket");
+        assert_eq!(
+            parse_iwq_app_packet(&raw.0),
+            Some((0x1122_3344, 0xAABB_CCDD))
+        );
+
+        let mut bad = pkt;
+        bad[8] = b'x';
+        assert_eq!(parse_iwq_app_packet(&bad), None);
+        assert_eq!(parse_iwq_app_packet(&pkt[..12]), None);
+    }
 }

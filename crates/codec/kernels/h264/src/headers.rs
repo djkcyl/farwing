@@ -26,6 +26,16 @@ impl Headers {
         }
     }
     pub fn process<'a>(&mut self, nal: &'a [u8]) -> Result<Option<Slice<'a>>> {
+        self.process_inner(nal, false)
+    }
+    /// Parse parameter sets and slice headers without emulation-prevention
+    /// stripping the full slice payload (used by hardware DXVA submission,
+    /// which forwards raw Annex-B NAL bytes and ignores `Slice::rbsp`).
+    pub fn process_header_only<'a>(&mut self, nal: &'a [u8]) -> Result<Option<Slice<'a>>> {
+        self.process_inner(nal, true)
+    }
+    fn process_inner<'a>(&mut self, nal: &'a [u8], header_only: bool) -> Result<Option<Slice<'a>>> {
+        const SLICE_HEADER_PREFIX_BYTES: usize = 1025;
         let byte = *nal.first().ok_or(Error::Truncated)?;
         let kind = byte & 31;
         if byte & 128 != 0 || kind == 0 || kind >= 24 {
@@ -39,6 +49,14 @@ impl Headers {
         }
         if matches!(kind, 7 | 8) && nal.len() > 65536 {
             return Err(Error::Invalid(crate::Fault::ParameterNalTooLarge));
+        }
+        if header_only && matches!(kind, 1 | 5) && nal.len() > SLICE_HEADER_PREFIX_BYTES {
+            if let Ok(slice) = self.parse_slice(&nal[..SLICE_HEADER_PREFIX_BYTES], kind, true) {
+                return Ok(Some(slice));
+            }
+        }
+        if matches!(kind, 1 | 5) {
+            return Ok(Some(self.parse_slice(nal, kind, header_only)?));
         }
         let unit = parse_nal_unit(nal).map_err(|_| Error::Invalid(crate::Fault::Rbsp))?;
         match kind {
@@ -71,35 +89,40 @@ impl Headers {
                 *slot = Some(Arc::new(parsed));
                 Ok(None)
             }
-            1 | 5 => {
-                let mut bits = Bits::new(&unit.rbsp);
-                bits.ue()?;
-                bits.ue()?;
-                let id = bits.ue()? as usize;
-                let pps = self
-                    .pps
-                    .get(id)
-                    .and_then(Option::as_ref)
-                    .ok_or(Error::NeedKeyframe)?;
-                let sps = self
-                    .sps
-                    .get(pps.seq_parameter_set_id as usize)
-                    .and_then(Option::as_ref)
-                    .ok_or(Error::NeedKeyframe)?;
-                let (header, slice_data_cursor) =
-                    SliceHeader::parse_and_tell(&unit.rbsp, sps, pps, &unit.header)
-                        .map_err(|_| Error::Invalid(crate::Fault::SliceHeader))?;
-                Ok(Some(Slice {
-                    header,
-                    sps: (**sps).clone(),
-                    pps: (**pps).clone(),
-                    rbsp: unit.rbsp,
-                    slice_data_cursor,
-                    nal_unit_type: kind,
-                    nal_ref_idc: unit.header.nal_ref_idc,
-                }))
-            }
             _ => unreachable!(),
         }
+    }
+    fn parse_slice<'a>(&self, nal: &'a [u8], kind: u8, drop_rbsp: bool) -> Result<Slice<'a>> {
+        let unit = parse_nal_unit(nal).map_err(|_| Error::Invalid(crate::Fault::Rbsp))?;
+        let mut bits = Bits::new(&unit.rbsp);
+        bits.ue()?;
+        bits.ue()?;
+        let id = bits.ue()? as usize;
+        let pps = self
+            .pps
+            .get(id)
+            .and_then(Option::as_ref)
+            .ok_or(Error::NeedKeyframe)?;
+        let sps = self
+            .sps
+            .get(pps.seq_parameter_set_id as usize)
+            .and_then(Option::as_ref)
+            .ok_or(Error::NeedKeyframe)?;
+        let (header, slice_data_cursor) =
+            SliceHeader::parse_and_tell(&unit.rbsp, sps, pps, &unit.header)
+                .map_err(|_| Error::Invalid(crate::Fault::SliceHeader))?;
+        Ok(Slice {
+            header,
+            sps: (**sps).clone(),
+            pps: (**pps).clone(),
+            rbsp: if drop_rbsp {
+                Cow::Borrowed(&[])
+            } else {
+                unit.rbsp
+            },
+            slice_data_cursor,
+            nal_unit_type: kind,
+            nal_ref_idc: unit.header.nal_ref_idc,
+        })
     }
 }

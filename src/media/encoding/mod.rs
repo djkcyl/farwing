@@ -191,8 +191,31 @@ pub(crate) struct Rate {
     pub target: u32,
     pub peak: u32,
     pub fps: u32,
+    /// Observed input frame rate used to separate VBV time budget (`buffer_fps`)
+    /// from configured encoder FPS (4.51 `configured_fps` vs `buffer_fps`).
+    /// Zero defaults to `fps` when no live cadence observation exists.
+    pub observed_fps: u32,
     pub quality: i32,
     pub quality_target: QualityTarget,
+}
+impl Rate {
+    pub fn buffer_fps(self) -> u32 {
+        let observed = if self.observed_fps == 0 {
+            self.fps
+        } else {
+            self.observed_fps
+        };
+        observed.max(1)
+    }
+
+    /// Official 4.51 VBV buffer size formula:
+    /// 5 frames of budget below 120 Mbps, 1 frame at/above 120 Mbps,
+    /// computed against `buffer_fps` rather than the nominal ceiling FPS.
+    pub fn vbv_bits(rate_bps: u32, buffer_fps: u32) -> u32 {
+        let frames: u64 = if rate_bps < 120_000_000 { 5 } else { 1 };
+        let bits = (u64::from(rate_bps) * frames) / u64::from(buffer_fps.max(1));
+        bits.clamp(1, u64::from(u32::MAX)) as u32
+    }
 }
 
 pub(crate) struct Encoded {

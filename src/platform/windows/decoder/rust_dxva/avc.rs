@@ -120,7 +120,7 @@ impl Avc {
                 sps,
                 pps,
                 ..
-            }) = self.parser.process(nal)?
+            }) = self.parser.process_header_only(nal)?
             {
                 ensure!(
                     sps.frame_mbs_only_flag
@@ -189,10 +189,13 @@ impl Avc {
             "invalid AVC crop"
         );
         let count = capacity(&s)?;
-        // Official D1BCE0 / H.264 E.2.1: infer zero for the constrained
-        // profiles, otherwise use MaxDpbFrames when VUI gives no restriction.
-        let inferred = if s.constraint_set_flags & 8 != 0
-            && matches!(s.profile_idc, 44 | 86 | 100 | 110 | 122 | 244)
+        // Official D1BCE0 / H.264 E.2.1: infer zero for Baseline (profile_idc 66,
+        // constraint_set1_flag) and constrained profiles, otherwise use MaxDpbFrames
+        // when VUI gives no bitstream_restriction.
+        let inferred = if s.profile_idc == 66
+            || (s.constraint_set_flags & 2 != 0)
+            || (s.constraint_set_flags & 8 != 0
+                && matches!(s.profile_idc, 44 | 86 | 100 | 110 | 122 | 244))
         {
             0
         } else {

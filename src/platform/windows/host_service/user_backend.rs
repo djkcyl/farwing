@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn local_idle() -> bool {
+    JOBS.load(Ordering::Acquire) == 0
+}
 struct Seen {
     pid: u32,
     process: Handle,
@@ -144,13 +147,19 @@ pub(crate) struct Server {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Server {
-    pub fn start() -> Result<Self> {
+    pub fn start() -> Result<Option<Self>> {
         // Observe power changes before any user-side file/clipboard task exists.
         let _ = crate::platform::suspend::subscribe()?;
         ensure!(
             vault::sid(std::process::id())? != "S-1-5-18",
             "用户后台不能使用SYSTEM身份"
         );
+        if is_uac_elevated_split_token()? {
+            // An elevated split-admin GUI would hijack the pipe with a token that
+            // does not match WTSQueryUserToken; leave the pipe to user-background.
+            tracing::info!("elevated split-token GUI skipping UserBackend pipe ownership");
+            return Ok(None);
+        }
         let session = process::session(std::process::id())?;
         let listener = Pipe::listener(&name(session), true, 16, true)?;
         STARTED.store(true, Ordering::Release);
@@ -277,10 +286,10 @@ impl Server {
                 STARTED.store(false, Ordering::Release);
                 error
             })?;
-        Ok(Self {
+        Ok(Some(Self {
             stop,
             worker: Some(worker),
-        })
+        }))
     }
 }
 impl Drop for Server {
@@ -366,6 +375,27 @@ impl Lease {
         }
     }
 }
+fn is_uac_elevated_split_token() -> Result<bool> {
+    use windows::Win32::{Security::*, System::Threading::*};
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+    }
+    let token = Handle(token);
+    let mut elevation_type = TOKEN_ELEVATION_TYPE::default();
+    let mut needed = 0;
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevationType,
+            Some((&mut elevation_type as *mut TOKEN_ELEVATION_TYPE).cast()),
+            std::mem::size_of_val(&elevation_type) as u32,
+            &mut needed,
+        )?;
+    }
+    Ok(elevation_type == TokenElevationTypeFull)
+}
+
 fn user_sid(session: u32) -> Result<String> {
     Ok(user_identity(session)?.0)
 }
@@ -467,26 +497,49 @@ pub(crate) fn supervise(running: impl Fn() -> bool) -> Result<()> {
         if observer.as_ref().is_some_and(|(s, _)| *s != session) {
             observer = None;
         }
-        if !super::resident::paused()? && vault::applies()? && user_sid(session).is_ok() {
+        let should_supervise = match (super::resident::paused(), vault::applies()) {
+            (Ok(false), Ok(true)) => user_sid(session).is_ok(),
+            (Ok(_), Ok(_)) => false,
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!(%error, "transient error checking user backend policy; retrying");
+                false
+            }
+        };
+        if should_supervise {
             if observer.is_none() {
                 if let Ok(Some(pipe)) = Pipe::client(&name(session)) {
                     observer = Some((session, pipe));
                 }
             }
+            let expected_identity = user_identity(session).ok();
             let available = observer.as_ref().is_some_and(|(_, pipe)| {
-                pipe.send(&Request::Ping, &running)
-                    .and_then(|_| pipe.receive::<Reply>(&running))
-                    .is_ok()
+                let identity_ok = expected_identity.as_ref().is_some_and(|expected| {
+                    pipe.peer_pid(false)
+                        .and_then(process_identity)
+                        .ok()
+                        .as_ref()
+                        == Some(expected)
+                });
+                identity_ok
+                    && pipe
+                        .send(&Request::Ping, &running)
+                        .and_then(|_| pipe.receive::<Reply>(&running))
+                        .is_ok()
             });
             if !available {
                 observer = None;
-                if launched.is_none() {
+                if launched.is_none()
+                    && matches!(super::resident::paused(), Ok(false))
+                    && matches!(vault::applies(), Ok(true))
+                {
                     match process::Agent::start_user(session) {
                         Ok(agent) => launched = Some((session, agent)),
                         Err(error) => tracing::debug!(%error,"user backend startup deferred"),
                     }
                 }
             }
+        } else {
+            observer = None;
         }
         std::thread::sleep(Duration::from_secs(1));
     }

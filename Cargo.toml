@@ -1,6 +1,6 @@
 [package]
 name = "openuuyc"
-version = "1.0.2-beta.12"
+version = "1.0.2-beta.15"
 edition = "2024"
 description = "Third-party Rust client for UU Remote protocol interoperability"
 license-file = "LICENSE"
@@ -139,21 +139,31 @@ flate2 = "1.1.10"
 openuuyc-bootstrap = { path = "crates/bootstrap" }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
+windows-collections = "0.3.2"
 # The host role's Intel VPL and AMD AMF encoders beside NVENC.
 openuuyc-amf-sys = { path = "vendor/amf-sys" }
 openuuyc-vpl-sys = { path = "vendor/vpl-sys" }
 egui-directx11 = { path = "vendor/egui-directx11" }
 windows = { version = "0.62.2", default-features = false, features = [
+    "Devices_Display",
+    "Devices_Display_Core",
     "Foundation",
+    "Foundation_Collections",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Display",
     "Win32_System_Variant",
     "Win32_Devices_Display",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_System_IO",
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
@@ -199,6 +209,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Security_Cryptography",
     "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",

@@ -91,7 +91,7 @@ pub(super) struct CenterUi {
     host_assist_password: Option<host_assist::PasswordEditor>,
     host_assist_settings_open: bool,
     host_assist_show_code: bool,
-    guest_assist_open: bool,
+    pub(super) guest_assist_open: bool,
     /// 远端终端面板本次打开后是否已经自动新建过，避免空列表时反复开窗。
     pub(super) terminal_auto_target: Option<String>,
     /// 当前打开着终端面板的设备，用来告诉服务观察者还在。
@@ -672,6 +672,7 @@ impl DeviceCenterApp {
                 },
             ))
             .show(ui, |ui| {
+                self.alert(ui);
                 if self.center_ui.page == Page::DeviceDetails {
                     self.device_details_page(ui);
                 } else if self.center_ui.page == Page::Settings {
@@ -1745,6 +1746,7 @@ impl DeviceCenterApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(32))
                 .show(root, |ui| {
+                    self.alert(ui);
                     if ui.add(crate::ui::controls::secondary("返回登录")).clicked() {
                         self.center_ui.guest_assist_open = false;
                     }
@@ -1768,7 +1770,7 @@ impl DeviceCenterApp {
                             } else {
                                 &status.message
                             });
-                            if status.connected
+                            if status.session_active
                                 && ui.add(crate::ui::controls::secondary("断开连接")).clicked()
                             {
                                 host.disconnect();
@@ -1791,6 +1793,7 @@ impl DeviceCenterApp {
                         .add(crate::ui::controls::secondary("无需登录 · 接受远程协助"))
                         .clicked()
                     {
+                        self.cancel_login();
                         self.center_ui.guest_assist_open = true;
                     }
                 });

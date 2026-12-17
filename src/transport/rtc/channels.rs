@@ -56,7 +56,17 @@ impl DataChannels {
         let terminal_transport = Arc::new(crate::features::terminal::client::Transport::default());
         for channel in &local_channels {
             if channel.label() == crate::diagnostics::remote::CHANNEL {
-                uu_kcp.bind_stream(channel.id(), false);
+                // Local channels start with id == 0 before SCTP assigns stream IDs.
+                // Bind the real stream ID on open so stream 0 (CONTROL_DATA_CHANNEL)
+                // is never poisoned as Rejected during pre-open mixed-KCP buffering.
+                let weak_channel = Arc::downgrade(channel);
+                let kcp = uu_kcp.clone();
+                channel.on_open(Box::new(move || {
+                    if let Some(ch) = weak_channel.upgrade() {
+                        kcp.bind_stream(ch.id(), false);
+                    }
+                    Box::pin(async {})
+                }));
                 if terminal {
                     terminal_transport.bind(channel);
                 } else {
@@ -433,6 +443,7 @@ pub(super) async fn send_remote_input(
             crate::features::remote_input::InputWork::Recovery(recovery) => {
                 stream_control.reconcile_mouse_failure();
                 recover_remote_input(&channel, &kcp, &mouse, recovery).await;
+                stream_control.reconcile_mouse_failure();
                 continue;
             }
         };
@@ -447,7 +458,7 @@ pub(super) async fn send_remote_input(
             _ = mouse.epoch_cancelled(epoch) => Err(anyhow::anyhow!("鼠标连接代次已变更")),
             result = tokio::time::timeout(event.event.send_timeout(),
                 async {
-                    let release=event.event.release();
+                    let release = event.event.release();
                     if !release {
                         if kcp.is_negotiated() {
                             kcp.wait_input_capacity().await?;
@@ -477,6 +488,7 @@ pub(super) async fn send_remote_input(
             );
             stream_control.reconcile_mouse_failure();
             recover_remote_input(&channel, &kcp, &mouse, recovery).await;
+            stream_control.reconcile_mouse_failure();
             continue;
         }
         if let Err(error) = &result
@@ -491,7 +503,7 @@ pub(super) async fn send_remote_input(
                 | InputEvent::Absolute { .. }
                 | InputEvent::Correction { .. } => "movement",
                 InputEvent::Wheel { .. } => "wheel",
-                InputEvent::Touch { .. } => "touch",
+                InputEvent::Touch { .. } => "touch_event",
                 InputEvent::Heartbeat => "keyboard_heartbeat",
                 InputEvent::Gamepad(_) => "gamepad",
             };

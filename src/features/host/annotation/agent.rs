@@ -86,7 +86,7 @@ impl Backend {
             .as_mut()
             .unwrap()
             .exchange(context, command.as_ref())?;
-        if closing {
+        if closing || (opening && !self.local.as_ref().is_some_and(|l| l.model.enabled)) {
             self.local = None;
         }
         Ok(code)
@@ -137,9 +137,6 @@ impl Local {
                 code
             }
         };
-        if !self.context.allowed {
-            self.model.clear();
-        }
         let code = command.map_or(0, |c| self.model.apply_action(&self.context, c, desktop));
         if desktop != 0 {
             self.model.suspend();

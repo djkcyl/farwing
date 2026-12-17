@@ -441,7 +441,7 @@ pub fn host(path: &Path) -> Result<()> {
         read_packet(&mut input, 64)? == b"OpenUUYC plugin protocol 1",
         "invalid plugin handshake"
     );
-    let spec: graph::AnalysisSpec = serde_json::from_slice(&read_packet(&mut input, 65536)?)?;
+    let spec: graph::AnalysisSpec = serde_json::from_slice(&read_packet(&mut input, 1024 * 1024)?)?;
     ensure!(
         std::fs::canonicalize(path)? == std::fs::canonicalize(&spec.instance.path)?
             && (!spec.renderers.is_empty() || !spec.controls.is_empty())
@@ -466,6 +466,7 @@ pub fn host(path: &Path) -> Result<()> {
                         == (n.implementation == sdk::NodeImplementation::FrameAnalysis)),
         "分析节点类型不匹配"
     );
+    ensure!(spec.instance.config.is_object(), "分析节点参数格式无效");
     entry.config = spec.instance.config.clone();
     entry.config["$node_type"] = serde_json::Value::String(spec.instance.type_id.clone());
     // Limit accidental concurrent model workloads across viewer processes.
@@ -497,6 +498,7 @@ pub fn host(path: &Path) -> Result<()> {
                 load_module(&mut group, dependency)?;
             }
         }
+        ensure!(renderer.instance.config.is_object(), "绘制节点参数格式无效");
         manifest.config = renderer.instance.config.clone();
         manifest.config["$node_type"] =
             serde_json::Value::String(renderer.instance.type_id.clone());
@@ -519,6 +521,7 @@ pub fn host(path: &Path) -> Result<()> {
                 load_module(&mut group, dependency)?;
             }
         }
+        ensure!(instance.config.is_object(), "控制节点参数格式无效");
         manifest.config = instance.config.clone();
         manifest.config["$node_type"] = instance.type_id.clone().into();
         control_indices.push((control.clone(), load_module(&mut group, manifest)?));
@@ -600,6 +603,7 @@ pub fn host(path: &Path) -> Result<()> {
             let mut initial: sdk::Scene = serde_json::from_slice(&scene[..scene_len])?;
             initial.layers.retain(|layer| layer.persistent);
             let bytes = serde_json::to_vec(&initial)?;
+            ensure!(bytes.len() <= scene.len(), "initial scene exceeds budget");
             scene[..bytes.len()].copy_from_slice(&bytes);
             scene_len = bytes.len();
         }

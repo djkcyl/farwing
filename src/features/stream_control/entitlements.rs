@@ -19,6 +19,8 @@ impl StreamControlHandle {
             return;
         };
         let mut connection = self.entitlement_connection.subscribe();
+        let mut synced_once = false;
+        let mut synced_enforced = false;
         'updates: loop {
             let ready = {
                 let state = lock(&self.shared);
@@ -26,6 +28,8 @@ impl StreamControlHandle {
                 state.pb_connected && state.text_channel_open
             };
             if !ready {
+                synced_once = false;
+                synced_enforced = false;
                 tokio::select! {
                     changed=updates.changed()=>if changed.is_err(){return},
                     changed=connection.changed()=>if changed.is_err(){return},
@@ -34,14 +38,34 @@ impl StreamControlHandle {
             }
             let table = updates.borrow_and_update().clone();
             self.transfer_rates.wake();
-            {
-                let snapshot = match &table {
-                    Some(table) => table.snapshot.clone(),
-                    None => {
+            let (snapshot, enforced) = match &table {
+                Some(t) if !t.enforced() => {
+                    // When the server table is not yet enforced (before checkpoint_at,
+                    // without a checkpoint, or after expired_at), ensure the host is not
+                    // left on builtin_free() or a previously enforced snapshot.
+                    let snap = if !synced_once || synced_enforced {
+                        Some(
+                            Snapshot::new(
+                                crate::protocol::entitlements::Schedule::unrestricted(),
+                                0,
+                            )
+                            .expect("static rights"),
+                        )
+                    } else {
+                        None
+                    };
+                    (snap, false)
+                }
+                Some(t) => (Some(t.snapshot.clone()), true),
+                None => (
+                    Some(
                         Snapshot::new(crate::protocol::entitlements::Schedule::builtin_free(), 0)
-                            .expect("static rights")
-                    }
-                };
+                            .expect("static rights"),
+                    ),
+                    true,
+                ),
+            };
+            if let Some(snapshot) = snapshot {
                 for attempt in 0..4 {
                     let result = tokio::select! {
                         result=self.send_entitlements(&snapshot)=>result,
@@ -52,7 +76,11 @@ impl StreamControlHandle {
                         changed=connection.changed()=>{if changed.is_err(){return}continue 'updates;}
                     };
                     match result {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            synced_once = true;
+                            synced_enforced = enforced;
+                            break;
+                        }
                         Err(error) => {
                             tracing::warn!(%error,attempt,"entitlement synchronization failed")
                         }
@@ -61,6 +89,7 @@ impl StreamControlHandle {
                         tokio::select! {
                             _=tokio::time::sleep(Duration::from_secs([1,2,4][attempt]))=>{},
                             changed=updates.changed()=>{if changed.is_err(){return}continue 'updates},
+                            changed=connection.changed()=>{if changed.is_err(){return}continue 'updates},
                         }
                     }
                 }
@@ -71,9 +100,35 @@ impl StreamControlHandle {
             if connection.has_changed().unwrap_or(false) {
                 continue;
             }
+            // Recompute transition deadline AFTER any sync retries so retries never
+            // cause us to oversleep past checkpoint_at or miss expired_at.
+            let wait = match &table {
+                Some(t) => {
+                    let now = t.snapshot.server_time();
+                    if t.enforced() != enforced {
+                        continue;
+                    }
+                    if !enforced {
+                        t.checkpoint_at.and_then(|cp| {
+                            (cp > now && now < t.expired_at)
+                                .then(|| Duration::from_secs((cp - now) as u64))
+                        })
+                    } else {
+                        (t.expired_at > now)
+                            .then(|| Duration::from_secs((t.expired_at - now) as u64))
+                    }
+                }
+                None => None,
+            };
             tokio::select! {
                 changed=updates.changed()=>if changed.is_err(){return},
                 changed=connection.changed()=>if changed.is_err(){return},
+                _=async {
+                    match wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }=>{}
             }
         }
     }
@@ -125,18 +180,31 @@ impl StreamControlHandle {
             );
             (sequence, rx)
         };
-        let response = response.await;
-        {
-            let mut state = lock(&self.shared);
-            if state
-                .entitlement_sync
-                .as_ref()
-                .is_some_and(|(id, _)| *id == sequence)
-            {
-                state.entitlement_sync = None;
+        struct SyncCleanup<'a> {
+            shared: &'a Arc<Mutex<StreamControlState>>,
+            sequence: i64,
+        }
+        impl Drop for SyncCleanup<'_> {
+            fn drop(&mut self) {
+                let mut state = lock(self.shared);
+                if state
+                    .entitlement_sync
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == self.sequence)
+                {
+                    state.entitlement_sync = None;
+                }
             }
         }
-        let code = response.map_err(|_| anyhow!("权益同步已取消"))?;
+        let _cleanup = SyncCleanup {
+            shared: &self.shared,
+            sequence,
+        };
+        let response = tokio::time::timeout(Duration::from_secs(10), response).await;
+        drop(_cleanup);
+        let code = response
+            .map_err(|_| anyhow!("权益同步 ACK 超时"))?
+            .map_err(|_| anyhow!("权益同步已取消"))?;
         anyhow::ensure!(code == 0, "对端拒绝权益同步（{code}）");
         tracing::info!(
             request_id = sequence,

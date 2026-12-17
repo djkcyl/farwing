@@ -28,6 +28,14 @@ pub(crate) enum Feature {
     FpsSuperScreen,
     Shutdown,
     Reboot,
+    RemoteMute,
+    DisconnectLock,
+    PadTouch,
+    DeviceLock,
+    DeviceTaskManager,
+    PrivacyScreen,
+    PrivacyScreenEnhanced,
+    PrivacyWallpaper,
 }
 impl Feature {
     fn name(self) -> &'static str {
@@ -47,6 +55,14 @@ impl Feature {
             Self::FpsSuperScreen => "fps_super_screen",
             Self::Shutdown => "device_shutdown",
             Self::Reboot => "device_reboot",
+            Self::RemoteMute => "remote_mute",
+            Self::DisconnectLock => "disconnect_lock",
+            Self::PadTouch => "pad_touch",
+            Self::DeviceLock => "device_lock",
+            Self::DeviceTaskManager => "device_task_manager",
+            Self::PrivacyScreen => "screen_privacy",
+            Self::PrivacyScreenEnhanced => "screen_privacy_enhanced",
+            Self::PrivacyWallpaper => "privacy_wallpaper",
         }
     }
 }
@@ -77,7 +93,7 @@ fn feature_version(text: &str) -> Version {
     }
 }
 
-fn parse_map(value: &serde_json::Value, controlling: bool) -> Map {
+fn parse_map(value: &serde_json::Value) -> Map {
     let mut result = Map::new();
     for row in value.as_array().into_iter().flatten() {
         let Some(platform) = row
@@ -90,9 +106,6 @@ fn parse_map(value: &serde_json::Value, controlling: bool) -> Map {
         let Some(abilities) = row.get("abilitys").and_then(|v| v.as_array()) else {
             continue;
         };
-        if !controlling && !matches!(platform, 1 | 4) {
-            continue;
-        }
         let mut entries = Map::new();
         for item in abilities {
             let Some(name) = item.get("feature").and_then(|v| v.as_str()) else {
@@ -132,7 +145,6 @@ fn embedded(controlling: bool) -> Map {
             include_str!("official_features.json")
         })
         .expect("embedded feature data"),
-        controlling,
     )
 }
 
@@ -224,7 +236,7 @@ impl FeatureCatalog {
             let elapsed = SystemTime::now()
                 .duration_since(state.loaded_at)
                 .unwrap_or_else(|e| e.duration());
-            if state.requested && (!session_create || state.online || elapsed < RELOAD_AFTER) {
+            if state.requested && elapsed < RELOAD_AFTER && (!session_create || state.online) {
                 return;
             }
             state.requested = true;
@@ -234,7 +246,7 @@ impl FeatureCatalog {
         let stop = self.stop.clone();
         let controlling = self.controlling;
         let config = if controlling {
-            "controlling_ability_map"
+            "controller_ability_map"
         } else {
             CONFIG
         };
@@ -270,7 +282,9 @@ impl FeatureCatalog {
                 }
             };
             if let Some(value) = content {
-                state.map = parse_map(&value, controlling);
+                let mut merged = embedded(controlling);
+                merged.extend(parse_map(&value));
+                state.map = merged;
                 state.online = true;
                 state.loaded_at = SystemTime::now();
                 tracing::debug!("official runtime feature configuration applied");
@@ -302,21 +316,58 @@ impl FeaturePolicy {
         self.platform == 1
     }
 
+    pub(crate) fn platform(&self) -> i32 {
+        self.platform
+    }
+
     pub(crate) fn supports(&self, feature: Feature) -> bool {
         // An absent upper bound in a configuration is unlimited; an absent
         // peer version is unknown and cannot satisfy a feature requirement.
         let Some(version) = parse_version(&self.version) else {
             return false;
         };
-        if matches!(feature, Feature::MultiScreen) && self.platform == 1 {
-            // The Windows multi-screen entry uses this explicit minimum;
-            // other supported platforms use the runtime feature table.
-            return version >= [4, 0, 0, 0];
-        }
         let state = self.catalog.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .map
             .get(&(self.platform, feature.name().to_owned()))
             .is_some_and(|(first, last)| first <= &version && &version <= last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_451_tables_cover_windows_linux_and_controller_map() {
+        let host_map = embedded(false);
+        assert!(host_map.contains_key(&(1, "pad_touch".to_owned())));
+        assert!(host_map.contains_key(&(1, "remote_mute".to_owned())));
+        assert!(host_map.contains_key(&(1, "disconnect_lock".to_owned())));
+        assert!(host_map.contains_key(&(1, "screen_orientation".to_owned())));
+        assert!(host_map.contains_key(&(1, "user_entitlement_sync".to_owned())));
+        // Linux (platform = 8) entries present
+        assert!(host_map.contains_key(&(8, "remote_clipboard_v5".to_owned())));
+        assert!(host_map.contains_key(&(8, "manual_transfer".to_owned())));
+
+        let ctrl_map = embedded(true);
+        assert!(ctrl_map.contains_key(&(1, "multi_screen".to_owned())));
+        assert!(ctrl_map.contains_key(&(1, "remote_clipboard_v5".to_owned())));
+
+        // Verify parse_map reads platform ability rows including non-Windows platforms
+        let sample = serde_json::json!([
+            {
+                "platform": 8,
+                "abilitys": [
+                    { "feature": "pad_touch", "original_version": "4.0.0", "final_version": "" }
+                ]
+            }
+        ]);
+        let parsed = parse_map(&sample);
+        assert!(parsed.contains_key(&(8, "pad_touch".to_owned())));
+        let policy = FeatureCatalog::default().policy(1, "4.51.0.7252");
+        assert!(policy.supports(Feature::PadTouch));
+        assert!(policy.supports(Feature::RemoteMute));
+        assert!(policy.supports(Feature::DisconnectLock));
     }
 }

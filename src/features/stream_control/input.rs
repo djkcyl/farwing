@@ -20,6 +20,7 @@ impl StreamControlHandle {
                 && !state.annotation.toggling();
             self.microphone.disconnect();
             self.clipboard.suspend();
+            self.drag_drop.enable(false);
             state.annotation.disconnect();
             state.peer_mouse_relative = None;
             state.cursor_sync_needed = false;
@@ -46,7 +47,10 @@ impl StreamControlHandle {
                     && state.text_channel_open,
             );
             self.maybe_send_initial_capture_sync(&mut state);
+            self.refresh_mouse_policy(&mut state);
         }
+        drop(state);
+        self.mouse.repaint();
     }
 
     pub(crate) fn mouse_screen(&self, track: i32) -> Option<(i32, u32, u32)> {
@@ -63,6 +67,13 @@ impl StreamControlHandle {
     /// there, and only on an OpenUUYC host (the official host's handling of
     /// a desktop controller's touch is unverified), does a gesture go out
     /// natively. Elsewhere its first contact drives the left button.
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+        )
+    )]
     pub(crate) fn touch(
         &self,
         owner: u64,
@@ -73,7 +84,10 @@ impl StreamControlHandle {
     ) -> bool {
         let native = spot.is_some_and(|(screen, ..)| {
             let s = lock(&self.shared);
-            s.current_screen_id == screen && s.capability.as_ref().is_some_and(|c| c.openuuyc_host)
+            s.mouse.touch_passthrough()
+                && s.current_screen_id == screen
+                && (s.remote_support_touch == Some(true)
+                    || s.capability.as_ref().is_some_and(|c| c.openuuyc_host))
         });
         self.mouse().touch(owner, phase, id, pressure, spot, native)
     }
@@ -115,8 +129,39 @@ impl StreamControlHandle {
         self.change_mouse_mode(mode, true)
     }
 
+    /// Selects a mouse mode from the settings menu. If key/mouse control is
+    /// currently off (or suspended by annotation), this updates the saved
+    /// preference without unexpectedly enabling remote control.
+    pub fn select_mouse_mode(&self, mode: MouseMode) -> Result<()> {
+        if mode == MouseMode::View {
+            return self.change_mouse_mode(MouseMode::View, true);
+        }
+        let mut state = lock(&self.shared);
+        let active = state.mouse.policy_mode() != MouseMode::View;
+        if !active {
+            if state.device_preferences.mouse_mode != mode {
+                state.device_preferences.mouse_mode = mode;
+                self.publish_device_preferences(&mut state);
+            }
+            drop(state);
+            self.mouse.repaint();
+            return Ok(());
+        }
+        drop(state);
+        self.change_mouse_mode(mode, true)
+    }
+
     pub(crate) fn suspend_mouse_control(&self) -> Result<()> {
         self.change_mouse_mode(MouseMode::View, false)
+    }
+
+    pub(super) fn suspend_mouse_control_locked(&self, state: &mut StreamControlState) {
+        expire_cursor_request(state);
+        state.mouse_restore_point = None;
+        state.mouse.disable();
+        state.restore_input_pending = false;
+        state.cursor_sync_needed = true;
+        self.refresh_mouse_policy(state);
     }
 
     pub(crate) fn reconcile_mouse_failure(&self) {

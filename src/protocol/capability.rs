@@ -92,6 +92,10 @@ pub(crate) struct DualCapability {
     /// The host is OpenUUYC: every release advertising SDR10 also takes
     /// native touch from a desktop controller.
     #[serde(skip)]
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "Checked by Linux touch forwarding and tests.")
+    )]
     pub openuuyc_host: bool,
 }
 
@@ -114,28 +118,40 @@ impl DualCapability {
             }
             for chroma_sampling in [1, 3] {
                 for bit_depth in [8, 10] {
-                    let maximum = |caps: &[CodecCapability]| {
-                        caps.iter()
-                            .filter(|cap| {
-                                (cap.video_codec, cap.chroma_sampling, cap.bit_depth)
-                                    == (video_codec, chroma_sampling, bit_depth)
-                            })
-                            .map(|cap| (cap.width, cap.height))
-                            .max()
+                    let matches_format = |cap: &CodecCapability, native_only: bool| {
+                        (cap.video_codec, cap.chroma_sampling, cap.bit_depth)
+                            == (video_codec, chroma_sampling, bit_depth)
+                            && (!native_only || !matches!(cap.codec_impl, 5 | 37))
                     };
-                    let encoder = maximum(&remote.video_codec_capability);
-                    let decoder = maximum(&local.video_codec_capability);
-                    let (quality, result) = match (encoder, decoder) {
-                        (Some(encoder), Some(decoder)) => {
-                            let limit = encoder.min(decoder);
-                            match QUALITY_DIMENSIONS.iter().rposition(|size| *size <= limit) {
-                                Some(index) => (index as i32 + 1, 0),
-                                None => (-1, -3),
-                            }
-                        }
-                        (Some(_), None) => (-1, -1),
-                        (None, Some(_)) => (-1, -2),
-                        (None, None) => (-1, -3),
+                    let has_encoder = remote
+                        .video_codec_capability
+                        .iter()
+                        .any(|cap| matches_format(cap, false));
+                    let has_decoder = local
+                        .video_codec_capability
+                        .iter()
+                        .any(|cap| matches_format(cap, false));
+                    let best_tier = |native_only: bool| {
+                        QUALITY_DIMENSIONS.iter().rposition(|&(width, height)| {
+                            remote.video_codec_capability.iter().any(|cap| {
+                                matches_format(cap, native_only)
+                                    && cap.width >= width
+                                    && cap.height >= height
+                            }) && local.video_codec_capability.iter().any(|cap| {
+                                matches_format(cap, native_only)
+                                    && cap.width >= width
+                                    && cap.height >= height
+                            })
+                        })
+                    };
+                    let (quality, result) = match (has_encoder, has_decoder) {
+                        (true, true) => match best_tier(false) {
+                            Some(index) => (index as i32 + 1, 0),
+                            None => (-1, -3),
+                        },
+                        (true, false) => (-1, -1),
+                        (false, true) => (-1, -2),
+                        (false, false) => (-1, -3),
                     };
                     // 9ABEF0 emits the nominal tier, not the raw intersection.
                     // Failed rows have dimensions too; result must be checked.
@@ -147,35 +163,17 @@ impl DualCapability {
                     // Implementation 5 is the software encoder and 37 the
                     // software decoder. Keep this local preference out of UU's
                     // serialized capability contract.
-                    let native_maximum = |caps: &[CodecCapability]| {
-                        caps.iter()
-                            .filter(|cap| {
-                                (cap.video_codec, cap.chroma_sampling, cap.bit_depth)
-                                    == (video_codec, chroma_sampling, bit_depth)
-                                    && !matches!(cap.codec_impl, 5 | 37)
-                            })
-                            .map(|cap| (cap.width, cap.height))
-                            .max()
-                    };
-                    if let (Some(a), Some(b)) = (
-                        native_maximum(&local.video_codec_capability),
-                        native_maximum(&remote.video_codec_capability),
-                    ) {
-                        if let Some(tier) = QUALITY_DIMENSIONS
-                            .iter()
-                            .rposition(|size| *size <= a.min(b))
-                        {
-                            let (max_width, max_height) = QUALITY_DIMENSIONS[tier];
-                            preferred_hardware.push(FrameQualityCapability {
-                                video_codec,
-                                chroma_sampling,
-                                bit_depth,
-                                max_width,
-                                max_height,
-                                max_frame_quality: tier as i32 + 1,
-                                result: 0,
-                            });
-                        }
+                    if let Some(tier) = best_tier(true) {
+                        let (max_width, max_height) = QUALITY_DIMENSIONS[tier];
+                        preferred_hardware.push(FrameQualityCapability {
+                            video_codec,
+                            chroma_sampling,
+                            bit_depth,
+                            max_width,
+                            max_height,
+                            max_frame_quality: tier as i32 + 1,
+                            result: 0,
+                        });
                     }
                     rows.push(FrameQualityCapability {
                         video_codec,
@@ -338,5 +336,47 @@ mod tests {
         assert_eq!(dual.select(1, false, 3).max_frame_quality, 4);
         assert!(dual.hardware(true, 1, false));
         assert!(!dual.hardware(true, 3, false));
+    }
+
+    fn cap(width: i32, height: i32) -> CodecCapability {
+        CodecCapability {
+            video_codec: 2,
+            width,
+            height,
+            chroma_sampling: 1,
+            bit_depth: 8,
+            codec_impl: 1,
+        }
+    }
+
+    #[test]
+    fn negotiates_dimensions_componentwise_not_lexicographically() {
+        let remote = DeviceCapability {
+            video_codec_capability: vec![cap(3840, 1080)],
+            ..Default::default()
+        };
+        let local = DeviceCapability {
+            video_codec_capability: vec![cap(3840, 2160)],
+            ..Default::default()
+        };
+        let dual = DualCapability::negotiate(&local, remote);
+        let selected = dual.select(1, false, 0);
+        assert_eq!(selected.result, 0);
+        assert_eq!(selected.max_frame_quality, 2);
+        assert_eq!((selected.max_width, selected.max_height), (1920, 1080));
+
+        let remote_wide = DeviceCapability {
+            video_codec_capability: vec![cap(1920, 1080)],
+            ..Default::default()
+        };
+        let local_short = DeviceCapability {
+            video_codec_capability: vec![cap(2560, 720)],
+            ..Default::default()
+        };
+        let dual = DualCapability::negotiate(&local_short, remote_wide);
+        let selected = dual.select(1, false, 0);
+        assert_eq!(selected.result, 0);
+        assert_eq!(selected.max_frame_quality, 1);
+        assert_eq!((selected.max_width, selected.max_height), (1280, 720));
     }
 }

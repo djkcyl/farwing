@@ -162,6 +162,7 @@ impl Store {
             record.terminal_local,
         ))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
         allowed: bool,

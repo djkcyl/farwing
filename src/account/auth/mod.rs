@@ -36,6 +36,8 @@ pub(crate) fn enroll_resident() -> Result<()> {
     )?;
     crate::features::host::transfer_guest_settings(&identity.client_identity()?.client_id, true)?;
     crate::features::host::displays::transfer_preferences(true)?;
+    crate::features::host::privacy_screen::transfer_preferences(true)?;
+    crate::features::host::system_controls::transfer_preferences(true)?;
     std::fs::write(vault::root()?.join("enabled"), b"OpenUUYC unattended v1\n")?;
     SecretEntry::new(SERVICE, SESSION_ACCOUNT)?.clear_portable()?;
     Ok(())
@@ -72,6 +74,8 @@ pub(crate) fn restore_portable() -> Result<()> {
     SecretEntry::new(SERVICE, SESSION_ACCOUNT)?.restore_portable()?;
     SecretEntry::new(SERVICE, generation::ACCOUNT)?.restore_portable()?;
     crate::features::host::displays::transfer_preferences(false)?;
+    crate::features::host::privacy_screen::transfer_preferences(false)?;
+    crate::features::host::system_controls::transfer_preferences(false)?;
     Ok(())
 }
 
@@ -458,13 +462,12 @@ fn session_store_lock() -> Result<std::fs::File> {
 }
 
 fn credential_store_lock(filename: &str) -> Result<std::fs::File> {
-    let base = crate::platform::paths::local_app_data()
-        .context("用户数据目录不可用，无法协调登录态存储")?;
-
     let directory = if crate::platform::host_service::vault::applies()? {
         crate::platform::host_service::vault::root()?
     } else {
-        base.join("openuuyc")
+        crate::platform::paths::local_app_data()
+            .context("用户数据目录不可用，无法协调登录态存储")?
+            .join("openuuyc")
     };
     std::fs::create_dir_all(&directory).context("create session coordination directory")?;
     let mut options = std::fs::OpenOptions::new();

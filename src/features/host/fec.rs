@@ -1,8 +1,14 @@
 //! UU RS-FEC sender, using the already validated systematic CM256 implementation.
-use crate::transport::rsfec::{RsFecConfig, cm256_encode_repairs, zero_mutable_extensions};
-use anyhow::{Context, Result, ensure};
+use crate::transport::rsfec::{
+    RsFecConfig, cm256_encode_repairs, zero_mutable_extensions_in_place,
+};
+use anyhow::{Result, ensure};
 use std::collections::HashMap;
-use webrtc::{interceptor::stream_info::StreamInfo, rtp::packet::Packet, util::marshal::Marshal};
+use webrtc::{
+    interceptor::stream_info::StreamInfo,
+    rtp::packet::Packet,
+    util::marshal::{Marshal, MarshalSize},
+};
 
 // T542CF4 tables in the current V4.7.3 SDK. Only reachable low-RTT rows are kept.
 const HIGH: &[u8; 109 * 256] = include_bytes!("fec-high-rtt.bin");
@@ -33,8 +39,7 @@ impl Sender {
                 let preserve = match e.uri.as_str() {
                     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
                     | "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"
-                    | "urn:ietf:params:rtp-hdrext:toffset"
-                    | "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay" => 0,
+                    | "urn:ietf:params:rtp-hdrext:toffset" => 0,
                     "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => 7,
                     _ => return None,
                 };
@@ -63,18 +68,21 @@ impl Sender {
         rtt_ms: u64,
         fps: u32,
     ) -> Result<Option<Block>> {
-        let raw = packet.marshal()?;
-        ensure!(raw.len() + 2 <= 1500, "RSFEC source exceeds shard capacity");
-        let raw = zero_mutable_extensions(&raw, &self.mutable)
-            .context("RSFEC source extensions invalid")?;
+        let raw_len = packet.marshal_size();
+        ensure!(raw_len + 2 <= 1500, "RSFEC source exceeds shard capacity");
+        let mut shard = vec![0u8; raw_len + 2];
+        let written = packet.marshal_to(&mut shard[2..])?;
+        shard.truncate(written + 2);
+        shard[..2].copy_from_slice(&(written as u16).to_be_bytes());
+        ensure!(
+            zero_mutable_extensions_in_place(&mut shard[2..], &self.mutable),
+            "RSFEC source extensions invalid"
+        );
         if self.sources.first().is_some_and(|(base, _)| {
             packet.header.sequence_number.wrapping_sub(*base) as usize >= self.max_k
         }) {
             self.clear();
         }
-        let mut shard = Vec::with_capacity(raw.len() + 2);
-        shard.extend_from_slice(&(raw.len() as u16).to_be_bytes());
-        shard.extend_from_slice(&raw);
         self.sources.push((packet.header.sequence_number, shard));
         self.keyframe |= keyframe;
         self.frames += u32::from(packet.header.marker);
@@ -100,6 +108,11 @@ impl Sender {
         let mut desired = table[(k - 1) * 256 + loss] as usize;
         if !self.keyframe && rtt_ms < 20 {
             desired = 0;
+        }
+        if desired == 0 {
+            self.frames = 0;
+            self.keyframe = false;
+            return Ok(None);
         }
         // Thresholds are quantized to /256 by T1EAD1A before T542CF4.
         let floor = ((k * 12 + 128) >> 8).max(1);
@@ -168,11 +181,68 @@ impl Block {
             .into_iter()
             .enumerate()
             .map(|(i, repair)| {
-                let mut payload = header.clone();
+                let mut payload = Vec::with_capacity(header.len() + repair.len());
+                payload.extend_from_slice(&header);
                 payload[4] = (k + i) as u8;
-                payload.extend(repair);
+                payload.extend_from_slice(&repair);
                 payload
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::rtp::header::Header;
+
+    fn test_sender() -> Sender {
+        Sender::new(&StreamInfo {
+            sdp_fmtp_line: "max-k=109;repair-window=10000000;rtx-as-source=1".into(),
+            ..Default::default()
+        })
+    }
+
+    fn test_packet(seq: u16, marker: bool) -> Packet {
+        Packet {
+            header: Header {
+                version: 2,
+                payload_type: 98,
+                sequence_number: seq,
+                timestamp: 90_000,
+                ssrc: 0x1234_5678,
+                marker,
+                ..Default::default()
+            },
+            payload: vec![0xAA; 800].into(),
+        }
+    }
+
+    #[test]
+    fn zero_loss_or_low_rtt_non_keyframe_skips_fec_block() {
+        let mut sender = test_sender();
+        for seq in 0..10u16 {
+            let block = sender
+                .push(&test_packet(seq, seq == 9), false, 0.0, 50, 60)
+                .unwrap();
+            assert!(block.is_none(), "0% loss must not emit RS-FEC repair block");
+        }
+        for seq in 10..20u16 {
+            let block = sender
+                .push(&test_packet(seq, seq == 19), false, 0.05, 10, 60)
+                .unwrap();
+            assert!(
+                block.is_none(),
+                "RTT < 20ms non-keyframe must not emit RS-FEC repair block"
+            );
+        }
+        let mut emitted = None;
+        for seq in 20..30u16 {
+            emitted = sender
+                .push(&test_packet(seq, seq == 29), false, 0.05, 50, 60)
+                .unwrap();
+        }
+        let block = emitted.expect("5% loss at 50ms RTT must emit RS-FEC block");
+        assert!(block.desired >= 1);
     }
 }

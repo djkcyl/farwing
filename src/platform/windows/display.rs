@@ -126,6 +126,7 @@ pub(crate) fn active_displays() -> Result<Vec<ActiveDisplay>> {
     Ok(displays)
 }
 
+pub(crate) mod direct_display;
 pub(crate) mod recovery;
 pub(crate) mod topology;
 pub(crate) mod virtual_driver;

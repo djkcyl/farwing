@@ -230,11 +230,12 @@ fn encode_connect_options(
         push_bytes_field(&mut options, 4, &decoder);
     }
     if purpose == ControlPurpose::Viewing {
+        let vsync = u64::from(profile.local_display.refresh_hz.clamp(60, 144));
         for (width, height) in crate::media::local_display_dimensions() {
             let mut mode = Vec::new();
             push_varint_field(&mut mode, 1, u64::from(width));
             push_varint_field(&mut mode, 2, u64::from(height));
-            push_varint_field(&mut mode, 3, 60); // VirtualDisplayMode.VSync
+            push_varint_field(&mut mode, 3, vsync); // VirtualDisplayMode.VSync
             push_bytes_field(&mut options, 6, &mode);
         }
     }

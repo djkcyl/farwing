@@ -71,6 +71,12 @@ impl OutputStatus {
         self.notice_error = None;
         self.notice_suppressed = true;
     }
+
+    fn switching_device(&mut self) {
+        self.error = None;
+        self.notice_error = None;
+        self.notice_suppressed = false;
+    }
 }
 
 /// Each stream owns its first failure. Retired callbacks cannot fail a replacement.
@@ -353,7 +359,7 @@ impl AudioPlayback {
         }
         *selected = device;
         drop(selected);
-        lock(&self.0.shared.status).retrying();
+        lock(&self.0.shared.status).switching_device();
         self.0.shared.retry.store(true, Ordering::Release);
         let _ = self.ensure_worker();
         self.0.shared.notify_output();
@@ -477,10 +483,11 @@ struct Engine {
 
 impl Engine {
     fn new(shared: Arc<Shared>) -> Result<Self> {
+        let generation = shared.generation.load(Ordering::Acquire);
         Ok(Self {
             shared,
             receiver: neteq::Receiver::new()?,
-            generation: 0,
+            generation,
             seen: VecDeque::with_capacity(256),
             stats: neteq::Statistics::default(),
             blocks: 0,
@@ -929,10 +936,10 @@ fn output_worker(shared: Arc<Shared>) {
                 shared.clear_levels();
                 if !changed {
                     failures = failures.saturating_add(1);
-                }
-                lock(&shared.status).failed(error, failures >= 3);
-                if failures >= 3 {
-                    next_retry = Instant::now() + Duration::from_secs(5);
+                    lock(&shared.status).failed(error, failures >= 3);
+                    if failures >= 3 {
+                        next_retry = Instant::now() + Duration::from_secs(5);
+                    }
                 }
             }
             if stream.is_none()

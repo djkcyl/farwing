@@ -78,28 +78,59 @@ impl Hevc {
         for nal in openuuyc_codec::syntax::h264::nal::AnnexBSplitter::new(data) {
             let header = NalHeader::parse(nal)?;
             ensure!(header.nuh_layer_id == 0, "layered HEVC unsupported");
-            let rbsp = strip_emulation_prevention(&nal[2..]);
             match header.nal_unit_type {
                 32 => {}
                 33 => {
+                    let rbsp = strip_emulation_prevention(&nal[2..]);
                     let s = SeqParameterSet::parse(&rbsp)?;
                     self.sps.insert(s.sps_id, s);
                 }
                 34 => {
+                    let rbsp = strip_emulation_prevention(&nal[2..]);
                     let p = PicParameterSet::parse(&rbsp)?;
                     self.pps.insert(p.pps_id, p);
                 }
                 0..=31 => {
-                    let mut bits = BitReader::new(&rbsp);
-                    let is_first = bits.u1()?;
-                    if (16..=23).contains(&header.nal_unit_type) {
-                        bits.u1()?;
-                    }
-                    let id = bits.ue()?;
-                    ensure!(id <= 63, "invalid HEVC PPS id");
-                    let p = self.pps.get(&(id as u8)).context("missing HEVC PPS")?;
+                    const SLICE_HEADER_PREFIX_BYTES: usize = 1024;
+                    let payload = &nal[2..];
+                    let parse_slice =
+                        |rbsp: &[u8]| -> Result<(u8, u8, SliceSegmentHeader, Option<u16>)> {
+                            let mut bits = BitReader::new(rbsp);
+                            let is_first = bits.u1()?;
+                            if (16..=23).contains(&header.nal_unit_type) {
+                                bits.u1()?;
+                            }
+                            let id = bits.ue()?;
+                            ensure!(id <= 63, "invalid HEVC PPS id");
+                            let pps_id = id as u8;
+                            let p = self.pps.get(&pps_id).context("missing HEVC PPS")?;
+                            let s = self.sps.get(&p.sps_id).context("missing HEVC SPS")?;
+                            let sh = SliceSegmentHeader::parse(rbsp, header.nal_unit_type, s, p)?;
+                            let rps_bits = if first.is_none() {
+                                ensure!(is_first != 0, "missing first HEVC slice");
+                                Some(inline_rps_bits(rbsp, header.nal_unit_type, s, p)?)
+                            } else {
+                                None
+                            };
+                            Ok((is_first, pps_id, sh, rps_bits))
+                        };
+                    let (is_first, pps_id, sh, rps_bits) =
+                        if payload.len() > SLICE_HEADER_PREFIX_BYTES {
+                            let prefix =
+                                strip_emulation_prevention(&payload[..SLICE_HEADER_PREFIX_BYTES]);
+                            match parse_slice(&prefix) {
+                                Ok(parsed) => parsed,
+                                Err(_) => {
+                                    let full = strip_emulation_prevention(payload);
+                                    parse_slice(&full)?
+                                }
+                            }
+                        } else {
+                            let full = strip_emulation_prevention(payload);
+                            parse_slice(&full)?
+                        };
+                    let p = self.pps.get(&pps_id).context("missing HEVC PPS")?;
                     let s = self.sps.get(&p.sps_id).context("missing HEVC SPS")?;
-                    let sh = SliceSegmentHeader::parse(&rbsp, header.nal_unit_type, s, p)?;
                     if let Some((old_nal, old, old_sps, old_pps, _)) = &first {
                         ensure!(
                             is_first == 0
@@ -113,9 +144,13 @@ impl Hevc {
                         );
                     }
                     if first.is_none() {
-                        ensure!(is_first != 0, "missing first HEVC slice");
-                        let rps_bits = inline_rps_bits(&rbsp, header.nal_unit_type, s, p)?;
-                        first = Some((header, sh, s.clone(), p.clone(), rps_bits));
+                        first = Some((
+                            header,
+                            sh,
+                            s.clone(),
+                            p.clone(),
+                            rps_bits.expect("first slice parsed inline RPS bits"),
+                        ));
                     }
                     slices.push(nal);
                 }
@@ -133,7 +168,7 @@ impl Hevc {
             !self.fresh || kind.is_idr() || kind.is_bla() || kind.is_cra(),
             "waiting for HEVC random access after start/reset/failure"
         );
-        let no_rasl = kind.is_idr() || kind.is_bla() || (kind.is_cra() && self.fresh);
+        let mut no_rasl = kind.is_idr() || kind.is_bla() || (kind.is_cra() && self.fresh);
         if kind.is_idr() || kind.is_bla() || kind.is_cra() {
             self.no_rasl_output = no_rasl;
         }
@@ -166,13 +201,20 @@ impl Hevc {
             .max_dec_pic_buffering_minus1
             + 1;
         ensure!((1..=16).contains(&capacity), "invalid HEVC DPB size");
+        let mut cra_reset = false;
         if self.pool.as_ref().is_none_or(|pool| {
             pool.width != width
                 || pool.height != height
                 || pool.depth != depth
-                || pool.chroma != s.chroma_format_idc as u8
+                || pool.chroma != s.chroma_format_idc
                 || pool.dpb < capacity as usize
         }) {
+            if kind.is_cra() {
+                self.refs.clear();
+                no_rasl = true;
+                self.no_rasl_output = true;
+                cra_reset = true;
+            }
             ensure!(self.refs.is_empty(), "HEVC resize requires reference reset");
             self.pool = Some(
                 Pool::new(
@@ -181,14 +223,12 @@ impl Hevc {
                     width,
                     height,
                     depth,
-                    s.chroma_format_idc as u8,
+                    s.chroma_format_idc,
                     capacity as usize,
                 )
                 .map_err(|e| e.context(Failure::HardwareFailure))?,
             );
         }
-        let pool = self.pool.as_ref().unwrap();
-        let current = Arc::new(pool.lease(false)?);
         let max_lsb = 1u32 << (s.log2_max_pic_order_cnt_lsb_minus4 + 4);
         let poc = self.poc.derive(
             kind,
@@ -223,7 +263,9 @@ impl Hevc {
             cycle = if i == 0 || i == sh.num_long_term_sps.unwrap_or(0) as usize {
                 entry.delta_poc_msb_cycle_lt
             } else {
-                cycle + entry.delta_poc_msb_cycle_lt
+                cycle
+                    .checked_add(entry.delta_poc_msb_cycle_lt)
+                    .context("HEVC long-term MSB cycle overflow")?
             };
             let (lsb, used) = match entry.source {
                 SliceLongTermRefPicSource::Sps { lt_idx_sps } => {
@@ -297,6 +339,9 @@ impl Hevc {
         for r in &mut self.refs {
             r.long = keep.iter().any(|p| p.0 == r.poc && p.1);
         }
+        // Lease AFTER RPS pruning so expired reference surfaces are released first.
+        let pool = self.pool.as_ref().unwrap();
+        let current = Arc::new(pool.lease(false)?);
         self.report = self.report.wrapping_add(1).max(1);
         let mut v = parameters(
             &s,
@@ -359,6 +404,8 @@ impl Hevc {
                 .max_num_reorder_pics,
             sequence_start: if kind.is_idr() || kind.is_bla() {
                 Some(sh.no_output_of_prior_pics_flag.unwrap_or(false))
+            } else if cra_reset {
+                Some(false)
             } else {
                 None
             },

@@ -31,7 +31,7 @@ pub(super) struct FrameTiming {
 }
 
 pub(super) struct DecodedForwardContext<'a> {
-    pub(super) frame_queue: &'a Mutex<Option<DecodedVideoFrame>>,
+    pub(super) frame_queue: &'a Mutex<VecDeque<DecodedVideoFrame>>,
     pub(super) frame_wake: &'a FrameWake,
     pub(super) performance: &'a PerformanceMonitor,
     pub(super) receiver_feedback: &'a mpsc::UnboundedSender<VideoReceiverFeedback>,
@@ -105,7 +105,7 @@ impl DecoderCutoverState {
             && self.current_width != 0
             && self.current_height != 0
             && (next_width != self.current_width || next_height != self.current_height);
-        let cutover = frame.keyframe || source_changed || content_changed;
+        let cutover = source_changed || content_changed;
 
         if self.waiting_for_keyframe {
             if !frame.keyframe {
@@ -140,7 +140,7 @@ impl DecoderCutoverState {
             || source_changed
             || (self.current_content_type != 0 && content_changed)
             || resolution_changed;
-        let reset_decoder = frame.keyframe && (self.pressure_recovery || cutover);
+        let reset_decoder = frame.keyframe && hard_reset;
         if reset_decoder {
             self.generation = self.generation.wrapping_add(1);
             self.pressure_recovery = false;
@@ -227,8 +227,11 @@ pub(super) fn decoder_manager(
     tracing::debug!(codec = ?config.codec, decoder = ?config.decoder,
         "native decoder initialization deferred until the first frame's parameter sets");
     let mut active_codec = config.codec;
-    // Only log the format when it actually changes, not once per frame.
-    let mut last_format_label: Option<String> = None;
+    // Only log and report the format when it actually changes, not once per frame.
+    let mut last_reported_format: Option<(
+        VideoCodec,
+        crate::media::video_format::VideoFormatSignature,
+    )> = None;
     // Open against real SPS/PPS/VPS and coded dimensions. The local display
     // is only a startup hint, not the compressed stream's allocation geometry.
     let mut pool: Option<DecoderPool> = None;
@@ -249,7 +252,8 @@ pub(super) fn decoder_manager(
                 timings.clear();
                 inflight.clear();
                 cutover_state.replace_instance();
-                mutex_lock(&frame_queue).take();
+                mutex_lock(&frame_queue).clear();
+                performance.set_presentation_queue_frames(0);
                 config.decode_idle.send_replace(epoch);
             }
             match video_source.try_recv() {
@@ -302,9 +306,13 @@ pub(super) fn decoder_manager(
         let frame_id = frame.frame_id;
         let keyframe = frame.keyframe;
         let timestamp = frame.rtp_timestamp;
-        let format = frame
-            .parameter_format
-            .or_else(|| parse_stream_format(frame.codec, &frame.data));
+        let format = frame.parameter_format.or_else(|| {
+            if keyframe || pool.is_none() {
+                parse_stream_format(frame.codec, &frame.data)
+            } else {
+                None
+            }
+        });
         if pool.is_none() {
             if startup_sender.is_none() && !keyframe {
                 completion.complete(VideoDecodeResult::RequestKeyframe);
@@ -346,6 +354,7 @@ pub(super) fn decoder_manager(
                     let opened_pool = DecoderPool::new(
                         decoder,
                         frame.codec,
+                        format,
                         width,
                         height,
                         config.frame_rate,
@@ -372,19 +381,6 @@ pub(super) fn decoder_manager(
             .color_space
             .map(|color| color.rendering())
             .unwrap_or_default();
-        // Bit depth controls sample precision, not the transfer function.
-        // Preserve explicit SDR/PQ metadata through to the renderer.
-        timings.push_back(FrameTiming {
-            is_new_picture: frame.is_new_picture,
-            color: render_color,
-            rtp_timestamp: timestamp,
-            received_at: frame.received_at,
-            assembled_at: frame.assembled_at,
-            submitted_at,
-            rotation: frame.rotation,
-            keyframe,
-            sender_timing: frame.sender_timing,
-        });
 
         let parameters = if keyframe {
             extract_parameter_sets(frame.codec, &frame.data).unwrap_or_default()
@@ -407,7 +403,7 @@ pub(super) fn decoder_manager(
             completion.complete(result);
             continue;
         }
-        if let Some(callback_result) = pool.callback_result() {
+        if let Some(callback_result) = pool.take_callback_result() {
             let transition = pool.complete(callback_result, keyframe, format);
             config
                 .software_decode
@@ -428,19 +424,19 @@ pub(super) fn decoder_manager(
         }
         if frame.codec != active_codec {
             active_codec = frame.codec;
-            last_format_label = None;
+            last_reported_format = None;
             performance.set_video_codec(match active_codec {
                 VideoCodec::H264 => "H.264/AVC",
                 VideoCodec::H265 => "H.265/HEVC",
                 VideoCodec::Av1 => "AV1",
             });
         }
-        if let Some(format) = format {
+        if let Some(format) = format
+            && last_reported_format != Some((active_codec, format))
+        {
+            last_reported_format = Some((active_codec, format));
             let label = video_format_label(active_codec, format);
-            if last_format_label.as_deref() != Some(label.as_str()) {
-                tracing::info!(format = %label, "video format in use");
-                last_format_label = Some(label.clone());
-            }
+            tracing::info!(format = %label, "video format in use");
             performance.set_video_format(label);
         }
 
@@ -477,6 +473,19 @@ pub(super) fn decoder_manager(
         }
 
         if !cutover.drop_frame && result == VideoDecodeResult::Decoded {
+            // Bit depth controls sample precision, not the transfer function.
+            // Preserve explicit SDR/PQ metadata through to the renderer.
+            timings.push_back(FrameTiming {
+                is_new_picture: frame.is_new_picture,
+                color: render_color,
+                rtp_timestamp: timestamp,
+                received_at: frame.received_at,
+                assembled_at: frame.assembled_at,
+                submitted_at,
+                rotation: frame.rotation,
+                keyframe,
+                sender_timing: frame.sender_timing,
+            });
             let decode_token = cutover_state.token(next_decoder_frame_index);
             next_decoder_frame_index = next_decoder_frame_index.wrapping_add(1);
             inflight.insert(decode_token, timestamp);
@@ -511,7 +520,7 @@ pub(super) fn decoder_manager(
             } else if inflight.contains_key(&decode_token)
                 && cutover_state.note_inflight_pressure(inflight.len(), keyframe)
             {
-                result = VideoDecodeResult::RequestKeyframe;
+                result = VideoDecodeResult::DecodedRequestKeyframe;
                 tracing::warn!(
                     inflight = inflight.len(),
                     "UU decoder inflight pressure requests keyframe"
@@ -786,26 +795,29 @@ pub(super) fn forward_decoded_frames(
             continue;
         }
         let mut queue = mutex_lock(context.frame_queue);
-        let replaced = queue.replace(DecodedVideoFrame {
-            is_new_picture: timing.is_new_picture,
-            width: image.width,
-            height: image.height,
-            surface,
-            color: timing.color,
-            received_at: timing.received_at,
-            decoded_at,
-            assembly_delay: timing.assembled_at.duration_since(timing.received_at),
-            input_queue_delay: timing.submitted_at.duration_since(timing.assembled_at),
-            decode_pipeline_delay: decoded_at.duration_since(timing.submitted_at),
-            rotation: timing.rotation,
-            sender_timing: timing.sender_timing,
-        });
-        context.performance.set_presentation_queue_frames(1);
+        let evicted = super::push_decoded_frame(
+            &mut queue,
+            DecodedVideoFrame {
+                is_new_picture: timing.is_new_picture,
+                width: image.width,
+                height: image.height,
+                surface,
+                color: timing.color,
+                received_at: timing.received_at,
+                decoded_at,
+                assembly_delay: timing.assembled_at.duration_since(timing.received_at),
+                input_queue_delay: timing.submitted_at.duration_since(timing.assembled_at),
+                decode_pipeline_delay: decoded_at.duration_since(timing.submitted_at),
+                rotation: timing.rotation,
+                sender_timing: timing.sender_timing,
+            },
+            context.performance,
+        );
         drop(queue);
-        if replaced.is_some() {
+        if evicted.is_some() {
             context.performance.record_dropped_present_frame();
         }
-        drop(replaced);
+        drop(evicted);
         context.frame_wake.notify();
     }
 }

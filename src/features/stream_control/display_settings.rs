@@ -42,7 +42,6 @@ pub struct RemoteDisplayInfo {
     pub dpis: Vec<u32>,
     pub screen_type: i32,
     pub builtin_screen_type: i32,
-    pub dpr: f64,
     pub resolution_type: i32,
     pub left: i32,
     pub top: i32,
@@ -91,11 +90,6 @@ impl RemoteDisplayInfo {
             dpis,
             screen_type: screen.screen_type,
             builtin_screen_type: screen.builtin_screen_type,
-            dpr: if screen.dpr.is_finite() {
-                screen.dpr
-            } else {
-                0.0
-            },
             resolution_type: screen.resolution_type,
             left: rect.left,
             top: rect.top,
@@ -134,10 +128,15 @@ enum Step {
     Dpi(u32),
 }
 
+const DISPLAY_CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const DISPLAY_CHANGE_ACK_MATCH_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
 struct Pending {
     generation: u64,
     sequence: i64,
     screens_generation: u64,
+    started_at: Instant,
+    acked: bool,
     step: Step,
     target_mode: Option<RemoteDisplayMode>,
     target_choice: Option<DisplayResolution>,
@@ -287,15 +286,31 @@ impl DisplayChanges {
         true
     }
     pub(super) fn ack(&mut self, sequence: i64, response: &PbCaptureSettingResponse) -> bool {
-        if !self.pending.values().any(|p| p.sequence == sequence) {
+        let Some(id) = self
+            .pending
+            .iter()
+            .find(|(_, p)| p.sequence == sequence)
+            .map(|(id, _)| *id)
+        else {
             return false;
-        }
-        // G BB6970 passes no seq output for supported modes; BB5FC0 does
-        // not register the DPI seq either. G 59F3A0 only handles registered
-        // special-display requests. Ordinary replies never drive a new request.
+        };
+        let mut rejected = None;
         for error in &response.errors {
-            tracing::debug!(sequence, code = error.error_code, detail = %format_pb_error(error.clone()),
-                "ordinary display reply; screen reports determine observed state");
+            tracing::debug!(
+                sequence,
+                code = error.error_code,
+                detail = %format_pb_error(error.clone()),
+                "ordinary display reply; screen reports determine observed state"
+            );
+            if !matches!(error.error_code, 0 | -3 | -6) && rejected.is_none() {
+                rejected = Some(format_pb_error(error.clone()));
+            }
+        }
+        if let Some(reason) = rejected {
+            let pending = self.pending.remove(&id).expect("matched display operation");
+            self.finish(id, &pending, Some(format!("远端拒绝显示设置：{reason}")));
+        } else if let Some(pending) = self.pending.get_mut(&id) {
+            pending.acked = true;
         }
         true
     }
@@ -431,6 +446,8 @@ impl StreamControlHandle {
             generation: state.protocol_generation,
             sequence,
             screens_generation: state.screens_generation,
+            started_at: Instant::now(),
+            acked: false,
             step,
             target_mode: resolution.map(|(mode, _)| mode),
             target_choice: request.resolution,
@@ -515,9 +532,10 @@ impl StreamControlHandle {
         Ok(sequence)
     }
 
-    pub(super) fn drive_display_changes(&self, state: &mut StreamControlState) {
+    pub(super) fn drive_display_changes(&self, state: &mut StreamControlState) -> bool {
         state.display_changes.report_generation = state.screens_generation;
         let operations = std::mem::take(&mut state.display_changes.pending);
+        let mut changed = false;
         for (id, pending) in operations {
             let screen = state.screens.iter().find(|s| s.id == id);
             let failure = if pending.generation != state.protocol_generation
@@ -531,6 +549,7 @@ impl StreamControlHandle {
             };
             if let Some(failure) = failure {
                 state.display_changes.finish(id, &pending, Some(failure));
+                changed = true;
                 continue;
             }
             let info = &screen.expect("screen checked").display;
@@ -538,6 +557,7 @@ impl StreamControlHandle {
                 Step::Resolution(mode, _) => info.current == mode,
                 Step::Dpi(dpi) => info.current_dpi == dpi,
             };
+            let elapsed = pending.started_at.elapsed();
             if state.screens_generation > pending.screens_generation && matches {
                 tracing::info!(
                     screen_id = id,
@@ -545,6 +565,19 @@ impl StreamControlHandle {
                     "display setting confirmed by remote screen state"
                 );
                 state.display_changes.finish(id, &pending, None);
+                changed = true;
+            } else if pending.acked && matches && elapsed >= DISPLAY_CHANGE_ACK_MATCH_SETTLE {
+                tracing::info!(
+                    screen_id = id,
+                    sequence = pending.sequence,
+                    "display setting confirmed by RPC acceptance matching current mode"
+                );
+                state.display_changes.finish(id, &pending, None);
+                changed = true;
+            } else if elapsed >= DISPLAY_CHANGE_TIMEOUT {
+                let failure = (!matches).then(|| "等待远端确认显示设置超时".to_owned());
+                state.display_changes.finish(id, &pending, failure);
+                changed = true;
             } else {
                 state.display_changes.pending.insert(id, pending);
             }
@@ -559,5 +592,6 @@ impl StreamControlHandle {
             .display_changes
             .status
             .retain(|id, _| state.screens.iter().any(|s| s.id == *id));
+        changed
     }
 }

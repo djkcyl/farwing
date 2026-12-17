@@ -13,12 +13,28 @@ pub(crate) struct WindowMoveState {
     dragging: bool,
 }
 
+impl WindowMoveState {
+    #[allow(
+        dead_code,
+        reason = "Windows calls cancel() directly; Linux shares the state API."
+    )]
+    pub(crate) fn cancel(&mut self) {
+        self.dragging = false;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WindowResizeState {
     dragging: bool,
     pub(crate) min_size: Option<PhysicalSize<u32>>,
     /// The compositor decides the new size, so nothing is requested up front.
     pub(crate) requested_render_size: Option<PhysicalSize<u32>>,
+}
+
+impl WindowResizeState {
+    pub(crate) fn cancel(&mut self) {
+        self.dragging = false;
+    }
 }
 
 pub(crate) fn cancel_pointer_operation(

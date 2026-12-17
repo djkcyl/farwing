@@ -7,12 +7,12 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 ## 下载与使用
 
 - **下载**：Windows x64 从上游 [Releases](https://github.com/djkcyl/farwing/releases) 下载，Linux 从本 fork 的 Release（deb / 压缩包）或本地 AUR 配方安装。支持扫码/短信登录并与官方端互通；无需登录也可在登录页开启“接受远程协助”。
-- **版本**：最新稳定版 [v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)，最新测试版 [v1.0.2-beta.12](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.12)（可在「关于」开启“允许测试版”接收提醒）。
-- **兼容性提示**：协议基线已升级至 `4.50.0.6652` / SDK `V4.16.1`。旧构建连接官方端若提示“客户端版本太低”，请更新到新版并完全退出旧进程后重启。从 `alpha.6` 或更早版本升级需重新登录，并手动删除旧设备条目。
+- **版本**：最新稳定版 [v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)，最新测试版 [v1.0.2-beta.15](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.15)（可在「关于」开启“允许测试版”接收提醒）。
+- **兼容性提示**：协议基线已升级至 `4.51.0.7252` / SDK `V5.1.6`。旧构建连接官方端若提示“客户端版本太低”，请更新到新版并完全退出旧进程后重启。从 `alpha.6` 或更早版本升级需重新登录，并手动删除旧设备条目。
 
 ## Windows / Linux 功能矩阵
 
-对应本分支（v1.0.2-beta.12 + Linux 移植）在各平台与角色下的能力。实际可用功能受双方能力、权限与当前账号权益限制（由主控同步账号权益，购买/续费请通过官方客户端）。
+对应本分支（[v1.0.2-beta.15](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.15) + Linux 移植）在各平台与角色下的能力：对齐官方 4.51 协议与能力协商，新增隐私屏保与关闭显示屏（含云端屏保管理、本机物理键鼠屏蔽及 `Ctrl+Alt+Shift+P` 紧急退出锁屏）、远端静音与断连自动锁屏、主控 PC 触摸透传，以及 Windows 企业版/专业工作站版系统原生显示器专用化接管。实际可用功能受双方能力、权限与当前账号权益限制（由主控同步账号权益，购买/续费请通过官方客户端）。
 
 图例：✅ 支持，⚠️ 部分支持或有前提，❌ 不支持，— 不涉及。Linux 的安装、权限与运行前提见 [构建 → Linux](#linux)。
 
@@ -30,12 +30,14 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 | 4:4:4 真彩 | ✅ | ✅ 硬编 | ⚠️ H.264 软解（最高 4K） | ⚠️ 仅 NVENC | ⚠️ 仅 NVENC |
 | 键盘与鼠标 | ✅ 组合键、光标同步、相对/绝对鼠标、可选节流 | ✅ | ✅ 同左 | ✅ XTest（免设置） | ⚠️ uinput 需权限（否则仅 XWayland）；绝对定位需 xdg-output |
 | 手柄与震动 | ❌ | ❌ | ✅ 最多 4 个标准手柄（连支持手柄的官方被控） | ❌ | ❌ |
-| 触摸（多点） | ⚠️ OpenUUYC 被控当前屏原生多点，其余单指模拟 | ✅ 原生多点 | ⚠️ 同 Windows 主控 | ⚠️ 单指模拟 | ⚠️ 单屏未旋转时多点 |
+| 触摸（多点） | ✅ Windows 触摸屏原生多点透传（可开关，不支持时回退鼠标） | ✅ 原生多点 | ⚠️ 支持“触摸屏原生透传”开关（当前屏原生多点，其余单指模拟） | ⚠️ 单指模拟 | ⚠️ 单屏未旋转时多点 |
 | 移动端输入法文字输入 | — | ✅ | — | ✅ XTest | ⚠️ 虚拟键盘协议（GNOME 回退 XTest） |
 | 快捷键与按键拦截 | ✅ 自定义/全局快捷键、拦截本机快捷键 | — | ⚠️ 快捷键仅播放窗聚焦时生效；拦截需 Xorg 抓键盘或合成器协议 | — | — |
 | 多屏与设备切换 | ✅ 切屏、标签拖出独立窗口、播放中切设备 | ✅ 多屏采集 | ⚠️ 切屏、标签拖出独立窗口（仅硬解；Wayland 摆位由合成器定）、播放中切设备（未实测） | ✅ | ✅ 门户需共享多屏 |
 | 分辨率 / DPI / 1:1 像素 | ✅ 远端调整、本地拉伸、1:1 像素 | ✅ | ⚠️ 远端调整、本地拉伸；无 1:1 像素（置灰） | ⚠️ 仅 RandR 分辨率，无 DPI | ⚠️ 物理屏不可改，虚拟屏经 niri；无 DPI |
-| 虚拟屏 / 超级屏 / 无屏兜底 | ✅ 操作远端 | ✅ 需显示驱动 | ✅ 操作远端 | ❌ | ⚠️ 仅 niri（内核 ≥ 6.19 且启用 `openuuyc-vkms`） |
+| 虚拟屏 / 超级屏 / 无屏兜底 | ✅ 操作远端 | ✅ 需显示驱动；企业版/专业工作站版支持原生显示器专用化接管物理屏 | ✅ 操作远端 | ❌ | ⚠️ 仅 niri（内核 ≥ 6.19 且启用 `openuuyc-vkms`） |
+| 隐私屏保与关闭显示屏 | ✅ 顶栏切换模式及管理云端屏保 | ✅ 隐私屏保（需后台服务 `TokenUIAccess` 及 Win10 2004+）；关闭显示屏（需虚拟显示驱动，屏蔽本机物理键鼠并保留 `Ctrl+Alt+Shift+P` 紧急退出锁屏） | ✅ 同左（自定义屏保选图需 `zenity` / `kdialog`） | ❌ 无捕获排除遮罩与物理屏隔离 | ❌ 同左 |
+| 远端静音与断连自动锁屏 | ✅ 顶栏隐私面板快捷开关 | ✅ WASAPI 会话静音恢复与断连自动锁屏 | ✅ 同左 | ⚠️ 静音需 `pactl` / `wpctl`；断连锁屏经 logind | ⚠️ 同左 |
 | 桌面声音与仅音频连接 | ✅ 播放、调音质、仅音频模式 | ✅ | ✅ Pulse / PipeWire / ALSA | ✅ 录监听源 | ✅ 录监听源 |
 | 麦克风 / 虚拟声卡 | ✅ 发送麦克风 | ⚠️ 选装测试签名驱动 | ✅ 发送麦克风 | ❌ 无虚拟声卡 | ❌ 无虚拟声卡 |
 | 剪贴板 | ✅ 文字/富文本/图片/文件；标题栏开关 | ✅ 同左 | ⚠️ 无富文本，文件经 FUSE；标题栏开关 | ⚠️ 无富文本，文件经 FUSE | ⚠️ 同左，图片可能无法到 XWayland |
@@ -167,7 +169,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now openuuyc-vkms.socket
 - **终端（被控 / 主控）**：
   - 被控终端默认关闭（root 不可用），shell 跑在 pty 上断线保留，可在侧边栏「终端会话」页或 `OpenUUYC terminal [--list | --new [名字] | 编号]` 本地管理；本机新建的会话默认不对主控可见，需额外开启「允许主控接入本机终端会话」。
   - 主控终端经系统终端模拟器（优先 `$TERMINAL`）与 `$XDG_RUNTIME_DIR` 中转接入对端；该设备的观看窗口开启时不可用。
-- **休眠与电源**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`。
+- **休眠、电源与隐私控制**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`；被控端远端静音依赖 `pactl` 或 `wpctl`，断连自动锁屏经 `systemd-logind` 触发；主控端隐私面板上传自定义屏保图片需系统安装 `zenity` 或 `kdialog`。
 - **邀请链接与更新**：安装包通过 `openuuyc.desktop` 注册 `uuremote://`（可用 `xdg-mime default` 更改）；「关于」页检查本 fork Release，仅提醒并打开发布页，不自动安装。
 - **Gamescope 与手柄**：SteamOS 游戏模式将原生程序添加为非 Steam 游戏即可，无需兼容层；Linux 主控通过系统 SDL2（`sdl2-compat` / `libsdl2-2.0-0`，≥ 2.0.6，震动 ≥ 2.0.9）转发标准手柄，焦点位于播放窗口并开启远控输入后生效。
 - **环境变量与探测**：`OPENUUYC_CAPTURE` 指定采集顺序（如 `nvfbc`、`wlr`、`x11,portal`）；`OPENUUYC_BACKEND=gl|vulkan` 指定界面后端；`OPENUUYC_ZEROCOPY=1` 开启 VA-API dmabuf 零拷贝（仅 Intel 验证）；`OPENUUYC_CAPTURE_DMABUF=1` 与 `OPENUUYC_GPU_CONVERT=1` 为门户采集实验开关。零拷贝与 GPU 转换探测工具见 [`devtools/probes/`](devtools/probes/README.md)。

@@ -266,6 +266,11 @@ impl Microphone {
             23 => s.remote_active = true,
             24 => s.remote_active = false,
             27 => {
+                s.enabled = false;
+                s.confirmed = false;
+                s.remote_active = false;
+                s.pending = None;
+                s.error = Some("远端虚拟麦克风不可用".into());
                 self.0.generation.fetch_add(1, Ordering::AcqRel);
             }
             _ => return,
@@ -284,6 +289,8 @@ impl Microphone {
         s.confirmed = false;
         s.remote_active = false;
         s.pending = None;
+        s.faulted = false;
+        s.error = None;
         self.0.refresh(&s);
     }
     pub(crate) fn needs_cleanup(&self) -> bool {
@@ -375,6 +382,12 @@ impl Source for Microphone {
     fn send_error(&self, error: String) {
         lock(&self.0.state).error = Some(error);
     }
+    fn clear_send_error(&self) {
+        let mut s = lock(&self.0.state);
+        if s.enabled && s.confirmed && !s.faulted && s.error.is_some() {
+            s.error = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -397,6 +410,10 @@ impl CaptureAttempt {
 
 fn capture_owner(shared: Arc<Shared>) {
     let _ = shared.owner.set(std::thread::current());
+    #[cfg(windows)]
+    if let Err(error) = crate::platform::windows::audio_thread::initialize() {
+        tracing::warn!(%error, "microphone worker COM MTA initialization failed");
+    }
     let mut host = cpal::default_host();
     // As for playback: reconnect the PulseAudio host after a failure.
     let mut reconnect = false;
@@ -405,7 +422,8 @@ fn capture_owner(shared: Arc<Shared>) {
     let mut stream = None;
     let mut device_id = None;
     let mut generation = u64::MAX;
-    let mut failures = 0;
+    let mut failures = 0usize;
+    let mut next_retry = Instant::now();
     while !shared.stopped.load(Ordering::Acquire) {
         if std::mem::take(&mut reconnect) {
             host = cpal::default_host();
@@ -453,7 +471,14 @@ fn capture_owner(shared: Arc<Shared>) {
         }
         let device = match &selection {
             Some(id) => host.device_by_id(id).filter(DeviceTrait::supports_input),
-            None => host.default_input_device(),
+            None => host.default_input_device().and_then(|default| {
+                default
+                    .id()
+                    .ok()
+                    .and_then(|id| host.device_by_id(&id))
+                    .filter(DeviceTrait::supports_input)
+                    .or(Some(default))
+            }),
         };
         let id = device.as_ref().and_then(|d| d.id().ok());
         if next != generation || id != device_id {
@@ -473,6 +498,7 @@ fn capture_owner(shared: Arc<Shared>) {
             stream = None;
             attempt = Arc::new(CaptureAttempt::default());
             failures = 0;
+            next_retry = Instant::now();
             device_id = id;
             generation = next;
             shared.capturing.store(false, Ordering::Release);
@@ -497,8 +523,15 @@ fn capture_owner(shared: Arc<Shared>) {
             }
             shared.capturing.store(false, Ordering::Release);
             shared.peak.store(0, Ordering::Relaxed);
+            let delay = match failures {
+                0..=2 => Duration::from_millis(100),
+                3 => Duration::from_secs(1),
+                4 => Duration::from_secs(2),
+                _ => Duration::from_secs(5),
+            };
+            next_retry = Instant::now() + delay;
         }
-        if stream.is_none() && failures < 3 {
+        if stream.is_none() && Instant::now() >= next_retry {
             shared.capturing.store(false, Ordering::Release);
             attempt = Arc::new(CaptureAttempt::default());
             let result = device
@@ -535,15 +568,25 @@ fn capture_owner(shared: Arc<Shared>) {
                     if shared.current(generation) {
                         state.error = Some(format!("麦克风不可用：{e:#}"));
                     }
-                    failures += 1;
+                    failures = failures.saturating_add(1);
+                    let delay = match failures {
+                        0..=2 => Duration::from_millis(100),
+                        3 => Duration::from_secs(1),
+                        4 => Duration::from_secs(2),
+                        _ => Duration::from_secs(5),
+                    };
+                    next_retry = Instant::now() + delay;
                 }
             }
         }
-        std::thread::park_timeout(if stream.is_none() && failures < 3 {
-            Duration::from_millis(100)
+        let sleep_for = if stream.is_none() {
+            next_retry
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(50), Duration::from_secs(1))
         } else {
             Duration::from_secs(1)
-        });
+        };
+        std::thread::park_timeout(sleep_for);
     }
     drop(stream);
     shared.capturing.store(false, Ordering::Release);

@@ -200,6 +200,7 @@ pub(super) fn file_format(id: u32, name: &str) -> bool {
 /// cut there would let a remote file manager move the files off this machine.
 pub(super) fn supported(id: u32, name: &str, files: bool) -> bool {
     if name.eq_ignore_ascii_case("OpenUUYC.Clipboard.Remote")
+        || name.eq_ignore_ascii_case("UURemote.InboundClipboard.v1")
         || name.eq_ignore_ascii_case("DataObject")
         || name.eq_ignore_ascii_case("Ole Private Data")
     {

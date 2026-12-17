@@ -365,7 +365,7 @@ pub(crate) struct Request {
     pub header: Option<Header>,
     #[prost(
         oneof = "RequestKind",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31"
     )]
     pub which: Option<RequestKind>,
 }
@@ -429,6 +429,8 @@ pub(crate) enum RequestKind {
     Other29(bytes::Bytes),
     #[prost(bytes = "bytes", tag = "30")]
     Other30(bytes::Bytes),
+    #[prost(bytes = "bytes", tag = "31")]
+    Other31(bytes::Bytes),
 }
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct Response {
@@ -436,7 +438,7 @@ pub(crate) struct Response {
     pub header: Option<Header>,
     #[prost(
         oneof = "ResponseKind",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28"
     )]
     pub which: Option<ResponseKind>,
 }
@@ -492,6 +494,8 @@ pub(crate) enum ResponseKind {
     Other26(bytes::Bytes),
     #[prost(bytes = "bytes", tag = "27")]
     Other27(bytes::Bytes),
+    #[prost(bytes = "bytes", tag = "28")]
+    Other28(bytes::Bytes),
 }
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct Header {

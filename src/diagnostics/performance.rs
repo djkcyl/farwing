@@ -225,7 +225,7 @@ struct PerformanceInner {
     stream_switch: Mutex<Option<StreamSwitchState>>,
     stream_switch_active: AtomicBool,
     rates: Mutex<RateState>,
-    rtp_timing: Mutex<RtpTimingState>,
+    rtp_last_arrival_micros: AtomicU64,
     sample_events: ArrayQueue<PerformanceSampleEvent>,
     sample_state: Mutex<PerformanceSampleState>,
     snapshot_cache: Mutex<Option<(Instant, Arc<PerformanceSnapshot>)>>,
@@ -239,7 +239,6 @@ enum PerformanceSampleEvent {
     Received {
         rtp_timestamp: u32,
         assembled_at: Instant,
-        sending_delay_ms: Option<u16>,
     },
     Decoded {
         decoded_at: Instant,
@@ -266,9 +265,7 @@ struct FrameDelayPeriod {
     started_at: Option<Instant>,
     processing_sum_ms: u128,
     processing_count: u64,
-    sending_sum_ms: u128,
-    sending_count: u64,
-    published: Option<(u64, u64)>,
+    published: Option<u64>,
 }
 
 impl FrameDelayPeriod {
@@ -279,15 +276,11 @@ impl FrameDelayPeriod {
         }
         // UU GetStats reads integer averages and resets interval counters.
         // No samples means zero for that interval, not a held last-frame value.
-        self.published = Some((
-            (self.processing_sum_ms / u128::from(self.processing_count.max(1))) as u64,
-            (self.sending_sum_ms / u128::from(self.sending_count.max(1))) as u64,
-        ));
+        self.published =
+            Some((self.processing_sum_ms / u128::from(self.processing_count.max(1))) as u64);
         *start = now;
         self.processing_sum_ms = 0;
         self.processing_count = 0;
-        self.sending_sum_ms = 0;
-        self.sending_count = 0;
     }
 }
 
@@ -297,13 +290,8 @@ impl PerformanceSampleState {
             PerformanceSampleEvent::Received {
                 rtp_timestamp,
                 assembled_at,
-                sending_delay_ms,
             } => {
                 self.frame_period.advance(assembled_at);
-                if let Some(delay) = sending_delay_ms {
-                    self.frame_period.sending_sum_ms += u128::from(delay);
-                    self.frame_period.sending_count += 1;
-                }
                 self.source_receive_cadence.receive.record(assembled_at);
                 if let Some(previous) = self.source_receive_cadence.source_timestamp {
                     let ticks = i64::from(rtp_timestamp.wrapping_sub(previous) as i32);
@@ -451,12 +439,31 @@ struct LatencyState {
     frame_interval_sum_micros: u128,
 }
 
-struct RtpTimingState {
+/// Single-owner RFC 3550 Appendix A.8 RTP jitter tracker kept local to the
+/// video receive loop (zero per-packet mutex locks and immune to 6h 37m
+/// signed 32-bit timestamp wraparound).
+#[derive(Default)]
+pub(crate) struct RtpJitterTracker {
     last_arrival: Option<Instant>,
-    base_arrival: Option<Instant>,
-    base_timestamp: u32,
-    previous_transit_ticks: Option<f64>,
+    last_timestamp: u32,
     jitter_ticks: f64,
+}
+
+impl RtpJitterTracker {
+    pub(crate) fn record(&mut self, timestamp: u32, arrived_at: Instant) -> u64 {
+        if let Some(prev_arrival) = self.last_arrival {
+            let arrival_delta = arrived_at
+                .saturating_duration_since(prev_arrival)
+                .as_secs_f64()
+                * 90_000.0;
+            let rtp_delta = f64::from(timestamp.wrapping_sub(self.last_timestamp) as i32);
+            let delta = (arrival_delta - rtp_delta).abs();
+            self.jitter_ticks += (delta - self.jitter_ticks) / 16.0;
+        }
+        self.last_arrival = Some(arrived_at);
+        self.last_timestamp = timestamp;
+        (self.jitter_ticks * 1_000_000.0 / 90_000.0).clamp(0.0, u64::MAX as f64) as u64
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -640,13 +647,7 @@ impl PerformanceMonitor {
                     render_fps: 0.0,
                     actual_fps: 0.0,
                 }),
-                rtp_timing: Mutex::new(RtpTimingState {
-                    last_arrival: None,
-                    base_arrival: None,
-                    base_timestamp: 0,
-                    previous_transit_ticks: None,
-                    jitter_ticks: 0.0,
-                }),
+                rtp_last_arrival_micros: AtomicU64::new(u64::MAX),
                 sample_events: ArrayQueue::new(PERFORMANCE_SAMPLE_QUEUE_CAPACITY),
                 sample_state: Mutex::new(PerformanceSampleState {
                     latency: LatencyState {
@@ -736,25 +737,14 @@ impl PerformanceMonitor {
             .fetch_max(frames, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_video_rtp_arrival(&self, timestamp: u32) {
-        let now = Instant::now();
-        let mut timing = mutex_lock(&self.inner.rtp_timing);
-        timing.last_arrival = Some(now);
-        let Some(base_arrival) = timing.base_arrival else {
-            timing.base_arrival = Some(now);
-            timing.base_timestamp = timestamp;
-            return;
-        };
-        let arrival_ticks = now.duration_since(base_arrival).as_secs_f64() * 90_000.0;
-        let timestamp_ticks = f64::from(timestamp.wrapping_sub(timing.base_timestamp) as i32);
-        let transit_ticks = arrival_ticks - timestamp_ticks;
-        if let Some(previous) = timing.previous_transit_ticks {
-            let delta = (transit_ticks - previous).abs();
-            timing.jitter_ticks += (delta - timing.jitter_ticks) / 16.0;
-        }
-        timing.previous_transit_ticks = Some(transit_ticks);
-        let jitter_micros =
-            (timing.jitter_ticks * 1_000_000.0 / 90_000.0).clamp(0.0, u64::MAX as f64) as u64;
+    pub(crate) fn record_video_rtp_arrival_stats(&self, arrived_at: Instant, jitter_micros: u64) {
+        let elapsed_micros = arrived_at
+            .saturating_duration_since(self.inner.started_at)
+            .as_micros()
+            .min(u128::from(u64::MAX - 1)) as u64;
+        self.inner
+            .rtp_last_arrival_micros
+            .store(elapsed_micros, Ordering::Relaxed);
         self.inner
             .rtp_jitter_micros
             .store(jitter_micros, Ordering::Relaxed);
@@ -795,7 +785,6 @@ impl PerformanceMonitor {
         rtp_timestamp: u32,
         assembled_at: Instant,
         keyframe: bool,
-        sending_delay_ms: Option<u16>,
     ) {
         self.inner.received_frames.fetch_add(1, Ordering::Relaxed);
         self.inner
@@ -804,7 +793,6 @@ impl PerformanceMonitor {
         self.push_sample_event(PerformanceSampleEvent::Received {
             rtp_timestamp,
             assembled_at,
-            sending_delay_ms,
         });
 
         if self.inner.stream_switch_active.load(Ordering::Relaxed) {
@@ -1314,7 +1302,7 @@ impl PerformanceMonitor {
             .frame_period
             .published
             .filter(|_| measured_rtt != u64::MAX)
-            .map(|(processing, sending)| processing + sending + measured_rtt / 1000);
+            .map(|processing| processing + measured_rtt / 1000);
         let latency = sample_state.latency;
         let latency_count = latency.local_samples_micros.len();
         let local_average_ms = if latency_count == 0 {
@@ -1386,7 +1374,9 @@ impl PerformanceMonitor {
         let rtt_at = common.current_delay_observed_micros.load(Ordering::Relaxed);
         let rtt_at =
             (rtt_at != u64::MAX).then(|| common.started_at + Duration::from_micros(rtt_at));
-        let packet_at = mutex_lock(&self.inner.rtp_timing).last_arrival;
+        let packet_at_us = self.inner.rtp_last_arrival_micros.load(Ordering::Relaxed);
+        let packet_at = (packet_at_us != u64::MAX)
+            .then(|| self.inner.started_at + Duration::from_micros(packet_at_us));
         let receive_loss = mutex_lock(&self.inner.receive_loss).observation(now);
         let media_rtt_at = self
             .inner
@@ -1692,4 +1682,39 @@ fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtp_jitter_tracker_handles_32bit_signed_and_unsigned_wraparound() {
+        let mut tracker = RtpJitterTracker::default();
+        let t0 = Instant::now();
+        // Start just before 0x7FFF_FFFF (6h 37m at 90kHz) and step 3000 ticks (33.333ms) per frame.
+        let mut rtp = 0x7FFF_F000_u32;
+        for i in 0..40_u64 {
+            let arrived = t0 + Duration::from_micros(i * 33_333);
+            let jitter_us = tracker.record(rtp, arrived);
+            assert!(
+                jitter_us < 500,
+                "steady stream across 0x7FFF_FFFF wrap should not spike jitter (got {jitter_us}us at step {i})"
+            );
+            rtp = rtp.wrapping_add(3_000);
+        }
+        // Also cross 0xFFFF_FFFF -> 0x0000_0000 boundary (13h 15m).
+        let mut rtp = 0xFFFF_F000_u32;
+        let t1 = t0 + Duration::from_secs(10);
+        tracker = RtpJitterTracker::default();
+        for i in 0..40_u64 {
+            let arrived = t1 + Duration::from_micros(i * 33_333);
+            let jitter_us = tracker.record(rtp, arrived);
+            assert!(
+                jitter_us < 500,
+                "steady stream across 0xFFFF_FFFF wrap should not spike jitter (got {jitter_us}us at step {i})"
+            );
+            rtp = rtp.wrapping_add(3_000);
+        }
+    }
 }

@@ -126,6 +126,10 @@ impl GoogCcNetworkController {
         self.bandwidth_estimation
             .set_random_loss_no_backoff(random_loss);
     }
+
+    pub fn set_recovery_probe_allowed(&mut self, allowed: bool) {
+        self.probe_controller.set_recovery_probe_allowed(allowed);
+    }
     pub fn delay_state(&self) -> BandwidthUsage {
         self.delay_based_bwe.last_state()
     }
@@ -177,7 +181,8 @@ impl GoogCcNetworkController {
             limit_pacingfactor_by_upper_link_capacity_estimate: field_trials
                 .limit_pacing_factor_by_upper_link_capacity_estimate,
 
-            probe_controller: ProbeController::new(field_trials.probing_configuration.clone()),
+            probe_controller: ProbeController::new(field_trials.probing_configuration.clone())
+                .with_rapid_recovery(field_trials.rapid_recovery_experiment),
             congestion_window_pushback_controller: rate_control_settings
                 .use_congestion_window_pushback()
                 .then(|| CongestionWindowPushbackController::new(&field_trials)),
@@ -526,6 +531,14 @@ impl NetworkControllerInterface for GoogCcNetworkController {
         self.delay_based_bwe = DelayBasedBwe::new(&self.field_trials);
         self.bandwidth_estimation.on_route_change();
         self.probe_controller.reset(msg.at_time);
+        self.feedback_max_rtts.clear();
+        self.current_data_window = None;
+        self.lost_packets_since_last_loss_update = 0;
+        self.expected_packets_since_last_loss_update = 0;
+        self.first_packet_sent = false;
+        if let Some(ref mut cwnd) = self.congestion_window_pushback_controller {
+            *cwnd = CongestionWindowPushbackController::new(&self.field_trials);
+        }
         let mut update = NetworkControlUpdate {
             probe_cluster_configs: self.reset_constraints(msg.constraints),
             ..Default::default()
@@ -752,15 +765,15 @@ impl NetworkControllerInterface for GoogCcNetworkController {
         let max_recv_time = report
             .received_with_send_info()
             .map(|x| x.receive_time)
-            .max()
-            .unwrap();
-
-        for feedback in report.received_with_send_info() {
-            let feedback_rtt: TimeDelta = report.feedback_time - feedback.sent_packet.send_time;
-            let min_pending_time: TimeDelta = max_recv_time - feedback.receive_time;
-            let propagation_rtt: TimeDelta = feedback_rtt - min_pending_time;
-            max_feedback_rtt = std::cmp::max(max_feedback_rtt, feedback_rtt);
-            min_propagation_rtt = std::cmp::min(min_propagation_rtt, propagation_rtt);
+            .max();
+        if let Some(max_recv_time) = max_recv_time {
+            for feedback in report.received_with_send_info() {
+                let feedback_rtt: TimeDelta = report.feedback_time - feedback.sent_packet.send_time;
+                let min_pending_time: TimeDelta = max_recv_time - feedback.receive_time;
+                let propagation_rtt: TimeDelta = feedback_rtt - min_pending_time;
+                max_feedback_rtt = std::cmp::max(max_feedback_rtt, feedback_rtt);
+                min_propagation_rtt = std::cmp::min(min_propagation_rtt, propagation_rtt);
+            }
         }
 
         if max_feedback_rtt.is_finite() {
@@ -782,12 +795,14 @@ impl NetworkControllerInterface for GoogCcNetworkController {
             }
 
             let mut feedback_min_rtt: TimeDelta = TimeDelta::plus_infinity();
-            for packet_feedback in report.received_with_send_info() {
-                let pending_time: TimeDelta = max_recv_time - packet_feedback.receive_time;
-                let rtt: TimeDelta =
-                    report.feedback_time - packet_feedback.sent_packet.send_time - pending_time;
-                // Value used for predicting NACK round trip time in FEC controller.
-                feedback_min_rtt = std::cmp::min(rtt, feedback_min_rtt);
+            if let Some(max_recv_time) = max_recv_time {
+                for packet_feedback in report.received_with_send_info() {
+                    let pending_time: TimeDelta = max_recv_time - packet_feedback.receive_time;
+                    let rtt: TimeDelta =
+                        report.feedback_time - packet_feedback.sent_packet.send_time - pending_time;
+                    // Value used for predicting NACK round trip time in FEC controller.
+                    feedback_min_rtt = std::cmp::min(rtt, feedback_min_rtt);
+                }
             }
             if feedback_min_rtt.is_finite() {
                 self.bandwidth_estimation
@@ -828,16 +843,33 @@ impl NetworkControllerInterface for GoogCcNetworkController {
         let acknowledged_bitrate = self.acknowledged_bitrate_estimator.bitrate();
         self.bandwidth_estimation
             .set_acknowledged_rate(acknowledged_bitrate, report.feedback_time);
+        let mut probe_cluster_id = PacedPacketInfo::NOT_APROBE;
         for feedback in report.sorted_by_receive_time() {
-            if feedback.sent_packet.pacing_info.probe_cluster_id != PacedPacketInfo::NOT_APROBE {
-                self.probe_bitrate_estimator
-                    .handle_probe_and_estimate_bitrate(&feedback);
+            if feedback.sent_packet.pacing_info.probe_cluster_id != PacedPacketInfo::NOT_APROBE
+                && self
+                    .probe_bitrate_estimator
+                    .handle_probe_and_estimate_bitrate(&feedback)
+                    .is_some()
+            {
+                probe_cluster_id = feedback.sent_packet.pacing_info.probe_cluster_id;
             }
         }
 
         let mut probe_bitrate: Option<DataRate> = self
             .probe_bitrate_estimator
             .fetch_and_reset_last_estimated_bitrate();
+        // A controlled recovery probe tests upward headroom; if delay is Normal,
+        // do not let random Wi-Fi / cross-ISP jitter on the short probe burst
+        // overwrite the current estimate downward.
+        if let Some(current) = probe_bitrate {
+            if probe_cluster_id != PacedPacketInfo::NOT_APROBE
+                && self.probe_controller.is_recovery_probe_id(probe_cluster_id)
+                && self.delay_based_bwe.last_state() == BandwidthUsage::Normal
+                && current < self.delay_based_bwe.last_estimate()
+            {
+                probe_bitrate = None;
+            }
+        }
         match (probe_bitrate, self.estimate) {
             (Some(current), Some(estimate))
                 if self.ignore_probes_lower_than_network_estimate
@@ -898,6 +930,9 @@ impl NetworkControllerInterface for GoogCcNetworkController {
             // Update the estimate in the ProbeController, in case we want to probe.
             self.maybe_trigger_on_network_changed(&mut update, report.feedback_time);
         }
+
+        let mut startup_probes = self.probe_controller.on_first_feedback(report.feedback_time);
+        update.probe_cluster_configs.append(&mut startup_probes);
 
         let recovered_from_overuse = result.recovered_from_overuse;
 
@@ -2191,5 +2226,56 @@ mod test {
         }
         assert!(rtt.is_some());
         assert_eq!(rtt.unwrap().ms(), 2 * one_way_delay.ms());
+    }
+
+    #[test]
+    fn loss_only_transport_feedback_does_not_panic() {
+        let mut controller = create_controller(FieldTrials::default(), true);
+        let send_time = Timestamp::from_millis(200);
+        let feedback_time = Timestamp::from_millis(250);
+        let mut feedback = TransportPacketsFeedback {
+            feedback_time,
+            ..Default::default()
+        };
+        for seq in 1..=5 {
+            feedback.packet_feedbacks.push(PacketResult {
+                sent_packet: SentPacket {
+                    send_time: send_time + TimeDelta::from_millis(seq * 5),
+                    size: DataSize::from_bytes(1200),
+                    sequence_number: seq,
+                    ..Default::default()
+                },
+                receive_time: Timestamp::plus_infinity(),
+                ..Default::default()
+            });
+        }
+        let _ = controller.on_transport_packets_feedback(feedback);
+    }
+
+    #[test]
+    fn route_change_resets_rtt_and_congestion_window_state() {
+        let mut controller = create_controller(FieldTrials::default(), true);
+        let mut now = Timestamp::from_millis(500);
+        let fb = create_transport_packets_feedback(
+            TimeDelta::from_millis(50),
+            TimeDelta::from_millis(40),
+            now,
+        );
+        controller.on_transport_packets_feedback(fb);
+        assert!(!controller.feedback_max_rtts.is_empty());
+
+        now += TimeDelta::from_millis(200);
+        controller.on_network_route_change(NetworkRouteChange {
+            at_time: now,
+            constraints: TargetRateConstraints {
+                at_time: now,
+                min_data_rate: Some(DataRate::from_kilobits_per_sec(100)),
+                max_data_rate: Some(DataRate::from_kilobits_per_sec(5_000)),
+                starting_rate: Some(DataRate::from_kilobits_per_sec(1_000)),
+            },
+        });
+        assert!(controller.feedback_max_rtts.is_empty());
+        assert!(controller.current_data_window.is_none());
+        assert!(!controller.first_packet_sent);
     }
 }

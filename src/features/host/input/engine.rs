@@ -72,6 +72,7 @@ pub(crate) struct Engine {
     game_simulation: Option<bool>,
     route_diagnostics: u16,
     privileged: bool,
+    privacy_input_blocked: bool,
 }
 impl Engine {
     pub fn new(
@@ -115,6 +116,7 @@ impl Engine {
             game_simulation: None,
             route_diagnostics: 0,
             privileged,
+            privacy_input_blocked: false,
         })
     }
     pub fn backend(&self) -> &'static str {
@@ -191,17 +193,34 @@ impl Engine {
     fn hid_allowed(&self) -> bool {
         // Input aimed back at its originating UI uses marked system events, so
         // it cannot be captured and retransmitted by the same viewer indefinitely.
+        // While privacy screen local physical input hooks are active, also route
+        // ordinary-desktop remote input through marked SendInput (`INPUT_MARKER`)
+        // so low-level hooks can unambiguously allow remote input and block local hardware.
         let mut foreground = 0;
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground));
         }
-        self.device.is_some() && foreground != self.origin
+        self.device.is_some()
+            && foreground != self.origin
+            && !crate::platform::windows::privacy_screen::local_input_blocked()
     }
     pub fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
         if !crate::platform::suspend::valid(self.power_epoch) {
             self.release()?;
             anyhow::bail!("系统休眠使本次输入会话失效");
         }
+        let blocked = crate::platform::windows::privacy_screen::local_input_blocked();
+        if blocked && !self.privacy_input_blocked {
+            if self
+                .keys
+                .values()
+                .any(|k| !matches!(k.route, KeyRoute::System))
+                || self.mouse_route == Some(MouseRoute::Hid)
+            {
+                let _ = self.release();
+            }
+        }
+        self.privacy_input_blocked = blocked;
         if geometry != self.geometry {
             self.release()?;
             self.geometry = geometry;

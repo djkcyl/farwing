@@ -32,6 +32,7 @@ pub(crate) trait Source: Send + Sync {
     fn report_wake(&self) -> &Notify;
     fn fault(&self, error: String);
     fn send_error(&self, error: String);
+    fn clear_send_error(&self) {}
 }
 #[derive(Clone, Copy)]
 struct SentClock {
@@ -43,6 +44,7 @@ struct SentClock {
 #[derive(Default)]
 pub(crate) struct Transmitter {
     loss: AtomicU32,
+    loss_updated_at: Mutex<Option<Instant>>,
     pub sent: AtomicU64,
     pub reports: AtomicU64,
     octets: AtomicU64,
@@ -51,9 +53,18 @@ pub(crate) struct Transmitter {
 impl Transmitter {
     pub fn reset_loss(&self) {
         self.loss.store(0, Ordering::Relaxed);
+        *lock(&self.loss_updated_at) = None;
     }
     pub(crate) async fn feedback(&self, sender: Arc<RTCRtpSender>) {
-        while let Ok((packets, _)) = sender.read_rtcp().await {
+        loop {
+            let packets = match sender.read_rtcp().await {
+                Ok((packets, _)) => packets,
+                Err(webrtc::Error::Interceptor(webrtc::interceptor::Error::Rtcp(error))) => {
+                    tracing::debug!(%error, "discarded malformed audio RTCP feedback");
+                    continue;
+                }
+                Err(_) => break,
+            };
             let params = sender.get_parameters().await;
             for packet in packets {
                 let reports = if let Some(p) = packet
@@ -75,6 +86,7 @@ impl Transmitter {
                             (u32::from(report.fraction_lost) * 100 + 128) / 256,
                             Ordering::Relaxed,
                         );
+                        *lock(&self.loss_updated_at) = Some(Instant::now());
                         self.reports.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -142,7 +154,8 @@ impl Transmitter {
                     anchor.1 + anchor.0.elapsed(),
                 ),
                 rtp_time: c.timestamp.wrapping_add(
-                    (now.duration_since(c.at).as_secs_f64() * f64::from(RATE)) as u32,
+                    (now.saturating_duration_since(c.at).as_secs_f64() * f64::from(RATE)) as u64
+                        as u32,
                 ),
                 packet_count: self.sent.load(Ordering::Relaxed) as u32,
                 octet_count: self.octets.load(Ordering::Relaxed) as u32,
@@ -256,7 +269,16 @@ impl Transmitter {
             if pcm.len() < RATE as usize * config.packet_ms as usize / 1000 * channels {
                 continue;
             }
-            let loss = self.loss.load(Ordering::Relaxed).min(100) as u8;
+            let raw_loss = self.loss.load(Ordering::Relaxed).min(100) as u8;
+            let loss = if raw_loss > 0
+                && lock(&self.loss_updated_at)
+                    .is_some_and(|at| at.elapsed() > Duration::from_secs(15))
+            {
+                self.reset_loss();
+                0
+            } else {
+                raw_loss
+            };
             let encoded = encoder
                 .set_packet_loss(loss)
                 .and_then(|_| encoder.encode_float_to_slice(&pcm, &mut output));
@@ -276,6 +298,11 @@ impl Transmitter {
                     continue;
                 }
             };
+            if config.dtx && length <= 1 {
+                // RFC 7587 §4.2 / libopus: <= 1 byte signals DTX suppression.
+                marker = true;
+                continue;
+            }
             if !source.current(generation) || track.all_binding_paused().await {
                 marker = true;
                 continue;
@@ -319,6 +346,7 @@ impl Transmitter {
                         first,
                     });
                     drop(clock);
+                    source.clear_send_error();
                     source.report_wake().notify_one();
                     marker = false;
                 }

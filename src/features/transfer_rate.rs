@@ -149,7 +149,7 @@ impl Policy {
                 rate(
                     table
                         .as_ref()
-                        .filter(|t| t.refresh_after() > Duration::from_secs(5))
+                        .filter(|t| t.enforced() && t.refresh_after() > Duration::from_secs(5))
                         .map(|t| &t.snapshot),
                     feature,
                 )

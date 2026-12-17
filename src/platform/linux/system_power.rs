@@ -45,3 +45,27 @@ pub(crate) fn execute(action: crate::features::host::power::Action) -> Result<()
         .call::<_, _, ()>(method, &(false,))
         .with_context(|| format!("systemd-logind 未接受{what}请求"))
 }
+
+/// Locks the active desktop session via systemd-logind (`Session.Lock`, falling
+/// back to `Manager.LockSessions` when this process is outside a user session).
+pub(crate) fn lock_session() -> Result<()> {
+    let connection = Connection::system().context("连接系统总线失败")?;
+    let mgr = manager(&connection)?;
+    if let Ok(path) =
+        mgr.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSessionByPID", &(std::process::id(),))
+    {
+        let session = Proxy::new(
+            &connection,
+            "org.freedesktop.login1",
+            path,
+            "org.freedesktop.login1.Session",
+        )
+        .context("打开当前 logind 会话失败")?;
+        session
+            .call::<_, _, ()>("Lock", &())
+            .context("systemd-logind 锁屏请求失败")?;
+        return Ok(());
+    }
+    mgr.call::<_, _, ()>("LockSessions", &())
+        .context("systemd-logind 锁屏请求失败")
+}

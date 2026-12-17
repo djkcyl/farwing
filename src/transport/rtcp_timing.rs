@@ -98,6 +98,7 @@ struct StreamTiming {
     published_rtt_at: Option<Instant>,
     sender_report: Option<SenderClockSample>,
     receive_loss: Option<ReceiveLossReport>,
+    pending_iwq_rtp_timestamp: Option<(u32, Instant)>,
 }
 
 struct ReceivedRrtr {
@@ -143,6 +144,30 @@ impl RtcpTiming {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .selected_video = Some(ssrc);
+    }
+
+    pub(crate) fn record_iwq_timestamp(&self, media_ssrc: u32, rtp_timestamp: u32) {
+        if let Some(stream) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .get_mut(&media_ssrc)
+        {
+            stream.pending_iwq_rtp_timestamp = Some((rtp_timestamp, Instant::now()));
+        }
+    }
+
+    pub(crate) fn clear_iwq_timestamp(&self, media_ssrc: u32) {
+        if let Some(stream) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .get_mut(&media_ssrc)
+        {
+            stream.pending_iwq_rtp_timestamp = None;
+        }
     }
 
     pub(crate) fn rtt_for(&self, ssrc: u32) -> Option<Duration> {
@@ -363,17 +388,30 @@ impl RtcpTiming {
             };
             // A module report can also contain RTX blocks. Observe only the
             // primary SSRC's original-packet counters, before repair reinjection.
-            if let Some(report) = rr.reports.iter().find(|report| report.ssrc == module_ssrc) {
-                stream.receive_loss = Some(ReceiveLossReport {
-                    highest_sequence: report.last_sequence_number,
-                    lost_packets: report.total_lost,
-                    observed_at,
-                });
-            }
+            let has_media_report =
+                if let Some(report) = rr.reports.iter().find(|report| report.ssrc == module_ssrc) {
+                    stream.receive_loss = Some(ReceiveLossReport {
+                        highest_sequence: report.last_sequence_number,
+                        lost_packets: report.total_lost,
+                        observed_at,
+                    });
+                    true
+                } else {
+                    false
+                };
             if let Some(local_ssrc) = stream.local_ssrc {
                 rr.ssrc = local_ssrc;
             } else {
                 stream.local_ssrc = Some(rr.ssrc);
+            }
+            if has_media_report
+                && let Some((rtp_ts, recorded_at)) = stream.pending_iwq_rtp_timestamp.take()
+                && observed_at.saturating_duration_since(recorded_at) < Duration::from_millis(200)
+            {
+                let raw = crate::transport::rtc::encode_iwq_app_packet(rr.ssrc, rtp_ts);
+                packets.push(Box::new(webrtc::rtcp::raw_packet::RawPacket(
+                    bytes::Bytes::copy_from_slice(&raw),
+                )));
             }
             let mut blocks: Vec<RtcpPacket> = Vec::new();
             if stream.rrtr_enabled {
@@ -673,6 +711,7 @@ impl Interceptor for RtcpTiming {
                     published_rtt_at: None,
                     sender_report: None,
                     receive_loss: None,
+                    pending_iwq_rtp_timestamp: None,
                 });
             tracing::debug!(
                 media_ssrc = info.ssrc,
@@ -712,5 +751,97 @@ impl Interceptor for RtcpTiming {
         state.receive_order.clear();
         state.selected_video = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::rtcp::raw_packet::RawPacket;
+    use webrtc::rtcp::reception_report::ReceptionReport;
+
+    #[test]
+    fn iwq_piggybacks_only_onto_real_receiver_report() {
+        let timing = RtcpTiming::new();
+        let media_ssrc = 0x1122_3344;
+        {
+            let mut state = timing.0.lock().unwrap();
+            state.streams.insert(
+                media_ssrc,
+                StreamTiming {
+                    rtcp_mode: RtcpMode::Compound,
+                    rrtr_enabled: false,
+                    local_ssrc: Some(1),
+                    received_rrtr: VecDeque::new(),
+                    pending_rtt_ms: None,
+                    published_rtt_ms: None,
+                    published_rtt_at: None,
+                    sender_report: None,
+                    receive_loss: None,
+                    pending_iwq_rtp_timestamp: None,
+                },
+            );
+        }
+        timing.record_iwq_timestamp(media_ssrc, 0xAABB_CCDD);
+
+        // Empty RR must not emit or consume the pending iw-q sample.
+        let mut empty_rr = ReceiverReport {
+            ssrc: 0,
+            reports: Vec::new(),
+            profile_extensions: bytes::Bytes::new(),
+        };
+        let ext = timing.report_extensions(&mut empty_rr, Some(media_ssrc));
+        assert!(ext.is_empty());
+
+        // Real RR carrying reception statistics piggybacks APP("iw-q") with local SSRC.
+        let mut real_rr = ReceiverReport {
+            ssrc: 0,
+            reports: vec![ReceptionReport {
+                ssrc: media_ssrc,
+                fraction_lost: 12,
+                total_lost: 5,
+                last_sequence_number: 100,
+                ..Default::default()
+            }],
+            profile_extensions: bytes::Bytes::new(),
+        };
+        let ext = timing.report_extensions(&mut real_rr, Some(media_ssrc));
+        assert_eq!(real_rr.ssrc, 1);
+        assert_eq!(ext.len(), 1);
+        let raw = ext[0]
+            .as_any()
+            .downcast_ref::<RawPacket>()
+            .expect("expected raw RTCP APP packet");
+        assert_eq!(
+            crate::transport::rtc::parse_iwq_app_packet(&raw.0),
+            Some((1, 0xAABB_CCDD))
+        );
+
+        // Subsequent RR does not re-emit a consumed iw-q sample.
+        let ext_again = timing.report_extensions(&mut real_rr, Some(media_ssrc));
+        assert!(ext_again.is_empty());
+
+        // Clearing iw-q (e.g. on pause/track stop) prevents emitting a stale sample.
+        timing.record_iwq_timestamp(media_ssrc, 0x1234_5678);
+        timing.clear_iwq_timestamp(media_ssrc);
+        assert!(
+            timing
+                .report_extensions(&mut real_rr, Some(media_ssrc))
+                .is_empty()
+        );
+
+        // Samples older than 200ms are treated as stale and suppressed.
+        {
+            let mut state = timing.0.lock().unwrap();
+            if let Some(stream) = state.streams.get_mut(&media_ssrc) {
+                stream.pending_iwq_rtp_timestamp =
+                    Some((0xDEAD_BEEF, Instant::now() - Duration::from_millis(250)));
+            }
+        }
+        assert!(
+            timing
+                .report_extensions(&mut real_rr, Some(media_ssrc))
+                .is_empty()
+        );
     }
 }

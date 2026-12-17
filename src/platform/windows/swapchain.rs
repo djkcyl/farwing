@@ -48,6 +48,11 @@ pub(crate) fn create_swap_chain(
         } else {
             DXGI_SWAP_CHAIN_FLAG(0)
         };
+        let scaling = if effect == DXGI_SWAP_EFFECT_DISCARD {
+            DXGI_SCALING_STRETCH
+        } else {
+            DXGI_SCALING_NONE
+        };
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: buffer_size.width,
             Height: buffer_size.height,
@@ -59,7 +64,7 @@ pub(crate) fn create_swap_chain(
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: buffer_count,
-            Scaling: DXGI_SCALING_NONE,
+            Scaling: scaling,
             SwapEffect: effect,
             AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
             Flags: flags.0 as u32,

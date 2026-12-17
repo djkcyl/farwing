@@ -39,10 +39,48 @@ float3 yuv(float3 rgb) {
 #endif
 #endif
 }
+float luma_only(float3 rgb) {
+#if HDR
+    rgb = pq2020(rgb);
+    return dot(rgb, float3(.2627, .678, .0593));
+#else
+    float y = dot(rgb, float3(.256788, .504129, .097906)) + 16.0 / 255.0;
+#if SDR_TEN
+    float code = round(y * 1020.0);
+#if PLANAR || PLANAR_444
+    return code * (64.0 / 65535.0);
+#else
+    return code / 1023.0;
+#endif
+#else
+    return y;
+#endif
+#endif
+}
 [numthreads(8,8,1)]
 void cs_main(uint3 id : SV_DispatchThreadID) {
     uint width,height;
     source.GetDimensions(width,height);
+#if PLANAR
+    // 4.51 zero-divergence 2x2 block dispatch: each thread handles one 2x2 quad
+    // (4 luma writes + 1 averaged chroma write), eliminating 75% warp divergence
+    // and 3 redundant texture loads per chroma sample.
+    uint2 base = id.xy * 2;
+    if (base.x >= width || base.y >= height) return;
+    uint2 p10 = uint2(min(base.x + 1, width - 1), base.y);
+    uint2 p01 = uint2(base.x, min(base.y + 1, height - 1));
+    uint2 p11 = uint2(min(base.x + 1, width - 1), min(base.y + 1, height - 1));
+    float3 rgb00 = source.Load(int3(base, 0)).rgb;
+    float3 rgb10 = source.Load(int3(p10, 0)).rgb;
+    float3 rgb01 = source.Load(int3(p01, 0)).rgb;
+    float3 rgb11 = source.Load(int3(p11, 0)).rgb;
+    luma[base] = luma_only(rgb00);
+    luma[p10] = luma_only(rgb10);
+    luma[p01] = luma_only(rgb01);
+    luma[p11] = luma_only(rgb11);
+    // The HDR producer averages linear light before its PQ conversion.
+    chroma[id.xy] = yuv((rgb00 + rgb10 + rgb01 + rgb11) * 0.25).yz;
+#else
     if (id.x>=width || id.y>=height) return;
     float3 rgb=source.Load(int3(id.xy,0)).rgb;
     float3 value=yuv(rgb);
@@ -53,20 +91,12 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     planar444[id.xy] = value.x;
     planar444[id.xy + uint2(0,height)] = value.y;
     planar444[id.xy + uint2(0,height*2)] = value.z;
-#elif PLANAR
-    luma[id.xy]=value.x;
-    if ((id.x&1)==0 && (id.y&1)==0) {
-        // The HDR producer averages linear light before its PQ conversion.
-        rgb += source.Load(int3(id.xy+uint2(1,0),0)).rgb;
-        rgb += source.Load(int3(id.xy+uint2(0,1),0)).rgb;
-        rgb += source.Load(int3(id.xy+uint2(1,1),0)).rgb;
-        chroma[id.xy/2]=yuv(rgb*.25).yz;
-    }
 #else
 #if HDR || SDR_TEN
     packed[id.xy]=float4(value.y,value.x,value.z,1.0); // Y410: U,Y,V,A
 #else
     packed[id.xy]=float4(value.z,value.y,value.x,1.0); // AYUV: V,U,Y,A
+#endif
 #endif
 #endif
 }

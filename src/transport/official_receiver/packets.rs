@@ -41,7 +41,6 @@ pub(super) struct EncodedFrame {
     pub(super) video_capture_index: Option<u16>,
     pub(super) is_new_picture: Option<bool>,
     pub(super) video_timing: Option<VideoSendTiming>,
-    pub(super) frame_sending_delay_ms: Option<u16>,
     pub(super) playout_delay: Option<PlayoutDelay>,
     pub(super) nack_count: u8,
     pub(super) received_at: Instant,
@@ -160,16 +159,6 @@ impl PacketBuffer {
         }
 
         let mut index = sequence_number as usize % self.buffer.len();
-        // UU's collision cleanup precedes duplicate detection and compares
-        // raw uint16_t values (4F850B cmp/jnb), not AheadOf. Preserve that
-        // branch even across sequence wrap; other sequence gates still use
-        // their independently verified modular ordering.
-        if self.buffer[index].as_ref().is_some_and(|stored| {
-            self.last_keyframe_first_sequence
-                .is_some_and(|keyframe| stored.packet.sequence_number < keyframe)
-        }) {
-            self.buffer[index] = None;
-        }
         if self.buffer[index]
             .as_ref()
             .is_some_and(|stored| stored.packet.sequence_number == sequence_number)
@@ -177,6 +166,13 @@ impl PacketBuffer {
             let mut result = PacketInsertResult::empty();
             result.duplicate = true;
             return result;
+        }
+        // Evict stale pre-keyframe slot collisions using wraparound-safe modular order.
+        if self.buffer[index].as_ref().is_some_and(|stored| {
+            self.last_keyframe_first_sequence
+                .is_some_and(|keyframe| ahead_of(keyframe, stored.packet.sequence_number))
+        }) {
+            self.buffer[index] = None;
         }
         while self.buffer[index].is_some() {
             let collided_sequence = self.buffer[index]
@@ -222,10 +218,12 @@ impl PacketBuffer {
             continuous: false,
         });
         self.update_missing(sequence_number);
-        let padding_age = (self.buffer.len() / 4).min(usize::from(u16::MAX)) as u16;
-        let oldest_padding = sequence_number.wrapping_sub(padding_age);
-        self.received_padding
-            .retain(|padding| sequence_at_or_ahead(*padding, oldest_padding));
+        if !self.received_padding.is_empty() {
+            let padding_age = (self.buffer.len() / 4).min(usize::from(u16::MAX)) as u16;
+            let oldest_padding = sequence_number.wrapping_sub(padding_age);
+            self.received_padding
+                .retain(|padding| sequence_at_or_ahead(*padding, oldest_padding));
+        }
         PacketInsertResult {
             frames: self.find_frames(sequence_number),
             duplicate: false,
@@ -468,28 +466,28 @@ impl PacketBuffer {
                 }
                 let end = sequence_number.wrapping_add(1);
                 let mut validate = start;
+                let mut total_payload_len = 0usize;
                 while validate != end {
-                    if self.buffer[validate as usize % self.buffer.len()]
-                        .as_ref()
-                        .is_some_and(|entry| entry.packet.nalus.len() > 9)
+                    if let Some(entry) = self.buffer[validate as usize % self.buffer.len()].as_ref()
                     {
-                        return frames;
+                        total_payload_len =
+                            total_payload_len.saturating_add(entry.packet.payload.len());
                     }
                     validate = validate.wrapping_add(1);
                 }
                 let mut cursor = start;
-                let mut data = Vec::new();
+                let mut data = Vec::with_capacity(total_payload_len);
                 let mut sps = false;
                 let mut pps = false;
                 let mut idr = false;
                 let mut parameter_format = None;
+                let mut parameter_failed = false;
                 let mut color_space = None;
                 let mut rotation = None;
                 let mut content_type = None;
                 let mut video_capture_index = None;
                 let mut is_new_picture = None;
                 let mut video_timing = None;
-                let mut frame_sending_delay_ms = None;
                 let mut playout_delay = None;
                 let mut nack_count = 0;
                 let mut frame_pps_id = None;
@@ -511,9 +509,15 @@ impl PacketBuffer {
                         continue;
                     }
                     let slot = cursor as usize % self.buffer.len();
-                    let Some(packet) = self.buffer[slot].take() else {
+                    let Some(mut packet) = self.buffer[slot].take() else {
                         break;
                     };
+                    // Validate/inject SPS/PPS in strict sequence order after frame
+                    // reassembly so a single reordered SPS/PPS+IDR pair does not drop
+                    // the IDR slice before its parameter set arrives.
+                    if !self.prepare_parameters(&mut packet.packet) {
+                        parameter_failed = true;
+                    }
                     if cursor == start {
                         playout_delay = packet.packet.playout_delay;
                     }
@@ -540,8 +544,6 @@ impl PacketBuffer {
                     // value; never inherit the previous frame's marker.
                     is_new_picture = is_new_picture.or(packet.packet.is_new_picture);
                     video_timing = video_timing.or(packet.packet.video_timing);
-                    frame_sending_delay_ms =
-                        frame_sending_delay_ms.or(packet.packet.frame_sending_delay_ms);
                     received_at = Some(received_at.map_or(packet.packet.received_at, |current| {
                         current.min(packet.packet.received_at)
                     }));
@@ -552,6 +554,11 @@ impl PacketBuffer {
                     );
                     data.extend_from_slice(&packet.packet.payload);
                     cursor = cursor.wrapping_add(1);
+                }
+                if parameter_failed {
+                    self.malformed_av1 = true;
+                    sequence_number = sequence_number.wrapping_add(1);
+                    continue;
                 }
                 if codec == VideoCodecKind::Av1 {
                     match crate::media::av1::assemble(&data) {
@@ -611,7 +618,6 @@ impl PacketBuffer {
                     video_capture_index,
                     is_new_picture,
                     video_timing,
-                    frame_sending_delay_ms,
                     playout_delay,
                     nack_count,
                     received_at: received_at.expect("complete frame has at least one packet"),
@@ -621,8 +627,10 @@ impl PacketBuffer {
                     data,
                     parameter_format,
                 });
-                self.missing_packets
-                    .retain(|missing| *missing > sequence_number);
+                if !self.missing_packets.is_empty() {
+                    self.missing_packets
+                        .retain(|missing| ahead_of(*missing, sequence_number));
+                }
                 if self.pending_rescan == Some(sequence_number) {
                     self.pending_rescan = None;
                 }
@@ -639,8 +647,10 @@ impl PacketBuffer {
         };
         if ahead_of(sequence_number, newest) {
             let old = sequence_number.wrapping_sub(10_000);
-            self.missing_packets
-                .retain(|value| sequence_at_or_ahead(*value, old));
+            if !self.missing_packets.is_empty() {
+                self.missing_packets
+                    .retain(|value| sequence_at_or_ahead(*value, old));
+            }
             if ahead_of(old, newest) {
                 newest = old;
             }

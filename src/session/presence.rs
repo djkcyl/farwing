@@ -33,7 +33,6 @@ pub(crate) enum PresenceEvent {
     Warning(String),
     DeviceChanged(DeviceChange),
     DevicesResync,
-    AccountEnded,
 }
 
 pub(crate) struct ActivePresence {
@@ -72,7 +71,6 @@ impl ActivePresence {
                     if let Err(error) = client.clear_saved_generation() {
                         let _ = events.send(PresenceEvent::Warning(format!("清理旧账号凭据失败：{error:#}")));
                     }
-                    let _ = events.send(PresenceEvent::AccountEnded);
                     run.await
                 },
                 result = &mut run => result,
@@ -153,9 +151,11 @@ async fn run_presence(
                 } else {
                     initial_requests += 1;
                     if initial_requests >= 3 {
-                        return Err(error);
+                        backoff = true;
+                        policy.failed_backoff_request()
+                    } else {
+                        Duration::from_millis(500)
                     }
-                    Duration::from_millis(500)
                 };
                 let _ = events.send(PresenceEvent::Warning(format!(
                     "在线房间请求失败：{error:#}；{} ms 后重试",
@@ -325,7 +325,7 @@ async fn run_remote(
     use crate::platform::host_service::resident::{self, Reply, Request};
     // Reuse the credential handle, not its contents: each poll must still see
     // logout/account changes and portable/resident storage transitions.
-    let sessions = KeyringSessionStore::new()?;
+    let sessions = Arc::new(KeyringSessionStore::new()?);
     let mut device_cursor = None;
     let mut membership_revision = None;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -335,7 +335,18 @@ async fn run_remote(
         if crate::platform::host_service::maintaining() {
             continue;
         }
-        let saved = sessions.load()?.map(|s| s.generation());
+        let store = Arc::clone(&sessions);
+        let saved = match tokio::task::spawn_blocking(move || store.load()).await {
+            Ok(Ok(session)) => session.map(|s| s.generation()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "transient credential read failure during remote presence poll");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "credential read task failed during remote presence poll");
+                continue;
+            }
+        };
         if !client.matches_saved(saved.as_deref().unwrap_or_default()) {
             client.retire();
             break;

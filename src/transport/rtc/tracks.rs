@@ -64,6 +64,18 @@ impl VideoTrackRegistry {
     pub(super) fn all(&self) -> Vec<Arc<VideoTrackSource>> {
         std_mutex_lock(&self.entries).values().cloned().collect()
     }
+
+    pub(super) fn remove_if_same(&self, index: i32, source: &Arc<VideoTrackSource>) {
+        let mut entries = std_mutex_lock(&self.entries);
+        if entries
+            .get(&index)
+            .is_some_and(|existing| Arc::ptr_eq(existing, source))
+        {
+            entries.remove(&index);
+            drop(entries);
+            self.changed.notify_waiters();
+        }
+    }
 }
 
 impl VideoTrackSource {

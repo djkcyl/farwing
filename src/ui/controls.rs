@@ -7,8 +7,10 @@ pub(crate) use audio_quality::{
     audio_quality, audio_quality_segments, remote_audio_quality, remote_audio_quality_inline,
 };
 mod dialogs;
+#[cfg(windows)]
+pub(crate) use diagnostics::diagnostics_action;
 pub(crate) use diagnostics::{
-    diagnostics_action, diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_table,
+    diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_table,
 };
 mod host_notice;
 mod inputs;
@@ -38,7 +40,8 @@ pub(crate) use performance::{
 };
 pub(crate) use updates::{update_actions, update_device_row, update_prepared_notice};
 pub(crate) use viewer_caption::{
-    ViewerCaptionIcon, viewer_caption_button, viewer_fullscreen_handle,
+    ViewerCaptionIcon, ViewerCaptionState, viewer_caption_button, viewer_caption_button_state,
+    viewer_fullscreen_handle,
 };
 
 pub const HEIGHT: f32 = theme::CONTROL_HEIGHT;
@@ -914,7 +917,7 @@ pub(crate) fn edit_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Res
     ));
     ui.painter()
         .line_segment([center + vec2(0.0, -4.0), center + vec2(4.0, 0.0)], stroke);
-    response.on_hover_text(hint)
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
 pub(crate) fn icon_button_area(ui: &mut egui::Ui, size: f32) -> (egui::Rect, egui::Response) {
@@ -979,7 +982,7 @@ pub fn close_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response 
             MUTED
         },
     );
-    response.on_hover_text(hint)
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
 pub(crate) fn audio_output_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
@@ -994,7 +997,7 @@ pub(crate) fn audio_output_button(ui: &mut egui::Ui, hint: &str, size: f32) -> e
         MUTED
     };
     paint_headphones(ui.painter(), rect, color);
-    response.on_hover_text(hint)
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
 pub(crate) fn paint_headphones(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
@@ -1025,8 +1028,9 @@ pub fn screen_tab(
     selected: bool,
     pending: bool,
     draggable: bool,
-    closable: bool,
+    close_label: Option<&str>,
 ) -> (egui::Response, bool) {
+    let closable = close_label.is_some();
     let font = egui::FontId::proportional(theme::SMALL);
     let color = if selected { TEXT } else { MUTED };
     let text = ui
@@ -1120,11 +1124,12 @@ pub fn screen_tab(
     let mut response = response.union(layout);
     let mut closed = false;
     if let Some(close) = close {
+        let close_text = close_label.unwrap_or("关闭");
         closed = close.clicked();
         close.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "关闭虚拟屏")
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), close_text)
         });
-        response = response.union(close.on_hover_text("关闭虚拟屏"));
+        response = response.union(close.on_hover_text(close_text));
     }
     (response, closed)
 }

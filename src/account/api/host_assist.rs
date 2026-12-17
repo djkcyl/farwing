@@ -1,9 +1,15 @@
-//! Authenticated host-side assistance challenges (Windows 4.41.2.2602).
+//! Authenticated host-side assistance challenges (Windows 4.51.0.7252).
 use super::*;
 
 const IDENTITY: Contract = Contract {
+    retry: RetryPolicy::Replayable,
+    path: "/api/v1/device/share/info",
+    method: Method::Get,
+    ..DEVICE_LIST
+};
+const REFRESH_IDENTITY: Contract = Contract {
     retry: RetryPolicy::ConnectOnly,
-    path: "/api/v1/device/share/info/refresh",
+    path: "/api/v1/device/share/info/refresh_id",
     method: Method::Post,
     ..DEVICE_LIST
 };
@@ -12,8 +18,9 @@ const MODE: Contract = Contract {
     // retain their control_id and exact signed body across endpoint attempts.
     retry: RetryPolicy::Replayable,
     path: "/api/v2/room/share/upload_control_mode",
+    method: Method::Post,
     json_content_type: true,
-    ..IDENTITY
+    ..DEVICE_LIST
 };
 const SIGN: Contract = Contract {
     path: "/api/v2/room/share/upload_sign",
@@ -24,8 +31,10 @@ const CONFIRM: Contract = Contract {
     ..MODE
 };
 const GUEST_IDENTITY: Contract = Contract {
+    retry: RetryPolicy::ConnectOnly,
     path: "/api/v1/guest/share/info",
-    ..IDENTITY
+    method: Method::Post,
+    ..DEVICE_LIST
 };
 const GUEST_MODE: Contract = Contract {
     path: "/api/v1/guest/room/share/upload_control_mode",
@@ -43,7 +52,15 @@ const GUEST_CONFIRM: Contract = Contract {
 pub(super) fn is_sensitive(contract: Contract) -> bool {
     matches!(
         contract,
-        IDENTITY | MODE | SIGN | CONFIRM | GUEST_IDENTITY | GUEST_MODE | GUEST_SIGN | GUEST_CONFIRM
+        IDENTITY
+            | REFRESH_IDENTITY
+            | MODE
+            | SIGN
+            | CONFIRM
+            | GUEST_IDENTITY
+            | GUEST_MODE
+            | GUEST_SIGN
+            | GUEST_CONFIRM
     )
 }
 
@@ -58,7 +75,7 @@ impl NrdApi {
             return contract;
         }
         match contract {
-            IDENTITY => GUEST_IDENTITY,
+            IDENTITY | REFRESH_IDENTITY => GUEST_IDENTITY,
             MODE => GUEST_MODE,
             SIGN => GUEST_SIGN,
             CONFIRM => GUEST_CONFIRM,
@@ -67,6 +84,13 @@ impl NrdApi {
     }
     pub(crate) async fn host_assist_identity(&self) -> Result<ApiEnvelope<AssistIdentity>> {
         let contract = self.host_assist_contract(IDENTITY);
+        self.send(contract, contract.path, Vec::new())
+            .await
+            .map(sanitize)
+    }
+
+    pub(crate) async fn host_assist_refresh_identity(&self) -> Result<ApiEnvelope<AssistIdentity>> {
+        let contract = self.host_assist_contract(REFRESH_IDENTITY);
         self.send(contract, contract.path, Vec::new())
             .await
             .map(sanitize)

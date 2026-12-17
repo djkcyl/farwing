@@ -9,7 +9,7 @@ pub(super) struct Wake(Handle);
 // Event handles support concurrent SetEvent/wait; Arc owners keep them alive.
 unsafe impl Send for Wake {}
 unsafe impl Sync for Wake {}
-const PREFIX: &str = "Global\\OpenUUYC.Clipboard.Wake.";
+const PREFIX: &str = "Local\\OpenUUYC.Clipboard.Wake.";
 impl Wake {
     pub fn new() -> Result<Self> {
         Ok(Self(Handle(unsafe {
@@ -48,9 +48,7 @@ impl Wake {
         };
         let result = unsafe { WaitForMultipleObjects(handles, false, 10) };
         ensure!(
-            result == WAIT_TIMEOUT
-                || (result.0 >= WAIT_OBJECT_0.0
-                    && result.0 < WAIT_OBJECT_0.0 + handles.len() as u32),
+            result == WAIT_TIMEOUT || result.0 < WAIT_OBJECT_0.0 + handles.len() as u32,
             "剪贴板队列等待失败"
         );
         Ok(())

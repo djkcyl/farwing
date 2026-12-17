@@ -92,7 +92,7 @@ impl JoinReply {
         if self.token.is_empty() || self.signaling_list.is_empty() {
             bail!("远程协助未返回有效的会话凭据");
         }
-        if !matches!(self.publisher_platform, 1 | 4) {
+        if !matches!(self.publisher_platform, 1 | 4 | 8) {
             bail!("暂不支持观看此类设备");
         }
         if !self.publisher_device_id.is_empty() {

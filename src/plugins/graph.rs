@@ -68,7 +68,6 @@ pub struct Catalog {
 }
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
-    pub node: Option<String>,
     pub message: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -459,6 +458,7 @@ pub(crate) fn compile(
             );
             ensure!(
                 node.position.iter().all(|p| p.is_finite())
+                    && node.parameters.is_object()
                     && serde_json::to_vec(&node.parameters)?.len() <= 65536,
                 "节点参数或布局无效"
             );
@@ -731,7 +731,11 @@ pub(crate) fn compile(
                     });
             }
         }
+        let mut seen_layer_sources = BTreeSet::new();
         for (index, edge) in layers.into_iter().enumerate() {
+            if !seen_layer_sources.insert(edge.from.node.as_str()) {
+                continue;
+            }
             if let Some((analysis, renderer)) = layer_sources.get(&edge.from.node) {
                 analyses
                     .get_mut(analysis)
@@ -808,7 +812,6 @@ pub(crate) fn compile(
     };
     run().map_err(|error| {
         vec![Diagnostic {
-            node: None,
             message: format!("{error:#}"),
         }]
     })

@@ -254,7 +254,8 @@ impl FullscreenChrome {
         }
         let now = Instant::now();
         let hovering = self.owns_pointer(ctx, mouse_grabbed);
-        let menu_open = menu_open || ctx.any_popup_open();
+        let menu_open =
+            menu_open || ctx.any_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some());
         let busy = menu_open || pending || ctx.input(|i| i.pointer.any_down());
         if hovering || busy {
             self.last_used = Some(now);

@@ -34,9 +34,6 @@ pub(super) struct Preference {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Physical {
     pub identity: String,
-    pub width: u32,
-    pub height: u32,
-    pub dpi: u32,
     pub resolution_type: i32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +52,14 @@ pub(super) struct Journal {
     pub owned: Vec<Virtual>,
     pub super_baseline: Option<SavedTopology>,
     pub super_dpi: Vec<(String, u32)>,
+    #[serde(default)]
+    pub enhanced_privacy_active: bool,
+    #[serde(default)]
+    pub privacy_baseline: Option<SavedTopology>,
+    #[serde(default)]
+    pub privacy_dpi: Vec<(String, u32)>,
+    #[serde(default)]
+    pub specialized_targets: Vec<crate::platform::display::direct_display::SpecializedTargetRecord>,
     pub applied: Option<SavedTopology>,
     pub desired: Option<SavedTopology>,
     pub applied_dpi: Vec<(String, u32)>,
@@ -189,4 +194,61 @@ fn replace(temp: &Path, path: &Path) -> Result<()> {
     fs::rename(temp, path)?;
     fs::File::open(path.parent().context("显示配置路径无效")?)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::display::direct_display::SpecializedTargetRecord;
+
+    #[test]
+    fn journal_deserializes_legacy_records_without_direct_display_fields() {
+        let legacy_json = r#"{
+            "owner_pid": 1234,
+            "owner_birth": 5678,
+            "retired": false,
+            "token": "test-token",
+            "baseline": {"targets": []},
+            "dpi": [],
+            "owned": [],
+            "super_baseline": null,
+            "super_dpi": [],
+            "applied": null,
+            "desired": null,
+            "applied_dpi": [],
+            "desired_dpi": []
+        }"#;
+        let parsed: Journal = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.specialized_targets.is_empty());
+    }
+
+    #[test]
+    fn journal_roundtrips_direct_display_recovery_records() {
+        let mut journal: Journal = serde_json::from_str(
+            r#"{
+                "owner_pid": 1,
+                "owner_birth": 2,
+                "retired": false,
+                "token": "tok",
+                "baseline": {"targets": []},
+                "dpi": [],
+                "owned": [],
+                "super_baseline": null,
+                "super_dpi": [],
+                "applied": null,
+                "desired": null,
+                "applied_dpi": [],
+                "desired_dpi": []
+            }"#,
+        )
+        .unwrap();
+        journal.specialized_targets.push(SpecializedTargetRecord {
+            identity: r"\\?\display#gsm5cec#1#{guid}".into(),
+            adapter: 0x15434,
+            target: 4353,
+        });
+        let raw = serde_json::to_vec(&journal).unwrap();
+        let back: Journal = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(back.specialized_targets, journal.specialized_targets);
+    }
 }

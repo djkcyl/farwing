@@ -442,13 +442,46 @@ impl DeviceCenterApp {
                     }
                 },
             );
+            let tier1_direct = {
+                static TIER1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *TIER1.get_or_init(crate::platform::display::direct_display::tier1_supported)
+            };
+            if tier1_direct {
+                form_row(
+                    ui,
+                    "物理屏隔离接管",
+                    "当前 Windows 版本原生支持显示器专用化，关闭显示屏与超级屏时将自动接管隔离的物理屏显示独立画面",
+                    |ui| {
+                        ui.label(RichText::new("已自动启用（系统原生）").color(GREEN));
+                    },
+                );
+                let dd_status = host.status().direct_display;
+                if dd_status.tier == 1 {
+                    ui.label(
+                        RichText::new(format!(
+                            "当前状态：已通过系统原生专用化接管 {} 台物理显示器",
+                            dd_status.target_count
+                        ))
+                        .small()
+                        .color(GREEN),
+                    );
+                } else if let Some(note) = dd_status.note {
+                    ui.label(RichText::new(note).small().color(theme::AMBER));
+                }
+            }
             // Linux has no per-process GPU scheduling class to set.
             if crate::platform::encoder::GPU_SCHEDULING {
+                #[cfg(windows)]
+                let hags_auto = crate::platform::windows::gpu_scheduling::nvidia_hags_active();
+                #[cfg(not(windows))]
+                let hags_auto = false;
                 form_row(
                     ui,
                     "GPU 调度",
                     if selected.gpu_compatibility {
                         "遇到显卡驱动冻结时使用；重连后生效"
+                    } else if hags_auto {
+                        "检测到 NVIDIA + Windows HAGS，将自动使用兼容调度避免驱动抢占；重连后生效"
                     } else {
                         "改善游戏满载时的串流流畅度；重连后生效"
                     },

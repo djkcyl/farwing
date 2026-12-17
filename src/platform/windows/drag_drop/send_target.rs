@@ -862,10 +862,6 @@ fn run(
             tracing::debug!(show, "official file send target visibility");
         }
         if show {
-            let mut point = POINT::default();
-            unsafe {
-                GetCursorPos(&mut point)?;
-            }
             let monitor = unsafe {
                 if let Some((x, y)) = paint.position.get() {
                     MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
@@ -877,7 +873,12 @@ fn run(
                 {
                     MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
                 } else {
-                    MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+                    let mut point = POINT::default();
+                    if GetCursorPos(&mut point).is_ok() {
+                        MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+                    } else {
+                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                    }
                 }
             };
             let work = work_area(monitor).ok_or_else(|| anyhow::anyhow!("无法读取显示器工作区"))?;

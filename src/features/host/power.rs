@@ -134,6 +134,7 @@ impl Handle {
         let mut s = super::lock(&self.0);
         s.binding = s.binding.wrapping_add(1);
         s.busy = false;
+        s.committed = false;
         s.sender = Some(tx);
         Inbox {
             owner: self.clone(),
@@ -182,11 +183,9 @@ impl Request {
         );
         self.claim()?;
         let result = crate::platform::system_power::execute(self.command.action);
-        if result.is_err() {
-            let mut s = super::lock(&self.owner.0);
-            if s.binding == self.binding && s.epoch == self.epoch {
-                s.committed = false;
-            }
+        let mut s = super::lock(&self.owner.0);
+        if s.binding == self.binding && s.epoch == self.epoch {
+            s.committed = false;
         }
         result
     }

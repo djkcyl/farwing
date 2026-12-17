@@ -92,6 +92,22 @@ impl OrderedVideoIngress {
             };
             let wire_bytes = incoming.data.len();
             let mut raw = incoming.data.as_ref();
+            // Peek the 4-byte RTP SSRC at offset 8..12 before paying full
+            // `RtpPacket::unmarshal` allocation/extension-parsing cost for
+            // unrelated tracks (audio, other screen, RTCP, etc.).
+            if wire_bytes < 12 {
+                continue;
+            }
+            let ssrc = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let origin = if ssrc == self.media_ssrc {
+                VideoIngressOrigin::Primary
+            } else if self.rtx_ssrc != 0 && ssrc == self.rtx_ssrc {
+                VideoIngressOrigin::Rtx
+            } else if self.fec_ssrc != 0 && ssrc == self.fec_ssrc {
+                VideoIngressOrigin::RsFec
+            } else {
+                continue;
+            };
             let packet = match RtpPacket::unmarshal(&mut raw) {
                 Ok(packet) => packet,
                 Err(error) => {
@@ -99,15 +115,6 @@ impl OrderedVideoIngress {
                         "dropping malformed decrypted RTP before demux");
                     continue;
                 }
-            };
-            let origin = if packet.header.ssrc == self.media_ssrc {
-                VideoIngressOrigin::Primary
-            } else if self.rtx_ssrc != 0 && packet.header.ssrc == self.rtx_ssrc {
-                VideoIngressOrigin::Rtx
-            } else if self.fec_ssrc != 0 && packet.header.ssrc == self.fec_ssrc {
-                VideoIngressOrigin::RsFec
-            } else {
-                continue;
             };
             return Ok(VideoIngressPacket {
                 ordinal: incoming.ordinal,
@@ -260,7 +267,7 @@ pub(super) fn unwrap_red_packet(
     mut packet: RtpPacket,
     ulpfec_payload_types: &HashSet<u8>,
 ) -> Result<RedPacket> {
-    let Some((&red_header, payload)) = packet.payload.as_ref().split_first() else {
+    let Some(&red_header) = packet.payload.first() else {
         bail!("RED packet has no payload type header");
     };
     if red_header & 0x80 != 0 {
@@ -270,19 +277,20 @@ pub(super) fn unwrap_red_packet(
     if ulpfec_payload_types.contains(&payload_type) {
         return Ok(RedPacket::Ulpfec {
             sequence_number: packet.header.sequence_number,
-            payload: Bytes::copy_from_slice(payload),
+            payload: packet.payload.slice(1..),
         });
     }
     packet.header.payload_type = payload_type;
-    packet.payload = Bytes::copy_from_slice(payload);
+    packet.header.padding = false;
+    packet.payload = packet.payload.slice(1..);
     Ok(RedPacket::Media(packet))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remember_fec_source(
     rsfec_receiver: &mut Option<RsFecReceiver>,
-    flexfec_receiver: &mut FlexFecReceiver,
-    ulpfec_receiver: &mut UlpfecReceiver,
+    flexfec_receiver: &mut Option<FlexFecReceiver>,
+    ulpfec_receiver: &mut Option<UlpfecReceiver>,
     pending_media: &mut VecDeque<PendingMediaPacket>,
     sequence_number: u16,
     source: Bytes,
@@ -305,19 +313,23 @@ pub(super) fn remember_fec_source(
     if from_rtx {
         return;
     }
-    match flexfec_receiver.remember_media(sequence_number, &source) {
-        Ok(recovery) => {
-            performance.record_fec_recovered(recovery.len());
-            pending_media.extend(parse_flexfec_recovered_packets(recovery, received_at));
+    if let Some(flexfec_receiver) = flexfec_receiver.as_mut() {
+        match flexfec_receiver.remember_media(sequence_number, &source) {
+            Ok(recovery) => {
+                performance.record_fec_recovered(recovery.len());
+                pending_media.extend(parse_flexfec_recovered_packets(recovery, received_at));
+            }
+            Err(error) => tracing::debug!(%error, "FlexFEC media source rejected"),
         }
-        Err(error) => tracing::debug!(%error, "FlexFEC media source rejected"),
     }
-    match ulpfec_receiver.remember_media(sequence_number, &source) {
-        Ok(recovery) => {
-            performance.record_fec_recovered(recovery.len());
-            pending_media.extend(parse_ulpfec_recovered_packets(recovery, received_at));
+    if let Some(ulpfec_receiver) = ulpfec_receiver.as_mut() {
+        match ulpfec_receiver.remember_media(sequence_number, &source) {
+            Ok(recovery) => {
+                performance.record_fec_recovered(recovery.len());
+                pending_media.extend(parse_ulpfec_recovered_packets(recovery, received_at));
+            }
+            Err(error) => tracing::debug!(%error, "ULPFEC media source rejected"),
         }
-        Err(error) => tracing::debug!(%error, "ULPFEC media source rejected"),
     }
 }
 

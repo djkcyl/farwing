@@ -189,7 +189,8 @@ pub(super) fn show_error(ctx: &egui::Context, handle: &StreamControlHandle) {
             .then_some(status.message.as_str())
     });
     if let Some(error) = error {
-        egui::Modal::new(egui::Id::new("display-topology-error"))
+        let mut dismiss = false;
+        let modal = egui::Modal::new(egui::Id::new("display-topology-error"))
             .frame(crate::ui::controls::dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(340.0);
@@ -206,10 +207,11 @@ pub(super) fn show_error(ctx: &egui::Context, handle: &StreamControlHandle) {
                     None,
                 )
                 .0;
-                if close || accept {
-                    handle.dismiss_display_topology();
-                    ctx.data_mut(|d| d.remove::<String>(local_id));
-                }
+                dismiss = close || accept;
             });
+        if dismiss || modal.should_close() {
+            handle.dismiss_display_topology();
+            ctx.data_mut(|d| d.remove::<String>(local_id));
+        }
     }
 }

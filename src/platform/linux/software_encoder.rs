@@ -104,6 +104,7 @@ mod tests {
             target: 8_000_000,
             peak: 8_000_000,
             fps: 30,
+            observed_fps: 30,
             quality: 4,
             quality_target: QualityTarget {
                 bitrate: 8_000_000,

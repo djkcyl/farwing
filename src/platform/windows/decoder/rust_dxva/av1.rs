@@ -167,15 +167,18 @@ impl Av1 {
             p.width != width || p.height != height || p.depth != depth || p.chroma != chroma
         }) {
             ensure!(key, "AV1 resolution change requires keyframe");
-            self.pool = Some(Pool::new(
-                self.device.clone(),
-                Codec::Av1,
-                width,
-                height,
-                depth,
-                chroma,
-                9,
-            )?);
+            self.pool = Some(
+                Pool::new(
+                    self.device.clone(),
+                    Codec::Av1,
+                    width,
+                    height,
+                    depth,
+                    chroma,
+                    9,
+                )
+                .map_err(|e| e.context(Failure::HardwareFailure))?,
+            );
         }
         let pool = self.pool.as_ref().unwrap();
         let current = Arc::new(pool.lease(false)?);
@@ -197,7 +200,8 @@ impl Av1 {
             bytemuck::cast_slice(&controls),
             &bitstream,
             cancel,
-        )?;
+        )
+        .map_err(|e| e.context(Failure::HardwareFailure))?;
         self.parser
             .ref_frame_update(&h)
             .map_err(anyhow::Error::msg)?;

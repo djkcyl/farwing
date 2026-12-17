@@ -246,10 +246,10 @@ impl PbFeatureFlag {
     pub(super) fn read_only_viewer() -> Self {
         Self {
             capture_setting: crate::protocol::official_version::CAPTURE_SETTING_LEVEL as i32,
-            simple_action: 0,
-            system_metrics: 0,
-            private_screen: 0,
-            update_acquire: 0,
+            simple_action: 3,
+            system_metrics: 3,
+            private_screen: 2,
+            update_acquire: 1,
             file_transfer_ftp: 2,
             file_transfer_ftp2: 2,
             clipboard: 3,
@@ -258,6 +258,159 @@ impl PbFeatureFlag {
             virtual_mouse_device: 0,
         }
     }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbGeneralMetric {
+    #[prost(bool, tag = "1")]
+    pub(super) support_touch: bool,
+    /// `gv_pb::SystemSoundSupport`: 0=unknown, 1=nonsupport, 2=support
+    #[prost(int32, tag = "2")]
+    pub(super) system_sound_support: i32,
+    /// `1=Win7, 2=Win8, 3=Win8.1, 4=Win10, 5=Win11, -1=unknown`
+    #[prost(int32, tag = "3")]
+    pub(super) win_os_ver: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbSettingMetric {
+    #[prost(bool, tag = "1")]
+    pub(super) keep_mute: bool,
+    #[prost(bool, tag = "2")]
+    pub(super) mute_permanent: bool,
+    #[prost(bool, tag = "3")]
+    pub(super) auto_lock: bool,
+    #[prost(bool, tag = "4")]
+    pub(super) private_screen: bool,
+    #[prost(string, tag = "5")]
+    pub(super) file_transfer_save_location: String,
+    #[prost(bool, tag = "6")]
+    pub(super) virtual_mouse_switch: bool,
+    #[prost(int32, tag = "7")]
+    pub(super) private_screen_type: i32,
+    #[prost(int32, tag = "8")]
+    pub(super) capture_permission_state: i32,
+    #[prost(int32, tag = "9")]
+    pub(super) operation_permission_state: i32,
+    #[prost(int32, tag = "10")]
+    pub(super) control_allowed_state: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbSystemMetrics {
+    /// `gv_pb::SystemMetrics::Metric`: 0=METRIC_MUMU, 1=METRIC_GENERAL, 2=METRIC_SETTING
+    #[prost(int32, repeated, tag = "1")]
+    pub(super) metrics: Vec<i32>,
+    #[prost(string, tag = "2")]
+    pub(super) response: String,
+    #[prost(message, optional, tag = "3")]
+    pub(super) general: Option<PbGeneralMetric>,
+    #[prost(message, optional, tag = "4")]
+    pub(super) setting: Option<PbSettingMetric>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbSecureDesktopState {
+    #[prost(bool, tag = "1")]
+    pub(super) locked: bool,
+    #[prost(bool, tag = "2")]
+    pub(super) is_sas_shown: bool,
+    #[prost(int32, tag = "3")]
+    pub(super) x: i32,
+    #[prost(int32, tag = "4")]
+    pub(super) y: i32,
+    #[prost(bool, tag = "5")]
+    pub(super) is_support_auto_logon: bool,
+    #[prost(bool, optional, tag = "6")]
+    pub(super) ui_ready: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbPermissionState {
+    #[prost(bool, tag = "1")]
+    pub(super) assistant: bool,
+    #[prost(bool, tag = "2")]
+    pub(super) video: bool,
+    #[prost(bool, tag = "3")]
+    pub(super) visible: bool,
+    #[prost(bool, tag = "4")]
+    pub(super) audio: bool,
+    #[prost(bool, tag = "5")]
+    pub(super) floating_ball: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbPrivateScreenState {
+    #[prost(int32, tag = "1")]
+    pub(super) error_code: i32,
+    #[prost(int32, tag = "2")]
+    pub(super) req_privacy_type: i32,
+    #[prost(int32, tag = "3")]
+    pub(super) cur_privacy_type: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbPrivateScreenSettingRequest {
+    #[prost(bool, tag = "1")]
+    pub(super) enable: bool,
+    #[prost(int32, tag = "2")]
+    pub(super) privacy_type: i32,
+    #[prost(string, tag = "3")]
+    pub(super) setting_source: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbPrivateScreenSettingResponse {
+    #[prost(int32, tag = "1")]
+    pub(super) error_code: i32,
+    #[prost(int32, tag = "2")]
+    pub(super) req_privacy_type: i32,
+    #[prost(int32, tag = "3")]
+    pub(super) cur_privacy_type: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbUpdateScreenSaverRequest {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbUpdateScreenSaverResponse {
+    #[prost(int32, tag = "1")]
+    pub(super) error_code: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbSystemStateChange {
+    #[prost(message, optional, tag = "1")]
+    pub(super) secure: Option<PbSecureDesktopState>,
+    #[prost(message, optional, tag = "3")]
+    pub(super) permission: Option<PbPermissionState>,
+    #[prost(message, optional, tag = "4")]
+    pub(super) clipboard_files: Option<ClipboardPermission>,
+    #[prost(message, optional, tag = "5")]
+    pub(super) private_screen_state: Option<PbPrivateScreenState>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbCaptureChange {
+    #[prost(int32, tag = "1")]
+    pub(super) kind: i32,
+    #[prost(int32, tag = "2")]
+    pub(super) value: i32,
+    #[prost(string, tag = "3")]
+    pub(super) desc: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbSendFlipScreenRequest {
+    /// 1 = LANDSCAPE, 2 = PORTRAIT
+    #[prost(int32, tag = "1")]
+    pub(super) screen_orientation: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct PbSendFlipScreenResponse {
+    #[prost(int32, tag = "1")]
+    pub(super) error_code: i32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -278,7 +431,7 @@ pub(super) struct PbRpcRequest {
     pub(super) request_header: Option<PbRequestHeader>,
     #[prost(
         oneof = "PbRpcRequestPayload",
-        tags = "2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30"
+        tags = "2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31"
     )]
     pub(super) payload: Option<PbRpcRequestPayload>,
 }
@@ -297,8 +450,8 @@ pub(super) enum PbRpcRequestPayload {
     CursorSetting(Vec<u8>),
     #[prost(bytes, tag = "6")]
     ResolutionSetting(Vec<u8>),
-    #[prost(bytes, tag = "7")]
-    PrivateScreenSetting(Vec<u8>),
+    #[prost(message, tag = "7")]
+    PrivateScreenSetting(PbPrivateScreenSettingRequest),
     #[prost(bytes, tag = "8")]
     FileTransfer(Vec<u8>),
     #[prost(bytes, tag = "9")]
@@ -327,14 +480,14 @@ pub(super) enum PbRpcRequestPayload {
     PluginNotification(Vec<u8>),
     #[prost(message, tag = "21")]
     VirtualAudioDriverPolicy(microphone::PolicyRequest),
-    #[prost(bytes, tag = "22")]
-    FlipScreen(Vec<u8>),
+    #[prost(message, tag = "22")]
+    FlipScreen(PbSendFlipScreenRequest),
     #[prost(bytes, tag = "23")]
     QuickLaunchScan(Vec<u8>),
     #[prost(bytes, tag = "24")]
     QuickLaunchIcon(Vec<u8>),
-    #[prost(bytes, tag = "25")]
-    UpdateScreenSaver(Vec<u8>),
+    #[prost(message, tag = "25")]
+    UpdateScreenSaver(PbUpdateScreenSaverRequest),
     #[prost(message, tag = "26")]
     EnterSuperScreen(display_topology::PbEnterSuperScreen),
     #[prost(message, tag = "27")]
@@ -345,6 +498,8 @@ pub(super) enum PbRpcRequestPayload {
     TerminalRename(Vec<u8>),
     #[prost(message, tag = "30")]
     UserEntitlementSync(PbEntitlementSync),
+    #[prost(bytes, tag = "31")]
+    QuickLaunchAppsV2(Vec<u8>),
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -380,9 +535,9 @@ pub(super) struct PbRpcResponse {
     #[prost(
         oneof = "PbRpcResponsePayload",
         // The list has to name every tag the oneof can carry. 25 is skipped
-        // in the reference schema, so 26 has to be spelled out here too or
+        // in the reference schema, so 26+ has to be spelled out here too or
         // prost rejects the variant.
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28"
     )]
     pub(super) payload: Option<PbRpcResponsePayload>,
 }
@@ -391,8 +546,8 @@ pub(super) struct PbRpcResponse {
 pub(super) enum PbRpcResponsePayload {
     #[prost(message, tag = "2")]
     CaptureSetting(PbCaptureSettingResponse),
-    #[prost(bytes, tag = "3")]
-    PrivateScreenSetting(Vec<u8>),
+    #[prost(message, tag = "3")]
+    PrivateScreenSetting(PbPrivateScreenSettingResponse),
     #[prost(bytes, tag = "4")]
     FileTransferFtpResponse(Vec<u8>),
     #[prost(bytes, tag = "5")]
@@ -421,14 +576,14 @@ pub(super) enum PbRpcResponsePayload {
     PluginNotificationRsp(Vec<u8>),
     #[prost(bytes, tag = "17")]
     VirtualAudioDriverPolicyRsp(Vec<u8>),
-    #[prost(bytes, tag = "18")]
-    FlipScreenRsp(Vec<u8>),
+    #[prost(message, tag = "18")]
+    FlipScreenRsp(PbSendFlipScreenResponse),
     #[prost(bytes, tag = "19")]
     QuickLaunchScanRsp(Vec<u8>),
     #[prost(bytes, tag = "20")]
     QuickLaunchAppIconRsp(Vec<u8>),
-    #[prost(bytes, tag = "21")]
-    UpdateScreenSaverRsp(Vec<u8>),
+    #[prost(message, tag = "21")]
+    UpdateScreenSaverRsp(PbUpdateScreenSaverResponse),
     #[prost(bytes, tag = "22")]
     EnterSuperScreenRep(Vec<u8>),
     #[prost(message, tag = "23")]
@@ -443,6 +598,8 @@ pub(super) enum PbRpcResponsePayload {
     TerminalRenameSessionRsp(Vec<u8>),
     #[prost(message, tag = "27")]
     UserEntitlementSyncRsp(PbEntitlementSyncResponse),
+    #[prost(bytes, tag = "28")]
+    QuickLaunchAppsV2Rsp(Vec<u8>),
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

@@ -24,7 +24,7 @@ impl PowerAction {
         features: &crate::account::feature_ability::FeatureCatalog,
     ) -> Result<()> {
         device.validated_device_id()?;
-        if !matches!(device.platform, 1 | 4) || !device.controlled_support {
+        if !matches!(device.platform, 1 | 4 | 8) || !device.controlled_support {
             bail!("该设备不支持电脑电源操作");
         }
         if !device.controllable {

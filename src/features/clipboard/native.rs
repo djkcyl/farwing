@@ -49,6 +49,8 @@ fn clipboard_retry<T>(
 }
 
 const REMOTE_MARKER: &str = "OpenUUYC.Clipboard.Remote";
+const OFFICIAL_INBOUND_MARKER: &str = "UURemote.InboundClipboard.v1";
+const OFFICIAL_INBOUND_PAYLOAD: &[u8] = b"uuyc-inbound-v1\0";
 const WAKE: u32 = WM_APP + 73;
 pub(super) enum Command {
     Activate(Weak<Inner>),
@@ -165,7 +167,7 @@ pub(super) fn start() -> Result<()> {
                         Ok(hwnd) => {
                             let _ = ready.send(Ok(hwnd.0 as isize));
                             let mut msg = MSG::default();
-                            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
                             }
@@ -324,20 +326,25 @@ fn retain_rendered(offer: &RemoteOffer) -> Result<()> {
         unsafe {
             EmptyClipboard()?;
         }
-        // Preserve the local-only origin marker while retaining rendered data.
-        // Another OpenUUYC process must not rebroadcast this cleanup as a new local copy.
-        let marker = memory_medium(&[1])?;
-        if unsafe {
-            SetClipboardData(
-                formats::register(REMOTE_MARKER),
-                Some(HANDLE(marker.u.hGlobal.0)),
-            )
-        }
-        .is_err()
-        {
-            let mut marker = marker;
-            unsafe {
-                ReleaseStgMedium(&mut marker);
+        // Preserve both OpenUUYC and official 4.51 inbound origin markers while
+        // retaining rendered data so neither process rebroadcasts this cleanup.
+        for (marker_name, payload) in [
+            (REMOTE_MARKER, &[1u8][..]),
+            (OFFICIAL_INBOUND_MARKER, OFFICIAL_INBOUND_PAYLOAD),
+        ] {
+            let marker = memory_medium(payload)?;
+            if unsafe {
+                SetClipboardData(
+                    formats::register(marker_name),
+                    Some(HANDLE(marker.u.hGlobal.0)),
+                )
+            }
+            .is_err()
+            {
+                let mut marker = marker;
+                unsafe {
+                    ReleaseStgMedium(&mut marker);
+                }
             }
         }
         for (id, bytes) in cache {
@@ -508,6 +515,8 @@ fn process(command: Command) {
             if let Some(s) = weak.upgrade() {
                 if !s.valid(epoch) {
                     let _ = s.enqueue(Outbound::Cleanup(Envelope {
+                        seq: 0,
+                        timestamp: 0,
                         request: None,
                         response: Some(Response {
                             header: Some(Header { id }),
@@ -520,13 +529,26 @@ fn process(command: Command) {
                 let result = if text.is_empty() {
                     Err(anyhow!("空文本"))
                 } else {
+                    // Always publish as CF_UNICODETEXT (13) so Windows auto-synthesizes
+                    // CP_ACP CF_TEXT accurately and `offer.cached[13]` hits cleanly.
+                    // For macOS peers (platform == 4), provide its UTI so `formats::incoming`
+                    // maps it to local CF_UNICODETEXT instead of filtering it out.
+                    let platform = s.platform.load(Ordering::Acquire);
+                    let wire_format = if platform == 4 {
+                        ClipboardFormat {
+                            id: 13,
+                            name: "public.utf8-plain-text".into(),
+                        }
+                    } else {
+                        ClipboardFormat {
+                            id: 13,
+                            name: String::new(),
+                        }
+                    };
                     set_offer(
                         s.clone(),
                         epoch,
-                        vec![ClipboardFormat {
-                            id: 13,
-                            name: String::new(),
-                        }],
+                        vec![wire_format],
                         Some(formats::unicode(&text)),
                         None,
                     )
@@ -534,6 +556,8 @@ fn process(command: Command) {
                 let _ = s.emit(
                     epoch,
                     Envelope {
+                        seq: 0,
+                        timestamp: 0,
                         request: None,
                         response: Some(Response {
                             header: Some(Header { id }),
@@ -640,6 +664,7 @@ fn set_offer(
         task: AtomicU32::new(0),
         descriptors: Mutex::new(None),
         reading: Mutex::new(()),
+        read_owner: Mutex::new(None),
         cached: Mutex::new(HashMap::new()),
         dragging: AtomicBool::new(false),
         objects: AtomicU32::new(0),
@@ -706,7 +731,14 @@ fn local_change() -> Result<()> {
     }
     let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
     let marker = format_etc(formats::register(REMOTE_MARKER), -1, TYMED_HGLOBAL.0 as u32);
-    if unsafe { object.QueryGetData(&marker) } == S_OK {
+    let official_marker = format_etc(
+        formats::register(OFFICIAL_INBOUND_MARKER),
+        -1,
+        TYMED_HGLOBAL.0 as u32,
+    );
+    if unsafe {
+        object.QueryGetData(&marker) == S_OK || object.QueryGetData(&official_marker) == S_OK
+    } {
         return Ok(());
     }
     let enumeration = clipboard_retry(|| unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) })?;
@@ -767,8 +799,9 @@ fn local_change() -> Result<()> {
                 return 0;
             };
             let before = v.tasks.len();
-            v.tasks.retain(|(owner, _), (origin, _)| {
-                *owner != session.id || *origin != Origin::Clipboard
+            v.tasks.retain(|(owner, task_id), (origin, files)| {
+                *owner != session.id
+                    || (*origin != Origin::Clipboard && *task_id != 0 && !files.items.is_empty())
             });
             before - v.tasks.len()
         });
@@ -804,7 +837,7 @@ fn local_change() -> Result<()> {
                     .insert(session.id, (source.clone(), links.clone()));
             }
         });
-        session.emit(
+        if let Err(error) = session.emit(
             session.epoch.load(Ordering::Acquire),
             request(
                 session.next(),
@@ -814,8 +847,11 @@ fn local_change() -> Result<()> {
                     drag_drop_action: None,
                 }),
             ),
-        )?;
-        *lock(&session.error) = None;
+        ) {
+            session.fail(format!("发送本机剪贴板失败：{error:#}"));
+        } else {
+            *lock(&session.error) = None;
+        }
     }
     Ok(())
 }
@@ -1254,7 +1290,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Res
                     }
                     v.drag_sources.remove(&s.id).map(|(files, ticket)| {
                         if !ticket.valid() {
-                            if v.tasks.len() < 32 {
+                            if r.task_id != 0 && v.tasks.len() < 32 {
                                 v.tasks.insert(
                                     (s.id, r.task_id),
                                     (
@@ -1265,7 +1301,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Res
                                         }),
                                     ),
                                 );
-                            } else {
+                            } else if r.task_id != 0 {
                                 v.drag_sources.insert(s.id, (files, ticket));
                             }
                             bail!("拖放文件提议已失效");
@@ -1406,11 +1442,15 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Res
             )
         }
         ClipboardRequestKind::CancelRequest(r) => {
-            STATE.with(|v| {
-                if let Some(v) = v.borrow_mut().as_mut() {
-                    v.tasks.remove(&(s.id, r.task_id));
-                }
+            let cancelled_drag = STATE.with(|v| {
+                v.borrow_mut()
+                    .as_mut()
+                    .and_then(|v| v.tasks.remove(&(s.id, r.task_id)))
+                    .is_some_and(|(origin, _)| origin == Origin::Drag)
             });
+            if cancelled_drag {
+                s.cancel_auto_save("对端取消了文件发送".into());
+            }
             s.emit(
                 epoch,
                 response(
@@ -1465,6 +1505,7 @@ pub(super) struct RemoteOffer {
     task: AtomicU32,
     descriptors: Mutex<Option<Vec<ClipboardFileDescriptor>>>,
     reading: Mutex<()>,
+    read_owner: Mutex<Option<std::thread::ThreadId>>,
     cached: Mutex<HashMap<u32, Vec<u8>>>,
     dragging: AtomicBool,
     objects: AtomicU32,
@@ -1593,10 +1634,31 @@ impl RemoteOffer {
         *lock(&self.descriptors) = Some(list.clone());
         Ok(list)
     }
-    fn enter_read(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+    fn enter_read(&self) -> Result<RemoteReadGuard<'_>> {
+        // Reject only same-thread STA re-entry (e.g. when a COM consumer
+        // re-enters GetData/Read while Inner::wait pumps messages). Concurrent
+        // Explorer/shell async worker threads must serialize rather than fail.
+        let current = std::thread::current().id();
+        if *lock(&self.read_owner) == Some(current) {
+            bail!("文件剪贴板正在当前线程读取中，请稍候重试");
+        }
         let guard = lock(&self.reading);
+        *lock(&self.read_owner) = Some(current);
+        let read_guard = RemoteReadGuard {
+            _guard: guard,
+            owner: &self.read_owner,
+        };
         self.valid()?;
-        Ok(guard)
+        Ok(read_guard)
+    }
+}
+struct RemoteReadGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    owner: &'a Mutex<Option<std::thread::ThreadId>>,
+}
+impl Drop for RemoteReadGuard<'_> {
+    fn drop(&mut self) {
+        *lock(self.owner) = None;
     }
 }
 impl Drop for RemoteOffer {
@@ -1704,6 +1766,9 @@ impl IDataObject_Impl for RemoteData_Impl {
         if id == formats::register(REMOTE_MARKER) {
             return memory_medium(&[1]);
         }
+        if id == formats::register(OFFICIAL_INBOUND_MARKER) {
+            return memory_medium(OFFICIAL_INBOUND_PAYLOAD);
+        }
         if self.offer.file_operation {
             if id == formats::register("InShellDragLoop") {
                 return memory_medium(
@@ -1810,6 +1875,7 @@ impl IDataObject_Impl for RemoteData_Impl {
                 || id == formats::register("Preferred DropEffect")
                 || lock(&self.shell).contains_key(&id));
         if id != formats::register(REMOTE_MARKER)
+            && id != formats::register(OFFICIAL_INBOUND_MARKER)
             && !self.offer.formats.iter().any(|v| v.local == id)
             && !private
         {
@@ -1865,6 +1931,7 @@ impl IDataObject_Impl for RemoteData_Impl {
             || format.lindex != -1
             || !format.ptd.is_null()
             || format.cfFormat as u32 == formats::register(REMOTE_MARKER)
+            || format.cfFormat as u32 == formats::register(OFFICIAL_INBOUND_MARKER)
             || self
                 .offer
                 .formats
@@ -1951,6 +2018,11 @@ impl IDataObject_Impl for RemoteData_Impl {
             -1,
             TYMED_HGLOBAL.0 as u32,
         ));
+        formats.push(format_etc(
+            formats::register(OFFICIAL_INBOUND_MARKER),
+            -1,
+            TYMED_HGLOBAL.0 as u32,
+        ));
         if self.offer.file_operation {
             for name in ["InShellDragLoop", "Preferred DropEffect"] {
                 formats.push(format_etc(
@@ -1998,7 +2070,7 @@ struct ReadCache {
 impl ReadCache {
     fn reserve(offset: u64) -> Option<Self> {
         READ_CACHE_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(FILE_BLOCK).filter(|n| *n <= 16 * 1024 * 1024)
             })
             .ok()?;

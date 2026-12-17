@@ -10,6 +10,12 @@ struct End {
     signal: Option<SignalFailure>,
 }
 
+struct LeaseState {
+    leases: usize,
+    closing: bool,
+    pool_key: Option<String>,
+}
+
 pub(super) struct Session {
     account: String,
     pub peer: Arc<NativePeer>,
@@ -17,6 +23,7 @@ pub(super) struct Session {
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     ended: watch::Receiver<Option<Option<End>>>,
     viewing: AtomicBool,
+    lease_state: Mutex<LeaseState>,
     owner: Mutex<Option<CancellationToken>>,
     power_epoch: u64,
 }
@@ -35,6 +42,7 @@ pub(super) fn get(key: &str) -> Option<Arc<Session>> {
     pool.retain(|_, s| s.strong_count() > 0);
     pool.get(key).and_then(Weak::upgrade).filter(|s| {
         s.ended.borrow().is_none()
+            && !lock(&s.lease_state).closing
             && crate::platform::suspend::valid(s.power_epoch)
             && lock(&s.owner)
                 .as_ref()
@@ -43,7 +51,9 @@ pub(super) fn get(key: &str) -> Option<Arc<Session>> {
 }
 pub(super) fn register(key: String, session: &Arc<Session>, owner: CancellationToken) {
     *lock(&session.owner) = Some(owner);
-    lock(pool()).insert(key, Arc::downgrade(session));
+    let mut pool = lock(pool());
+    lock(&session.lease_state).pool_key = Some(key.clone());
+    pool.insert(key, Arc::downgrade(session));
 }
 pub(super) fn connection_gate(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     static GATES: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -123,6 +133,11 @@ impl Session {
             shutdown: Mutex::new(Some(shutdown)),
             ended,
             viewing: AtomicBool::new(false),
+            lease_state: Mutex::new(LeaseState {
+                leases: 0,
+                closing: false,
+                pool_key: None,
+            }),
             owner: Mutex::new(None),
             power_epoch,
         });
@@ -138,6 +153,8 @@ impl Session {
             crate::platform::suspend::valid(self.power_epoch),
             "系统休眠使原连接失效，请重新连接"
         );
+        let mut state = lock(&self.lease_state);
+        anyhow::ensure!(!state.closing, "设备连接正在关闭，请重新连接");
         let forwarder = if viewing {
             anyhow::ensure!(
                 self.viewing
@@ -149,10 +166,13 @@ impl Session {
         } else {
             None
         };
+        state.leases += 1;
+        drop(state);
         Ok(ForwarderLease {
             session: Arc::clone(self),
             forwarder,
             viewing,
+            released: false,
         })
     }
     pub async fn ended(&self) -> Result<()> {
@@ -204,6 +224,75 @@ pub(super) struct ForwarderLease {
     pub session: Arc<Session>,
     forwarder: Option<RtpForwarder>,
     pub viewing: bool,
+    released: bool,
+}
+impl ForwarderLease {
+    /// Atomically releases this lease ONLY if it is the sole remaining lease on
+    /// the session, initiating teardown and removing the entry from the pool.
+    /// Returns false without releasing `viewing` or decrementing `leases` when
+    /// another business lease is still active (allowing the caller to send
+    /// `quit_capture().await` before giving up the viewing slot).
+    pub fn release_if_last(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        let mut pool = lock(pool());
+        let mut state = lock(&self.session.lease_state);
+        if state.leases > 1 {
+            return false;
+        }
+        self.released = true;
+        state.leases = state.leases.saturating_sub(1);
+        state.closing = true;
+        if let Some(key) = state.pool_key.take() {
+            if pool
+                .get(&key)
+                .is_some_and(|weak| Weak::ptr_eq(weak, &Arc::downgrade(&self.session)))
+            {
+                pool.remove(&key);
+            }
+        }
+        drop(state);
+        drop(pool);
+        if self.viewing {
+            *lock(&self.session.forwarder) = self.forwarder.take();
+            self.session.viewing.store(false, Ordering::Release);
+        }
+        self.session.request_close();
+        true
+    }
+    /// Atomically releases this lease and, if it was the last lease, marks the
+    /// session closing, removes it from the shared pool, and triggers teardown.
+    /// Returns true iff this call initiated teardown and should await `ended()`.
+    pub fn release(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        self.released = true;
+        if self.viewing {
+            *lock(&self.session.forwarder) = self.forwarder.take();
+            self.session.viewing.store(false, Ordering::Release);
+        }
+        let mut pool = lock(pool());
+        let mut state = lock(&self.session.lease_state);
+        state.leases = state.leases.saturating_sub(1);
+        if state.leases > 0 {
+            return false;
+        }
+        state.closing = true;
+        if let Some(key) = state.pool_key.take() {
+            if pool
+                .get(&key)
+                .is_some_and(|weak| Weak::ptr_eq(weak, &Arc::downgrade(&self.session)))
+            {
+                pool.remove(&key);
+            }
+        }
+        drop(state);
+        drop(pool);
+        self.session.request_close();
+        true
+    }
 }
 impl std::ops::Deref for ForwarderLease {
     type Target = RtpForwarder;
@@ -222,9 +311,13 @@ impl std::ops::DerefMut for ForwarderLease {
 }
 impl Drop for ForwarderLease {
     fn drop(&mut self) {
-        if self.viewing {
-            *lock(&self.session.forwarder) = self.forwarder.take();
-            self.session.viewing.store(false, Ordering::Release);
+        if !self.released {
+            if self.viewing {
+                *lock(&self.session.forwarder) = self.forwarder.take();
+                self.session.viewing.store(false, Ordering::Release);
+            }
+            let mut state = lock(&self.session.lease_state);
+            state.leases = state.leases.saturating_sub(1);
         }
     }
 }

@@ -11,6 +11,13 @@ use crate::features::stream_control::StreamControlHandle;
 /// Forwards one contact. `spot` is where it lands on the video, or `None`
 /// when it falls outside or a local UI owns input. Returns true when remote
 /// input consumed it; false leaves it to egui.
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "Windows presenter uses its own WM_POINTER touch_frame pipeline."
+    )
+)]
 pub(super) fn forward(
     control: &StreamControlHandle,
     owner: u64,

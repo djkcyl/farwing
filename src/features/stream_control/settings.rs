@@ -69,27 +69,6 @@ impl StreamControlHandle {
             .unwrap_or(MAX_CUSTOM_BITRATE_MBPS);
     }
 
-    pub fn apply_color(
-        &self,
-        screen_id: i32,
-        enabled: bool,
-        quality: Option<StreamQuality>,
-    ) -> Result<i64> {
-        let mut state = lock(&self.shared);
-        ensure_ready(&state)?;
-        anyhow::ensure!(color_supported(&state), "当前会话不支持色彩切换");
-        anyhow::ensure!(
-            state.screens.iter().any(|screen| screen.id == screen_id),
-            "显示器已断开"
-        );
-        let mut settings = state.settings;
-        settings.true_color = enabled;
-        if let Some(quality) = quality {
-            settings.quality = quality;
-        }
-        self.apply_settings_target(&mut state, settings, Some(screen_id))
-    }
-
     pub(crate) fn propose_format(
         &self,
         true_color: Option<bool>,
@@ -158,6 +137,13 @@ impl StreamControlHandle {
             } else {
                 None
             };
+            if let Some(id) = screen {
+                state
+                    .screens
+                    .iter()
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| anyhow!("显示器已断开"))?;
+            }
             let previous_quality = state.settings.quality;
             set_requested_settings(&mut state, settings)?;
             if settings.quality == StreamQuality::Auto
@@ -173,7 +159,7 @@ impl StreamControlHandle {
             }
             constrain_auto_quality(&mut state);
             tracing::debug!(
-                screen_id = EXISTING_SESSION_TRACKS,
+                screen_id = screen.unwrap_or(EXISTING_SESSION_TRACKS),
                 enable_hdr = state.baseline.enable_hdr,
                 requested_fps = state.baseline.requested_fps,
                 fps_count = state.baseline.fps_count,
@@ -192,11 +178,6 @@ impl StreamControlHandle {
                 StreamControlProtocol::CaptureSetting => {
                     let mut request = capture_setting_request(state.baseline)?;
                     if let Some(id) = screen {
-                        let _screen = state
-                            .screens
-                            .iter()
-                            .find(|s| s.id == id)
-                            .ok_or_else(|| anyhow!("显示器已断开"))?;
                         request.screen_id = id;
                         // Format/quality changes do not own the physical mode.
                         // A cached ScreenSources size may predate a game's mode switch.
@@ -340,10 +321,13 @@ pub(super) fn prepare_initial_capture_sync(
                 quality_from_capability(selected.max_frame_quality).ok_or_else(|| {
                     anyhow!("invalid negotiated quality {}", selected.max_frame_quality)
                 })?;
+            if settings.quality == StreamQuality::Fast && !custom_bitrate_supported(state) {
+                settings.quality = StreamQuality::Clear;
+            }
             set_requested_settings(state, settings)?;
             state.last_notice = Some(format!(
                 "初始画质按双端能力调整为{}",
-                settings.quality.label()
+                state.settings.quality.label()
             ));
         }
         apply_codec_limits(state, selected);

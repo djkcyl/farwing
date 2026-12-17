@@ -227,14 +227,18 @@ fn derive_type1(
     let frame_num_offset: i64 = if slice.is_idr {
         0
     } else if prev_frame_num > (slice.frame_num as i64) {
-        prev_frame_num_offset + max_frame_num
+        prev_frame_num_offset
+            .checked_add(max_frame_num)
+            .ok_or(PocError::Overflow)?
     } else {
         prev_frame_num_offset
     };
 
     // eq. 8-7 — absFrameNum.
     let mut abs_frame_num: i64 = if sps.num_ref_frames_in_pic_order_cnt_cycle != 0 {
-        frame_num_offset + slice.frame_num as i64
+        frame_num_offset
+            .checked_add(slice.frame_num as i64)
+            .ok_or(PocError::Overflow)?
     } else {
         0
     };
@@ -246,12 +250,16 @@ fn derive_type1(
     // We recompute it here rather than caching it in `PocSps`; it is a
     // tiny vector and the crate's POC hot path is already dwarfed by
     // the rest of slice decoding.
-    let expected_delta_per_cycle: i64 = sps
+    let mut expected_delta_per_cycle: i64 = 0;
+    for &v in sps
         .offset_for_ref_frame
         .iter()
         .take(sps.num_ref_frames_in_pic_order_cnt_cycle as usize)
-        .map(|&v| v as i64)
-        .sum();
+    {
+        expected_delta_per_cycle = expected_delta_per_cycle
+            .checked_add(v as i64)
+            .ok_or(PocError::Overflow)?;
+    }
 
     // eq. 8-8 — picOrderCntCycleCnt / frameNumInPicOrderCntCycle.
     // eq. 8-9 — expectedPicOrderCnt.
@@ -261,16 +269,22 @@ fn derive_type1(
         // is only reached when cycle_len > 0.
         let pic_order_cnt_cycle_cnt = (abs_frame_num - 1) / cycle_len;
         let frame_num_in_cycle = ((abs_frame_num - 1) % cycle_len) as usize;
-        let mut accum: i64 = pic_order_cnt_cycle_cnt * expected_delta_per_cycle;
+        let mut accum: i64 = pic_order_cnt_cycle_cnt
+            .checked_mul(expected_delta_per_cycle)
+            .ok_or(PocError::Overflow)?;
         for i in 0..=frame_num_in_cycle {
-            accum += sps.offset_for_ref_frame[i] as i64;
+            accum = accum
+                .checked_add(sps.offset_for_ref_frame[i] as i64)
+                .ok_or(PocError::Overflow)?;
         }
         accum
     } else {
         0
     };
     let expected_pic_order_cnt: i64 = if !slice.is_reference {
-        expected_pic_order_cnt + sps.offset_for_non_ref_pic as i64
+        expected_pic_order_cnt
+            .checked_add(sps.offset_for_non_ref_pic as i64)
+            .ok_or(PocError::Overflow)?
     } else {
         expected_pic_order_cnt
     };
@@ -293,16 +307,26 @@ fn derive_type1(
 
     let (top_i64, bot_i64) = if !slice.field_pic_flag {
         // Frame: both fields are derived.
-        let top = expected_pic_order_cnt + d0;
-        let bot = top + offset_top_to_bottom + d1;
+        let top = expected_pic_order_cnt
+            .checked_add(d0)
+            .ok_or(PocError::Overflow)?;
+        let bot = top
+            .checked_add(offset_top_to_bottom)
+            .and_then(|v| v.checked_add(d1))
+            .ok_or(PocError::Overflow)?;
         (top, bot)
     } else if !slice.bottom_field_flag {
         // Top field only.
-        let top = expected_pic_order_cnt + d0;
+        let top = expected_pic_order_cnt
+            .checked_add(d0)
+            .ok_or(PocError::Overflow)?;
         (top, 0)
     } else {
         // Bottom field only.
-        let bot = expected_pic_order_cnt + offset_top_to_bottom + d0;
+        let bot = expected_pic_order_cnt
+            .checked_add(offset_top_to_bottom)
+            .and_then(|v| v.checked_add(d0))
+            .ok_or(PocError::Overflow)?;
         (0, bot)
     };
 
@@ -360,7 +384,9 @@ fn derive_type2(
     let frame_num_offset: i64 = if slice.is_idr {
         0
     } else if prev_frame_num > (slice.frame_num as i64) {
-        prev_frame_num_offset + max_frame_num
+        prev_frame_num_offset
+            .checked_add(max_frame_num)
+            .ok_or(PocError::Overflow)?
     } else {
         prev_frame_num_offset
     };
@@ -368,10 +394,16 @@ fn derive_type2(
     // eq. 8-12 — tempPicOrderCnt.
     let temp_pic_order_cnt: i64 = if slice.is_idr {
         0
-    } else if !slice.is_reference {
-        2 * (frame_num_offset + slice.frame_num as i64) - 1
     } else {
-        2 * (frame_num_offset + slice.frame_num as i64)
+        let base = frame_num_offset
+            .checked_add(slice.frame_num as i64)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or(PocError::Overflow)?;
+        if !slice.is_reference {
+            base.checked_sub(1).ok_or(PocError::Overflow)?
+        } else {
+            base
+        }
     };
 
     // eq. 8-13 — TopFieldOrderCnt / BottomFieldOrderCnt. Annex C bounds

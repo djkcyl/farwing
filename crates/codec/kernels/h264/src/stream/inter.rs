@@ -283,8 +283,10 @@ pub(super) fn p_parts<'a>(
                         axis,
                         (a.mvd[axis] as i32).abs() + (b.mvd[axis] as i32).abs(),
                     )?;
-                    mv[axis] = i16::try_from(prediction[axis] as i32 + mvd[axis])
-                        .map_err(|_| Error::Invalid(crate::Fault::MotionVectorRange))?;
+                    mv[axis] = i32::from(prediction[axis])
+                        .checked_add(mvd[axis])
+                        .and_then(|v| i16::try_from(v).ok())
+                        .ok_or(Error::Invalid(crate::Fault::MotionVectorRange))?;
                 }
                 let prediction = Prediction {
                     reference: Some(reference),

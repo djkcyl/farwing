@@ -262,8 +262,9 @@ fn draw_window_chrome(
     let grabbed = player.pointer_locked;
     if floating.dismisses_menu(&ctx) {
         player.stream_control_ui.open = false;
+        player.privacy_panel.open = false;
     }
-    let menu_open = player.stream_control_ui.open;
+    let menu_open = player.stream_control_ui.open || player.privacy_panel.open;
     // 切屏、切设备期间浮动栏不收起，等待态一直看得见（Windows 传的是
     // `screen_tabs.is_pending()`，同一个判断）。
     let pending = player.is_pending();
@@ -1815,6 +1816,7 @@ struct Player {
     owner: u64,
     gamepad: super::linux_gamepad::GamepadCapture,
     stream_control_ui: StreamControlUi,
+    privacy_panel: super::privacy_panel::PrivacyPanelUi,
     performance_mode: PerformancePanelMode,
     intercept_shortcuts: bool,
     current: Option<DecodedVideoFrame>,
@@ -1943,6 +1945,7 @@ impl Player {
             owner,
             gamepad,
             stream_control_ui: StreamControlUi::default(),
+            privacy_panel: super::privacy_panel::PrivacyPanelUi::default(),
             performance_mode: PerformancePanelMode::Compact,
             intercept_shortcuts: true,
             current: None,
@@ -1989,7 +1992,7 @@ impl Player {
             minimized: window.is_minimized() == Some(true),
             controlling: input.mode() != MouseMode::View,
             dragging: self.session.stream_control.drag_drop().interactive(),
-            menu_open: self.stream_control_ui.open,
+            menu_open: self.stream_control_ui.open || self.privacy_panel.open,
             has_video: self.video_size.is_some(),
         };
         let intercepts = super::input_gate::intercepts_shortcuts(input, self.intercept_shortcuts);
@@ -2018,6 +2021,7 @@ impl Player {
             // `update_input_gate` 的暂停每帧互相抵消。
             && !self.local_input_blocked
             && !self.stream_control_ui.open
+            && !self.privacy_panel.open
             && !self.is_pending()
             && !ctx.any_popup_open()
             && !ctx.text_edit_focused()
@@ -2042,6 +2046,7 @@ impl Player {
             && self.video_size.is_some()
             && !self.local_input_blocked
             && !self.stream_control_ui.open
+            && !self.privacy_panel.open
             && !self.is_pending()
             && !self.control().drag_drop().interactive()
             && self.input().mode() != MouseMode::View
@@ -2411,7 +2416,7 @@ impl Player {
             );
             self.report("显示器操作失败", error);
         }
-        mutex_lock(&self.session.frame_queue).is_some()
+        !mutex_lock(&self.session.frame_queue).is_empty()
     }
 
     /// Take the newest decoded frame; the decoder already replaced any the
@@ -2493,6 +2498,7 @@ impl Player {
             // stream menu, as the Windows fullscreen shortcut does.
             self.fullscreen = fullscreen;
             self.stream_control_ui.open = false;
+            self.privacy_panel.open = false;
             if !self.control().drag_drop().handoff_pending() {
                 self.release_input(window);
             }
@@ -2562,6 +2568,13 @@ impl Player {
             local_size,
             egui::vec2(-114.0 - menu_inset, 52.0),
         );
+        super::privacy_panel::show_privacy_panel_window(
+            ui.ctx(),
+            &self.session.stream_control,
+            &mut self.privacy_panel,
+            None,
+            egui::vec2(-148.0 - menu_inset, 52.0),
+        );
         self.set_performance_mode(view.performance_mode);
         self.session
             .stream_control
@@ -2589,14 +2602,16 @@ impl Player {
                 .unwrap_or_else(|| ui.available_rect_before_wrap()),
             "linux-player",
         );
-        if self.focused && !self.stream_control_ui.open {
+        if self.focused && !self.stream_control_ui.open && !self.privacy_panel.open {
             super::polling_warning::show(
                 ui.ctx(),
                 self.session.stream_control.mouse(),
                 ui.available_rect_before_wrap(),
             );
         }
-        let available = !self.stream_control_ui.open && window.is_minimized() != Some(true);
+        let available = !self.stream_control_ui.open
+            && !self.privacy_panel.open
+            && window.is_minimized() != Some(true);
         let map = self.point_mapper(ui.ctx());
         self.drag
             .tick(window, ui.ctx(), available, |position| map(position, false));
@@ -2783,6 +2798,65 @@ impl Player {
         .clicked()
         {
             self.stream_control_ui.open = !self.stream_control_ui.open;
+            if self.stream_control_ui.open {
+                self.privacy_panel.open = false;
+            }
+        }
+
+        // 隐私与安全面板（隐私屏、云端屏保、被控端静音、断开自动锁屏），与 Windows 播放器一致。
+        let privacy_snap = self.session.stream_control.snapshot();
+        let privacy_active = privacy_snap.privacy.mode.is_active();
+        let privacy_visual = if self.privacy_panel.open {
+            crate::ui::controls::ViewerCaptionState::Active
+        } else if privacy_snap.privacy.error.is_some() {
+            crate::ui::controls::ViewerCaptionState::Standby { warning: true }
+        } else if privacy_active {
+            crate::ui::controls::ViewerCaptionState::Active
+        } else if privacy_snap.privacy.pending.is_some()
+            || privacy_snap.remote_mute_system
+            || privacy_snap.remote_auto_lock
+        {
+            crate::ui::controls::ViewerCaptionState::Standby { warning: false }
+        } else {
+            crate::ui::controls::ViewerCaptionState::Off
+        };
+        let privacy_hint = if let Some(pending) = privacy_snap.privacy.pending {
+            format!("隐私与安全：正在切换到{}…", pending.label())
+        } else if let Some(err) = privacy_snap.privacy.error.as_deref() {
+            if privacy_active {
+                format!(
+                    "隐私与安全：当前{} · 上次切换失败：{err}",
+                    privacy_snap.privacy.mode.label()
+                )
+            } else {
+                format!("隐私与安全：切换失败：{err}")
+            }
+        } else if privacy_active {
+            format!(
+                "隐私与安全：已开启{}（点击管理）",
+                privacy_snap.privacy.mode.label()
+            )
+        } else if privacy_snap.remote_mute_system && privacy_snap.remote_auto_lock {
+            "隐私与安全：被控端已静音 · 断开自动锁屏（点击管理）".to_owned()
+        } else if privacy_snap.remote_mute_system {
+            "隐私与安全：被控端已静音（点击管理）".to_owned()
+        } else if privacy_snap.remote_auto_lock {
+            "隐私与安全：已开启断开自动锁屏（点击管理）".to_owned()
+        } else {
+            "隐私屏、屏保、被控端静音与自动锁屏".to_owned()
+        };
+        if crate::ui::controls::viewer_caption_button_state(
+            &mut row,
+            ViewerCaptionIcon::Privacy,
+            privacy_visual,
+            &privacy_hint,
+        )
+        .clicked()
+        {
+            self.privacy_panel.open = !self.privacy_panel.open;
+            if self.privacy_panel.open {
+                self.stream_control_ui.open = false;
+            }
         }
 
         // 这三样是 Windows 播放器里才有的东西：插件面板和批注整套界面都在那边，
@@ -3064,7 +3138,7 @@ impl Player {
                                     selected == id,
                                     pending == Some(id) || control.display_change_pending(id),
                                     !software,
-                                    closable,
+                                    closable.then_some("关闭虚拟屏"),
                                 )
                             })
                             .inner;
@@ -3307,6 +3381,7 @@ impl Player {
     fn local_ui_owns_input(&self, context: &egui::Context) -> bool {
         // 切屏与设备切换期间不转发输入：两边都在换轨道，键鼠很容易落到别处。
         self.stream_control_ui.open
+            || self.privacy_panel.open
             || self.is_pending()
             || context.any_popup_open()
             || context.text_edit_focused()
@@ -4379,7 +4454,6 @@ mod screen_tests {
                 dpis: vec![96],
                 screen_type,
                 builtin_screen_type: screen_type,
-                dpr: 1.0,
                 resolution_type: 0,
                 left: 0,
                 top: 0,

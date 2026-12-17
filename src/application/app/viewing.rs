@@ -77,14 +77,8 @@ impl Registry {
         self.active.iter().find(|s| s.matches_device(id))
     }
     pub fn waits_for_device(&self, id: &str) -> bool {
-        self.active.iter().any(|s| {
-            s.current_device()
-                .as_deref()
-                .is_none_or(|target| target == id)
-        }) || self
-            .opening
-            .keys()
-            .any(|key| key.device().is_none_or(|target| target == id))
+        self.active.iter().any(|s| s.matches_device(id))
+            || self.opening.keys().any(|key| key.device() == Some(id))
     }
     pub fn stop_device(&mut self, id: &str) {
         for (key, pending) in &mut self.opening {
@@ -153,5 +147,21 @@ impl Key {
             Self::Device(id) => Some(id),
             Self::Assistance(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_device_ignores_unresolved_assistance_opening() {
+        let mut registry = Registry::default();
+        assert!(registry.begin(Key::Assistance("assist-1".to_owned()), 1));
+        assert!(!registry.waits_for_device("dev-1"));
+
+        assert!(registry.begin(Key::Device("dev-1".to_owned()), 2));
+        assert!(registry.waits_for_device("dev-1"));
+        assert!(!registry.waits_for_device("dev-2"));
     }
 }

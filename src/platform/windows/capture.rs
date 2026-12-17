@@ -4,7 +4,7 @@ use windows::{
     Win32::{
         Foundation::HMODULE,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::{
@@ -249,6 +249,60 @@ pub(crate) fn refresh(selected: &Screen) -> Result<Screen> {
     found.render_adapter = selected.render_adapter;
     Ok(found)
 }
+/// Create a D3D11 device using official 4.51's 3-tier fallback strategy:
+/// 1) `BGRA_SUPPORT | VIDEO_SUPPORT | DISABLE_GPU_TIMEOUT` with FL 11_1/11_0
+/// 2) `BGRA_SUPPORT | VIDEO_SUPPORT` with FL 11_1/11_0
+/// 3) `BGRA_SUPPORT` with FL 11_0
+unsafe fn create_d3d11_device_for_adapter(
+    adapter: &IDXGIAdapter1,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    const FL_11: [windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL; 2] =
+        [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let attempts = [
+        (
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                | D3D11_CREATE_DEVICE_DISABLE_GPU_TIMEOUT,
+            FL_11.as_slice(),
+        ),
+        (
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            FL_11.as_slice(),
+        ),
+        (D3D11_CREATE_DEVICE_BGRA_SUPPORT, &FL_11[1..]),
+    ];
+    let mut last_error = None;
+    for (flags, levels) in attempts {
+        let (mut device, mut context) = (None, None);
+        match unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                Some(levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        } {
+            Ok(()) => {
+                if let (Some(device), Some(context)) = (device, context) {
+                    return Ok((device, context));
+                }
+            }
+            Err(error) => {
+                tracing::debug!(?flags, %error, "D3D11CreateDevice attempt failed; trying next fallback");
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("创建图形设备失败")))
+}
+
 pub(crate) fn create_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -266,21 +320,9 @@ pub(crate) fn create_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceCont
             }
         }
         let adapter = selected.context("采集适配器已移除")?;
-        let (mut device, mut context) = (None, None);
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-        let device = device.context("创建图形设备失败")?;
+        let (device, context) = create_d3d11_device_for_adapter(&adapter)?;
         super::gpu_scheduling::configure_device(&device);
-        Ok((device, context.context("创建图形上下文失败")?))
+        Ok((device, context))
     }
 }
 use super::adapter_type;
@@ -729,15 +771,27 @@ impl Desktop {
                 {
                     return Ok(None);
                 }
+                if self.screen.identity.is_none()
+                    && error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|e| e.code() == DXGI_ERROR_ACCESS_LOST)
+                {
+                    return Err(SourceGone.into());
+                }
                 // 原始纹理这条路走不通就退回 GDI：下一轮循环会发现
                 // `raw_desc` 没了，重新走串行编码路径。
                 let current = refresh(&self.screen)?;
+                self.screen.display_name.clone_from(&current.display_name);
                 if current != self.screen {
-                    self.screen.display_name.clone_from(&current.display_name);
                     let mut replacement = Self::open_local(&current)?;
                     replacement.generation = self.generation.wrapping_add(1);
                     *self = replacement;
                     return Ok(None);
+                }
+                if self.recovery.failed(std::time::Instant::now()) {
+                    tracing::info!(
+                        "DXGI raw capture recovery was short-lived; backing off recovery probes"
+                    );
                 }
                 let replacement = Backend::Gdi(super::gdi::Capture::new(&self.screen)?);
                 tracing::info!(device=%self.screen.device_name,
@@ -789,20 +843,7 @@ impl Duplication {
             .find(|(_, _, screen)| screen.device_name == name)
             .context("所选屏幕已断开")?;
         unsafe {
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-            let device = device.context("未创建采集设备")?;
+            let (device, context) = create_d3d11_device_for_adapter(&adapter)?;
             super::gpu_scheduling::configure_device(&device);
             let advanced = output
                 .cast::<IDXGIOutput6>()
@@ -837,7 +878,7 @@ impl Duplication {
             );
             Ok(Self {
                 device,
-                context: context.context("未创建采集上下文")?,
+                context,
                 duplication: Some(duplication),
                 frame_acquired: false,
                 repaired_at: None,
@@ -1061,76 +1102,108 @@ impl Duplication {
     fn acquire_frame(
         &mut self,
         timeout_ms: u32,
-        sender: Option<&mut super::transfer::pipeline::Sender>,
+        mut sender: Option<&mut super::transfer::pipeline::Sender>,
     ) -> Result<DesktopUpdate> {
-        unsafe {
-            self.release_frame()?;
-            let duplication = self.duplication.as_ref().context("DXGI采集对象缺失")?;
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
-            match duplication.AcquireNextFrame(timeout_ms.min(50), &mut info, &mut resource) {
-                Ok(()) => self.frame_acquired = true,
-                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return Ok(DesktopUpdate::default());
+        let total_timeout = std::time::Duration::from_millis(u64::from(timeout_ms.min(50)));
+        let deadline = std::time::Instant::now() + total_timeout;
+        let pointer_flush_at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+        let mut saw_pointer_only = false;
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(50) as u32;
+            let result = unsafe {
+                self.release_frame()?;
+                let duplication = self.duplication.as_ref().context("DXGI采集对象缺失")?;
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut resource = None;
+                match duplication.AcquireNextFrame(remaining_ms, &mut info, &mut resource) {
+                    Ok(()) => self.frame_acquired = true,
+                    Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        return Ok(DesktopUpdate {
+                            pointer_changed: saw_pointer_only,
+                            ..Default::default()
+                        });
+                    }
+                    Err(error) => return Err(error).context("桌面采集失效，需要重建所选屏幕采集"),
                 }
-                Err(error) => return Err(error).context("桌面采集失效，需要重建所选屏幕采集"),
-            }
-            let result = (|| -> Result<DesktopUpdate> {
-                self.cursor.update(&self.device, duplication, &info)?;
-                let mut update = DesktopUpdate {
-                    pointer_changed: info.LastMouseUpdateTime != 0,
-                    ..Default::default()
-                };
-                // A pointer-only acquisition does not contain a valid desktop image.
-                if info.LastPresentTime == 0 {
-                    return Ok(update);
+                let result = (|| -> Result<Option<DesktopUpdate>> {
+                    self.cursor.update(&self.device, duplication, &info)?;
+                    let pointer_changed = saw_pointer_only || info.LastMouseUpdateTime != 0;
+                    // A pointer-only acquisition does not contain a valid desktop image.
+                    // Coalesce 500-1000Hz pointer-only wakeups inside the capture call
+                    // unless cursor shape changed, ~8ms elapsed (120Hz cursor cap), or
+                    // timeout expired, avoiding 1000Hz outer capture_loop churn during drags.
+                    if info.LastPresentTime == 0 {
+                        saw_pointer_only = pointer_changed;
+                        let now = std::time::Instant::now();
+                        if info.PointerShapeBufferSize > 0
+                            || now >= pointer_flush_at
+                            || now >= deadline
+                        {
+                            return Ok(Some(DesktopUpdate {
+                                pointer_changed,
+                                ..Default::default()
+                            }));
+                        }
+                        return Ok(None);
+                    }
+                    let mut update = DesktopUpdate {
+                        pointer_changed,
+                        ..Default::default()
+                    };
+                    let texture: ID3D11Texture2D = resource.context("采集未返回纹理")?.cast()?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut desc);
+                    ensure!(
+                        matches!(
+                            desc.Format,
+                            DXGI_FORMAT_B8G8R8A8_UNORM
+                                | DXGI_FORMAT_R8G8B8A8_UNORM
+                                | DXGI_FORMAT_R16G16B16A16_FLOAT
+                        ),
+                        "不支持的采集像素格式：{}",
+                        desc.Format.0
+                    );
+                    ensure!(
+                        desc.Width > 0
+                            && desc.Height > 0
+                            && desc.Width <= 16384
+                            && desc.Height <= 16384,
+                        "采集纹理尺寸无效"
+                    );
+                    update.presented_at = Some(std::time::Instant::now());
+                    update.lease = sender
+                        .as_deref_mut()
+                        .map(|ring| ring.send_texture(&texture))
+                        .transpose()?
+                        .flatten();
+                    let snapshot = if let Some(lease) = &update.lease {
+                        // The ring already copied this image on our immediate context.
+                        lease.source_texture().clone()
+                    } else {
+                        // All ring slots may be in flight on the final desktop present.
+                        let copy =
+                            self.converter
+                                .snapshot(&self.device, &self.context, &texture, desc)?;
+                        self.context.Flush();
+                        copy
+                    };
+                    self.latest = Some((snapshot, desc));
+                    self.revision = self.revision.wrapping_add(1).max(1);
+                    self.presented_since_repair = true;
+                    Ok(Some(update))
+                })();
+                let released = self.release_frame();
+                if result.is_ok() {
+                    released?;
                 }
-                let texture: ID3D11Texture2D = resource.context("采集未返回纹理")?.cast()?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                texture.GetDesc(&mut desc);
-                ensure!(
-                    matches!(
-                        desc.Format,
-                        DXGI_FORMAT_B8G8R8A8_UNORM
-                            | DXGI_FORMAT_R8G8B8A8_UNORM
-                            | DXGI_FORMAT_R16G16B16A16_FLOAT
-                    ),
-                    "不支持的采集像素格式：{}",
-                    desc.Format.0
-                );
-                ensure!(
-                    desc.Width > 0
-                        && desc.Height > 0
-                        && desc.Width <= 16384
-                        && desc.Height <= 16384,
-                    "采集纹理尺寸无效"
-                );
-                update.presented_at = Some(std::time::Instant::now());
-                update.lease = sender
-                    .map(|ring| ring.send_texture(&texture))
-                    .transpose()?
-                    .flatten();
-                let snapshot = if let Some(lease) = &update.lease {
-                    // The ring already copied this image on our immediate context.
-                    lease.source_texture().clone()
-                } else {
-                    // All ring slots may be in flight on the final desktop present.
-                    let copy =
-                        self.converter
-                            .snapshot(&self.device, &self.context, &texture, desc)?;
-                    self.context.Flush();
-                    copy
-                };
-                self.latest = Some((snapshot, desc));
-                self.revision = self.revision.wrapping_add(1).max(1);
-                self.presented_since_repair = true;
-                Ok(update)
-            })();
-            let released = self.release_frame();
-            if result.is_ok() {
-                released?;
+                result
+            }?;
+            if let Some(update) = result {
+                return Ok(update);
             }
-            result
         }
     }
 

@@ -86,6 +86,7 @@ struct Shared {
     routing_changed: AtomicBool,
     cancel: CancellationToken,
     connected: Arc<AtomicBool>,
+    viewing: AtomicBool,
     enabled: AtomicBool,
     retained: AtomicBool,
     active: AtomicBool,
@@ -117,6 +118,7 @@ impl Session {
             lease,
             cancel,
             connected,
+            viewing: AtomicBool::new(false),
             enabled: AtomicBool::new(false),
             retained: AtomicBool::new(false),
             active: AtomicBool::new(false),
@@ -183,6 +185,9 @@ impl Receiver {
     pub fn status(&self) -> tokio::sync::watch::Receiver<Status> {
         self.shared.status.subscribe()
     }
+    pub fn set_viewing(&self, active: bool) {
+        self.shared.viewing.store(active, Ordering::Release);
+    }
     pub fn transport_lost(&self) {
         let _gate = lock(&self.shared.gate);
         self.shared.intent.fetch_add(1, Ordering::AcqRel);
@@ -221,6 +226,9 @@ impl Shared {
         !self.cancel.is_cancelled()
             && self.lease.requested()
             && self.connected.load(Ordering::Acquire)
+    }
+    fn viewing(&self) -> bool {
+        self.viewing.load(Ordering::Acquire)
     }
     fn flush(&self) {
         self.active.store(false, Ordering::Release);

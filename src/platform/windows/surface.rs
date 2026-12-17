@@ -24,6 +24,7 @@ pub(crate) struct D3D11SurfaceWriter {
 
 pub(crate) struct D3D11Surface {
     _frame: Option<WindowsGpuVideoFrame>,
+    _pool_lease: Option<PooledTextureLease>,
     visible_origin: (u32, u32),
     texture: ID3D11Texture2D,
     subresource: u32,
@@ -34,13 +35,57 @@ pub(crate) struct D3D11Surface {
     shared: Arc<D3D11Shared>,
 }
 
+struct CpuTexturePool {
+    key: (u32, u32, DXGI_FORMAT),
+    idle: Vec<ID3D11Texture2D>,
+}
+
+struct PooledTextureLease {
+    key: (u32, u32, DXGI_FORMAT),
+    texture: Option<ID3D11Texture2D>,
+    shared: Arc<D3D11Shared>,
+}
+
+impl Drop for PooledTextureLease {
+    fn drop(&mut self) {
+        if let Some(texture) = self.texture.take() {
+            let mut pool = self
+                .shared
+                .upload_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(current) = pool.as_mut()
+                && current.key == self.key
+                && current.idle.len() < 4
+            {
+                current.idle.push(texture);
+            }
+        }
+    }
+}
+
+struct StagingRing {
+    key: (
+        u32,
+        u32,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ),
+    slots: [ID3D11Texture2D; 3],
+    next: usize,
+}
+
 struct D3D11Shared {
     adapter: u64,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     reported_format: Mutex<Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>>,
-    /// CPU-writable copy reused by `upload_planes` for software-decoded frames.
-    upload_staging: Mutex<Option<ID3D11Texture2D>>,
+    /// 3-slot round-robin CPU-writable staging ring for `upload_planes` so
+    /// `Map(D3D11_MAP_WRITE)` does not stall waiting on the previous frame's GPU
+    /// `CopyResource` to retire.
+    upload_staging: Mutex<Option<StagingRing>>,
+    /// Small reusable GPU texture pool for software-decoded frames (prevents
+    /// per-frame `CreateTexture2D` churn and 32-slot SRV VRAM pinning).
+    upload_pool: Mutex<Option<CpuTexturePool>>,
 }
 
 pub(crate) fn acquire_texture_sync(sync: &IDXGIKeyedMutex, timeout_ms: u32) -> Result<()> {
@@ -163,6 +208,26 @@ impl D3D11SurfaceWriter {
         Self::adapters()?.iter().map(adapter_id).collect()
     }
 
+    /// Lightweight GPU hardware fingerprint for persistent decoder probe cache
+    /// invalidation (official 4.51 `0x180A84C50` pattern: vendor/device/desc/UMD version).
+    pub(crate) fn hardware_adapter_fingerprints() -> Result<Vec<(u32, u32, String, u64)>> {
+        let mut out = Vec::new();
+        for adapter in Self::adapters()? {
+            let desc = unsafe { adapter.GetDesc1()? };
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            let driver_umd_version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+                .map(|v| v as u64)
+                .unwrap_or(0);
+            out.push((desc.VendorId, desc.DeviceId, name, driver_umd_version));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn for_adapter(id: u64) -> Result<Self> {
         for adapter in Self::adapters()? {
             if adapter_id(&adapter)? == id {
@@ -242,6 +307,7 @@ impl D3D11SurfaceWriter {
                 context,
                 reported_format: Mutex::new(None),
                 upload_staging: Mutex::new(None),
+                upload_pool: Mutex::new(None),
             }),
         })
     }
@@ -335,11 +401,41 @@ impl D3D11SurfaceWriter {
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
+        let key = (desc.Width, desc.Height, desc.Format);
+        let pooled = {
+            let mut pool = self
+                .shared
+                .upload_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match pool.as_mut() {
+                Some(current) if current.key == key => current.idle.pop(),
+                _ => {
+                    *pool = Some(CpuTexturePool {
+                        key,
+                        idle: Vec::with_capacity(4),
+                    });
+                    None
+                }
+            }
+        };
         let texture = if planar {
             // Initial data for planar formats is driver dependent: AMD
             // integrated graphics create the texture and leave it zeroed, which
             // presents as a green picture. Mapped rows have one layout everywhere.
-            self.upload_planes(&desc, &frame.data, pitch as usize)?
+            self.upload_planes(&desc, pooled, &frame.data, pitch as usize)?
+        } else if let Some(texture) = pooled {
+            unsafe {
+                self.shared.context.UpdateSubresource(
+                    &texture,
+                    0,
+                    None,
+                    frame.data.as_ptr().cast(),
+                    pitch,
+                    0,
+                );
+            }
+            texture
         } else {
             let input = D3D11_SUBRESOURCE_DATA {
                 pSysMem: frame.data.as_ptr().cast(),
@@ -355,6 +451,11 @@ impl D3D11SurfaceWriter {
             .context("upload software decoded video")?;
             texture.context("missing uploaded video texture")?
         };
+        let lease = PooledTextureLease {
+            key,
+            texture: Some(texture.clone()),
+            shared: Arc::clone(&self.shared),
+        };
         Ok(D3D11Surface {
             texture,
             subresource: 0,
@@ -362,6 +463,7 @@ impl D3D11SurfaceWriter {
             pixel_format: format,
             shared_handle: None,
             _frame: None,
+            _pool_lease: Some(lease),
             visible_origin: (0, 0),
             shared: Arc::clone(&self.shared),
         })
@@ -372,6 +474,7 @@ impl D3D11SurfaceWriter {
     fn upload_planes(
         &self,
         desc: &D3D11_TEXTURE2D_DESC,
+        pooled: Option<ID3D11Texture2D>,
         data: &[u8],
         pitch: usize,
     ) -> Result<ID3D11Texture2D> {
@@ -379,22 +482,23 @@ impl D3D11SurfaceWriter {
             D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
         };
         let (device, context) = (&self.shared.device, &self.shared.context);
-        let mut texture = None;
-        unsafe { device.CreateTexture2D(desc, None, Some(&mut texture)) }
-            .context("create software decoded video texture")?;
-        let texture = texture.context("missing uploaded video texture")?;
-        // One staging copy per device; the lock also orders its reuse.
+        let texture = match pooled {
+            Some(texture) => texture,
+            None => {
+                let mut texture = None;
+                unsafe { device.CreateTexture2D(desc, None, Some(&mut texture)) }
+                    .context("create software decoded video texture")?;
+                texture.context("missing uploaded video texture")?
+            }
+        };
+        // Round-robin 3-slot staging ring per device; avoids GPU-read stalls on Map(WRITE).
         let mut cached = self
             .shared
             .upload_staging
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let reusable = cached.as_ref().is_some_and(|staging| {
-            let mut current = D3D11_TEXTURE2D_DESC::default();
-            unsafe { staging.GetDesc(&raw mut current) };
-            (current.Width, current.Height, current.Format)
-                == (desc.Width, desc.Height, desc.Format)
-        });
+        let key = (desc.Width, desc.Height, desc.Format);
+        let reusable = cached.as_ref().is_some_and(|ring| ring.key == key);
         if !reusable {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
@@ -402,14 +506,28 @@ impl D3D11SurfaceWriter {
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                 ..*desc
             };
-            let mut staging = None;
-            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
-                .context("create software video staging texture")?;
-            *cached = staging;
+            let mut created = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let mut staging = None;
+                unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+                    .context("create software video staging texture")?;
+                created.push(staging.context("missing software video staging texture")?);
+            }
+            let slots: [ID3D11Texture2D; 3] = created
+                .try_into()
+                .expect("created exactly 3 staging ring textures");
+            *cached = Some(StagingRing {
+                key,
+                slots,
+                next: 0,
+            });
         }
-        let staging = cached
-            .as_ref()
-            .context("missing software video staging texture")?;
+        let ring = cached
+            .as_mut()
+            .context("missing software video staging ring")?;
+        let slot = ring.next;
+        ring.next = (ring.next + 1) % ring.slots.len();
+        let staging = &ring.slots[slot];
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }
             .context("map software video staging texture")?;
@@ -492,6 +610,7 @@ impl D3D11SurfaceWriter {
             shared_handle,
             visible_origin: (frame.visible_x(), frame.visible_y()),
             _frame: Some(frame),
+            _pool_lease: None,
             shared: Arc::clone(&self.shared),
         })
     }
@@ -506,24 +625,58 @@ fn create_renderer_device(
     decoder_device: &ID3D11Device,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let dxgi_device: IDXGIDevice = decoder_device.cast().context("query decoder DXGI device")?;
-    let adapter = unsafe { dxgi_device.GetAdapter() }.context("get decoder DXGI adapter")?;
-    let mut device = None;
-    let mut context = None;
+    let old_adapter = unsafe { dxgi_device.GetAdapter() }.context("get decoder DXGI adapter")?;
+    let target_luid = unsafe { old_adapter.GetDesc() }.ok().map(|d| d.AdapterLuid);
+    let device_removed = unsafe { decoder_device.GetDeviceRemovedReason().is_err() };
     let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    unsafe {
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            flags,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&raw mut device),
-            None,
-            Some(&raw mut context),
-        )
-    }
-    .context("create isolated D3D11 renderer device on decoder adapter")?;
+    let create_on = |adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter| {
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&raw mut device),
+                None,
+                Some(&raw mut context),
+            )
+        }
+        .map(|()| (device, context))
+    };
+    let created = if !device_removed {
+        create_on(&old_adapter)
+    } else {
+        Err(windows::core::Error::from(
+            windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+        ))
+    };
+    let (device, context) = match created {
+        Ok(pair) => pair,
+        Err(_) => {
+            // After GPU TDR, the old factory/adapter handle is stale. Re-enumerate
+            // via a fresh DXGI factory matching the target LUID, falling back to
+            // the first available hardware adapter if the LUID changed.
+            let fresh_adapters = D3D11SurfaceWriter::adapters()?;
+            let chosen = target_luid
+                .and_then(|luid| {
+                    fresh_adapters.iter().find(|a| {
+                        unsafe { a.GetDesc1() }.ok().is_some_and(|d| {
+                            d.AdapterLuid.LowPart == luid.LowPart
+                                && d.AdapterLuid.HighPart == luid.HighPart
+                        })
+                    })
+                })
+                .or_else(|| fresh_adapters.first())
+                .context("no hardware DXGI adapter available after device reset")?;
+            let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter = chosen.cast()?;
+            create_on(&adapter)
+                .context("create isolated D3D11 renderer device on refreshed DXGI adapter")?
+        }
+    };
     let device = device.context("D3D11 did not return an isolated renderer device")?;
     let context = context.context("D3D11 did not return an isolated renderer context")?;
     configure_device(&device, false);

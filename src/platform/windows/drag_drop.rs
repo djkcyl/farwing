@@ -317,7 +317,6 @@ fn tick() {
         if desired.serial == pump.applied {
             return None;
         }
-        pump.applied = desired.serial;
         Some((desired.point, desired.phase, desired.serial))
     });
     let Some((point, phase, serial)) = update else {
@@ -340,6 +339,11 @@ fn tick() {
         if !ScreenToClient(capture, &mut client).as_bool() {
             return;
         }
+        PUMP.with(|slot| {
+            if let Some(pump) = slot.borrow_mut().as_mut() {
+                pump.applied = serial;
+            }
+        });
         let xy = LPARAM(((client.x as u16 as u32) | ((client.y as u16 as u32) << 16)) as isize);
         shared.applied.store(serial, Ordering::Release);
         let _ = PostMessageW(Some(capture), WM_MOUSEMOVE, WPARAM(0), xy);

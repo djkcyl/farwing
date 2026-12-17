@@ -3626,7 +3626,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openuuyc"
-version = "1.0.2-beta.12"
+version = "1.0.2-beta.15"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3705,6 +3705,7 @@ dependencies = [
  "webrtc-srtp",
  "wgpu",
  "windows",
+ "windows-collections",
  "windows-core",
  "winit",
  "wl-clipboard-rs",

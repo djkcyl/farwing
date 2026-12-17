@@ -1,7 +1,10 @@
 //! One authenticated account generation. Room owners decide when it ends;
 //! a generic REST error is not a global logout notification.
 
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +44,7 @@ pub struct AuthenticatedClient {
     session_store: KeyringSessionStore,
     ended: CancellationToken,
     validated: tokio::sync::Mutex<RestoreState>,
+    restoration_failed: AtomicBool,
     restore_trigger: RestoreTrigger,
     restore_progress: tokio::sync::watch::Sender<RestorationStage>,
     account_name: Mutex<String>,
@@ -115,6 +119,7 @@ impl AuthenticatedClient {
                 ready: false,
                 failure: None,
             }),
+            restoration_failed: AtomicBool::new(false),
             restore_trigger,
             restore_progress: tokio::sync::watch::channel(RestorationStage::Device).0,
             account_name,
@@ -215,6 +220,7 @@ impl AuthenticatedClient {
                 };
                 let error = failure.error();
                 validated.failure = Some(failure);
+                self.restoration_failed.store(true, Ordering::Release);
                 return Err(error);
             }
         };
@@ -247,6 +253,7 @@ impl AuthenticatedClient {
                     self.clear_saved_generation()?;
                 }
                 validated.failure = Some(RestoreFailure::Api(failure.clone()));
+                self.restoration_failed.store(true, Ordering::Release);
                 return Err(failure.into());
             }
         }
@@ -286,7 +293,7 @@ impl AuthenticatedClient {
     }
 
     pub(crate) async fn restoration_failed(&self) -> bool {
-        self.validated.lock().await.failure.is_some()
+        self.restoration_failed.load(Ordering::Acquire)
     }
 
     pub async fn logout(&self) -> LogoutOutcome {
@@ -304,6 +311,7 @@ impl AuthenticatedClient {
             .unwrap_or_else(|error| error.into_inner())
             .take();
         self.ended.cancel();
+        self.host.retire();
         let remote_error = match api {
             Some(api) => api.logout().await.err().map(|error| format!("{error:#}")),
             None => None,
@@ -445,12 +453,9 @@ impl AuthenticatedClient {
         let table = match result {
             Ok(table) => table,
             Err(error) => {
-                if stored
-                    .as_ref()
-                    .is_none_or(|(_, table)| table.refresh_after().is_zero())
-                {
-                    self.membership.rights_updates.send_replace(None);
-                }
+                // Preserve the last verified entitlement table on transient
+                // query failures so active sessions are not downgraded to free.
+                tracing::warn!(%error, "entitlements query failed; preserving cached rights");
                 return Err(error);
             }
         };
@@ -656,7 +661,7 @@ impl AuthenticatedClient {
             .iter()
             .find(|device| device.device_id == device_id)
             .context("设备已不在当前账号中，未发送更新请求")?;
-        if !matches!(device.platform, 1 | 4)
+        if !matches!(device.platform, 1 | 4 | 8)
             || !device.is_connected()
             || !device.controlled_support
             || !device.controllable
@@ -690,6 +695,100 @@ impl AuthenticatedClient {
             .await?;
         device.set_controllable(controllable).await?;
         Ok(())
+    }
+
+    pub(crate) async fn own_screensaver_detail(
+        &self,
+    ) -> Result<crate::account::api::screensaver::ScreensaverDetail> {
+        self.validate_saved_session().await?;
+        let device_id = self.device_id();
+        self.screensaver_detail(&device_id).await
+    }
+
+    pub(crate) async fn screensaver_detail(
+        &self,
+        device_id: &str,
+    ) -> Result<crate::account::api::screensaver::ScreensaverDetail> {
+        self.validate_saved_session().await?;
+        let api = self
+            .api
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .context("account session has ended")?;
+        let detail = tokio::select! {
+            biased;
+            _ = self.ended.cancelled() => bail!("account session has ended"),
+            result = api.screensaver_detail(device_id) => result?,
+        };
+        if !self.is_active() {
+            bail!("account session has ended");
+        }
+        Ok(detail)
+    }
+
+    pub(crate) async fn save_screensaver_selection(
+        &self,
+        device_id: &str,
+        selected_type: &str,
+        selected_preset_id: Option<&str>,
+    ) -> Result<()> {
+        self.validate_saved_session().await?;
+        let api = self
+            .api
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .context("account session has ended")?;
+        tokio::select! {
+            biased;
+            _ = self.ended.cancelled() => bail!("account session has ended"),
+            result = api.save_screensaver_selection(device_id, selected_type, selected_preset_id) => result?,
+        }
+        if !self.is_active() {
+            bail!("account session has ended");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn upload_custom_screensaver(
+        &self,
+        device_id: &str,
+        image: bytes::Bytes,
+    ) -> Result<String> {
+        crate::account::api::validate_device_id(device_id)?;
+        self.validate_saved_session().await?;
+        let api = self
+            .api
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .context("account session has ended")?;
+        let grant = tokio::select! {
+            biased;
+            _ = self.ended.cancelled() => bail!("account session has ended"),
+            result = api.wallpaper_grant() => result?,
+        };
+        if !self.is_active() {
+            bail!("account session has ended");
+        }
+        let uploaded = tokio::select! {
+            biased;
+            _ = self.ended.cancelled() => bail!("account session has ended"),
+            result = crate::account::api::screensaver::upload_screensaver_image(grant, image) => result?,
+        };
+        if !self.is_active() {
+            bail!("account session has ended");
+        }
+        tokio::select! {
+            biased;
+            _ = self.ended.cancelled() => bail!("account session has ended"),
+            result = api.bind_custom_screensaver(device_id, &uploaded.url) => result?,
+        }
+        if !self.is_active() {
+            bail!("account session has ended");
+        }
+        Ok(uploaded.url)
     }
 }
 

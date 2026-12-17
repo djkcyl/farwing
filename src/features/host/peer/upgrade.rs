@@ -9,6 +9,7 @@ pub(crate) struct UpdateNotice {
     routes: ReportTarget,
     cancel: CancellationToken,
     completed: tokio::sync::Mutex<bool>,
+    reset_pending: std::sync::atomic::AtomicBool,
     resume: Option<crate::features::host::update_resume::Context>,
     screens: Arc<tokio::sync::Mutex<super::screens::Screens>>,
 }
@@ -23,6 +24,7 @@ impl UpdateNotice {
             routes,
             cancel,
             completed: tokio::sync::Mutex::new(false),
+            reset_pending: std::sync::atomic::AtomicBool::new(false),
             resume,
             screens,
         })
@@ -64,8 +66,18 @@ impl UpdateNotice {
             }
         }
     }
+    pub(crate) fn reset(&self) {
+        self.reset_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     pub(crate) async fn send(&self) -> Result<()> {
         let mut completed = self.completed.lock().await;
+        if self
+            .reset_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            *completed = false;
+        }
         if *completed {
             return Ok(());
         }

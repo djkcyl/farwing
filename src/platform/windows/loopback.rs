@@ -344,7 +344,6 @@ impl Convert {
                 > Duration::from_millis(50)
         });
         if self.next.is_none() || gap {
-            self.next = Some(at);
             self.filled = 0;
             if gap {
                 self.resampler = Resampler::with_rates(self.rate, RATE)?;

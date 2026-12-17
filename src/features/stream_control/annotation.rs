@@ -365,10 +365,16 @@ impl StreamControlHandle {
         self.annotation_finish(owner);
         let mut s = lock(&self.shared);
         s.annotation.owners.remove(&owner);
+        let mut toggled_off = false;
         if s.annotation.owners.is_empty()
             && (s.annotation.enabled || s.annotation.toggling() || s.annotation.uncertain)
         {
             let _ = self.annotation_toggle_locked(&mut s, false);
+            toggled_off = true;
+        }
+        drop(s);
+        if toggled_off {
+            self.mouse.repaint();
         }
     }
     pub(crate) fn annotation_snapshot(&self) -> Snapshot {
@@ -409,10 +415,6 @@ impl StreamControlHandle {
             .collect()
     }
     pub(crate) fn annotation_toggle(&self, enable: bool) -> Result<()> {
-        // Explicit annotation entry revokes remote input, including already-held keys.
-        if enable {
-            self.suspend_mouse_control()?;
-        }
         let mut s = lock(&self.shared);
         if s.annotation.toggling() {
             bail!("正在切换批注状态");
@@ -423,13 +425,24 @@ impl StreamControlHandle {
         if enable && s.annotation.uncertain {
             bail!("请先关闭批注清理未确认状态，再重新开启");
         }
-        self.annotation_toggle_locked(&mut s, enable)
+        self.annotation_toggle_locked(&mut s, enable)?;
+        // Explicit annotation entry revokes remote input only after validation
+        // and enqueue succeed, so a rejected toggle never drops active control.
+        if enable {
+            self.suspend_mouse_control_locked(&mut s);
+        }
+        drop(s);
+        self.mouse.repaint();
+        Ok(())
     }
     fn annotation_toggle_locked(&self, s: &mut StreamControlState, enable: bool) -> Result<()> {
         ensure_ready(s)?;
         if enable && !annotation_supported(s) {
             bail!("当前设备不支持批注，或能力配置尚未就绪");
         }
+        let was_enabled = s.annotation.enabled;
+        let was_uncertain = s.annotation.uncertain;
+        let was_error = s.annotation.error.clone();
         let native_token = if enable {
             s.annotation_extension
         } else {
@@ -438,13 +451,18 @@ impl StreamControlHandle {
         s.annotation.disconnect();
         s.annotation.native_token = native_token;
         s.annotation.enabled = enable;
-        self.send_draw(
+        if let Err(error) = self.send_draw(
             s,
             PbDrawRequest {
                 payload: Some(PbDrawRequestKind::Toggle(PbDrawToggle { enable })),
             },
             Pending::Toggle(enable),
-        )?;
+        ) {
+            s.annotation.enabled = was_enabled;
+            s.annotation.uncertain = was_uncertain;
+            s.annotation.error = was_error;
+            return Err(error);
+        }
         Ok(())
     }
     pub(crate) fn annotation_message_current(&self, seq: i64, generation: u64) -> bool {
@@ -453,11 +471,17 @@ impl StreamControlHandle {
     }
     pub(crate) fn annotation_send_failed(&self, seq: i64, error: &str) {
         let mut s = lock(&self.shared);
+        let mut changed = false;
         if let Some(p) = s.annotation.pending.remove(&seq) {
             if let Pending::Toggle(enable) = p.effect {
                 s.annotation.enabled = !enable;
             }
             s.annotation.uncertain(format!("批注发送未完成：{error}"));
+            changed = true;
+        }
+        drop(s);
+        if changed {
+            self.mouse.repaint();
         }
     }
     pub(crate) fn annotation_begin(
@@ -598,7 +622,10 @@ impl StreamControlHandle {
                 }
                 return Ok(());
             }
-            if s.annotation.drawing.is_some() || s.annotation.editing.is_some() {
+            if s.annotation.drawing.is_some()
+                || s.annotation.editing.is_some()
+                || s.annotation.board_edit.is_some()
+            {
                 return Ok(());
             }
         }
@@ -641,7 +668,10 @@ impl StreamControlHandle {
                 laser.move_to(point, style, options, Instant::now());
                 return Ok(());
             }
-            if s.annotation.drawing.is_some() || s.annotation.editing.is_some() {
+            if s.annotation.drawing.is_some()
+                || s.annotation.editing.is_some()
+                || s.annotation.board_edit.is_some()
+            {
                 return Ok(());
             }
         }
@@ -870,20 +900,30 @@ impl StreamControlHandle {
     pub(crate) fn annotation_tick(&self) {
         let mut s = lock(&self.shared);
         let timed_out = s.annotation.pending.values().find(|p| {
-            (p.reply == Reply::Native || matches!(p.effect, Pending::Toggle(_)))
-                && p.sent.elapsed() >= Duration::from_secs(3)
+            let limit = if p.reply == Reply::Native || matches!(p.effect, Pending::Toggle(_)) {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(5)
+            };
+            p.sent.elapsed() >= limit
         });
+        let mut expired = false;
         if let Some(request) = timed_out {
             if let Pending::Toggle(enable) = request.effect {
                 s.annotation.enabled = !enable;
             }
             s.annotation
                 .uncertain("批注操作未收到确认，请关闭后重新开启".into());
+            expired = true;
         }
         self.flush_annotation(&mut s);
         self.drive_live_shape(&mut s);
         self.drive_clicks(&mut s, Instant::now());
         self.refresh_board(&mut s);
+        drop(s);
+        if expired {
+            self.mouse.repaint();
+        }
     }
     pub(crate) fn annotation_undo(&self) -> Result<()> {
         self.annotation_history(false)

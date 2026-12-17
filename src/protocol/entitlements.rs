@@ -100,6 +100,21 @@ impl Schedule {
         }
         Self { features }
     }
+    pub fn unrestricted() -> Self {
+        let mut features = BTreeMap::new();
+        features.insert(
+            "screen_quality".into(),
+            Feature {
+                periods: vec![Period {
+                    start_time: None,
+                    end_time: None,
+                    grant_type: 0,
+                    limit: serde_json::json!({"quality": null}),
+                }],
+            },
+        );
+        Self { features }
+    }
     pub fn from_features(features: BTreeMap<String, Value>) -> Result<Self> {
         ensure!(
             !features.is_empty() && features.len() <= 512,
@@ -235,5 +250,23 @@ impl Snapshot {
                 .is_none_or(|(m, w)| w <= m),
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrestricted_schedule_roundtrips_and_lifts_host_limits() {
+        let original = Snapshot::new(Schedule::unrestricted(), 0).expect("static");
+        let (wire, time) = original.wire().expect("serialize");
+        assert_eq!(time, 0);
+        let parsed = Schedule::parse(&wire).expect("parse");
+        let host_snap = Snapshot::new(parsed, time).expect("host snapshot");
+        assert_eq!(host_snap.quality_limit(), 4);
+        assert!(host_snap.allows("screen_virtual", None));
+        assert!(host_snap.allows("screen_super", None));
+        assert!(crate::features::transfer_rate::rate(Some(&host_snap), "file_transport").is_none());
     }
 }

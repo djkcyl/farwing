@@ -68,6 +68,10 @@ struct Response {
 }
 #[derive(Clone, PartialEq, Message)]
 struct Envelope {
+    #[prost(int64, tag = "1")]
+    seq: i64,
+    #[prost(int64, tag = "2")]
+    timestamp: i64,
     #[prost(message, optional, tag = "21")]
     request: Option<Request>,
     #[prost(message, optional, tag = "22")]
@@ -93,6 +97,7 @@ struct Inner {
     epoch: AtomicU64,
     platform: AtomicI32,
     serial: AtomicU32,
+    envelope_seq: AtomicU64,
     sender: Mutex<Option<mpsc::Sender<Queued>>>,
     pending: Mutex<HashMap<i64, Pending>>,
     error: Mutex<Option<String>>,
@@ -175,7 +180,16 @@ pub(crate) fn reject_request(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(Envelope::decode(bytes)?
         .request
         .and_then(unavailable)
-        .map(|e| e.encode_to_vec()))
+        .map(|mut e| {
+            if e.timestamp == 0 {
+                e.timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+            }
+            e.encode_to_vec()
+        }))
 }
 pub(crate) fn carries_file_bytes(bytes: &[u8]) -> Result<bool> {
     Ok(matches!(
@@ -226,6 +240,7 @@ impl Clipboard {
             epoch: AtomicU64::new(1),
             platform: AtomicI32::new(1),
             serial: AtomicU32::new(0x4000_0000),
+            envelope_seq: AtomicU64::new(1),
             sender: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             error: Mutex::new(None),
@@ -284,6 +299,12 @@ impl Clipboard {
         let Ok(e) = Envelope::decode(bytes) else {
             return false;
         };
+        if matches!(
+            e.request.and_then(|r| r.clip).and_then(|c| c.which),
+            Some(ClipboardRequestKind::CancelRequest(_))
+        ) {
+            return true;
+        }
         let Some(r) = e.response else {
             return false;
         };
@@ -311,6 +332,9 @@ impl Clipboard {
         self.0.fail(error);
         self.0.cancel_pending();
     }
+    pub fn clear_error(&self) {
+        *lock(&self.0.error) = None;
+    }
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {
         if enabled {
             let power = crate::platform::suspend::Bound::new()?;
@@ -320,7 +344,9 @@ impl Clipboard {
             );
             native::start()?;
         }
-        self.0.enabled.store(enabled, Ordering::Release);
+        if self.0.enabled.swap(enabled, Ordering::AcqRel) != enabled {
+            *lock(&self.0.error) = None;
+        }
         if !enabled {
             self.suspend();
         }
@@ -397,7 +423,10 @@ impl Clipboard {
                         let Some(Queued{item,budget})=queued else{break;};
                         match item {
                             Outbound::Message(epoch,_)|Outbound::Blocks(epoch,_,_,_)|Outbound::Packets(epoch,_) if !this.0.valid(epoch)=>Ok(()),
-                            Outbound::Cleanup(msg)=>send(this.0.epoch.load(Ordering::Acquire), msg.encode_to_vec()).await,
+                            Outbound::Cleanup(mut msg) => {
+                                this.0.stamp_envelope(&mut msg);
+                                send(this.0.epoch.load(Ordering::Acquire), msg.encode_to_vec()).await
+                            }
                             Outbound::Message(epoch,msg)=>this.0.send(&mut send,epoch,msg).await,
                             Outbound::Blocks(epoch,id,key,data)=> {
                                 let count=data.len().div_ceil(BLOCK) as i32;
@@ -515,6 +544,15 @@ impl Clipboard {
                             list.formats,
                             list.drag_drop_action,
                         ))?;
+                        let _ = self.0.emit(
+                            self.epoch(),
+                            response(
+                                id,
+                                ClipboardResponseKind::FormatListResponse(
+                                    ClipboardFormatListResponse {},
+                                ),
+                            ),
+                        );
                     }
                     kind => native::post(native::Command::Request(
                         Arc::downgrade(&self.0),
@@ -576,7 +614,7 @@ impl Inner {
             Outbound::Packets(_, v) => v.iter().map(Message::encoded_len).sum(),
         };
         SEND_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(size)
                     .filter(|n| *n <= MAX_DATA + 4 * 1024 * 1024)
             })
@@ -595,12 +633,25 @@ impl Inner {
         ensure!(self.valid(epoch), "剪贴板同步已暂停");
         self.enqueue(Outbound::Message(epoch, msg))
     }
-    async fn send<F, Fut>(&self, send: &mut F, epoch: u64, msg: Envelope) -> Result<()>
+    fn stamp_envelope(&self, msg: &mut Envelope) {
+        if msg.seq == 0 {
+            msg.seq = self.envelope_seq.fetch_add(1, Ordering::Relaxed) as i64;
+        }
+        if msg.timestamp == 0 {
+            msg.timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+        }
+    }
+    async fn send<F, Fut>(&self, send: &mut F, epoch: u64, mut msg: Envelope) -> Result<()>
     where
         F: FnMut(u64, Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         ensure!(self.valid(epoch), "剪贴板同步已暂停");
+        self.stamp_envelope(&mut msg);
         let data = msg.encode_to_vec();
         ensure!(data.len() < 524288, "剪贴板消息过大");
         // A bounded producer plus the SCTP queue provides backpressure; no retry of an uncertain send.
@@ -906,6 +957,8 @@ impl Drop for Inner {
 }
 fn request(id: i64, kind: ClipboardRequestKind) -> Envelope {
     Envelope {
+        seq: 0,
+        timestamp: 0,
         request: Some(Request {
             header: Some(Header { id }),
             clip: Some(ClipboardRequest { which: Some(kind) }),
@@ -916,6 +969,8 @@ fn request(id: i64, kind: ClipboardRequestKind) -> Envelope {
 }
 fn response(id: i64, kind: ClipboardResponseKind) -> Envelope {
     Envelope {
+        seq: 0,
+        timestamp: 0,
         request: None,
         response: Some(Response {
             header: Some(Header { id }),
@@ -929,6 +984,8 @@ fn unavailable(req: Request) -> Option<Envelope> {
     let id = req.header.map_or(0, |h| h.id);
     if req.text.is_some() {
         return Some(Envelope {
+            seq: 0,
+            timestamp: 0,
             request: None,
             response: Some(Response {
                 header: Some(Header { id }),
@@ -956,6 +1013,8 @@ fn unavailable(req: Request) -> Option<Envelope> {
             ClipboardResponseKind::FileContentsResponse(ClipboardFileContentsResponse {
                 task_id: v.task_id,
                 err: 2,
+                pos_offset: v.pos_offset,
+                list_index: v.list_index,
                 ..Default::default()
             })
         }
