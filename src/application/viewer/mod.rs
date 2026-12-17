@@ -345,22 +345,29 @@ impl FrameWake {
 }
 
 struct TimerResolutionGuard {
+    #[cfg(windows)]
     active: bool,
 }
 
 impl TimerResolutionGuard {
     fn acquire_1ms() -> Self {
-        unsafe extern "system" {
-            fn timeBeginPeriod(period: u32) -> u32;
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn timeBeginPeriod(period: u32) -> u32;
+            }
+            Self {
+                active: unsafe { timeBeginPeriod(1) } == 0,
+            }
         }
-        Self {
-            active: unsafe { timeBeginPeriod(1) } == 0,
-        }
+        #[cfg(not(windows))]
+        Self {}
     }
 }
 
 impl Drop for TimerResolutionGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
         if self.active {
             unsafe extern "system" {
                 fn timeEndPeriod(period: u32) -> u32;
