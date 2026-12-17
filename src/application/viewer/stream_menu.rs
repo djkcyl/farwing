@@ -168,7 +168,6 @@ pub(in crate::application::viewer) fn missing(cap: &str) -> String {
     (t().viewer.permission_missing)(crate::i18n::cap_label(cap))
 }
 
-#[cfg(windows)]
 /// A bitrate in the quality menu: `1.5M`, `8M`, `22M`.
 fn mbps(bps: u32) -> String {
     let mbps = f64::from(bps) / 1_000_000.0;
@@ -845,10 +844,6 @@ pub(super) fn show_stream_control_window(
                                 // chooses its picture; the others share one stream.
                                 let locked = handle.participants().shared_view();
                                 if locked {
-                                    #[cfg(windows)]
-                                    let fps = Some(crate::features::host::shared_view::FPS);
-                                    #[cfg(target_os = "linux")]
-                                    let fps = None;
                                     ui.label(
                                         RichText::new((t().viewer.shared_view)(
                                             crate::media::desktop_tracks::SHARED_FPS,
@@ -886,21 +881,14 @@ pub(super) fn show_stream_control_window(
                                 );
                                 // Each tier's ceiling for this screen at the chosen frame
                                 // rate and colour, as the host computes it.
-                                #[cfg(windows)]
-                                let ceiling = {
-                                    let viewed = snapshot.screens.iter().find(|s| s.id == screen_id);
-                                    let fps = settings.frame_rate.value(snapshot.local_display);
-                                    let true_color = settings.true_color;
-                                    move |quality: StreamQuality| {
-                                        viewed
-                                            .and_then(|s| quality.ceiling(s, fps, true_color))
-                                            .map(mbps)
-                                            .unwrap_or_default()
-                                    }
+                                let viewed = snapshot.screens.iter().find(|s| s.id == screen_id);
+                                let fps = settings.frame_rate.value(snapshot.local_display);
+                                let ceiling = |quality: StreamQuality| {
+                                    viewed
+                                        .and_then(|s| quality.ceiling(s, fps, settings.true_color))
+                                        .map(mbps)
+                                        .unwrap_or_default()
                                 };
-                                // The host-only bitrate model is not built on Linux.
-                                #[cfg(target_os = "linux")]
-                                let ceiling = |_: StreamQuality| String::new();
                                 let clear = (StreamQuality::Clear, t().viewer.quality_high, ceiling(StreamQuality::Clear));
                                 let smooth = (StreamQuality::Fast, t().viewer.quality_smooth, ceiling(StreamQuality::Fast));
                                 // Sharing the picture: 自动, 高清 or 流畅; a stored

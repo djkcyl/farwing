@@ -59,7 +59,6 @@ mod dispatch_tests {
                 matches!(kind, FrameType::Touch | FrameType::Pen),
                 "pointer input claimed {kind:?}"
             );
-            #[cfg(windows)]
             assert_eq!(
                 super::drag_drop::is_packet(&bytes),
                 kind == FrameType::Drag,

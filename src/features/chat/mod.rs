@@ -6,6 +6,10 @@ pub(crate) use farwing_client_core::features::chat::{emoji, list, markdown};
 pub(crate) use farwing_client_core::features::chat::state;
 pub(crate) mod service;
 
-pub(crate) use service::{ChatService, ShareTarget};
+pub(crate) use service::ChatService;
+#[cfg(windows)]
+pub(crate) use service::ShareTarget;
 #[cfg(feature = "desktop")]
-pub(crate) use service::{ImageKey, MicTest};
+pub(crate) use service::ImageKey;
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use service::MicTest;

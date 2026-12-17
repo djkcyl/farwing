@@ -3,14 +3,7 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "linux")]
-#[path = "windows/input/keyboard.rs"]
-pub(crate) mod keyboard;
-#[cfg(windows)]
-pub(crate) use windows::input::keyboard;
-#[cfg(windows)]
-pub(crate) use windows::device_profile;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{device_profile, display};
+pub(crate) use linux::{credentials, device_profile, display, network};
 
 #[cfg(windows)]
 pub(crate) mod windows;

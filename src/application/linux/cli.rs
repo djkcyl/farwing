@@ -6,10 +6,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
-use crate::account::api::{DeviceInfo, ServerApi, parse_device_id};
+use crate::account::api::{DeviceInfo, parse_device_id};
+use crate::account::compat;
 use crate::account::client::AuthenticatedClient;
 use crate::account::login::{LoginOutcome, interactive_login};
-use crate::account::server::{ServerConfig, probe_certificate};
+use crate::account::server::{ProfileServer as _, ServerConfig, probe_certificate};
 use crate::i18n::t;
 use crate::media::{CodecPreference, ConnectionMediaOptions, FrameRateChoice, TransportChoice};
 use crate::transport::direct::{self, lan};
@@ -289,7 +290,17 @@ async fn server(action: ServerAction) -> Result<()> {
                 })
                 .transpose()?;
             let config = ServerConfig::new(&address, pin.as_deref(), ca)?;
+            let check = compat::check(&config).await;
+            let warning = compat::admit(&check).map_err(|problem| {
+                if let Ok(check) = &check && let Some(release) = &check.newer_client {
+                    eprintln!("Latest client: {} {}", release.version, release.url);
+                }
+                anyhow::Error::msg(problem)
+            })?;
             config.save()?;
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
             println!("Saved server {}", config.origin());
             if let Some(pin) = config.pinned_fingerprint() {
                 println!("Pinned certificate SHA-256: {pin}");
@@ -317,17 +328,22 @@ async fn server(action: ServerAction) -> Result<()> {
                 if probe.trusted_by_system { "yes" } else { "no" }
             );
             let config = ServerConfig::new(&address, Some(&probe.sha256), None)?;
-            let info = ServerApi::new(&config)?.server_info().await?;
+            let info = compat::check(&config).await?;
             println!(
                 "Server: {} {} (protocol {} v{}..=v{})",
-                info.server.name,
-                info.server.version,
-                info.protocol.name,
-                info.protocol.min,
-                info.protocol.max
+                info.name, info.version, farwing_protocol::PROTOCOL_NAME, info.min, info.max
             );
-            if !info.server.instance_name.is_empty() {
-                println!("Instance: {}", info.server.instance_name);
+            if !info.instance_name.is_empty() {
+                println!("Instance: {}", info.instance_name);
+            }
+            if let Some(problem) = info.problem() {
+                println!("{problem}");
+            }
+            if let Some(warning) = info.warning() {
+                println!("{warning}");
+            }
+            if let Some(release) = info.newer_client {
+                println!("Latest client: {} {}", release.version, release.url);
             }
         }
     }

@@ -1,7 +1,7 @@
 use super::{AssistAccount, ConnectTarget, JoinAction, JoinRequest, device_id};
 use crate::account::{
     api::{DeviceInfo, DeviceList, device_id_text},
-    server::ServerConfig,
+    server::{ProfileServer as _, ServerConfig},
 };
 use crate::i18n::t;
 use crate::transport::direct::{self, Target, lan, store};

@@ -2,7 +2,7 @@
 use crate::account::auth::CredentialStores;
 use crate::account::reporting;
 use crate::account::server::{ProfileServer, ServerConfig};
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 use crate::platform::presence;
 use anyhow::Result;
 use farwing_client_core::account::registration::{Reply, Request, runtime};
@@ -45,7 +45,7 @@ impl DeviceRuntime {
 
 impl DeviceHandle {
     pub(crate) fn publishes_locally(&self) -> bool {
-        #[cfg(feature = "host")]
+        #[cfg(all(windows, feature = "host"))]
         if presence::managed() {
             return false;
         }

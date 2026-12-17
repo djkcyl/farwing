@@ -3,7 +3,7 @@ use super::theme::{self, HOVER, LINE, MUTED, TEXT};
 use crate::i18n::t;
 use egui::{Color32, FontId, RichText, Sense, Stroke, vec2};
 mod audio_quality;
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 mod diagnostics;
 #[cfg(feature = "desktop")]
 pub(crate) use audio_quality::audio_quality;
@@ -11,11 +11,11 @@ pub(crate) use audio_quality::{
     audio_quality_segments, remote_audio_quality, remote_audio_quality_inline,
 };
 mod dialogs;
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use diagnostics::{
     diagnostics_action, diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_table,
 };
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 mod host_notice;
 #[cfg(feature = "desktop")]
 pub(crate) use host_notice::host_notice;
@@ -420,6 +420,26 @@ pub(crate) fn section_frame() -> egui::Frame {
 }
 
 #[cfg(feature = "desktop")]
+pub(crate) fn card() -> egui::Frame {
+    section_frame().inner_margin(egui::Margin::symmetric(14, 12))
+}
+
+pub(crate) fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.into(),
+        FontId::proportional(theme::TINY),
+        color,
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    response
+}
+
+#[cfg(feature = "desktop")]
 pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::Response {
     let (_, response) = icon_button_area(ui, HEIGHT);
     response.widget_info(|| {
@@ -656,7 +676,7 @@ pub(crate) use annotation::{
     annotation_width,
 };
 
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 mod task_status;
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use task_status::task_button_progress;

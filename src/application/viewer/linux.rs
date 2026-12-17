@@ -76,7 +76,6 @@ impl VideoPicture {
             value => anyhow::bail!((t().viewer.unsupported_video_codec)(value)),
         };
         let performance = track.performance.clone();
-        let feedback = track.feedback.clone();
         let (sender, receiver) = mpsc::unbounded_channel();
         let frames = Arc::new(Mutex::new(PresentQueue::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -91,6 +90,7 @@ impl VideoPicture {
             decode_enabled: Arc::new(AtomicBool::new(true)),
             decode_idle: tokio::sync::watch::channel(0).0,
             pause_epoch: Arc::new(AtomicU64::new(0)),
+            target: Default::default(),
             observer: None,
         };
         let decoder = {
@@ -110,7 +110,6 @@ impl VideoPicture {
                         performance,
                         shutdown,
                         error,
-                        feedback,
                         None,
                     );
                     ctx.request_repaint_of(viewport);
@@ -339,5 +338,5 @@ fn key_usage(key: Key) -> Option<u32> {
         SuperRight => 0xe7,
         _ => return None,
     };
-    Some(crate::platform::keyboard::KEYBOARD | usage)
+    Some(crate::protocol::keyboard::KEYBOARD | usage)
 }

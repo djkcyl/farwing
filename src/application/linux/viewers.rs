@@ -2,7 +2,9 @@ use super::viewer::{ViewerWindow, viewport_builder};
 use super::{Event, device_switch};
 use crate::account::api::DeviceList;
 use crate::account::client::AuthenticatedClient;
-use crate::connection_progress::{ConnectionProgress, ConnectionProgressState, RetryNow};
+use farwing_client_core::session::controller::progress::{
+    ConnectionProgress, ConnectionProgressState, RetryNow,
+};
 use crate::features::remote_upgrade::{
     UPDATE_WAIT_LIMIT, progress_prompt, wait_for_update_readiness,
 };
@@ -160,7 +162,7 @@ impl Windows {
                         tokio::pin!(ended);
                         let playback = tokio::select! {
                             result = &mut ended => Err(result.err().unwrap_or_else(|| {
-                                anyhow!("{}", t().viewer.connection_ended)
+                                anyhow!("{}", t().session.connection_ended)
                             })),
                             result = connection.start_linux_viewer(ctx.clone(), viewport) => result,
                         }?;
@@ -290,7 +292,7 @@ impl Windows {
                 let mut state = window(&state);
                 state.playback = None;
                 state.progress = match result {
-                    Ok(()) => ConnectionProgress::ended(t().viewer.connection_ended),
+                    Ok(()) => ConnectionProgress::ended(t().session.connection_ended),
                     Err(error) => ConnectionProgress::from_error(&error),
                 };
                 ctx.request_repaint_of(viewport);

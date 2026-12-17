@@ -1,6 +1,8 @@
 //! Persistent defaults for this profile's controller; no account secrets.
 use super::ConnectionMediaOptions;
-use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
 
 fn path() -> Result<std::path::PathBuf> {
     let directory = crate::product::local_data_dir();

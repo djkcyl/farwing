@@ -54,28 +54,14 @@ impl ScreenStreams {
     }
 
     pub(crate) async fn wait_primary(&self) -> Result<RemoteScreen> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            self.control.wait_media_control().await?;
-            let changed = self.control.protocol_notifications();
-            loop {
-                let notified = changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if let Some(screen) = self
-                    .control
-                    .snapshot()
-                    .screens
-                    .into_iter()
-                    .filter(|screen| screen.id >= 0 && !screen.display.is_camera())
-                    .min_by_key(|screen| !screen.primary)
-                {
-                    return Ok(screen);
-                }
-                notified.await;
-            }
-        })
-        .await
-        .context(t().session.error_no_display_list)?
+        self.control.wait_initial_screen().await?;
+        self.control
+            .snapshot()
+            .screens
+            .into_iter()
+            .filter(|screen| screen.id >= 0 && !screen.display.is_camera())
+            .min_by_key(|screen| !screen.primary)
+            .context(t().session.error_no_display_list)
     }
 
     /// Include pending opens and still-presented pictures. Removing an ID also

@@ -9,10 +9,10 @@
 
 #[cfg(feature = "controller")]
 pub(crate) mod client;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) mod host;
 pub(crate) mod lan;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) mod managed;
 pub(crate) mod store;
 pub(crate) use farwing_client_core::transport::direct::LocalDevice;

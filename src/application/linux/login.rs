@@ -1,4 +1,8 @@
-use crate::account::{login::Credentials, server::ServerConfig};
+use crate::account::{
+    compat::{self, CheckError, ServerCheck},
+    login::Credentials,
+    server::{ProfileServer as _, ServerConfig},
+};
 use crate::i18n::t;
 use crate::ui::{controls, login, theme};
 use anyhow::Result;
@@ -40,11 +44,55 @@ impl super::DeviceCenter {
             return;
         }
         match self.sign_in.show(ui, self.login_status, &mut self.error) {
-            Some(Ok(login)) => self.account(Some(login)),
+            Some(Ok(Action::Check(config))) => {
+                self.busy = true;
+                self.error = None;
+                self.login_status = Some(t().session.progress_connecting_server);
+                let sender = self.sender.clone();
+                let ctx = self.ctx.clone();
+                self.runtime.spawn(async move {
+                    let check = compat::check(&config).await;
+                    let _ = sender.send(super::Event::ServerChecked(config, check));
+                    ctx.request_repaint();
+                });
+            }
+            Some(Ok(Action::Login(credentials))) => self.account(Some(credentials)),
             Some(Err(error)) => self.show_error(error),
             None => {}
         }
     }
+
+    pub(super) fn server_checked(&mut self, config: ServerConfig, check: Result<ServerCheck, CheckError>) {
+        self.busy = false;
+        self.login_status = None;
+        match compat::admit(&check) {
+            Ok(warning) => {
+                if let Err(error) = config.save() {
+                    self.show_error(error);
+                    return;
+                }
+                self.updates.recheck_source(&self.ctx);
+                self.sign_in.server = config.origin().to_owned();
+                self.sign_in.warning = warning;
+                self.sign_in.step = Step::Account;
+            }
+            Err(problem) => {
+                self.error = Some(problem);
+                self.sign_in.newer_client = check.ok().and_then(|check| check.newer_client)
+                    .and_then(|release| {
+                        let version = release.version.strip_prefix('v').unwrap_or(&release.version);
+                        let version = version.parse::<semver::Version>().ok()?;
+                        let url = url::Url::parse(&release.url).ok()?;
+                        (url.scheme() == "https").then(|| (version, url))
+                    });
+            }
+        }
+    }
+}
+
+enum Action {
+    Check(ServerConfig),
+    Login(Credentials),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,6 +107,8 @@ pub(super) struct LoginScreen {
     fingerprint: String,
     username: String,
     password: String,
+    warning: Option<String>,
+    newer_client: Option<(semver::Version, url::Url)>,
 }
 
 impl LoginScreen {
@@ -73,6 +123,8 @@ impl LoginScreen {
             fingerprint,
             username: String::new(),
             password: String::new(),
+            warning: None,
+            newer_client: None,
         }
     }
 
@@ -83,14 +135,16 @@ impl LoginScreen {
     pub(super) fn edit_server(&mut self) {
         self.step = Step::Server;
         self.password.clear();
+        self.warning = None;
+        self.newer_client = None;
     }
 
-    pub(super) fn show(
+    fn show(
         &mut self,
         root: &mut egui::Ui,
         progress: Option<&str>,
         error: &mut Option<String>,
-    ) -> Option<Result<(ServerConfig, Credentials)>> {
+    ) -> Option<Result<Action>> {
         let busy = progress.is_some();
         let step = self.step;
         let height = match step {
@@ -100,7 +154,7 @@ impl LoginScreen {
         let mut attempt = None;
         login::card(root, height, |ui| {
             attempt = match self.step {
-                Step::Server => self.server_step(ui, busy).err().map(Err),
+                Step::Server => self.server_step(ui, progress),
                 Step::Account => self.account_step(ui, progress),
             };
             if self.step != step {
@@ -109,12 +163,16 @@ impl LoginScreen {
             if let Some(error) = error.as_deref().filter(|_| !busy) {
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(error).color(theme::AMBER)).wrap());
+                if let Some((version, url)) = &self.newer_client {
+                    ui.hyperlink_to(format!("{} v{version}", t().settings.download), url.as_str());
+                }
             }
         });
         attempt
     }
 
-    fn server_step(&mut self, ui: &mut egui::Ui, busy: bool) -> Result<()> {
+    fn server_step(&mut self, ui: &mut egui::Ui, progress: Option<&str>) -> Option<Result<Action>> {
+        let busy = progress.is_some();
         let text = t();
         let size = [ui.available_width(), theme::CONTROL_HEIGHT];
         step_title(ui, text.center.connect_server);
@@ -139,26 +197,25 @@ impl LoginScreen {
                 );
                 if address.changed() || fingerprint.changed() {
                     self.password.clear();
+                    self.newer_client = None;
                 }
                 address.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
             })
             .inner;
         ui.add_space(10.0);
         let ready = !busy && !self.server.trim().is_empty();
-        if (primary_action(ui, ready, text.common.next) || enter) && ready {
-            let config = self.server_config()?;
-            self.server = config.origin().to_owned();
-            self.step = Step::Account;
-            ui.ctx().request_repaint();
+        if (primary_action(ui, ready, progress.unwrap_or(text.common.next)) || enter) && ready {
+            self.newer_client = None;
+            return Some(ServerConfig::new(&self.server, Some(&self.fingerprint), None).map(Action::Check));
         }
-        Ok(())
+        None
     }
 
     fn account_step(
         &mut self,
         ui: &mut egui::Ui,
         progress: Option<&str>,
-    ) -> Option<Result<(ServerConfig, Credentials)>> {
+    ) -> Option<Result<Action>> {
         let busy = progress.is_some();
         let text = t();
         let size = [ui.available_width(), theme::CONTROL_HEIGHT];
@@ -186,6 +243,9 @@ impl LoginScreen {
                 },
             )
             .inner;
+        if let Some(warning) = &self.warning {
+            ui.colored_label(theme::AMBER, warning);
+        }
         ui.add_space(8.0);
         let enter = ui
             .add_enabled_ui(!busy, |ui| {
@@ -212,38 +272,14 @@ impl LoginScreen {
         let ready = !busy && !self.username.trim().is_empty() && !self.password.is_empty();
         let submit = primary_action(ui, ready, progress.unwrap_or(text.common.sign_in));
         if change {
-            self.step = Step::Server;
+            self.edit_server();
             ui.ctx().request_repaint();
             None
         } else if ready && (submit || enter) {
-            Some(self.credentials())
+            Some(Credentials::new(&self.username, std::mem::take(&mut self.password)).map(Action::Login))
         } else {
             None
         }
-    }
-
-    fn server_config(&self) -> Result<ServerConfig> {
-        ServerConfig::new(&self.server, Some(&self.fingerprint), None)
-    }
-
-    fn credentials(&mut self) -> Result<(ServerConfig, Credentials)> {
-        let config = if ServerConfig::overridden() {
-            ServerConfig::require()?
-        } else {
-            match ServerConfig::load().ok().flatten() {
-                Some(config)
-                    if config.origin() == self.server
-                        && config.pinned_fingerprint().as_deref().unwrap_or_default()
-                            == self.fingerprint =>
-                {
-                    config
-                }
-                _ => self.server_config()?,
-            }
-        };
-        let credentials = Credentials::new(&self.username, self.password.clone())?;
-        self.password.clear();
-        Ok((config, credentials))
     }
 }
 

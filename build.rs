@@ -9,7 +9,9 @@ fn main() {
     #[cfg(feature = "controller")]
     build_fonts();
     #[cfg(feature = "desktop")]
-    bundle_drivers();
+    if windows {
+        bundle_drivers();
+    }
 }
 
 fn windows_resources() {

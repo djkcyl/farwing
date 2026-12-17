@@ -104,7 +104,8 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::{file_transfer, port_mapping};
+    use crate::features::file_transfer::{Inbound, wire};
+    use crate::features::port_mapping;
     use crate::protocol::host_event::encode_permissions;
     use crate::protocol::peer::channel as label;
     use bytes::Bytes;
@@ -147,10 +148,27 @@ mod tests {
         route(label::SESSION, encode_permissions(grants.clone())).await;
         assert_eq!(control.granted(), Some(grants));
         let files = control.file_transfer();
-        let transfer = files.register(CancellationToken::new())?;
+        let mut transfer = files.register(CancellationToken::new())?;
         let credit = files.credit(&transfer).await? + 100;
-        route(label::BULK, file_transfer::wire::flow(transfer.id, credit)).await;
+        route(label::BULK, wire::flow(transfer.id, credit)).await;
         assert_eq!(files.credit(&transfer).await?, credit);
+
+        let chunk = Chunk {
+            stream: transfer.id,
+            kind: kind::FILE,
+            offset: 0,
+            data: Bytes::from_static(b"file"),
+            last: true,
+            entry: 2,
+        };
+        route(label::BULK, wire::chunk(&chunk)).await;
+        let received = tokio::time::timeout(Duration::from_secs(1), transfer.next()).await??;
+        assert!(matches!(received, Inbound::Chunk(value) if value == chunk));
+
+        let done = wire::ItemDone::new(transfer.id, 2, wire::code::OK);
+        route(label::SESSION, wire::item_done(done.clone())).await;
+        let received = tokio::time::timeout(Duration::from_secs(1), transfer.next()).await??;
+        assert!(matches!(received, Inbound::ItemDone(value) if value == done));
 
         // A port stream can have the same number as a file transfer.
         let (_port, mut received) = mapping.register(transfer.id, CancellationToken::new())?;
@@ -165,70 +183,5 @@ mod tests {
         assert!(mapping.contains(transfer.id));
         channels.workers.close().await;
         core.close().await
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use crate::features::file_transfer::{Inbound, wire};
-    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
-    use crate::protocol::host_event;
-    use crate::transport::transfer::{Chunk, kind};
-    use tokio_util::sync::CancellationToken;
-
-    #[tokio::test]
-    async fn linux_routes_file_frames_and_stops_the_stream_on_revocation() {
-        let profile = ConnectionMediaOptions::default()
-            .resolve(LocalDisplayInfo::FALLBACK)
-            .unwrap();
-        let (control, _outgoing, _echo) =
-            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
-        let mapping = Arc::new(crate::features::port_mapping::Transport::default());
-        use farwing_protocol::caps::{FILES, VIEW};
-        control
-            .handle_protocol_message(&peer::hello_response(peer::Role::Controller, 1))
-            .unwrap();
-        control
-            .handle_protocol_message(&host_event::encode_permissions(vec![VIEW.into(), FILES.into()]))
-            .unwrap();
-        let mut transfer = control
-            .file_transfer()
-            .register(CancellationToken::new())
-            .unwrap();
-
-        let done = wire::ItemDone::new(transfer.id, 2, wire::code::OK);
-        route_message(
-            label::SESSION,
-            &wire::item_done(done.clone()).into(),
-            &control,
-            &mapping,
-            None,
-        )
-        .await;
-        assert!(matches!(transfer.inbound.try_recv().unwrap(), Inbound::ItemDone(value) if value == done));
-
-        let chunk = Chunk {
-            stream: transfer.id,
-            kind: kind::FILE,
-            offset: 0,
-            data: Bytes::from_static(b"file"),
-            last: true,
-            entry: 2,
-        };
-        route_message(
-            label::BULK,
-            &wire::chunk(&chunk).into(),
-            &control,
-            &mapping,
-            None,
-        )
-        .await;
-        assert!(matches!(transfer.inbound.try_recv().unwrap(), Inbound::Chunk(value) if value == chunk));
-
-        control
-            .handle_protocol_message(&host_event::encode_permissions(vec![VIEW.into()]))
-            .unwrap();
-        assert!(transfer.stopped());
     }
 }

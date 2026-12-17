@@ -1,5 +1,6 @@
 //! Native Linux clipboard selection ↔ Farwing clipboard v2.
 use super::*;
+use farwing_client_core::features::clipboard::exchange::safe_name;
 use std::{
     path::PathBuf,
     sync::{LazyLock, atomic::AtomicUsize},

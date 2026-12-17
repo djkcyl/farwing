@@ -2,11 +2,7 @@ use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
 use crate::media::VideoCodec;
-use crate::media::decoder::RenderSurface;
-use crate::media::video_color::RenderColor;
-use crate::transport::rtc::{
-    EncodedVideoFrame, FrameSenderTiming, VideoFrameSink,
-};
+use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use anyhow::{Context, Result, anyhow, bail};
 use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
 pub(super) use hud::{PerformancePanelMode, show_performance_overlay};

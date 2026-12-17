@@ -15,9 +15,9 @@ pub(crate) use farwing_client_core::transport::direct::store::{
     FriendDevice, TrustedDevice, with_view,
 };
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(target_os = "linux", feature = "controller")))]
 mod hosting;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(target_os = "linux", feature = "controller")))]
 pub(crate) use hosting::*;
 
 #[cfg(feature = "host")]

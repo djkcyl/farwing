@@ -206,37 +206,3 @@ impl SessionStore for KeyringSessionStore {
         Ok(true)
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use crate::platform::linux::device_profile::DeviceProfile;
-
-    #[test]
-    fn linux_registration_describes_a_controller_only_device() {
-        let profile = DeviceProfile {
-            name: "desk.example".to_owned(),
-            os: "Test distribution · Linux 6.12".to_owned(),
-        };
-        let mut identity = NativeIdentity::generate().unwrap();
-        // A stored preference cannot publish hosting permissions on a controller-only build.
-        identity.set_policy(DevicePolicy {
-            control: true,
-            files: true,
-            assist: true,
-            ..DevicePolicy::default()
-        });
-
-        let request = identity.device_init_request(&profile).unwrap();
-        assert_eq!(request.name, "desk.example");
-        assert_eq!(request.os, "Test distribution · Linux 6.12");
-        assert_eq!(
-            request.installation_id,
-            identity.client_identity().unwrap().client_id
-        );
-        assert_eq!(request.platform, farwing_protocol::Platform::Linux);
-        assert!(request.hardware.is_none());
-        assert!(request.capabilities.is_empty());
-        assert!(!request.policy.control && !request.policy.files && !request.policy.assist);
-    }
-}

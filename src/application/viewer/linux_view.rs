@@ -3,7 +3,6 @@ use super::{
     frames::mutex_lock, hud, key_usage, participants, stream_menu, waiting,
 };
 use crate::application::viewer_shortcuts::{self, Action, WindowShortcuts};
-use crate::connection_progress::{ConnectionProgress, ConnectionProgressState};
 use crate::features::stream_control::{
     CursorImage, DisplayTopologyAction, MouseMode, RemoteScreen, StreamControlHandle,
 };
@@ -15,6 +14,7 @@ use egui::{
     Align, Event, Layout, MouseWheelUnit, PointerButton, Rect, RichText, Sense,
     ViewportCommand as WindowCommand, ViewportId, vec2,
 };
+use farwing_client_core::session::controller::progress::{ConnectionProgress, ConnectionProgressState};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -1103,6 +1103,7 @@ fn remote_typing_does_not_activate_caption() {
 async fn focused_picture_resumes_input_after_transport_recovery() {
     use crate::diagnostics::performance::PerformanceMonitor;
     use crate::features::remote_input::InputWork;
+    use crate::features::stream_control::ControlEndpoints;
     use crate::features::stream_control::wire::{self, Display, Displays, SessionBody};
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
     use crate::protocol::{host_event, peer};
@@ -1110,15 +1111,19 @@ async fn focused_picture_resumes_input_after_transport_recovery() {
     let profile = ConnectionMediaOptions::default()
         .resolve(LocalDisplayInfo::FALLBACK)
         .unwrap();
-    let (control, _outgoing, _echo) =
-        StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+    let (control, _outgoing, _echo) = StreamControlHandle::new(
+        profile,
+        PerformanceMonitor::new(""),
+        ControlEndpoints::native(),
+        peer::hello(&[]),
+    );
     control.set_data_channel_open(peer::channel::CONTROL, true);
     control.set_data_channel_open(peer::channel::SESSION, true);
-    control.set_mouse_transport_ready(true);
+    control.set_transport_connected(true);
     let mouse = control.mouse();
     mouse.set_host_input_allowed(true);
     let receive = |frame: Vec<u8>| control.handle_protocol_message(&frame).unwrap();
-    receive(peer::hello_response(peer::Role::Controller, 1));
+    receive(peer::hello_response(&peer::hello(&[]), 1));
     receive(wire::push(SessionBody::Displays(Displays {
         revision: 1,
         active: 1,
@@ -1140,9 +1145,10 @@ async fn focused_picture_resumes_input_after_transport_recovery() {
     let mut frame = |focused, modifiers| {
         let mut input = egui::RawInput::default();
         input.events.push(Event::ModifiersChanged(modifiers));
-        let _ = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             pane.input(ui, &control, Some(ui.max_rect()), focused, true);
         });
+        output.textures_delta.clear();
     };
     frame(true, egui::Modifiers::NONE);
     mouse.pause_for_recovery("input stalled");

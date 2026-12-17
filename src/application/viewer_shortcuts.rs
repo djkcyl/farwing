@@ -25,11 +25,12 @@ use std::{
     },
 };
 pub(crate) use watcher::Watcher;
+#[cfg(windows)]
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
     WindowsAndMessaging::GetForegroundWindow,
 };
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
@@ -145,9 +146,9 @@ fn path() -> Result<PathBuf> {
 fn refresh() {
     runtime().refresh(path);
 }
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 struct FileGuard(HANDLE);
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 impl Drop for FileGuard {
     fn drop(&mut self) {
         unsafe {
@@ -382,7 +383,7 @@ impl Editor {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.set_width(ui.available_width());
-                for (index, action) in Action::ALL.into_iter().enumerate() {
+                for (index, &action) in Action::ALL.iter().enumerate() {
                     let binding =
                         self.draft.as_ref().unwrap().bindings[action.index()].map(binding_label);
                     match crate::ui::controls::shortcut_row(

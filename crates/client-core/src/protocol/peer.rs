@@ -301,7 +301,6 @@ mod tests {
         assert!(tight.push(&header, body).is_err());
     }
 
-    #[cfg(windows)]
     #[test]
     fn hello_round_trip() {
         let mut controller = hello(&[feature::DISPLAY_CONFIG]);

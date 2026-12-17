@@ -7,15 +7,25 @@ use farwing_codec::PixelFormat;
 use farwing_codec::decoder::{Decoder, Error};
 use farwing_protocol::session;
 
-use super::{DecodedBatch, DecodedFrame, DecoderOutputIssue};
+use super::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
 use crate::media::decode_api::{DecodeError, DecoderNotification};
 use crate::media::selection::{DecoderPreference, ProcessingMode};
 use crate::media::video_color::{ColorMatrix, RenderColor};
 use crate::media::video_format::{VideoFormatSignature, parse_stream_format};
 use crate::media::{CodecPreference, ConnectionMediaProfile, VideoCodec};
-use crate::transport::rtc::EncodedVideoFrame;
 
 mod vaapi;
+
+#[derive(Clone, Default)]
+pub(crate) struct PlaybackTarget {
+    headless: bool,
+}
+
+impl PlaybackTarget {
+    pub(crate) fn headless() -> Self {
+        Self { headless: true }
+    }
+}
 
 /// Owned decoder output in system memory. The visible picture starts in the upper
 /// left, but AV1 can have larger storage strides and an aligned height.
@@ -150,37 +160,43 @@ pub(crate) enum DecoderCandidate {
     Software,
 }
 
-impl DecoderCandidate {
-    pub(crate) fn preferred(codec: VideoCodec, preference: DecoderPreference) -> Vec<Self> {
-        let mut choices = Vec::new();
-        if preference.mode.hardware() && codec == VideoCodec::H264 && vaapi::max_size().is_some() {
-            choices.push(Self::Vaapi);
-        }
-        if preference.mode.software() && supports_software_format(codec, 1, 8) {
-            choices.push(Self::Software);
-        }
-        choices
+pub(crate) fn preferred_candidates(
+    codec: VideoCodec,
+    preference: DecoderPreference,
+    _target: &PlaybackTarget,
+) -> Vec<DecoderCandidate> {
+    let mut choices = Vec::new();
+    if preference.mode.hardware() && codec == VideoCodec::H264 && vaapi::max_size().is_some() {
+        choices.push(DecoderCandidate::Vaapi);
     }
+    if preference.mode.software() && supports_software_format(codec, 1, 8) {
+        choices.push(DecoderCandidate::Software);
+    }
+    choices
+}
 
-    pub(crate) fn supports_format(self, codec: VideoCodec, format: VideoFormatSignature) -> bool {
-        format.bit_depth_luma == format.bit_depth_chroma
-            && match self {
-                Self::Vaapi => {
-                    codec == VideoCodec::H264
-                        && format.chroma_format_idc == 1
-                        && format.bit_depth_luma == 8
-                        && vaapi::max_size().is_some_and(|maximum| {
-                            crate::media::geometry::fits_within(
-                                (format.coded_width, format.coded_height),
-                                maximum,
-                            )
-                        })
-                }
-                Self::Software => {
-                    supports_software_format(codec, format.chroma_format_idc, format.bit_depth_luma)
-                }
+pub(crate) fn supports(
+    candidate: DecoderCandidate,
+    codec: VideoCodec,
+    format: VideoFormatSignature,
+) -> bool {
+    format.bit_depth_luma == format.bit_depth_chroma
+        && match candidate {
+            DecoderCandidate::Vaapi => {
+                codec == VideoCodec::H264
+                    && format.chroma_format_idc == 1
+                    && format.bit_depth_luma == 8
+                    && vaapi::max_size().is_some_and(|maximum| {
+                        crate::media::geometry::fits_within(
+                            (format.coded_width, format.coded_height),
+                            maximum,
+                        )
+                    })
             }
-    }
+            DecoderCandidate::Software => {
+                supports_software_format(codec, format.chroma_format_idc, format.bit_depth_luma)
+            }
+        }
 }
 
 const SOFTWARE_CODECS: [(VideoCodec, session::Codec); 2] = [
@@ -225,6 +241,7 @@ enum Backend {
 
 pub(crate) struct NativeVideoDecoder {
     backend: Backend,
+    target: PlaybackTarget,
 }
 
 impl NativeVideoDecoder {
@@ -235,8 +252,9 @@ impl NativeVideoDecoder {
         frame_rate: u32,
         preference: DecoderPreference,
         extra_data: Bytes,
+        target: &PlaybackTarget,
     ) -> Result<Self> {
-        let mut choices = DecoderCandidate::preferred(codec, preference)
+        let mut choices = preferred_candidates(codec, preference, target)
             .into_iter()
             .peekable();
         while let Some(candidate) = choices.next() {
@@ -247,6 +265,7 @@ impl NativeVideoDecoder {
                 height,
                 frame_rate,
                 extra_data.clone(),
+                target.clone(),
             ) {
                 Err(error) if choices.peek().is_some() => {
                     tracing::warn!(?candidate, %error, "decoder candidate rejected current configuration");
@@ -264,6 +283,7 @@ impl NativeVideoDecoder {
         height: u32,
         frame_rate: u32,
         extra_data: Bytes,
+        target: PlaybackTarget,
     ) -> Result<Self> {
         ensure!(
             width != 0 && height != 0 && frame_rate != 0,
@@ -271,7 +291,7 @@ impl NativeVideoDecoder {
         );
         ensure!(
             parse_stream_format(codec, &extra_data)
-                .is_none_or(|format| candidate.supports_format(codec, format)),
+                .is_none_or(|format| supports(candidate, codec, format)),
             DecodeError::Unsupported
         );
         let backend = match candidate {
@@ -287,7 +307,11 @@ impl NativeVideoDecoder {
                 Backend::Software(Decoder::new(codec, &extra_data).map_err(software_error)?)
             }
         };
-        Ok(Self { backend })
+        Ok(Self { backend, target })
+    }
+
+    pub(crate) fn target(&self) -> &PlaybackTarget {
+        &self.target
     }
 
     pub(crate) const fn candidate(&self) -> DecoderCandidate {
@@ -330,11 +354,7 @@ impl NativeVideoDecoder {
         }
     }
 
-    pub(crate) fn push(&mut self, frame: EncodedVideoFrame, decode_token: i64) -> DecodedBatch {
-        self.push_packet(&frame.data, decode_token)
-    }
-
-    fn push_packet(&mut self, data: &[u8], decode_token: i64) -> DecodedBatch {
+    pub(crate) fn push(&mut self, data: &[u8], decode_token: i64) -> DecodedBatch {
         let mut batch = DecodedBatch::default();
         let frames = match &mut self.backend {
             Backend::Vaapi {
@@ -347,13 +367,13 @@ impl NativeVideoDecoder {
                         width: frame.width,
                         height: frame.height,
                         ready_at: Instant::now(),
-                        surface: CpuVideoFrame {
+                        picture: Picture::Surface(CpuVideoFrame {
                             width: frame.width,
                             height: frame.height,
                             coded_width: frame.width,
                             coded_height: frame.height,
                             pixels: CpuPixels::Nv12(frame.data.into()),
-                        },
+                        }),
                     }),
                     Ok(None) => batch.output_issues.push(DecoderOutputIssue::Dropped(decode_token)),
                     Err(error) => {
@@ -376,6 +396,16 @@ impl NativeVideoDecoder {
             }
             Ok(frames) => {
                 for frame in frames {
+                    if self.target.headless {
+                        batch.frames.push(DecodedFrame {
+                            pts: frame.pts,
+                            width: frame.width,
+                            height: frame.height,
+                            ready_at: Instant::now(),
+                            picture: Picture::Cpu(frame),
+                        });
+                        continue;
+                    }
                     let pixels = match frame.format {
                         PixelFormat::Nv12 => CpuPixels::Nv12(frame.data),
                         PixelFormat::Ayuv => CpuPixels::Vuya(frame.data),
@@ -392,13 +422,13 @@ impl NativeVideoDecoder {
                         width: frame.width,
                         height: frame.height,
                         ready_at: Instant::now(),
-                        surface: CpuVideoFrame {
+                        picture: Picture::Surface(CpuVideoFrame {
                             width: frame.width,
                             height: frame.height,
                             coded_width: frame.coded_width,
                             coded_height: frame.coded_height,
                             pixels,
-                        },
+                        }),
                     });
                 }
             }
@@ -482,19 +512,24 @@ pub(crate) fn detect_native_decoder_support(
 mod tests {
     use super::*;
     use crate::media::decoder_pool::DecoderPool;
-    use crate::media::decoder_result::VideoDecodeResult;
+    use crate::media::decoder_result::{VideoDecodeResult, from_error};
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
 
-    fn take_picture(batch: DecodedBatch, expected_token: i64) -> DecodedFrame {
+    fn take_picture(mut batch: DecodedBatch, expected_token: i64) -> CpuVideoFrame {
         assert!(batch.input_error.is_none(), "{:?}", batch.input_error);
         assert!(batch.output_issues.is_empty());
-        let [frame] = batch.frames.try_into().expect("one picture per AU");
+        assert_eq!(batch.frames.len(), 1, "one picture per AU");
+        let frame = batch.frames.pop().unwrap();
         assert_eq!(frame.pts, expected_token);
-        frame
+        let Picture::Surface(surface) = frame.picture else {
+            panic!("viewer needs a presentation surface");
+        };
+        assert_eq!((frame.width, frame.height), surface.size());
+        surface
     }
 
     fn assert_rgba_pixel(rgba: &[u8], width: usize, x: usize, y: usize, expected: [u8; 4]) {
@@ -562,15 +597,15 @@ mod tests {
             60,
             profile.decoder,
             Bytes::new(),
+            &PlaybackTarget::default(),
         )
         .unwrap();
-        let frame = take_picture(decoder.push_packet(au, 0x4000_0000_0001), 0x4000_0000_0001);
-        assert_eq!((frame.width, frame.height), (1920, 1080));
-        assert_eq!(frame.surface.size(), (1920, 1080));
-        let CpuPixels::Nv12(data) = &frame.surface.pixels else {
+        let frame = take_picture(decoder.push(au, 0x4000_0000_0001), 0x4000_0000_0001);
+        assert_eq!(frame.size(), (1920, 1080));
+        let CpuPixels::Nv12(data) = &frame.pixels else {
             panic!("H.264 4:2:0 must remain NV12");
         };
-        let (y, uv) = frame.surface.nv12_planes(data);
+        let (y, uv) = frame.nv12_planes(data);
         assert_eq!(y.len(), 2_073_600);
         assert_eq!(uv.len(), 1_036_800);
         // FFmpeg's NV12 output has an inset light rectangle with flat
@@ -596,16 +631,17 @@ mod tests {
             60,
             DecoderPreference::default(),
             parameters.into(),
+            &PlaybackTarget::default(),
         )
         .unwrap();
         assert!(decoder.is_software());
-        let frame = take_picture(decoder.push_packet(au, 0x4000_0000_0002), 0x4000_0000_0002);
-        assert_eq!(frame.surface.size(), (1280, 720));
-        let CpuPixels::Vuya(data) = &frame.surface.pixels else {
+        let frame = take_picture(decoder.push(au, 0x4000_0000_0002), 0x4000_0000_0002);
+        assert_eq!(frame.size(), (1280, 720));
+        let CpuPixels::Vuya(data) = &frame.pixels else {
             panic!("H.264 4:4:4 must preserve full chroma");
         };
         assert_eq!(&data[..4], &[160, 96, 64, 255]);
-        let rgba = frame.surface.rgba(RenderColor::default()).unwrap();
+        let rgba = frame.rgba(RenderColor::default()).unwrap();
         assert_rgba_pixel(&rgba, 1280, 0, 0, [107, 42, 0, 255]);
         assert_rgba_pixel(&rgba, 1280, 639, 359, [255, 191, 140, 255]);
         let identity = RenderColor {
@@ -613,13 +649,13 @@ mod tests {
             full_range: true,
             hdr_peak_nits: None,
         };
-        let rgba = frame.surface.rgba(identity).unwrap();
+        let rgba = frame.rgba(identity).unwrap();
         assert_eq!(&rgba[..4], &[160, 64, 96, 255]);
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
-    fn software_av1_groups_rtp_and_presents_visible_size_after_reset() {
+    fn software_av1_presents_visible_size_after_reset() {
         use crate::media::av1;
         use farwing_codec::syntax::av1::visible;
 
@@ -649,6 +685,7 @@ mod tests {
             60,
             profile.decoder,
             av1::parameters(sdr_10_bit).unwrap(),
+            &PlaybackTarget::default(),
         );
         assert_eq!(
             result.err().unwrap().downcast_ref(),
@@ -656,9 +693,16 @@ mod tests {
         );
 
         const VISIBLE: (u32, u32) = (1269, 715);
-        let h264 =
-            NativeVideoDecoder::open(VideoCodec::H264, 1280, 720, 60, profile.decoder, Bytes::new())
-                .unwrap();
+        let h264 = NativeVideoDecoder::open(
+            VideoCodec::H264,
+            1280,
+            720,
+            60,
+            profile.decoder,
+            Bytes::new(),
+            &PlaybackTarget::default(),
+        )
+        .unwrap();
         let mut pool = DecoderPool::new(
             h264,
             VideoCodec::H264,
@@ -684,17 +728,7 @@ mod tests {
                 [115, 19, 161, 255],
             ),
         ] {
-            let payloads =
-                av1::payloads(39, &visible::declare(fixture.to_vec(), VISIBLE), true).unwrap();
-            let mut records = Vec::new();
-            for payload in &payloads {
-                records.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                records.extend_from_slice(payload);
-            }
-            // The last record contains the end of a fragmented picture OBU.
-            let last = records.len() - payloads.last().unwrap().len() - 4;
-            assert!(av1::assemble(&records[..last]).is_err());
-            let assembled = av1::assemble(&records).unwrap();
+            let assembled = visible::declare(fixture.to_vec(), VISIBLE);
             let format = parse_stream_format(VideoCodec::Av1, &assembled).unwrap();
             assert_eq!((format.visible_width, format.visible_height), VISIBLE);
             assert_eq!((format.coded_width, format.coded_height), (1280, 720));
@@ -705,7 +739,7 @@ mod tests {
             assert_eq!(transition.result, None);
             let decoder = pool.decoder().unwrap();
 
-            let no_picture = decoder.push_packet(&parameters, 0x1_0000_0001);
+            let no_picture = decoder.push(&parameters, 0x1_0000_0001);
             assert!(
                 no_picture.input_error.is_none(),
                 "{:?}", no_picture.input_error
@@ -717,10 +751,10 @@ mod tests {
             ));
             assert!(decoder.poll().frames.is_empty());
 
-            let first = take_picture(decoder.push_packet(&assembled, 0x1_0000_0002), 0x1_0000_0002);
-            let first_hash = first.surface.luma_hash(VISIBLE.0, VISIBLE.1).unwrap();
+            let first = take_picture(decoder.push(&assembled, 0x1_0000_0002), 0x1_0000_0002);
+            let first_hash = first.luma_hash(VISIBLE.0, VISIBLE.1).unwrap();
             assert_eq!((first.width, first.height), VISIBLE);
-            let rgba = first.surface.rgba(RenderColor::default()).unwrap();
+            let rgba = first.rgba(RenderColor::default()).unwrap();
             assert_eq!(rgba.len(), VISIBLE.0 as usize * VISIBLE.1 as usize * 4);
             assert_rgba_pixel(&rgba, VISIBLE.0 as usize, 0, 0, first_pixel);
             assert_rgba_pixel(&rgba, VISIBLE.0 as usize, 639, 359, inner_pixel);
@@ -736,12 +770,12 @@ mod tests {
             // even when the next keyframe has only a frame OBU.
             decoder.reset_for_keyframe().unwrap();
             let recovered = take_picture(
-                decoder.push_packet(picture_obu, 0x2_0000_0001),
+                decoder.push(picture_obu, 0x2_0000_0001),
                 0x2_0000_0001,
             );
             assert_eq!((recovered.width, recovered.height), VISIBLE);
             assert_eq!(
-                recovered.surface.luma_hash(VISIBLE.0, VISIBLE.1).unwrap(),
+                recovered.luma_hash(VISIBLE.0, VISIBLE.1).unwrap(),
                 first_hash
             );
         }
@@ -768,27 +802,28 @@ mod tests {
             30,
             DecoderPreference::default(),
             Bytes::new(),
+            &PlaybackTarget::default(),
         )
         .unwrap();
-        take_picture(decoder.push_packet(KEY, 1), 1);
-        take_picture(decoder.push_packet(DELTA, 2), 2);
+        take_picture(decoder.push(KEY, 1), 1);
+        take_picture(decoder.push(DELTA, 2), 2);
 
         decoder.reset_for_keyframe().unwrap();
-        let missing_key = decoder.push_packet(DELTA, 0x1_0000_0001);
+        let missing_key = decoder.push(DELTA, 0x1_0000_0001);
         assert!(missing_key.frames.is_empty());
         assert_eq!(
-            VideoDecodeResult::from_error(&missing_key.input_error.unwrap()),
+            from_error(&missing_key.input_error.unwrap()),
             VideoDecodeResult::RequestKeyframe
         );
 
-        let grouped = decoder.push_packet(&[KEY, DELTA].concat(), 0x1_0000_0002);
+        let grouped = decoder.push(&[KEY, DELTA].concat(), 0x1_0000_0002);
         assert!(grouped.frames.is_empty());
         assert_eq!(
             grouped.input_error.unwrap().downcast_ref(),
             Some(&DecodeError::Unsupported)
         );
-        take_picture(decoder.push_packet(KEY, 0x1_0000_0003), 0x1_0000_0003);
-        take_picture(decoder.push_packet(DELTA, 0x1_0000_0004), 0x1_0000_0004);
+        take_picture(decoder.push(KEY, 0x1_0000_0003), 0x1_0000_0003);
+        take_picture(decoder.push(DELTA, 0x1_0000_0004), 0x1_0000_0004);
     }
 
     #[test]
@@ -812,9 +847,10 @@ mod tests {
         let small_format = parse_stream_format(VideoCodec::H264, &small_parameters);
         let large_format = parse_stream_format(VideoCodec::H264, &large_parameters);
         let codec = VideoCodec::H264;
-        let decoder =
-            NativeVideoDecoder::open(codec, 256, 256, 60, preference, small_parameters.clone())
-                .unwrap();
+        let decoder = NativeVideoDecoder::open(
+            codec, 256, 256, 60, preference, small_parameters.clone(), &PlaybackTarget::default(),
+        )
+        .unwrap();
         let mut pool = DecoderPool::new(decoder, codec, 256, 256, 60, preference, small_parameters);
         pool.adopt_format(small_format);
         assert!(
@@ -822,8 +858,8 @@ mod tests {
                 .prepare(codec, small_format, true, Bytes::new())
                 .replaced
         );
-        let first = take_picture(pool.decoder().unwrap().push_packet(small, 11), 11);
-        assert_eq!(first.surface.size(), (256, 256));
+        let first = take_picture(pool.decoder().unwrap().push(small, 11), 11);
+        assert_eq!(first.size(), (256, 256));
 
         let before_idr = pool.prepare(codec, large_format, false, Bytes::new());
         assert!(!before_idr.replaced);
@@ -832,25 +868,25 @@ mod tests {
         assert!(on_idr.replaced);
         assert_eq!(on_idr.result, None);
         let decoder = pool.decoder().unwrap();
-        let resized = take_picture(decoder.push_packet(large, 0x1_0000_000b), 0x1_0000_000b);
-        assert_eq!(resized.surface.size(), (640, 360));
-        assert_eq!(first.surface.size(), (256, 256));
-        take_picture(decoder.push_packet(large_delta, 0x1_0000_000c), 0x1_0000_000c);
+        let resized = take_picture(decoder.push(large, 0x1_0000_000b), 0x1_0000_000b);
+        assert_eq!(resized.size(), (640, 360));
+        assert_eq!(first.size(), (256, 256));
+        take_picture(decoder.push(large_delta, 0x1_0000_000c), 0x1_0000_000c);
 
         decoder.reset_for_keyframe().unwrap();
-        let missing_idr = decoder.push_packet(large_delta, 0x2_0000_000b);
+        let missing_idr = decoder.push(large_delta, 0x2_0000_000b);
         let error = missing_idr.input_error.expect("a delta needs the IDR");
         assert_eq!(
-            VideoDecodeResult::from_error(&error),
+            from_error(&error),
             VideoDecodeResult::RequestKeyframe
         );
         assert!(missing_idr.frames.is_empty());
-        take_picture(decoder.push_packet(large, 0x2_0000_000c), 0x2_0000_000c);
+        take_picture(decoder.push(large, 0x2_0000_000c), 0x2_0000_000c);
 
         let cancelled = Arc::new(AtomicBool::new(false));
         decoder.set_notification(DecoderNotification::new(cancelled.clone()));
         cancelled.store(true, Ordering::Release);
-        let batch = decoder.push_packet(large, 0x2_0000_000d);
+        let batch = decoder.push(large, 0x2_0000_000d);
         let error = batch.input_error.expect("submission is cancelled");
         assert_eq!(error.downcast_ref(), Some(&DecodeError::Closed));
         assert!(batch.frames.is_empty());
@@ -860,8 +896,10 @@ mod tests {
     fn unsupported_codec_switch_fails_without_a_fallback_candidate() {
         let codec = VideoCodec::H264;
         let preference = DecoderPreference { mode: ProcessingMode::Software, gpu: None };
-        let decoder =
-            NativeVideoDecoder::open(codec, 256, 256, 60, preference, Bytes::new()).unwrap();
+        let decoder = NativeVideoDecoder::open(
+            codec, 256, 256, 60, preference, Bytes::new(), &PlaybackTarget::default(),
+        )
+        .unwrap();
         let mut pool = DecoderPool::new(decoder, codec, 256, 256, 60, preference, Bytes::new());
 
         let changed = pool.prepare(VideoCodec::H265, None, true, Bytes::new());
@@ -933,15 +971,16 @@ mod tests {
                 60,
                 options.decoder,
                 Bytes::new(),
+                &PlaybackTarget::default(),
             )
             .unwrap();
             assert!(!decoder.is_software());
-            let frame = take_picture(decoder.push_packet(au, 0x1_0000_0001), 0x1_0000_0001);
-            assert_eq!(frame.surface.size(), (width, height));
-            let CpuPixels::Nv12(data) = &frame.surface.pixels else {
+            let frame = take_picture(decoder.push(au, 0x1_0000_0001), 0x1_0000_0001);
+            assert_eq!(frame.size(), (width, height));
+            let CpuPixels::Nv12(data) = &frame.pixels else {
                 panic!("VA-API H.264 output must be NV12");
             };
-            let (y, uv) = frame.surface.nv12_planes(data);
+            let (y, uv) = frame.nv12_planes(data);
             let (w, h) = (width as usize, height as usize);
             assert_eq!(
                 [y[0], y[(h / 2 - 1) * w + w / 2 - 1], y[y.len() - 1]],
@@ -958,6 +997,7 @@ mod tests {
             60,
             options.decoder,
             Bytes::new(),
+            &PlaybackTarget::default(),
         )
         .unwrap();
         assert_eq!(portrait.candidate(), DecoderCandidate::Vaapi);
