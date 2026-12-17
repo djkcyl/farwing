@@ -35,6 +35,9 @@ const MAX_ACTIVATION: usize = 1024;
 const DELIVER_ATTEMPTS: usize = 5;
 const DELIVER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 static UPDATE_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn mark_update_exit() {
+    UPDATE_EXIT.store(true, std::sync::atomic::Ordering::Release);
+}
 pub(crate) fn take_update_exit() -> bool {
     UPDATE_EXIT.swap(false, std::sync::atomic::Ordering::AcqRel)
 }

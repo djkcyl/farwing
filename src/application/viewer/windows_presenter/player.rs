@@ -719,6 +719,20 @@ impl ThreadedWindowsApp {
                         .set_performance_mode(self.performance_mode);
                 }
             }
+            ViewerShortcut::PrevScreen | ViewerShortcut::NextScreen => {
+                let delta = if shortcut == ViewerShortcut::PrevScreen {
+                    -1
+                } else {
+                    1
+                };
+                if self.screen_tabs.select_relative(delta) {
+                    self.cancel_active_touches(window);
+                    self.screen_tabs.cancel_drag();
+                    self.stream_control_ui.open = false;
+                    self.privacy_panel.open = false;
+                    self.plugin_menu_open = false;
+                }
+            }
         }
         window.request_redraw();
         Ok(())
@@ -1111,7 +1125,9 @@ impl ThreadedWindowsApp {
             self.fit_window_to_current_aspect(window);
         }
         self.last_aspect_video_size = current_video_size;
-        if chrome_action.exit_fullscreen && window.fullscreen().is_some() {
+        if chrome_action.toggle_fullscreen
+            || (chrome_action.exit_fullscreen && window.fullscreen().is_some())
+        {
             self.apply_shortcut(window, ViewerShortcut::Fullscreen)?;
         }
         if chrome_action.close {

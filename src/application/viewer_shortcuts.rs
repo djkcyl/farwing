@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,13 +27,18 @@ pub(crate) enum Action {
     Fullscreen,
     Close,
     Performance,
+    PrevScreen,
+    NextScreen,
 }
 impl Action {
-    pub const ALL: [Self; 4] = [
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
         Self::ReleaseMouse,
         Self::Fullscreen,
         Self::Close,
         Self::Performance,
+        Self::PrevScreen,
+        Self::NextScreen,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -41,6 +46,8 @@ impl Action {
             Self::Fullscreen => "切换全屏",
             Self::Close => "关闭串流窗口",
             Self::Performance => "切换性能监控",
+            Self::PrevScreen => "切换上一屏",
+            Self::NextScreen => "切换下一屏",
         }
     }
     fn index(self) -> usize {
@@ -77,17 +84,76 @@ impl Binding {
         })
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+const DEFAULT_PREV_SCREEN: Binding = Binding {
+    key: 37, // VK_LEFT
+    modifiers: 5, // Ctrl + Alt
+};
+const DEFAULT_NEXT_SCREEN: Binding = Binding {
+    key: 39, // VK_RIGHT
+    modifiers: 5, // Ctrl + Alt
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Settings {
     schema: u8,
-    pub bindings: [Option<Binding>; 4],
+    pub bindings: [Option<Binding>; Action::COUNT],
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSettings {
+    schema: u8,
+    bindings: Vec<Option<Binding>>,
+}
+
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = RawSettings::deserialize(deserializer)?;
+        let bindings = match raw.bindings.len() {
+            4 => {
+                let mut arr = [None; Action::COUNT];
+                for (slot, value) in arr.iter_mut().take(4).zip(raw.bindings) {
+                    *slot = value;
+                }
+                // Upgrade legacy 4-slot configs seamlessly without causing a duplicate-binding error.
+                if !arr[..4].contains(&Some(DEFAULT_PREV_SCREEN)) {
+                    arr[Action::PrevScreen.index()] = Some(DEFAULT_PREV_SCREEN);
+                }
+                if !arr[..4].contains(&Some(DEFAULT_NEXT_SCREEN)) {
+                    arr[Action::NextScreen.index()] = Some(DEFAULT_NEXT_SCREEN);
+                }
+                arr
+            }
+            Action::COUNT => raw
+                .bindings
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("快捷键数量无效"))?,
+            len => {
+                return Err(serde::de::Error::invalid_length(
+                    len,
+                    &"4 or 6 shortcut bindings",
+                ));
+            }
+        };
+        Ok(Self {
+            schema: raw.schema,
+            bindings,
+        })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             schema: 1,
-            bindings: [90, 70, 81, 83].map(|key| Some(Binding { key, modifiers: 7 })),
+            bindings: [
+                Some(Binding { key: 90, modifiers: 7 }),
+                Some(Binding { key: 70, modifiers: 7 }),
+                Some(Binding { key: 81, modifiers: 7 }),
+                Some(Binding { key: 83, modifiers: 7 }),
+                Some(DEFAULT_PREV_SCREEN),
+                Some(DEFAULT_NEXT_SCREEN),
+            ],
         }
     }
 }
@@ -121,22 +187,14 @@ impl Settings {
         }
         Ok(())
     }
-    fn packed(&self) -> u64 {
-        self.bindings.iter().enumerate().fold(0, |value, (i, b)| {
-            value | (b.map_or(0, |b| u64::from(b.key) | (u64::from(b.modifiers) << 8)) << (i * 16))
-        })
+    fn encode_slot(binding: Option<Binding>) -> u16 {
+        binding.map_or(0, |b| b.key | (u16::from(b.modifiers) << 8))
     }
-    fn unpack(packed: u64) -> Self {
-        Self {
-            schema: 1,
-            bindings: std::array::from_fn(|i| {
-                let word = (packed >> (i * 16)) as u16;
-                (word != 0).then_some(Binding {
-                    key: word & 255,
-                    modifiers: (word >> 8) as u8,
-                })
-            }),
-        }
+    fn decode_slot(word: u16) -> Option<Binding> {
+        (word != 0).then_some(Binding {
+            key: word & 255,
+            modifiers: (word >> 8) as u8,
+        })
     }
 }
 struct Cache {
@@ -146,36 +204,60 @@ struct Cache {
     error: Option<String>,
 }
 struct Runtime {
-    active: AtomicU64,
+    bindings: [AtomicU16; Action::COUNT],
+    revision: AtomicU64,
     capture: AtomicU64,
     typing: AtomicU64,
     cache: Mutex<Cache>,
 }
+impl Runtime {
+    fn store_settings(&self, settings: &Settings) {
+        for (slot, binding) in self.bindings.iter().zip(settings.bindings) {
+            slot.store(Settings::encode_slot(binding), Ordering::Release);
+        }
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+    fn load_settings(&self) -> Settings {
+        Settings {
+            schema: 1,
+            bindings: std::array::from_fn(|i| {
+                Settings::decode_slot(self.bindings[i].load(Ordering::Acquire))
+            }),
+        }
+    }
+}
 fn runtime() -> &'static Runtime {
     static R: OnceLock<Runtime> = OnceLock::new();
-    R.get_or_init(|| Runtime {
-        active: AtomicU64::new(Settings::default().packed()),
-        capture: AtomicU64::new(0),
-        typing: AtomicU64::new(0),
-        cache: Mutex::new(Cache {
-            revision: 0,
-            checked: None,
-            bytes: None,
-            error: None,
-        }),
+    R.get_or_init(|| {
+        let defaults = Settings::default();
+        Runtime {
+            bindings: std::array::from_fn(|i| {
+                AtomicU16::new(Settings::encode_slot(defaults.bindings[i]))
+            }),
+            revision: AtomicU64::new(1),
+            capture: AtomicU64::new(0),
+            typing: AtomicU64::new(0),
+            cache: Mutex::new(Cache {
+                revision: 0,
+                checked: None,
+                bytes: None,
+                error: None,
+            }),
+        }
     })
 }
 pub(crate) fn revision() -> u64 {
-    runtime().active.load(Ordering::Acquire)
+    runtime().revision.load(Ordering::Acquire)
 }
 pub(crate) fn match_key(key: u16, modifiers: u8) -> Option<Action> {
-    let s = Settings::unpack(revision());
+    let target = Settings::encode_slot(Some(Binding { key, modifiers }));
+    let state = runtime();
     Action::ALL
         .into_iter()
-        .find(|a| s.bindings[a.index()] == Some(Binding { key, modifiers }))
+        .find(|a| state.bindings[a.index()].load(Ordering::Acquire) == target)
 }
 pub(crate) fn label(action: Action) -> String {
-    Settings::unpack(revision()).bindings[action.index()]
+    Settings::decode_slot(runtime().bindings[action.index()].load(Ordering::Acquire))
         .map_or_else(|| "未绑定".into(), Binding::label)
 }
 pub(crate) fn capture_active() -> bool {
@@ -200,6 +282,15 @@ pub(crate) fn suspended() -> bool {
 pub(crate) fn physical_key(key: winit::keyboard::PhysicalKey) -> Option<u16> {
     use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::platform::scancode::PhysicalKeyExtScancode;
+    if let PhysicalKey::Code(code) = key {
+        match code {
+            KeyCode::ArrowLeft => return Some(37),
+            KeyCode::ArrowUp => return Some(38),
+            KeyCode::ArrowRight => return Some(39),
+            KeyCode::ArrowDown => return Some(40),
+            _ => {}
+        }
+    }
     let keypad = match key {
         PhysicalKey::Code(k) => match k {
             KeyCode::Numpad0 => Some(96),
@@ -288,7 +379,7 @@ fn apply_refresh(state: &Runtime, revision: u64, result: Result<Option<Vec<u8>>>
             cache.bytes = bytes;
             match parsed {
                 Ok(s) => {
-                    state.active.store(s.packed(), Ordering::Release);
+                    state.store_settings(&s);
                     cache.error = None;
                 }
                 Err(e) => cache.error = Some(e.to_string()),
@@ -348,7 +439,7 @@ fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
     result?;
     let mut cache = runtime().cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.revision = cache.revision.wrapping_add(1);
-    runtime().active.store(settings.packed(), Ordering::Release);
+    runtime().store_settings(settings);
     cache.bytes = Some(bytes);
     cache.error = None;
     cache.checked = Some(Instant::now());
@@ -413,7 +504,7 @@ impl Editor {
     fn reload(&mut self) {
         self.cancel_recording();
         let cache = runtime().cache.lock().unwrap_or_else(|e| e.into_inner());
-        let s = Settings::unpack(revision());
+        let s = runtime().load_settings();
         self.draft = Some(s.clone());
         self.baseline = Some(s);
         self.expected = cache.bytes.clone();
@@ -586,7 +677,7 @@ impl Editor {
                             .filter(|_| self.recording == Some(action))
                             .map(Binding::label)
                             .as_deref(),
-                        index == 3,
+                        index + 1 == Action::ALL.len(),
                     ) {
                         crate::ui::controls::ShortcutRowAction::None => {}
                         crate::ui::controls::ShortcutRowAction::Edit => {
@@ -668,5 +759,37 @@ impl Editor {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_four_binding_config_upgrades_with_arrow_screen_defaults() {
+        let json = r#"{"schema":1,"bindings":[{"key":90,"modifiers":7},{"key":70,"modifiers":7},{"key":81,"modifiers":7},{"key":83,"modifiers":7}]}"#;
+        let parsed: Settings = serde_json::from_str(json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.bindings[Action::PrevScreen.index()],
+            Some(DEFAULT_PREV_SCREEN)
+        );
+        assert_eq!(
+            parsed.bindings[Action::NextScreen.index()],
+            Some(DEFAULT_NEXT_SCREEN)
+        );
+    }
+
+    #[test]
+    fn legacy_four_binding_config_avoids_duplicate_collision() {
+        let json = r#"{"schema":1,"bindings":[{"key":37,"modifiers":5},{"key":70,"modifiers":7},{"key":81,"modifiers":7},{"key":83,"modifiers":7}]}"#;
+        let parsed: Settings = serde_json::from_str(json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.bindings[Action::PrevScreen.index()], None);
+        assert_eq!(
+            parsed.bindings[Action::NextScreen.index()],
+            Some(DEFAULT_NEXT_SCREEN)
+        );
     }
 }

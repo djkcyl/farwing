@@ -71,7 +71,7 @@ epaint_default_fonts = "=0.36.1"
 flate2 = "1.1.10"
 
 [target.'cfg(windows)'.dependencies]
-openuuyc-bootstrap = { path = "crates/bootstrap" }
+openuuyc-bootstrap = { path = "crates/bootstrap", features = ["extract", "signing"] }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
 windows-collections = "0.3.2"

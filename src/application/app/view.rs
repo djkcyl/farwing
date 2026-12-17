@@ -969,13 +969,8 @@ impl DeviceCenterApp {
                 format!("当前版本 {current}\n检查更新失败：{error}\n点击重试"),
                 None,
             ),
-            State::Available {
-                version,
-                url,
-                prerelease,
-                ..
-            } => {
-                let label = format!("↑ v{version}");
+            State::Available { info, .. } => {
+                let label = format!("↑ v{}", info.version);
                 (
                     if label.chars().count() <= 10 {
                         label
@@ -984,18 +979,56 @@ impl DeviceCenterApp {
                     },
                     BLUE,
                     format!(
-                        "发现{} v{version}（当前 {current}）\n点击查看更新内容",
-                        if *prerelease {
+                        "发现{} v{}（当前 {current}）\n点击查看并更新",
+                        if info.prerelease {
                             "测试版"
                         } else {
                             "新版本"
-                        }
+                        },
+                        info.version
                     ),
-                    Some(url.clone()),
+                    Some(info.url.clone()),
                 )
             }
+            State::Downloading {
+                info,
+                downloaded,
+                total,
+                verifying,
+                ..
+            } => {
+                let pct = if *total > 0 {
+                    ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as u32
+                } else {
+                    0
+                };
+                (
+                    if *verifying {
+                        "验签中…".into()
+                    } else if *total > 0 {
+                        format!("下载 {pct}%")
+                    } else {
+                        "下载中…".into()
+                    },
+                    BLUE,
+                    format!("正在后台下载 v{}，点击查看进度", info.version),
+                    Some(info.url.clone()),
+                )
+            }
+            State::ReadyToInstall { info, .. } => (
+                "重启更新".into(),
+                GREEN,
+                format!("新版本 v{} 已下载并验签完成\n点击立即重启更新", info.version),
+                Some(info.url.clone()),
+            ),
+            State::Applying { info, .. } => (
+                "更新中…".into(),
+                BLUE,
+                format!("正在应用 v{} 更新…", info.version),
+                None,
+            ),
         };
-        let checking = matches!(self.updates.state, State::Checking);
+        let checking = matches!(self.updates.state, State::Checking | State::Applying { .. });
         let wait = self.updates.retry_wait();
         let enabled = !checking && (destination.is_some() || wait == 0);
         if !checking && destination.is_none() && wait > 0 {

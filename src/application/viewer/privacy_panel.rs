@@ -599,18 +599,15 @@ pub(in crate::application::viewer) fn show_privacy_panel_window(
 
             // Header bar
             ui.horizontal(|ui| {
-                if state.screensaver_page {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("<").size(COMPACT_TEXT))
-                                .frame(false)
-                                .min_size(vec2(24.0, 24.0)),
-                        )
-                        .on_hover_text("返回隐私与安全")
-                        .clicked()
-                    {
-                        state.screensaver_page = false;
-                    }
+                if state.screensaver_page
+                    && crate::ui::controls::back_icon_button(
+                        ui,
+                        "返回隐私与安全",
+                        crate::ui::controls::COMPACT_HEIGHT,
+                    )
+                    .clicked()
+                {
+                    state.screensaver_page = false;
                 }
                 ui.label(
                     RichText::new(if state.screensaver_page {

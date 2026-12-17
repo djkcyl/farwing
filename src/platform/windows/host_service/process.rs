@@ -332,3 +332,220 @@ impl Agent {
         unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT }
     }
 }
+
+/// Resolves the `LOCALAPPDATA` folder for `pid` directly from its Windows token
+/// rather than trusting any path string supplied over IPC.
+pub(crate) fn caller_local_appdata(pid: u32) -> Result<std::path::PathBuf> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            FOLDERID_LocalAppData, KF_FLAG_RETURN_FILTER_REDIRECTION_TARGET, SHGetKnownFolderPath,
+        },
+    };
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(process.0, TOKEN_QUERY | TOKEN_IMPERSONATE, &mut token)?;
+    }
+    let token = Handle(token);
+    let raw = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_LocalAppData,
+            KF_FLAG_RETURN_FILTER_REDIRECTION_TARGET,
+            Some(token.0),
+        )?
+    };
+    let text = unsafe { raw.to_string() };
+    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+    Ok(std::path::PathBuf::from(text?))
+}
+
+/// Spawns a detached LocalSystem updater worker outside the service's job so
+/// stopping `OpenUUYCInputService` during replacement cannot terminate it.
+pub(crate) fn spawn_detached_system_updater(
+    exe: &std::path::Path,
+    owner_sid: &str,
+    stage_id: &str,
+    wait_pid: u32,
+    resume: bool,
+    relaunch_session: Option<u32>,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    crate::platform::windows::components::files::reject_reparse(exe)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("apply-service-update")
+        .arg("--owner")
+        .arg(owner_sid)
+        .arg("--stage")
+        .arg(stage_id)
+        .arg("--wait-pid")
+        .arg(wait_pid.to_string());
+    if resume {
+        cmd.arg("--resume");
+    }
+    if let Some(session) = relaunch_session {
+        cmd.arg("--relaunch-session").arg(session.to_string());
+    }
+    if let Some(parent) = exe.parent() {
+        cmd.current_dir(parent);
+    }
+    // DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+    const FLAGS: u32 = 0x0000_0008 | 0x0800_0000 | 0x0100_0000;
+    let spawn = cmd.creation_flags(FLAGS).spawn();
+    if spawn.is_err() {
+        // Fallback without CREATE_BREAKAWAY_FROM_JOB if SCM job disallows breakaway.
+        let mut retry = std::process::Command::new(exe);
+        retry
+            .arg("apply-service-update")
+            .arg("--owner")
+            .arg(owner_sid)
+            .arg("--stage")
+            .arg(stage_id)
+            .arg("--wait-pid")
+            .arg(wait_pid.to_string());
+        if resume {
+            retry.arg("--resume");
+        }
+        if let Some(session) = relaunch_session {
+            retry.arg("--relaunch-session").arg(session.to_string());
+        }
+        if let Some(parent) = exe.parent() {
+            retry.current_dir(parent);
+        }
+        retry.creation_flags(0x0000_0008 | 0x0800_0000).spawn()?;
+    }
+    Ok(())
+}
+
+/// Launches the installed `OpenUUYC.exe gui` in `session` under the logged-in
+/// owner's ordinary Medium-IL user token (never elevated).
+pub(crate) fn launch_installed_gui_for_owner(session: u32, expected_owner_sid: &str) -> Result<()> {
+    ensure!(session != u32::MAX, "目标用户会话不可用");
+    let exe = crate::platform::windows::components::application::image()?;
+    crate::platform::windows::components::application::verify_directory(
+        exe.parent()
+            .ok_or_else(|| anyhow::anyhow!("安装路径无效"))?,
+    )?;
+    ensure!(exe.is_file(), "已安装程序缺失");
+    let exe_str = exe
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("已安装程序路径无效"))?;
+    ensure!(!exe_str.contains('"'), "已安装程序路径无效");
+
+    privilege(w!("SeTcbPrivilege"))?;
+    privilege(w!("SeAssignPrimaryTokenPrivilege"))?;
+    privilege(w!("SeIncreaseQuotaPrivilege"))?;
+
+    let mut token = HANDLE::default();
+    unsafe {
+        WTSQueryUserToken(session, &mut token)?;
+    }
+    let primary = Handle(token);
+    ensure!(
+        super::vault::token_sid(primary.0)? == expected_owner_sid,
+        "活动会话用户与服务安装者不匹配，跳过自动打开界面"
+    );
+
+    struct Environment(*mut std::ffi::c_void);
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = windows::Win32::System::Environment::DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+    let mut environment = Environment(std::ptr::null_mut());
+    unsafe {
+        windows::Win32::System::Environment::CreateEnvironmentBlock(
+            &mut environment.0,
+            Some(primary.0),
+            false,
+        )?;
+    }
+    let mut command: Vec<u16> = format!("\"{exe_str}\" gui")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let path: Vec<u16> = exe_str.encode_utf16().chain(Some(0)).collect();
+    let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessAsUserW(
+            Some(primary.0),
+            PCWSTR(path.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            (!environment.0.is_null()).then_some(environment.0.cast_const()),
+            None,
+            &startup,
+            &mut info,
+        )?;
+    }
+    let _process = Handle(info.hProcess);
+    let _thread = Handle(info.hThread);
+    Ok(())
+}
+
+/// Returns the root directory `Program Files\OpenUUYCComponents` for SYSTEM-only staging.
+pub(crate) fn update_staging_root() -> Result<std::path::PathBuf> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+    };
+    let base = unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)?;
+        let value = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        std::path::PathBuf::from(value?)
+    };
+    crate::platform::windows::components::files::reject_reparse(&base)?;
+    let root = base.join("OpenUUYCComponents");
+    crate::platform::windows::components::files::reject_reparse(&root)?;
+    Ok(root)
+}
+
+/// Best-effort cleanup of finished `Program Files\OpenUUYCComponents\update-*` staging dirs.
+pub(crate) fn cleanup_update_staging() {
+    let Ok(root) = update_staging_root() else {
+        return;
+    };
+    if !root.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(id) = name.strip_prefix("update-") else {
+            continue;
+        };
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dir = entry.path();
+        if crate::platform::windows::components::files::reject_reparse(&dir).is_err() {
+            continue;
+        }
+        if let Ok(files) = std::fs::read_dir(&dir) {
+            for f in files.flatten() {
+                if crate::platform::windows::components::files::reject_reparse(&f.path()).is_ok() {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+    let _ = std::fs::remove_dir(&root);
+}

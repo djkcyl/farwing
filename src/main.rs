@@ -55,6 +55,22 @@ enum Commands {
         /// 禁止请求提权，权限不足时返回 740（用于无人值守脚本）
         #[arg(long, requires = "silent")]
         no_elevate: bool,
+        /// 更新完成后自动重新打开控制中心界面
+        #[arg(long, hide = true, requires = "silent")]
+        relaunch_gui: bool,
+    },
+    #[command(hide = true)]
+    ApplyServiceUpdate {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        stage: String,
+        #[arg(long)]
+        wait_pid: Option<u32>,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        relaunch_session: Option<u32>,
     },
     #[command(hide = true)]
     Notification { uri: String },
@@ -167,7 +183,17 @@ enum Commands {
     },
 }
 
+fn harden_dll_search_path() {
+    use windows::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 fn main() -> Result<()> {
+    harden_dll_search_path();
     openuuyc::application::bootstrap::initialize()?;
     let parsed = parse_cli();
 
@@ -181,6 +207,7 @@ fn main() -> Result<()> {
                     | Commands::DisplayRecovery { .. }
                     | Commands::ProbeEncoders { .. }
                     | Commands::Component { .. }
+                    | Commands::ApplyServiceUpdate { .. }
                     | Commands::Service
                     | Commands::HostResident { .. }
                     | Commands::InputAgent { .. }
@@ -267,11 +294,16 @@ fn main() -> Result<()> {
     };
     tracing::info!(target: "openuuyc", version = env!("CARGO_PKG_VERSION"), "application started");
 
-    if let Commands::Update { silent, no_elevate } = command {
+    if let Commands::Update {
+        silent,
+        no_elevate,
+        relaunch_gui,
+    } = command
+    {
         if !silent {
-            return openuuyc::application::update_application(false, false).map(|_| ());
+            return openuuyc::application::update_application(false, false, false).map(|_| ());
         }
-        let result = openuuyc::application::update_application(silent, no_elevate);
+        let result = openuuyc::application::update_application(silent, no_elevate, relaunch_gui);
         let code = match result {
             Ok(false) => {
                 println!("更新完成");
@@ -284,6 +316,33 @@ fn main() -> Result<()> {
             Err(error) => {
                 tracing::error!(error=%format!("{error:#}"), "application update failed");
                 eprintln!("更新失败：{error:#}");
+                openuuyc::application::update_error_code(&error)
+            }
+        };
+        drop(_logging);
+        std::process::exit(code);
+    }
+
+    if let Commands::ApplyServiceUpdate {
+        owner,
+        stage,
+        wait_pid,
+        resume,
+        relaunch_session,
+    } = command
+    {
+        let result = openuuyc::application::apply_service_update(
+            owner,
+            stage,
+            wait_pid,
+            resume,
+            relaunch_session,
+        );
+        let code = match result {
+            Ok(false) => 0,
+            Ok(true) => 3010,
+            Err(error) => {
+                tracing::error!(error=%format!("{error:#}"), "service auto-update failed");
                 openuuyc::application::update_error_code(&error)
             }
         };
@@ -330,6 +389,7 @@ fn main() -> Result<()> {
             openuuyc::application::configure_wol(interface, mac)
         }
         Commands::Update { .. } => unreachable!(),
+        Commands::ApplyServiceUpdate { .. } => unreachable!(),
         Commands::Uninstall { parent } => openuuyc::application::uninstall_application(parent),
         Commands::Component { .. } => unreachable!(),
         Commands::Service => openuuyc::application::host_service(),

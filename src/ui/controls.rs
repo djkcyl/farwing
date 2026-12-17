@@ -967,6 +967,37 @@ pub(crate) fn value_button(
     .inner
 }
 
+pub fn paint_back_chevron(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let center = rect.center();
+    let stroke = Stroke::new(1.4, color);
+    painter.add(egui::Shape::line(
+        vec![
+            center + vec2(2.5, -5.0),
+            center + vec2(-2.5, 0.0),
+            center + vec2(2.5, 5.0),
+        ],
+        stroke,
+    ));
+}
+
+pub fn back_icon_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
+    let (rect, response) = icon_button_area(ui, size);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
+    paint_back_chevron(
+        ui.painter(),
+        rect,
+        if !ui.is_enabled() {
+            theme::DISABLED
+        } else if response.hovered() {
+            TEXT
+        } else {
+            MUTED
+        },
+    );
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
+}
+
 pub fn close_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
     let (rect, response) = icon_button_area(ui, size);
     paint_close(

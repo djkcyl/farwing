@@ -34,7 +34,7 @@ pub(crate) mod maintenance;
 mod phone;
 mod power;
 mod tray_startup;
-mod updates;
+pub(crate) mod updates;
 mod view;
 
 const WORKER_TICK: Duration = Duration::from_millis(250);
@@ -316,7 +316,7 @@ impl DeviceCenterApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        self.updates.poll();
+        self.updates.poll(ctx);
         self.diagnostics.poll();
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
@@ -1264,7 +1264,9 @@ impl crate::ui::App for DeviceCenterApp {
         self.draw_dialogs(&ctx);
         self.component_dialogs(&ctx);
         self.prepare_exit();
-        if !self.exit_requested && !self.login_restoring && !self.login_running {
+        if self.updates.is_applying() {
+            self.update_applying_overlay(&ctx);
+        } else if !self.exit_requested && !self.login_restoring && !self.login_running {
             self.update_dialog(&ctx);
         }
         ui.ctx().request_repaint_after(WORKER_TICK);

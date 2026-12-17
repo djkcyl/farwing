@@ -41,6 +41,10 @@ pub(crate) enum Request {
     FinishMigration {
         target: String,
     },
+    ApplySignedUpdate {
+        file_name: String,
+        relaunch_gui: bool,
+    },
     PrepareUpdate,
     CancelUpdate,
     Snapshot {
@@ -349,6 +353,7 @@ fn control_connection(
     child: &AtomicU32,
 ) -> Result<()> {
     authorize(&pipe)?;
+    let caller_pid = pipe.peer_pid(true)?;
     let mut forward: Option<(u32, Pipe)> = None;
     while running() {
         // An idle management connection must not retain a previous session's
@@ -380,6 +385,17 @@ fn control_connection(
                     crate::platform::windows::components::migration::finish_machine(&target)
                         .map(Reply::Migration)
                 }
+                Request::ApplySignedUpdate {
+                    file_name,
+                    relaunch_gui,
+                } => handle_apply_signed_update(
+                    caller_pid,
+                    &file_name,
+                    relaunch_gui,
+                    paused,
+                    child,
+                    running,
+                ),
                 Request::Resume => {
                     boot_pause(Some(false))?;
                     paused.store(false, Ordering::Release);
@@ -446,6 +462,145 @@ fn control_connection(
         pipe.send(&reply, running)?;
     }
     Ok(())
+}
+
+fn handle_apply_signed_update(
+    caller_pid: u32,
+    file_name: &str,
+    relaunch_gui: bool,
+    paused: &AtomicBool,
+    child: &AtomicU32,
+    running: &impl Fn() -> bool,
+) -> Result<Reply> {
+    use crate::application::app::updates::package;
+    use crate::platform::windows::components::files::{reject_reparse, secure_directory};
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    ensure!(
+        vault::sid(std::process::id())? == "S-1-5-18",
+        "仅被控服务进程可执行免 UAC 更新"
+    );
+    let owner = vault::owner()?.context("未找到服务安装者记录")?;
+    ensure!(
+        vault::sid(caller_pid)? == owner,
+        "仅安装此服务的 Windows 用户可发起自动更新"
+    );
+    ensure!(
+        package::is_valid_update_filename(file_name),
+        "更新包文件名无效"
+    );
+
+    let local_appdata = process::caller_local_appdata(caller_pid)?;
+    let app_dir = local_appdata.join("OpenUUYC");
+    let updates_dir = app_dir.join("updates");
+    let source = updates_dir.join(file_name);
+    reject_reparse(&local_appdata)?;
+    reject_reparse(&app_dir)?;
+    reject_reparse(&updates_dir)?;
+    reject_reparse(&source)?;
+
+    let stage_root = process::update_staging_root()?;
+    std::fs::create_dir_all(&stage_root)?;
+    secure_directory(&stage_root)?;
+    let stage_id = uuid::Uuid::new_v4().simple().to_string();
+    let stage_dir = stage_root.join(format!("update-{stage_id}"));
+    std::fs::create_dir(&stage_dir)?;
+    secure_directory(&stage_dir)?;
+
+    struct StageRollback(Option<std::path::PathBuf>);
+    impl Drop for StageRollback {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for e in entries.flatten() {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+    }
+    let mut rollback = StageRollback(Some(stage_dir.clone()));
+
+    let staged_pkg = stage_dir.join("package.exe");
+    {
+        let max_bytes = openuuyc_bootstrap::release::MAX_PACKAGE_BYTES + 16384;
+        let mut src = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&source)
+            .context("无法读取用户更新缓存中的安装包")?;
+        let meta = src.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() > 0 && meta.len() <= max_bytes,
+            "更新包大小无效"
+        );
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&staged_pkg)?;
+        let mut limited = Read::by_ref(&mut src).take(max_bytes + 1);
+        let copied = std::io::copy(&mut limited, &mut dst)?;
+        ensure!(copied <= max_bytes && copied == meta.len(), "复制更新包长度异常");
+        dst.sync_all()?;
+    }
+
+    let staged_exe = stage_dir.join("OpenUUYC.exe");
+    let envelope = package::verify_and_extract_native_payload(
+        &staged_pkg,
+        &staged_exe,
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    let _ = std::fs::remove_file(&staged_pkg);
+
+    let was_resumed = !paused.load(Ordering::Acquire);
+    let mut prepared = false;
+    if was_resumed && child.load(Ordering::Acquire) != 0 {
+        if let Ok((_, worker)) = wait_for_session(child, &AtomicBool::new(false), running) {
+            if worker.send(&Request::PrepareUpdate, running).is_ok()
+                && let Ok(reply) = worker.receive_timeout::<Reply>(Duration::from_secs(6), running)
+                && reply.checked().is_ok()
+            {
+                prepared = true;
+            }
+        }
+    }
+
+    let relaunch_session = if relaunch_gui {
+        process::session(caller_pid).ok()
+    } else {
+        None
+    };
+
+    if let Err(error) = process::spawn_detached_system_updater(
+        &staged_exe,
+        &owner,
+        &stage_id,
+        caller_pid,
+        was_resumed,
+        relaunch_session,
+    ) {
+        if prepared && child.load(Ordering::Acquire) != 0 {
+            if let Ok((_, worker)) = wait_for_session(child, &AtomicBool::new(false), running) {
+                let _ = worker.send(&Request::CancelUpdate, running);
+                let _ = worker.receive_timeout::<Reply>(Duration::from_secs(3), running);
+            }
+        }
+        return Err(error.context("启动后台服务更新进程失败"));
+    }
+
+    tracing::info!(
+        version = %envelope.version,
+        stage = %stage_id,
+        was_resumed,
+        ?relaunch_session,
+        "spawned verified detached SYSTEM service updater"
+    );
+    // Keep staging dir alive for the detached updater worker; cleaned on next service start.
+    rollback.0 = None;
+    Ok(Reply::Done)
 }
 fn wait_for_session(
     child: &AtomicU32,

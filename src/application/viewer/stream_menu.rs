@@ -86,8 +86,22 @@ enum Icon {
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, hint: &str) -> egui::Response {
-    if matches!(icon, Icon::Close) {
-        return crate::ui::controls::close_button(ui, hint, crate::ui::controls::COMPACT_HEIGHT);
+    match icon {
+        Icon::Back => {
+            return crate::ui::controls::back_icon_button(
+                ui,
+                hint,
+                crate::ui::controls::COMPACT_HEIGHT,
+            );
+        }
+        Icon::Close => {
+            return crate::ui::controls::close_button(
+                ui,
+                hint,
+                crate::ui::controls::COMPACT_HEIGHT,
+            );
+        }
+        Icon::Info => {}
     }
     let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     if response.hovered() && ui.is_enabled() {
@@ -96,22 +110,11 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, hint: &str) -> egui::Response {
     let center = rect.center();
     let stroke = Stroke::new(1.3, if response.hovered() { TEXT } else { MUTED });
     let point = |x, y| center + vec2(x, y);
-    match icon {
-        Icon::Back => {
-            ui.painter()
-                .line_segment([point(2.5, -5.0), point(-2.5, 0.0)], stroke);
-            ui.painter()
-                .line_segment([point(-2.5, 0.0), point(2.5, 5.0)], stroke);
-        }
-        Icon::Close => crate::ui::controls::paint_close(ui.painter(), rect, stroke.color),
-        Icon::Info => {
-            ui.painter().circle_stroke(center, 6.0, stroke);
-            ui.painter()
-                .circle_filled(point(0.0, -2.5), 0.8, stroke.color);
-            ui.painter()
-                .line_segment([point(0.0, 0.0), point(0.0, 3.0)], stroke);
-        }
-    }
+    ui.painter().circle_stroke(center, 6.0, stroke);
+    ui.painter()
+        .circle_filled(point(0.0, -2.5), 0.8, stroke.color);
+    ui.painter()
+        .line_segment([point(0.0, 0.0), point(0.0, 3.0)], stroke);
     response.on_hover_text(hint)
 }
 

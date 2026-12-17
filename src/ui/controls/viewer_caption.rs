@@ -34,6 +34,8 @@ pub(crate) enum ViewerCaptionIcon {
     Plugins,
     Annotation,
     OneToOne,
+    Fullscreen,
+    ExitFullscreen,
     Mouse,
     Microphone,
     Clipboard,
@@ -217,6 +219,36 @@ fn paint_caption_icon(
                 stroke,
                 egui::StrokeKind::Inside,
             );
+        }
+        ViewerCaptionIcon::Fullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let outer = center + egui::vec2(x * 6.5, y * 5.5);
+                let inner = center + egui::vec2(x * 2.5, y * 2.0);
+                painter.line_segment([inner, outer], stroke);
+                painter.line(
+                    vec![
+                        outer - egui::vec2(x * 3.5, 0.0),
+                        outer,
+                        outer - egui::vec2(0.0, y * 3.5),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        ViewerCaptionIcon::ExitFullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + egui::vec2(x * 2.5, y * 2.0);
+                let outer = center + egui::vec2(x * 6.5, y * 5.5);
+                painter.line_segment([outer, corner], stroke);
+                painter.line(
+                    vec![
+                        corner + egui::vec2(x * 3.5, 0.0),
+                        corner,
+                        corner + egui::vec2(0.0, y * 3.5),
+                    ],
+                    stroke,
+                );
+            }
         }
         ViewerCaptionIcon::Mouse => {
             let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));

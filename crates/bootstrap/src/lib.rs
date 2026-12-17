@@ -15,6 +15,7 @@ use std::{
 
 mod cache;
 mod references;
+pub mod release;
 #[cfg(feature = "extract")]
 pub use cache::extract;
 pub use cache::{Runtime, collect};

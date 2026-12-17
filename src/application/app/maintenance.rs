@@ -47,7 +47,7 @@ pub(crate) fn update_error_code(error: &anyhow::Error) -> i32 {
 
 /// CLI update uses the same notification, quiescence and rollback transaction
 /// as the GUI. No account restoration or UI startup happens on this entry path.
-pub(crate) fn update(silent: bool, no_elevate: bool) -> Result<bool> {
+pub(crate) fn update(silent: bool, no_elevate: bool, relaunch_gui: bool) -> Result<bool> {
     if !silent {
         // The update command is a maintenance operation, not the launch target.
         // Never pass it on to the replacement process after successful install.
@@ -84,13 +84,112 @@ pub(crate) fn update(silent: bool, no_elevate: bool) -> Result<bool> {
     if host_service::process::image_hash(&installed)?
         == host_service::process::image_hash(&std::env::current_exe()?)?
     {
+        if relaunch_gui {
+            let _ = deployment::start_installed([std::ffi::OsString::from("gui")]);
+        }
         return Ok(false);
     }
     ensure!(
         !is_downgrade(Some(&deployment::installed_version()?)),
         "已安装较新版本；请打开更新窗口明确确认降级"
     );
-    update_running(true)
+    let reboot = update_running(true)?;
+    if relaunch_gui && !reboot {
+        let _ = deployment::start_installed([std::ffi::OsString::from("gui")]);
+    }
+    Ok(reboot)
+}
+
+/// Detached LocalSystem worker invoked only by `OpenUUYCInputService` after
+/// verifying the signed package and extracting this native image into a
+/// SYSTEM-only staging directory.
+pub(crate) fn apply_service_update(
+    owner: String,
+    stage: String,
+    wait_pid: Option<u32>,
+    resume: bool,
+    relaunch_session: Option<u32>,
+) -> Result<bool> {
+    ensure!(
+        host_service::vault::sid(std::process::id())? == "S-1-5-18",
+        "apply-service-update 仅允许在 SYSTEM 服务上下文运行"
+    );
+    ensure!(
+        stage.len() == 32 && stage.bytes().all(|b| b.is_ascii_hexdigit()),
+        "无效的更新暂存标识"
+    );
+    let expected_exe = host_service::process::update_staging_root()?
+        .join(format!("update-{stage}"))
+        .join("OpenUUYC.exe");
+    ensure!(
+        dunce::canonicalize(std::env::current_exe()?)? == dunce::canonicalize(&expected_exe)?,
+        "更新工作进程路径不匹配"
+    );
+    ensure!(
+        host_service::vault::owner()?.as_deref() == Some(owner.as_str()),
+        "服务安装者身份不匹配"
+    );
+
+    // Wait for the old user-session GUI to exit gracefully after Reply::Done.
+    if let Some(pid) = wait_pid {
+        use windows::Win32::System::Threading::*;
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            let handle = host_service::pipe::Handle(handle);
+            let _ = unsafe { WaitForSingleObject(handle.0, 30_000) };
+        }
+    }
+
+    let result = (|| -> Result<bool> {
+        if host_service::install::running()? {
+            let _ = host_service::resident::call(host_service::resident::Request::Pause);
+        }
+        let reboot = components::execute(
+            Kind::Suite,
+            Operation::Install,
+            false,
+            Some(owner.as_str()),
+            Default::default(),
+        )?;
+        if resume {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match host_service::resident::call(host_service::resident::Request::Resume) {
+                    Ok(_) => break,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "post-update service resume failed");
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(reboot)
+    })();
+
+    match result {
+        Ok(reboot) => {
+            if let Some(session) = relaunch_session {
+                if let Err(error) =
+                    host_service::process::launch_installed_gui_for_owner(session, &owner)
+                {
+                    tracing::warn!(%error, session, "failed to relaunch installed GUI after service update");
+                }
+            }
+            Ok(reboot)
+        }
+        Err(error) => {
+            let _ = host_service::resident::call(host_service::resident::Request::CancelUpdate);
+            if resume && host_service::install::running().unwrap_or(false) {
+                let _ = host_service::resident::call(host_service::resident::Request::Resume);
+            }
+            if let Some(session) = relaunch_session {
+                let _ = host_service::process::launch_installed_gui_for_owner(session, &owner);
+            }
+            Err(error)
+        }
+    }
 }
 fn is_downgrade(installed: Option<&str>) -> bool {
     installed

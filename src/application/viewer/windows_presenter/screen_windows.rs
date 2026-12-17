@@ -39,6 +39,25 @@ impl ScreenTabBar {
                 .is_some_and(|switcher| switcher.is_switching())
     }
 
+    pub(super) fn select_relative(&mut self, delta: isize) -> bool {
+        if self.is_pending() || self.tabs.len() <= 1 {
+            return false;
+        }
+        let len = self.tabs.len() as isize;
+        let current = self
+            .tabs
+            .iter()
+            .position(|(id, _)| *id == self.selected)
+            .unwrap_or(0) as isize;
+        let next_index = (current + delta).rem_euclid(len) as usize;
+        let next_id = self.tabs[next_index].0;
+        if next_id == self.selected {
+            return false;
+        }
+        self.command = Some(TabCommand::Select(next_id));
+        true
+    }
+
     pub fn draw(&mut self, ui: &mut egui::Ui, window: &Window, control: &StreamControlHandle) {
         let snapshot = control.snapshot();
         let width = ui.available_width();

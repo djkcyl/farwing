@@ -138,7 +138,7 @@ impl State {
         }
         .unwrap_or((1920, 1080));
         let mut automatic = None;
-        let targets = Topology::query(true)?.metadata()?;
+        let targets = Topology::query_active_or_empty()?.metadata()?;
         if !options.force_virtual
             && !self.preferences.default_virtual
             && !self.preferences.super_enabled

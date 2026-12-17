@@ -459,9 +459,33 @@ pub(in crate::application::viewer) fn player_title_bar(
         .inner
         .on_disabled_hover_text(annotation_disabled_hint)
         .clicked();
+    let is_fullscreen = bar.window.fullscreen().is_some();
+    let fullscreen_key = crate::application::viewer_shortcuts::label(ViewerShortcut::Fullscreen);
+    let fullscreen_hint = if is_fullscreen {
+        if fullscreen_key != "未绑定" {
+            format!("退出全屏（{fullscreen_key}）")
+        } else {
+            "退出全屏".to_owned()
+        }
+    } else if fullscreen_key != "未绑定" {
+        format!("切换全屏（{fullscreen_key}）")
+    } else {
+        "切换全屏".to_owned()
+    };
+    action.toggle_fullscreen = title_icon_button(
+        &mut actions,
+        if is_fullscreen {
+            TitleIcon::ExitFullscreen
+        } else {
+            TitleIcon::Fullscreen
+        },
+        is_fullscreen,
+        &fullscreen_hint,
+    )
+    .clicked();
     action.one_to_one = actions
         .add_enabled_ui(
-            !bar.window.is_maximized() && bar.window.fullscreen().is_none(),
+            !bar.window.is_maximized() && !is_fullscreen,
             |ui| {
                 title_icon_button(
                     ui,
@@ -659,6 +683,7 @@ pub(in crate::application::viewer) fn player_title_bar(
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::application::viewer) struct PlayerChromeAction {
+    pub(in crate::application::viewer) toggle_fullscreen: bool,
     pub(in crate::application::viewer) exit_fullscreen: bool,
     pub(in crate::application::viewer) close: bool,
     pub(in crate::application::viewer) one_to_one: bool,
