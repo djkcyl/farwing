@@ -63,21 +63,22 @@ impl DeviceCenterApp {
         let guest = host.is_guest();
         let mut files = host.file_transfer_allowed();
         let mut ports = host.port_mapping_allowed();
+        let mut terminal = host.terminal_allowed();
         let mut power = host.power_allowed();
         let mut wol = host.wol_allowed();
         let mut clipboard = host.clipboard_settings();
-        let before = (files, ports, power, wol, clipboard);
+        let before = (files, ports, terminal, power, wol, clipboard);
         let enabled = usize::from(clipboard.enabled)
             + usize::from(clipboard.enabled && clipboard.files)
             + if guest {
                 0
             } else {
-                [files, ports, power, wol]
+                [files, ports, terminal, power, wol]
                     .into_iter()
                     .filter(|v| *v)
                     .count()
             };
-        let total = if guest { 2 } else { 6 };
+        let total = if guest { 2 } else { 7 };
         let id = egui::Id::new(("host-access-settings", self.login_generation));
         let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
         form_row_content(
@@ -123,6 +124,7 @@ impl DeviceCenterApp {
                             ui.label(RichText::new("系统与网络").strong());
                             crate::ui::controls::switch_row(ui, "关机和重启", &mut power);
                             crate::ui::controls::switch_row(ui, "端口转发", &mut ports);
+                            crate::ui::controls::switch_row(ui, "远程终端", &mut terminal);
                             crate::ui::controls::switch_row(ui, "局域网唤醒协助", &mut wol);
                         }
                     });
@@ -133,9 +135,10 @@ impl DeviceCenterApp {
         let results = [
             (files != before.0).then(|| host.set_file_transfer_allowed(files)),
             (ports != before.1).then(|| host.set_port_mapping_allowed(ports)),
-            (power != before.2).then(|| host.set_power_allowed(power)),
-            (wol != before.3).then(|| host.set_wol_allowed(wol)),
-            (clipboard != before.4).then(|| host.set_clipboard_settings(clipboard)),
+            (terminal != before.2).then(|| host.set_terminal_allowed(terminal)),
+            (power != before.3).then(|| host.set_power_allowed(power)),
+            (wol != before.4).then(|| host.set_wol_allowed(wol)),
+            (clipboard != before.5).then(|| host.set_clipboard_settings(clipboard)),
         ];
         let mut changed = false;
         for result in results.into_iter().flatten() {

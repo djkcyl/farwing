@@ -13,6 +13,7 @@ name = "OpenUUYC"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
 anyhow = "1.0"
 async-trait = "0.1"
 bytemuck = { version = "1.25.2", features = ["derive", "min_const_generics"] }
@@ -57,6 +58,7 @@ tracing-appender = "0.2.4"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
+vt100 = "0.18.1"
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
 yuv = "0.8.17"

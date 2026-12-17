@@ -81,6 +81,9 @@ impl NativePeer {
     pub(crate) fn port_mapping(&self) -> Arc<crate::features::port_mapping::Transport> {
         Arc::clone(&self.data_channels.port_mapping)
     }
+    pub(crate) fn terminal(&self) -> Arc<crate::features::terminal::Transport> {
+        Arc::clone(&self.data_channels.terminal)
+    }
     pub async fn new(ice_servers: Vec<IceServer>, transport: TransportChoice) -> Result<Self> {
         let profile = crate::media::ConnectionMediaOptions::default()
             .resolve(crate::media::LocalDisplayInfo::FALLBACK)?;

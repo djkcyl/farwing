@@ -29,6 +29,7 @@ pub const DATA_CHANNEL_LABELS: [&str; 5] = [
 #[derive(Clone)]
 pub(super) struct DataChannels {
     pub(super) port_mapping: Arc<crate::features::port_mapping::Transport>,
+    pub(super) terminal: Arc<crate::features::terminal::Transport>,
     pub(super) _local_channels: Arc<Vec<Arc<RTCDataChannel>>>,
     pub(super) incoming_channels: Arc<std::sync::Mutex<Vec<Arc<RTCDataChannel>>>>,
     pub(super) performance: PerformanceMonitor,
@@ -51,20 +52,54 @@ impl DataChannels {
         let (stream_control, control_messages, echo_responses) =
             StreamControlHandle::new(profile, performance.clone());
         let port_mapping = Arc::new(crate::features::port_mapping::Transport::default());
+        let terminal = Arc::new(crate::features::terminal::Transport::default());
         for channel in &local_channels {
             if channel.label() == crate::diagnostics::remote::CHANNEL {
                 // Local channels start with id == 0 before SCTP assigns stream IDs.
                 // Bind the real stream ID on open so stream 0 (CONTROL_DATA_CHANNEL)
                 // is never poisoned as Rejected during pre-open mixed-KCP buffering.
+                stream_control.diagnostics().bind(channel);
+                terminal.bind(channel);
+                let binary = Arc::clone(channel);
+                let term_low = Arc::clone(&terminal);
+                workers.spawn(async move {
+                    binary
+                        .set_buffered_amount_low_threshold(4 * 1024 * 1024)
+                        .await;
+                    binary
+                        .on_buffered_amount_low(Box::new(move || {
+                            term_low.wake();
+                            Box::pin(async {})
+                        }))
+                        .await;
+                });
                 let weak_channel = Arc::downgrade(channel);
                 let kcp = uu_kcp.clone();
+                let term_open = Arc::clone(&terminal);
                 channel.on_open(Box::new(move || {
+                    term_open.wake();
                     if let Some(ch) = weak_channel.upgrade() {
                         kcp.bind_stream(ch.id(), false);
                     }
                     Box::pin(async {})
                 }));
-                stream_control.diagnostics().bind(channel);
+                let diag_msg = stream_control.diagnostics().clone();
+                let term_msg = Arc::clone(&terminal);
+                channel.on_message(Box::new(move |message| {
+                    if crate::diagnostics::remote::is_packet(&message.data) {
+                        diag_msg.receive(&message.data);
+                    } else {
+                        term_msg.receive(&message.data);
+                    }
+                    Box::pin(async {})
+                }));
+                let diag_close = stream_control.diagnostics().clone();
+                let term_close = Arc::clone(&terminal);
+                channel.on_close(Box::new(move || {
+                    diag_close.close();
+                    term_close.close();
+                    Box::pin(async {})
+                }));
                 continue;
             }
             stream_control.file_transfer().bind(channel);
@@ -130,6 +165,7 @@ impl DataChannels {
         Self {
             _local_channels: Arc::new(local_channels),
             port_mapping,
+            terminal,
             incoming_channels: Arc::new(std::sync::Mutex::new(Vec::new())),
             performance,
             streamer_sender_started,

@@ -155,6 +155,25 @@ impl ControllerConnection {
         )
         .await
     }
+    pub(crate) async fn connect_terminal(
+        client: &AuthenticatedClient,
+        device: &crate::account::api::DeviceInfo,
+        policy: crate::account::feature_ability::FeaturePolicy,
+        options: ConnectionMediaOptions,
+        cancel: &CancellationToken,
+        takeover: Option<takeover::Approval>,
+    ) -> Result<Self> {
+        Self::connect_business(
+            client,
+            device,
+            policy,
+            options,
+            cancel,
+            takeover,
+            crate::session::negotiation::ControlPurpose::Terminal,
+        )
+        .await
+    }
     async fn connect_business(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -287,6 +306,12 @@ impl ControllerConnection {
     }
     pub(crate) fn port_mapping_transport(&self) -> Arc<crate::features::port_mapping::Transport> {
         self.peer.port_mapping()
+    }
+    pub(crate) fn terminal_transport(&self) -> Arc<crate::features::terminal::Transport> {
+        self.peer.terminal()
+    }
+    pub(crate) async fn wait_terminal_ready(&self) -> Result<()> {
+        self.terminal_transport().wait_ready().await
     }
     pub(crate) async fn wait_port_mapping_ready(&self) -> Result<()> {
         let control = self.stream_control_handle();

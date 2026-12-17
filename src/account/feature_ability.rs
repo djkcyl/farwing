@@ -36,6 +36,8 @@ pub(crate) enum Feature {
     PrivacyScreen,
     PrivacyScreenEnhanced,
     PrivacyWallpaper,
+    RemoteTerminal,
+    RemoteTerminalV2,
 }
 impl Feature {
     fn name(self) -> &'static str {
@@ -63,6 +65,8 @@ impl Feature {
             Self::PrivacyScreen => "screen_privacy",
             Self::PrivacyScreenEnhanced => "screen_privacy_enhanced",
             Self::PrivacyWallpaper => "privacy_wallpaper",
+            Self::RemoteTerminal => "remote_connection_cli",
+            Self::RemoteTerminalV2 => "remote_connection_cli_v2",
         }
     }
 }

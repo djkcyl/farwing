@@ -28,12 +28,17 @@ struct Record {
     file_transfer: bool,
     #[serde(default)]
     port_mapping: bool,
+    #[serde(default = "remote_terminal_default")]
+    remote_terminal: bool,
     #[serde(default)]
     remote_power: bool,
     #[serde(default)]
     wol: bool,
 }
 fn file_transfer_default() -> bool {
+    true
+}
+fn remote_terminal_default() -> bool {
     true
 }
 
@@ -73,6 +78,7 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
     )> {
         let bytes = match self.0.get_secret() {
             Ok(bytes) => bytes,
@@ -87,6 +93,7 @@ impl Store {
                     Default::default(),
                     true,
                     false,
+                    true,
                     false,
                     false,
                 ));
@@ -111,6 +118,7 @@ impl Store {
             record.clipboard,
             record.file_transfer,
             record.port_mapping,
+            record.remote_terminal,
             record.remote_power,
             record.wol,
         ))
@@ -127,6 +135,7 @@ impl Store {
         clipboard: super::clipboard::Settings,
         file_transfer: bool,
         port_mapping: bool,
+        remote_terminal: bool,
         remote_power: bool,
         wol: bool,
     ) -> Result<()> {
@@ -148,6 +157,7 @@ impl Store {
                 clipboard,
                 file_transfer,
                 port_mapping,
+                remote_terminal,
                 remote_power,
                 wol,
             })?)

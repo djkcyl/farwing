@@ -6,6 +6,7 @@ enum Glyph {
     Headphones,
     PortMapping,
     Files,
+    Terminal,
     Diagnostics,
     Power,
     Restart,
@@ -262,6 +263,17 @@ fn paint_glyph(p: &egui::Painter, r: egui::Rect, g: Glyph, color: Color32) {
         Glyph::PortMapping => crate::ui::controls::paint_port_mapping_icon(p, r, color),
         Glyph::Diagnostics => crate::ui::controls::paint_file_icon(p, r, color, false),
         Glyph::Files => crate::ui::controls::paint_file_icon(p, r, color, true),
+        Glyph::Terminal => {
+            p.rect_stroke(
+                egui::Rect::from_min_max(q(-7.5, -6.0), q(7.5, 6.0)),
+                2.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            p.line_segment([q(-4.5, -2.5), q(-1.5, 0.0)], s);
+            p.line_segment([q(-1.5, 0.0), q(-4.5, 2.5)], s);
+            p.line_segment([q(0.5, 2.5), q(4.5, 2.5)], s);
+        }
         Glyph::Edit => paint_icon(p, r, Icon::Edit, color),
         Glyph::System => {
             for y in [-7.0, 1.0] {
@@ -414,6 +426,7 @@ impl DeviceCenterApp {
         let mut refresh = false;
         let mut ports = false;
         let mut files = false;
+        let mut terminal = false;
         let mut diagnostics = false;
         let controller_id = self
             .devices
@@ -703,7 +716,7 @@ impl DeviceCenterApp {
                 crate::account::power::PowerAction::Reboot,
             ];
             let power_count = if has_power { power_actions.len() } else { 0 };
-            let action_count = power_count + 2 * usize::from(has_ports) + usize::from(viewing);
+            let action_count = power_count + 3 * usize::from(has_ports) + usize::from(viewing);
             let gap = 16.0;
             let button_w = (card.width() - action_count.saturating_sub(1) as f32 * gap)
                 / action_count.max(1) as f32;
@@ -806,11 +819,41 @@ impl DeviceCenterApp {
                 )
                 .on_disabled_hover_text("设备需要在线且允许连接")
                 .clicked();
+                let term_rect = egui::Rect::from_min_size(
+                    at(pad + (power_count + 2) as f32 * (button_w + gap), power_y),
+                    vec2(button_w, theme::CONTROL_HEIGHT),
+                );
+                let term_active = self.devices.as_ref().is_some_and(|list| {
+                    crate::features::terminal::controller::service::is_active(
+                        &list.current_device.device_id,
+                        &id,
+                    )
+                });
+                let term_enabled = !self.logout_pending
+                    && (term_active
+                        || (device.is_connected()
+                            && device.controllable
+                            && device.controlled_support));
+                let mut term_ui = ui.new_child(egui::UiBuilder::new().max_rect(term_rect));
+                terminal = detail_button(
+                    &mut term_ui,
+                    "远程终端",
+                    Glyph::Terminal,
+                    term_enabled,
+                    term_rect.size(),
+                    if term_active {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Normal
+                    },
+                )
+                .on_disabled_hover_text("设备需要在线且允许连接")
+                .clicked();
             }
             if viewing {
                 let rect = egui::Rect::from_min_size(
                     at(
-                        pad + (power_count + 2 * usize::from(has_ports)) as f32 * (button_w + gap),
+                        pad + (power_count + 3 * usize::from(has_ports)) as f32 * (button_w + gap),
                         power_y,
                     ),
                     vec2(button_w, theme::CONTROL_HEIGHT),
@@ -1013,6 +1056,9 @@ impl DeviceCenterApp {
         }
         if files {
             self.open_file_transfer(id.clone());
+        }
+        if terminal {
+            self.open_terminal(id.clone());
         }
         if connect || audio_only {
             self.selected_device_id = Some(id);

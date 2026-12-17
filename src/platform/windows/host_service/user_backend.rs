@@ -82,18 +82,21 @@ pub(crate) fn permitted() -> bool {
 pub(crate) enum Role {
     Clipboard,
     Files,
+    Terminal,
 }
 impl Role {
     fn prefix(self) -> &'static str {
         match self {
             Self::Clipboard => r"\\.\pipe\OpenUUYC.Clipboard.",
             Self::Files => r"\\.\pipe\OpenUUYC.Files.",
+            Self::Terminal => crate::features::terminal::host::agent::PREFIX,
         }
     }
     fn run(self, pipe: &str, parent: u32) -> Result<()> {
         match self {
             Self::Clipboard => crate::features::host::clipboard::agent::run(pipe, parent),
             Self::Files => crate::features::file_transfer::host::agent::run(pipe, parent),
+            Self::Terminal => crate::features::terminal::host::agent::run(pipe, parent),
         }
     }
 }
@@ -299,6 +302,7 @@ impl Drop for Server {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        crate::features::terminal::host::store::Store::global().kill_all();
     }
 }
 impl Drop for Lease {

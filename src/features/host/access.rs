@@ -139,10 +139,12 @@ struct Ownership {
     clipboard: super::clipboard::Settings,
     file_transfer: bool,
     port_mapping: bool,
+    remote_terminal: bool,
     remote_power: bool,
     wol: bool,
     power_executing: bool,
     port_revision: u64,
+    terminal_revision: u64,
     audio_device: watch::Sender<Option<super::audio::Device>>,
     audio_defaults: super::audio::DefaultDevices,
     audio_quality: crate::media::audio::encoder::Quality,
@@ -169,6 +171,7 @@ pub(crate) struct Handle {
     pub(crate) assistance: super::assist::Handle,
     desired: watch::Sender<Option<AccessRequest>>,
     port_changed: watch::Sender<u64>,
+    terminal_changed: watch::Sender<u64>,
     ownership: Arc<Mutex<Ownership>>,
     store: Option<settings::Store>,
     saving: Arc<tokio::sync::Mutex<()>>,
@@ -188,6 +191,7 @@ impl Default for Handle {
             assistance: Default::default(),
             desired: watch::channel(None).0,
             port_changed: watch::channel(0).0,
+            terminal_changed: watch::channel(0).0,
             ownership: Arc::new(Mutex::new(Ownership {
                 permission: 0,
                 settings_revision: 0,
@@ -195,10 +199,12 @@ impl Default for Handle {
                 clipboard: Default::default(),
                 file_transfer: true,
                 port_mapping: false,
+                remote_terminal: true,
                 remote_power: false,
                 wol: false,
                 power_executing: false,
                 port_revision: 0,
+                terminal_revision: 0,
                 audio_device: watch::channel(None).0,
                 audio_defaults: Default::default(),
                 audio_quality: Default::default(),
@@ -362,6 +368,7 @@ impl Handle {
         state.clipboard = snapshot.clipboard;
         state.file_transfer = snapshot.file_transfer;
         state.port_mapping = snapshot.port_mapping;
+        state.remote_terminal = snapshot.remote_terminal;
         state.remote_power = snapshot.remote_power;
         state.wol = snapshot.wol;
         state.status = snapshot.status;
@@ -444,6 +451,7 @@ impl Handle {
                 clipboard,
                 file_transfer,
                 port_mapping,
+                remote_terminal,
                 remote_power,
                 wol,
             )) => {
@@ -461,6 +469,7 @@ impl Handle {
                 state.clipboard = clipboard;
                 state.file_transfer = file_transfer;
                 state.port_mapping = port_mapping;
+                state.remote_terminal = remote_terminal;
                 state.remote_power = remote_power;
                 state.wol = wol;
                 state.dirty = false;
@@ -604,6 +613,26 @@ impl Handle {
             state.port_mapping = allowed;
             state.port_revision = state.port_revision.wrapping_add(1);
             self.port_changed.send_replace(state.port_revision);
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn terminal_allowed(&self) -> bool {
+        lock(&self.ownership).remote_terminal
+    }
+    pub(crate) fn set_terminal_allowed(&self, allowed: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(
+            state.active && (!allowed || !self.guest),
+            "当前账号不可启用远程终端"
+        );
+        if state.remote_terminal != allowed {
+            state.remote_terminal = allowed;
+            state.terminal_revision = state.terminal_revision.wrapping_add(1);
+            self.terminal_changed.send_replace(state.terminal_revision);
             state.settings_revision = state.settings_revision.wrapping_add(1);
             state.dirty = true;
             state.status.saving = true;
@@ -814,6 +843,7 @@ impl Handle {
                 clipboard,
                 file_transfer,
                 port_mapping,
+                remote_terminal,
                 remote_power,
                 wol,
             ) = {
@@ -832,6 +862,7 @@ impl Handle {
                     state.clipboard,
                     state.file_transfer,
                     state.port_mapping,
+                    state.remote_terminal,
                     state.remote_power,
                     state.wol,
                 )
@@ -849,6 +880,7 @@ impl Handle {
                         clipboard,
                         file_transfer,
                         port_mapping,
+                        remote_terminal,
                         remote_power,
                         wol,
                     },
@@ -867,6 +899,7 @@ impl Handle {
                         clipboard,
                         file_transfer,
                         port_mapping,
+                        remote_terminal,
                         remote_power,
                         wol,
                     )
@@ -1239,6 +1272,16 @@ impl Lease {
     }
     pub(crate) fn port_changes(&self) -> watch::Receiver<u64> {
         self.handle.port_changed.subscribe()
+    }
+    pub(crate) fn terminal_changes(&self) -> watch::Receiver<u64> {
+        self.handle.terminal_changed.subscribe()
+    }
+    pub(crate) fn terminal_access(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state)
+            && self.assistance.is_none()
+            && !self.handle.guest
+            && state.remote_terminal
     }
     pub(crate) fn port_policy(&self) -> (bool, u64) {
         let state = lock(&self.handle.ownership);

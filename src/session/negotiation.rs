@@ -36,6 +36,7 @@ pub(crate) enum ControlPurpose {
     Audio,
     PortMapping,
     FileTransfer,
+    Terminal,
 }
 
 pub(crate) fn build_control_frames(
@@ -92,6 +93,7 @@ fn build_control_frames_with_id(
         "openuuyc_display_geometry": 1,
         "openuuyc_diagnostics": 1,
         "openuuyc_drag_drop": 1,
+        "openuuyc_terminal": 1,
         "device_capability": decoder_support
     }))?;
     let event = json!([
@@ -197,6 +199,7 @@ fn encode_connect_options(
             ControlPurpose::Viewing | ControlPurpose::Audio => 1,
             ControlPurpose::PortMapping => 9,
             ControlPurpose::FileTransfer => 5,
+            ControlPurpose::Terminal => 8,
         },
     );
     push_signed_int32_field(&mut options, 2, -1);
