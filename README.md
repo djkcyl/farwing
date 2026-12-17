@@ -36,7 +36,7 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 | 多屏与设备切换 | ✅ 切屏、标签拖出独立窗口、播放中切设备 | ✅ 多屏采集 | ⚠️ 切屏、标签拖出独立窗口（仅硬解；Wayland 摆位由合成器定）、播放中切设备（未实测） | ✅ | ✅ 门户需共享多屏 |
 | 分辨率 / DPI / 1:1 像素 | ✅ 远端调整、本地拉伸、1:1 像素 | ✅ | ⚠️ 远端调整、本地拉伸；无 1:1 像素（置灰） | ⚠️ 仅 RandR 分辨率，无 DPI | ⚠️ 物理屏不可改，虚拟屏经 niri；无 DPI |
 | 虚拟屏 / 超级屏 / 无屏兜底 | ✅ 操作远端 | ✅ 需显示驱动；企业版/专业工作站版支持原生显示器专用化接管物理屏 | ✅ 操作远端 | ❌ | ⚠️ 仅 niri（内核 ≥ 6.19 且启用 `openuuyc-vkms`） |
-| 隐私屏保与关闭显示屏 | ✅ 顶栏切换模式及管理云端屏保 | ✅ 隐私屏保（需后台服务 `TokenUIAccess` 及 Win10 2004+）；关闭显示屏（需虚拟显示驱动，屏蔽本机物理键鼠并保留 `Ctrl+Alt+Shift+P` 紧急退出锁屏） | ✅ 同左（自定义屏保选图需 `zenity` / `kdialog`） | ❌ 无捕获排除遮罩与物理屏隔离 | ❌ 同左 |
+| 隐私屏保与关闭显示屏 | ✅ 顶栏切换模式及管理云端屏保 | ✅ 隐私屏保（需后台服务 `TokenUIAccess` 及 Win10 2004+）；关闭显示屏（需虚拟显示驱动，屏蔽本机物理键鼠并保留 `Ctrl+Alt+Shift+P` 紧急退出锁屏） | ✅ 同左（自定义屏保选图需 `zenity` / `kdialog`） | ⚠️ 纯黑防窥（RandR CRTC 全零伽马 + XInput2 屏蔽本机物理键鼠 + `Ctrl+Alt+Shift+P` 退出锁屏 + 崩溃恢复看门狗）；无屏保图与关闭物理屏 | ❌ 无捕获排除遮罩与物理屏隔离 |
 | 远端静音与断连自动锁屏 | ✅ 顶栏隐私面板快捷开关 | ✅ WASAPI 会话静音恢复与断连自动锁屏 | ✅ 同左 | ⚠️ 静音需 `pactl` / `wpctl`；断连锁屏经 logind | ⚠️ 同左 |
 | 桌面声音与仅音频连接 | ✅ 播放、调音质、仅音频模式 | ✅ | ✅ Pulse / PipeWire / ALSA | ✅ 录监听源 | ✅ 录监听源 |
 | 麦克风 / 虚拟声卡 | ✅ 发送麦克风 | ⚠️ 选装测试签名驱动 | ✅ 发送麦克风 | ❌ 无虚拟声卡 | ❌ 无虚拟声卡 |
@@ -169,7 +169,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now openuuyc-vkms.socket
 - **终端（被控 / 主控）**：
   - 被控终端默认关闭（root 不可用），shell 跑在 pty 上断线保留，可在侧边栏「终端会话」页或 `OpenUUYC terminal [--list | --new [名字] | 编号]` 本地管理；本机新建的会话默认不对主控可见，需额外开启「允许主控接入本机终端会话」。
   - 主控终端经系统终端模拟器（优先 `$TERMINAL`）与 `$XDG_RUNTIME_DIR` 中转接入对端；该设备的观看窗口开启时不可用。
-- **休眠、电源与隐私控制**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`；被控端远端静音依赖 `pactl` 或 `wpctl`，断连自动锁屏经 `systemd-logind` 触发；主控端隐私面板上传自定义屏保图片需系统安装 `zenity` 或 `kdialog`。
+- **休眠、电源与隐私控制**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`；被控端远端静音依赖 `pactl` 或 `wpctl`，断连自动锁屏经 `systemd-logind` 触发；Xorg 被控端「隐私屏保」通过 RandR CRTC 全零伽马实现纯黑防窥、经 XInput2 仅抓取物理键鼠（不影响 XTest 远控注入），并以独立看门狗进程 `OpenUUYC privacy-recovery` 保证崩溃后自动还原屏幕，按本机 `Ctrl+Alt+Shift+P` 可随时退出并锁屏；主控端隐私面板上传自定义屏保图片需系统安装 `zenity` 或 `kdialog`。
 - **邀请链接与更新**：安装包通过 `openuuyc.desktop` 注册 `uuremote://`（可用 `xdg-mime default` 更改）；「关于」页检查本 fork Release，仅提醒并打开发布页，不自动安装。
 - **Gamescope 与手柄**：SteamOS 游戏模式将原生程序添加为非 Steam 游戏即可，无需兼容层；Linux 主控通过系统 SDL2（`sdl2-compat` / `libsdl2-2.0-0`，≥ 2.0.6，震动 ≥ 2.0.9）转发标准手柄，焦点位于播放窗口并开启远控输入后生效。
 - **环境变量与探测**：`OPENUUYC_CAPTURE` 指定采集顺序（如 `nvfbc`、`wlr`、`x11,portal`）；`OPENUUYC_BACKEND=gl|vulkan` 指定界面后端；`OPENUUYC_ZEROCOPY=1` 开启 VA-API dmabuf 零拷贝（仅 Intel 验证）；`OPENUUYC_CAPTURE_DMABUF=1` 与 `OPENUUYC_GPU_CONVERT=1` 为门户采集实验开关。零拷贝与 GPU 转换探测工具见 [`devtools/probes/`](devtools/probes/README.md)。

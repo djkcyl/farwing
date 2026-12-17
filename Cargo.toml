@@ -251,7 +251,7 @@ wayland-protocols = { version = "0.32", default-features = false, features = ["c
 wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
 libc = "0.2"
 fuser = { version = "0.15", default-features = false }
-x11rb = { version = "0.13", features = ["dpms", "randr", "shm", "xfixes", "xtest"] }
+x11rb = { version = "0.13", features = ["dpms", "randr", "shm", "xfixes", "xinput", "xtest"] }
 # Notification-area icon (StatusNotifierItem), the counterpart of the Windows tray.
 # zbus must stay on async-io: its tokio feature is global, and makes the
 # blocking Secret Service calls of the keyring panic inside our runtime.

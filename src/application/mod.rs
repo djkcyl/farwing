@@ -214,6 +214,12 @@ pub fn display_recovery(token: &str) -> anyhow::Result<()> {
     crate::features::host::displays::recovery::watch(token)
 }
 
+/// Internal crash-recovery watchdog for Linux X11 CRTC gamma privacy screen.
+#[cfg(target_os = "linux")]
+pub fn privacy_recovery() -> anyhow::Result<()> {
+    crate::platform::linux::privacy_screen::run_recovery_watchdog()
+}
+
 /// Process-isolated encoder capability probe worker (`probe-encoders`).
 pub fn probe_encoders(
     adapter: u64,

@@ -119,6 +119,9 @@ enum Commands {
     GreeterGrant,
     #[command(hide = true)]
     DisplayRecovery { token: String },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    PrivacyRecovery,
     /// 列出或接上本机正在运行的被控终端会话，或指定远端设备上的终端
     Terminal {
         /// 本机会话名或编号；远端会话使用 `--list` 显示的编号
@@ -303,6 +306,10 @@ fn main() -> Result<()> {
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
     }
+    #[cfg(target_os = "linux")]
+    if matches!(&command, Commands::PrivacyRecovery) {
+        return openuuyc::application::privacy_recovery();
+    }
     if let Commands::ProbeEncoders {
         adapter,
         vendor,
@@ -461,6 +468,8 @@ fn main() -> Result<()> {
             openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
         }
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
+        #[cfg(target_os = "linux")]
+        Commands::PrivacyRecovery => openuuyc::application::privacy_recovery(),
         Commands::Terminal {
             session,
             list,
@@ -596,7 +605,7 @@ fn internal_role(command: &Commands) -> bool {
         | Commands::DisplayRecovery { .. }
         | Commands::ProbeEncoders { .. } => true,
         #[cfg(target_os = "linux")]
-        Commands::Service { .. } | Commands::GreeterGrant => true,
+        Commands::Service { .. } | Commands::GreeterGrant | Commands::PrivacyRecovery => true,
         #[cfg(windows)]
         Commands::Notification { .. }
         | Commands::Component { .. }

@@ -304,6 +304,10 @@ pub(crate) fn has_ui_access() -> bool {
 }
 
 /// Returns true when the current interactive session is a Remote Desktop (RDP) session.
+pub(crate) fn advertised_level() -> i32 {
+    2
+}
+
 pub(crate) fn is_rdp_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
