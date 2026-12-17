@@ -819,12 +819,15 @@ impl Pane {
     ) {
         let mouse = control.mouse();
         let owner = self.owner();
-        let rect = rect.filter(|_| {
-            focused
-                && !ui.ctx().text_edit_focused()
-                && mouse.mode() != MouseMode::View
-                && !mouse.transport_recovering()
-        });
+        let rect = rect.filter(|_| focused && !ui.ctx().text_edit_focused());
+        // Transport recovery temporarily puts the mouse in view-only mode.
+        if rect.is_some()
+            && mouse.transport_recovering()
+            && let Err(error) = control.restore_input_control()
+        {
+            mouse.fail(error.to_string());
+        }
+        let rect = rect.filter(|_| mouse.mode() != MouseMode::View);
         *mutex_lock(&self.clipboard_shortcut_region) = rect;
         let Some(rect) = rect else {
             mouse.pause_owner(owner);
@@ -1031,4 +1034,66 @@ fn local_monitor_size(ctx: &egui::Context) -> Option<(u32, u32)> {
             (monitor.y * scale).round() as u32,
         ))
     })
+}
+
+#[tokio::test]
+async fn focused_picture_resumes_input_after_transport_recovery() {
+    use crate::diagnostics::performance::PerformanceMonitor;
+    use crate::features::remote_input::InputWork;
+    use crate::features::stream_control::wire::{self, Display, Displays, SessionBody};
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use crate::protocol::{host_event, peer};
+
+    let profile = ConnectionMediaOptions::default()
+        .resolve(LocalDisplayInfo::FALLBACK)
+        .unwrap();
+    let (control, _outgoing, _echo) =
+        StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+    control.set_data_channel_open(peer::channel::CONTROL, true);
+    control.set_data_channel_open(peer::channel::SESSION, true);
+    control.set_mouse_transport_ready(true);
+    let mouse = control.mouse();
+    mouse.set_host_input_allowed(true);
+    let receive = |frame: Vec<u8>| control.handle_protocol_message(&frame).unwrap();
+    receive(peer::hello_response(peer::Role::Controller, 1));
+    receive(wire::push(SessionBody::Displays(Displays {
+        revision: 1,
+        active: 1,
+        displays: vec![Display {
+            id: 1,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            ..Default::default()
+        }],
+    })));
+    receive(host_event::encode_permissions(vec![
+        farwing_protocol::caps::CONTROL.into(),
+    ]));
+    control.set_mouse_mode(MouseMode::Local).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut pane = Pane::new(&control, &ctx, ViewportId::ROOT, 1);
+    let mut frame = |focused, modifiers| {
+        let mut input = egui::RawInput::default();
+        input.events.push(Event::ModifiersChanged(modifiers));
+        let _ = ctx.run_ui(input, |ui| {
+            pane.input(ui, &control, Some(ui.max_rect()), focused);
+        });
+    };
+    frame(true, egui::Modifiers::NONE);
+    mouse.pause_for_recovery("input stalled");
+    let InputWork::Recovery(recovery) = mouse.next().await else {
+        panic!("expected a release pass");
+    };
+    frame(true, egui::Modifiers::NONE);
+    assert_eq!(mouse.mode(), MouseMode::View);
+    mouse.finish_transport_recovery(recovery.epoch, Ok(()));
+    frame(false, egui::Modifiers::NONE);
+    assert_eq!(mouse.mode(), MouseMode::View);
+    frame(true, egui::Modifiers::CTRL);
+    assert_eq!(mouse.mode(), MouseMode::Local);
+    assert!(mouse.waiting_for_neutral());
+    frame(true, egui::Modifiers::NONE);
+    assert!(!mouse.waiting_for_neutral());
 }
