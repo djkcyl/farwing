@@ -11,6 +11,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub(crate) const MAX_GAMEPADS: usize = 4;
@@ -98,6 +99,21 @@ struct Api {
 }
 
 impl Api {
+    fn get() -> Result<&'static Self> {
+        static API: Mutex<Option<&'static Api>> = Mutex::new(None);
+        let mut cached = API.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(api) = *cached {
+            return Ok(api);
+        }
+        // Keep libSDL2 mapped for the rest of the process: SDL_QuitSubSystem
+        // leaves SDL's internal D-Bus singleton open (only SDL_Quit closes
+        // it), so dlclose'ing libSDL2 between viewer focus cycles leaks a
+        // session-bus and system-bus socket on every pause/resume.
+        let api = Box::leak(Box::new(Self::load()?));
+        *cached = Some(api);
+        Ok(api)
+    }
+
     fn load() -> Result<Self> {
         // No bundled SDL or video subsystem is needed. SteamOS supplies SDL2,
         // and SDL2-compatible distributions expose the same soname.
@@ -164,7 +180,7 @@ thread_local! {
 /// overlap during focus transfer. Keep one matching initialization lease and
 /// restore the original switches only after the final UI-thread reader exits.
 struct Subsystem {
-    api: Api,
+    api: &'static Api,
     previous_events: [u8; EVENT_TYPES.len()],
     previous_background_hint: Option<CString>,
     next_owner: Cell<u64>,
@@ -177,7 +193,7 @@ impl Subsystem {
             if let Some(subsystem) = shared.borrow().upgrade() {
                 return Ok(subsystem);
             }
-            let api = Api::load()?;
+            let api = Api::get()?;
             let previous_background_hint = unsafe {
                 let value = (api.get_hint)(BACKGROUND_HINT.as_ptr());
                 (!value.is_null()).then(|| CStr::from_ptr(value).to_owned())
@@ -538,5 +554,23 @@ mod tests {
             assert!(current >= previous);
             previous = current;
         }
+    }
+
+    #[test]
+    fn repeated_poller_cycles_do_not_leak_file_descriptors() {
+        let Ok(first) = Poller::new() else {
+            return;
+        };
+        drop(first);
+        let baseline = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        for _ in 0..20 {
+            let poller = Poller::new().expect("reacquire SDL2 poller");
+            drop(poller);
+        }
+        let after = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        assert!(
+            after <= baseline + 10,
+            "Poller init/drop leaked file descriptors: baseline={baseline}, after={after}"
+        );
     }
 }
