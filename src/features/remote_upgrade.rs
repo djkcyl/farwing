@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use anyhow::{Context, Result};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +22,10 @@ const DISCONNECT_GRACE: Duration = Duration::from_secs(21);
 
 pub(crate) use farwing_client_core::session::controller::target::UPDATE_PROBE_INTERVAL;
 
+#[cfg(target_os = "linux")]
+pub(crate) const UPDATE_WAIT_LIMIT: Duration = Duration::from_secs(120);
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn wait_for_update_readiness<F>(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
@@ -31,7 +36,7 @@ where
     F: Future<Output = Result<bool>>,
 {
     let operation = async {
-        let mut readiness = UpdateReadiness::default();
+        let mut readiness = farwing_client_core::session::controller::target::UpdateReadiness::default();
         loop {
             if readiness.observe(probe().await?, Instant::now()) {
                 tracing::info!("updated target advertises readiness; attempting media connection");
@@ -65,11 +70,11 @@ struct Inner {
 pub(crate) struct RemoteUpgrade(Arc<Inner>);
 
 impl RemoteUpgrade {
-    pub(crate) fn new(cancel: CancellationToken) -> Self {
+    pub(crate) fn new(cancel: &CancellationToken) -> Self {
         Self(Arc::new(Inner {
             state: Mutex::new(State::default()),
             changed: Notify::new(),
-            cancel,
+            cancel: cancel.child_token(),
         }))
     }
 

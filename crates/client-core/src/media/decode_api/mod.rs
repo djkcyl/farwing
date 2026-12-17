@@ -4,6 +4,4 @@ mod error;
 mod video;
 
 pub use error::DecodeError;
-pub use video::DecoderNotification;
-#[cfg(windows)]
-pub use video::{DecoderMode, VideoDecoderConfig};
+pub use video::{DecoderMode, DecoderNotification, VideoDecoderConfig};

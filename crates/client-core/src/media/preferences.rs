@@ -6,7 +6,11 @@ use std::path::Path;
 pub fn load_from(path: &Path) -> Result<ConnectionMediaOptions> {
     Ok(crate::storage::read(path)
         .context(crate::i18n::t().session.media_settings_read_failed)?
-        .unwrap_or_default())
+        .unwrap_or_else(|| ConnectionMediaOptions {
+            #[cfg(target_os = "linux")]
+            frame_rate: super::FrameRateChoice::Fps30,
+            ..Default::default()
+        }))
 }
 
 pub fn save_to(path: &Path, options: ConnectionMediaOptions) -> Result<()> {
@@ -24,7 +28,11 @@ mod tests {
     fn persist_defaults_without_session_flags_and_keep_valid_file_on_error() {
         let path =
             std::env::temp_dir().join(format!("farwing-media-{}.json", uuid::Uuid::new_v4()));
-        assert_eq!(load_from(&path).unwrap(), ConnectionMediaOptions::default());
+        let initial = load_from(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(initial.frame_rate, FrameRateChoice::Fps30);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(initial, ConnectionMediaOptions::default());
         let saved = ConnectionMediaOptions {
             frame_rate: FrameRateChoice::Fps90,
             codec: CodecPreference::H265,

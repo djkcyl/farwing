@@ -34,8 +34,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const ARCH: &str = std::env::consts::ARCH;
 #[cfg(windows)]
 pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Windows;
+#[cfg(target_os = "linux")]
+pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Linux;
 /// Whether this build can host, independently of the owner's access settings.
-pub(crate) const SUPPORTS_HOST: bool = cfg!(feature = "host");
+pub(crate) const SUPPORTS_HOST: bool = cfg!(all(windows, feature = "host"));
 /// Lowercase identifier prefix (credential service names and similar keys).
 pub const PRODUCT_PREFIX: &str = "farwing";
 /// File name of the application image (`%ProgramFiles%\Farwing\Farwing.exe`).
@@ -203,10 +205,26 @@ pub fn local_app_data() -> Result<PathBuf> {
         .context(crate::i18n::t().system.local_app_data_unknown)
 }
 
-/// Device registration replaces the capabilities of an existing key. A
-/// controller-only login must never re-register the host's installation key.
+/// The XDG data directory for the current desktop user.
+#[cfg(target_os = "linux")]
+pub fn local_app_data() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(path);
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|home| home.join(".local/share"))
+        .context(crate::i18n::t().system.local_app_data_unknown)
+}
+
+/// Windows controller-only logins must never re-register a host's key.
+/// Linux has always been controller-only and keeps its existing profile.
 fn profile_scope() -> Option<String> {
-    if !SUPPORTS_HOST {
+    if cfg!(windows) && !SUPPORTS_HOST {
         // A dot cannot occur in a user-selected profile name.
         Some(format!("controller.{}", profile()))
     } else if is_default_profile() {
@@ -216,7 +234,7 @@ fn profile_scope() -> Option<String> {
     }
 }
 
-/// The default full client keeps its original data root. All other
+/// The default installation keeps its original data root. All other
 /// identities have a separate directory below `profiles`.
 pub fn local_data_dir() -> Result<PathBuf> {
     let base = local_app_data()?.join(PRODUCT_NAME);
@@ -367,6 +385,24 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_the_original_profile_and_credential_namespace() {
+        let (directory, service) = match profile() {
+            "default" => (PathBuf::from("Farwing"), "farwing.session".to_owned()),
+            name => (
+                PathBuf::from("Farwing/profiles").join(name),
+                format!("farwing.{name}.session"),
+            ),
+        };
+        assert_eq!(
+            local_data_dir().unwrap(),
+            local_app_data().unwrap().join(directory)
+        );
+        assert_eq!(keyring_service("session"), service);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn controller_identity_is_separate_from_host_profiles() {
         let standalone = !cfg!(feature = "host");

@@ -58,7 +58,7 @@ impl Drop for Registration {
 
 impl Registration {
     /// The next message of a transfer, or why it stopped.
-    pub(super) async fn next(&mut self) -> Result<Inbound> {
+    pub(crate) async fn next(&mut self) -> Result<Inbound> {
         let message = tokio::select! {
             biased;
             _ = self.stream.stop.cancelled() => None,

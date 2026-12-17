@@ -4,11 +4,10 @@ use crate::account::power::{PowerAction, PowerReceipt};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, VideoCodec};
-#[cfg(windows)]
-use crate::media::{LocalDisplayInfo, detect_local_display};
-#[cfg(target_os = "linux")]
-use crate::media::local_display_or_default;
+use crate::media::{
+    ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, VideoCodec,
+    detect_local_display,
+};
 use crate::transport::rtc::{
     ForwardedTrack, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
     VideoFrameSink,
@@ -25,13 +24,16 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 pub use direct::DirectRequest;
+#[cfg(windows)]
 pub(crate) use assist::target_label as assist_target_label;
 
 pub use farwing_client_core::session::controller::progress::ConnectionProgressReporter;
 pub(crate) use farwing_client_core::session::controller::{
-    await_media_startup, cancellable, recovery, recovery_backoff, recovery_for, retry_session_failure,
-    room_released, room_replaced, Recovery, RECOVERY_LIMIT,
+    await_media_startup, cancellable, recovery, recovery_backoff, recovery_for, room_released,
+    Recovery, RECOVERY_LIMIT,
 };
+#[cfg(windows)]
+pub(crate) use farwing_client_core::session::controller::{retry_session_failure, room_replaced};
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
     SESSIONS.get(&shared::key(controller, target)).is_some()
 }
@@ -54,6 +56,8 @@ mod channels;
 mod forwarding;
 pub(crate) mod direct;
 mod record;
+#[cfg(target_os = "linux")]
+pub(crate) use record::{VisitRecord, new_visit};
 use farwing_client_core::session::controller::shared;
 static SESSIONS: std::sync::LazyLock<shared::Pool<NativePeer, RtpForwarder>> =
     std::sync::LazyLock::new(shared::Pool::default);
@@ -70,11 +74,17 @@ pub(crate) async fn power_owned_device(
     action: PowerAction,
     on_send: impl FnOnce(),
 ) -> Result<PowerReceipt> {
-    let mut receipt = client.power_owned_device(device, action, on_send).await?;
-    deliver_local_wake(action, &mut receipt).await;
+    let receipt = client.power_owned_device(device, action, on_send).await?;
+    #[cfg(windows)]
+    let receipt = {
+        let mut receipt = receipt;
+        deliver_local_wake(action, &mut receipt).await;
+        receipt
+    };
     Ok(receipt)
 }
 
+#[cfg(windows)]
 async fn deliver_local_wake(action: PowerAction, receipt: &mut PowerReceipt) {
     if action == PowerAction::Wake
         && receipt.current_device_in_same_network == Some(true)
@@ -89,7 +99,7 @@ async fn deliver_local_wake(action: PowerAction, receipt: &mut PowerReceipt) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[tokio::test]
 async fn local_wake_requires_server_confirmation_and_preserves_the_receipt_on_failure() {
     let mut receipt = PowerReceipt {
@@ -260,8 +270,6 @@ impl ControllerConnection {
         let key = shared::key(&client.device_id(), &device.device_id);
         let _gate = SESSIONS.acquire_connection(&key, cancel).await?;
         let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
-        #[cfg(target_os = "linux")]
-        let display = LocalDisplayInfo::FALLBACK;
         let mut profile = options.resolve(display)?;
         profile.camera_only = purpose == crate::session::negotiation::ControlPurpose::Camera;
         profile.headless = matches!(
@@ -300,6 +308,8 @@ impl ControllerConnection {
             None,
             cancel,
             purpose,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .await?;
         SESSIONS.register(key, &connection.forwarder.session, client.ended());
@@ -338,13 +348,18 @@ impl ControllerConnection {
     }
     /// A camera session shows the host's first camera that can be opened.
     async fn open_first_camera(&self) -> Result<i32> {
+        let id = self.first_camera().await?;
+        self.stream_control_handle().open_camera(id).await?;
+        Ok(id)
+    }
+
+    async fn first_camera(&self) -> Result<i32> {
         let handle = self.stream_control_handle();
         handle.wait_media_control().await?;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let cameras = handle.cameras();
             if let Some(camera) = cameras.iter().find(|c| c.unavailable.is_empty()) {
-                handle.open_camera(camera.id).await?;
                 return Ok(camera.id);
             }
             if let Some(camera) = cameras.first() {
@@ -492,6 +507,7 @@ impl ControllerConnection {
         reporter: Option<&ConnectionProgressReporter>,
         cancel: &CancellationToken,
         purpose: crate::session::negotiation::ControlPurpose,
+        #[cfg(target_os = "linux")] expected_host: Option<(&str, &str)>,
     ) -> Result<Self> {
         tracing::info!(?profile, ?transport, via_presence = room.via_presence, "establishing controller connection");
         let signal = if room.via_presence {
@@ -520,30 +536,10 @@ impl ControllerConnection {
             cancel,
             purpose,
             "",
+            #[cfg(target_os = "linux")]
+            expected_host,
         )
         .await
-    }
-
-    async fn open_signal(
-        room: RealtimeTicket,
-        local: &crate::transport::signal::identity::Local,
-        reporter: Option<&ConnectionProgressReporter>,
-        cancel: &CancellationToken,
-    ) -> Result<SignalSession> {
-        #[cfg(target_os = "linux")]
-        report_progress(reporter, 4, t().session.progress_connecting_server, "");
-        if room.via_presence {
-            let sid = room.session_id.as_deref().context(t().session.error_session_without_id)?;
-            #[cfg(windows)]
-            report_progress(reporter, 4, t().session.progress_connecting_server, "");
-            SignalSession::carried(&local.identity.device_id, sid)
-                .context("signal over the presence connection")
-        } else {
-            #[cfg(windows)]
-            report_progress(reporter, 4, t().session.progress_connecting_server, "");
-            SignalSession::connect_cancellable(room, SignalRole::Controller, cancel)
-                .await.context("connect controller signaling")
-        }
     }
 
     /// Negotiate a session on an open signalling connection: the server's,
@@ -561,6 +557,7 @@ impl ControllerConnection {
         cancel: &CancellationToken,
         purpose: crate::session::negotiation::ControlPurpose,
         visit: &str,
+        #[cfg(target_os = "linux")] expected_host: Option<(&str, &str)>,
     ) -> Result<Self> {
         report_progress(
             reporter,
@@ -580,7 +577,18 @@ impl ControllerConnection {
                 purpose,
                 visit,
             )?;
-            signal.start_controller(local, start).await
+            let control = signal.start_controller(local, start).await?;
+            // Direct TLS and assistance grants have already authenticated a host.
+            // The signed SDP must bind to that same identity, not just any valid key.
+            #[cfg(target_os = "linux")]
+            if let Some((device, key)) = expected_host {
+                anyhow::ensure!(
+                    control.binding.peer_device == device && control.binding.peer_key == key,
+                    "{}",
+                    t().session.error_entry_identity_changed
+                );
+            }
+            Ok(control)
         };
         let control = match cancellable(cancel, handshake).await {
             Ok(control) => control,
@@ -708,6 +716,63 @@ impl ControllerConnection {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn start_linux_viewer(
+        &mut self,
+        ctx: egui::Context,
+        viewport: egui::ViewportId,
+    ) -> Result<crate::application::viewer::Playback> {
+        use crate::application::viewer::{Playback, ScreenStreams};
+        let control = self.stream_control_handle();
+        if self.profile.audio_only {
+            self.start_listening().await?;
+            return Ok(Playback::audio(control));
+        }
+        control.set_viewing_enabled(true);
+        let streams = ScreenStreams::new(&self.peer, self.profile);
+        let screen = if self.profile.camera_only {
+            self.first_camera().await?
+        } else {
+            streams.wait_primary().await?.id
+        };
+        streams.set_visible(vec![screen]);
+        if self.profile.camera_only {
+            control.open_camera(screen).await?;
+        } else {
+            control.set_screen_capture(screen, true).await?;
+        }
+        let picture = streams.open(ctx.clone(), viewport, screen).await?;
+        self.forwarder.start_audio();
+        if let Err(error) = control.audio().start() {
+            tracing::warn!(%error, "could not start native audio playback");
+        }
+        Ok(Playback::video(streams, &ctx, viewport, screen, picture))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn switch_linux_audio(
+        &mut self,
+        audio_only: bool,
+        ctx: egui::Context,
+        viewport: egui::ViewportId,
+    ) -> Result<crate::application::viewer::Playback> {
+        let control = self.stream_control_handle();
+        control.mouse().disable();
+        if !audio_only {
+            control.set_viewing_enabled(true);
+            control.set_video_enabled(true).await?;
+        }
+        self.profile.audio_only = audio_only;
+        self.start_linux_viewer(ctx, viewport).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_session_ended(
+        &self,
+    ) -> impl Future<Output = Result<()>> + Send + 'static + use<> {
+        self.forwarder.session.end_waiter()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn retain_linux_account(&mut self, client: Arc<AuthenticatedClient>) {
         self.linux_account = Some(client);
     }
@@ -763,4 +828,5 @@ impl ControllerConnection {
 }
 
 mod connection;
+#[cfg(windows)]
 pub(crate) mod viewing;

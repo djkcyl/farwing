@@ -2,12 +2,12 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 mod export;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) use export::{Input, Task};
-#[cfg(feature = "desktop")]
-pub(crate) use export::{Exported, open_folder};
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use export::Exported;
 
 pub(crate) const ARCHIVE_LIMIT: u64 = 32 * 1024 * 1024;
 
@@ -36,7 +36,7 @@ pub(crate) enum Step {
 
 impl Step {
     /// The key sent for this step, and its log numbers.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "host"))]
     pub(crate) fn key(self) -> (&'static str, u32, u32) {
         match self {
             Self::Other => ("", 0, 0),
@@ -81,8 +81,14 @@ impl Progress {
     }
 }
 
+#[cfg(any(feature = "desktop", all(target_os = "linux", feature = "controller")))]
+pub(crate) fn open_folder(path: &std::path::Path) -> Result<()> {
+    let parent = path.parent().context(crate::i18n::t().session.diag_path_invalid)?;
+    super::logging::open_folder(parent)
+}
+
 pub(crate) fn output_directory() -> Result<PathBuf> {
-    let snapshot = logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
+    let snapshot = super::logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
     Ok(snapshot
         .directory
         .parent()

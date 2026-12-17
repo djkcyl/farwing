@@ -1,18 +1,16 @@
 //! Viewing a host reached directly, without the server
 //! (`docs/protocol/v2-design.md` §12): connect to its direct endpoint,
 //! negotiate as usual, and recover a lost session by connecting again.
-use super::{
-    ConnectionProgressReporter, ControllerConnection, RECOVERY_LIMIT, Recovery, cancellable,
-    recovery, recovery_backoff, report_progress, viewing,
-};
-use crate::i18n::t;
-use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile};
+use super::{ConnectionProgressReporter, ControllerConnection, report_progress};
 #[cfg(windows)]
-use crate::media::{LocalDisplayInfo, detect_local_display};
-#[cfg(target_os = "linux")]
-use crate::media::local_display_or_default;
+use super::{RECOVERY_LIMIT, Recovery, cancellable, recovery, recovery_backoff, viewing};
+use crate::i18n::t;
+use crate::media::{ConnectionMediaOptions, ConnectionMediaProfile, LocalDisplayInfo, detect_local_display};
 use crate::transport::direct::{self, Target, client::Auth};
-use anyhow::{Context as _, Result};
+#[cfg(windows)]
+use anyhow::Context as _;
+use anyhow::Result;
+#[cfg(windows)]
 use farwing_client_core::session::controller::progress::{ConnectionProgress, RetryNow};
 use farwing_protocol::api::Relation;
 use farwing_protocol::direct::DirectHello;
@@ -80,6 +78,7 @@ impl DirectRequest {
 /// The settings store of directly reached hosts (not tied to an account).
 const SETTINGS_OWNER: &str = "direct";
 
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_owner<P: viewing::Presentation>(
     alias: String,
@@ -285,7 +284,7 @@ pub(crate) async fn connect_viewer(
 ) -> Result<(ControllerConnection, String)> {
     report_progress(reporter, 1, t().session.progress_preparing_direct, "");
     let local = direct::local_device()?;
-    let profile = options.resolve(local_display_or_default())?;
+    let profile = options.resolve(detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK))?;
     let started_at = chrono::Utc::now().timestamp();
     let (connection, host, relation) = connect_once(
         request,
@@ -304,14 +303,21 @@ pub(crate) async fn connect_viewer(
         .stream_control_handle()
         .mouse()
         .set_host_input_allowed(host.device_id != local.identity.device_id);
-    record.bind(None, visit, &host.device_id, &local.identity.device_id, Some(farwing_protocol::api::DirectRecord {
-        started_at,
-        relation,
-        host_name: host.name.clone(),
-        controller_name: local.name,
-        controller_platform: farwing_protocol::Platform::Linux,
-        ..Default::default()
-    }));
+    record.bind(
+        None,
+        visit,
+        &host.device_id,
+        &local.identity.device_id,
+        Some(farwing_protocol::api::DirectRecord {
+            started_at,
+            relation,
+            host_name: host.name.clone(),
+            controller_name: local.name,
+            controller_platform: farwing_protocol::Platform::Linux,
+            purpose: crate::session::negotiation::ControlPurpose::media(profile).wire(),
+            ..Default::default()
+        }),
+    );
     Ok((connection, host.name))
 }
 
@@ -405,6 +411,8 @@ async fn connect_once(
         cancel,
         crate::session::negotiation::ControlPurpose::media(profile),
         visit,
+        #[cfg(target_os = "linux")]
+        Some((&host.device_id, &host.public_key)),
     )
     .await?;
     let handle = connection.stream_control_handle();

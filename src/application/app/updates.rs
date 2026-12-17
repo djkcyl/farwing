@@ -3,7 +3,7 @@
 //! The administrator publishes release metadata in the server configuration;
 //! the check needs no login. Without a configured server or feed there is no
 //! update source and nothing is contacted.
-use crate::account::server::ProfileServer as _;
+use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::i18n::t;
 use anyhow::{Context, Result};
 use std::sync::mpsc::{self, Receiver, TryRecvError};

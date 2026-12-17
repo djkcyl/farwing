@@ -14,6 +14,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(windows)]
 pub(crate) use farwing_client_core::session::controller::progress::WallpaperSource as Source;
 
 /// Which of a wallpaper's two images.

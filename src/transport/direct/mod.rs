@@ -9,26 +9,26 @@
 
 #[cfg(feature = "controller")]
 pub(crate) mod client;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) mod host;
 pub(crate) mod lan;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) mod managed;
 pub(crate) mod store;
 pub(crate) use farwing_client_core::transport::direct::{LocalDevice, sanitize_name};
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::transport::direct::Target;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) use farwing_client_core::transport::direct::{
     ROLE_CONTROLLER, ROLE_HOST, exported_key, hello, read_frame, refusal, verify_hello, write_frame,
 };
 
 use anyhow::Result;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 use crate::i18n::t;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 use anyhow::Context;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 use std::sync::Arc;
 
 /// This profile's device ID (derived from its key), read once per process.
@@ -65,7 +65,7 @@ pub(crate) fn device_name(native: &crate::account::auth::NativeIdentity) -> Stri
 /// Server configuration with a self-signed certificate, created once per
 /// process. The certificate is not trusted by anyone: the handshake proofs
 /// authenticate the devices.
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) fn server_tls() -> Result<Arc<rustls::ServerConfig>> {
     static CONFIG: std::sync::OnceLock<Arc<rustls::ServerConfig>> = std::sync::OnceLock::new();
     if let Some(config) = CONFIG.get() {
@@ -88,7 +88,7 @@ pub(crate) fn server_tls() -> Result<Arc<rustls::ServerConfig>> {
 
 // ------------------------------------------------------- per-session state
 
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 tokio::task_local! {
     /// The UDP port range of the direct session being prepared on this task.
     static SESSION_PORTS: (u16, u16);
@@ -96,7 +96,7 @@ tokio::task_local! {
 
 /// Run `future` (a host session's preparation) with the UDP ports of a
 /// direct session, so its ICE agent binds there (§12.3).
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) async fn with_session_ports<F: std::future::Future>(ports: Option<(u16, u16)>, future: F) -> F::Output {
     match ports {
         Some(ports) => SESSION_PORTS.scope(ports, future).await,
@@ -105,7 +105,7 @@ pub(crate) async fn with_session_ports<F: std::future::Future>(ports: Option<(u1
 }
 
 /// Apply the direct-session UDP ports of the current task, if any.
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) fn apply_session_ports(settings: &mut webrtc::api::setting_engine::SettingEngine) {
     let Ok((first, last)) = SESSION_PORTS.try_with(|ports| *ports) else {
         return;

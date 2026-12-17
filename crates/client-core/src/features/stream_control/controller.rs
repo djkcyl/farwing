@@ -15,6 +15,9 @@ pub fn default_settings(profile: ConnectionMediaProfile) -> StreamControlSetting
     StreamControlSettings {
         true_color: false,
         hdr: false,
+        #[cfg(target_os = "linux")]
+        quality: profile.quality,
+        #[cfg(not(target_os = "linux"))]
         quality: StreamQuality::Auto,
         frame_rate: frame_rate_choice(profile.stream_fps),
         custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,

@@ -27,7 +27,7 @@ pub(crate) mod wallpaper;
 use crate::account::api::{DeviceInfo, DeviceList};
 use crate::account::client::{AuthenticatedClient, NoSavedSession};
 use crate::account::login::{self as account_login, Credentials};
-use crate::account::server::ServerConfig;
+use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::i18n::t;
 use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, local_display_or_default};
 use crate::session::controller::ControllerConnection;
@@ -96,14 +96,14 @@ pub fn run() -> Result<()> {
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     drop(entered);
     crate::features::clipboard::shutdown();
-    runtime.block_on(crate::session::controller::shutdown_all());
+    runtime.block_on(crate::session::controller::shutdown_services());
     Ok(())
 }
 
 enum Event {
     Account(Result<Option<(Arc<AuthenticatedClient>, DeviceList)>>),
     LoginProgress(account_login::LoginProgress),
-    UpdateServerConfigured,
+    ServerChecked(ServerConfig, Result<crate::account::compat::ServerCheck, crate::account::compat::CheckError>),
     Devices(Result<DeviceList>),
     RefreshDevices,
     SwitchDevice { source: egui::ViewportId, device_id: String },
@@ -176,7 +176,7 @@ impl DeviceCenter {
         state
     }
 
-    fn account(&mut self, login: Option<(ServerConfig, Credentials)>) {
+    fn account(&mut self, login: Option<Credentials>) {
         self.busy = true;
         self.error = None;
         self.login_status = Some(if login.is_some() {
@@ -188,12 +188,7 @@ impl DeviceCenter {
         let ctx = self.ctx.clone();
         self.runtime.spawn(async move {
             let result = async {
-                if let Some((config, credentials)) = login {
-                    if !ServerConfig::overridden() {
-                        config.save()?;
-                        let _ = sender.send(Event::UpdateServerConfigured);
-                        ctx.request_repaint();
-                    }
+                if let Some(credentials) = login {
                     account_login::login_with_progress(credentials, |stage| {
                         let _ = sender.send(Event::LoginProgress(stage));
                         ctx.request_repaint();
@@ -357,7 +352,7 @@ impl eframe::App for DeviceCenter {
                         Err(error) => self.show_error(error),
                     }
                 }
-                Event::UpdateServerConfigured => self.updates.recheck_source(&self.ctx),
+                Event::ServerChecked(config, check) => self.server_checked(config, check),
                 Event::LoginProgress(stage) => {
                     use account_login::LoginProgress::*;
                     self.login_status = Some(match stage {

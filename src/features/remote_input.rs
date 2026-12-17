@@ -269,6 +269,7 @@ struct State {
     transport_recovery: Option<recovery::RecoveryState>,
     throttle: Option<MouseThrottleRate>,
     next_motion_at: Option<Instant>,
+    #[cfg(windows)]
     deadline_timer: Option<crate::platform::deadline::Timer>,
     polling_warning: Option<polling::Warning>,
     listeners: Vec<Weak<dyn Fn() + Send + Sync>>,

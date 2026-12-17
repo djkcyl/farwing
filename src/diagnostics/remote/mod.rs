@@ -5,7 +5,7 @@
 //! bundle; no remote paths or arbitrary file requests are accepted.
 #[cfg(feature = "controller")]
 mod controller;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 mod host;
 #[cfg(feature = "controller")]
 pub(crate) mod service;
@@ -14,9 +14,9 @@ use crate::protocol::peer::{self, FrameType};
 use anyhow::{Context, Result};
 #[cfg(feature = "controller")]
 pub(crate) use controller::{Controller, Snapshot};
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use controller::Phase;
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) use host::Host;
 use prost::Message;
 use std::sync::{Mutex, MutexGuard};

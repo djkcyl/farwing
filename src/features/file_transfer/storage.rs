@@ -7,18 +7,16 @@ use super::service::Record;
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 pub(super) use farwing_client_core::features::file_transfer::plan::{Holding, MAX_FILES};
-use farwing_client_core::features::file_transfer::plan::{self as resume, Conflict, Existing};
+use farwing_client_core::features::file_transfer::plan::{self as resume, Existing};
+#[cfg(windows)]
+use farwing_client_core::features::file_transfer::plan::Conflict;
 #[cfg(any(feature = "controller", test))]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "controller")]
 use std::io::Read;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Seek, SeekFrom},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -31,6 +29,21 @@ use std::os::windows::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+pub(super) mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::{Directory as ReceiveRoot, local_path};
+#[cfg(target_os = "linux")]
+use linux::{
+    Directory as ReceiveParent, canonical_source, cleanup_partial, inspect_partial,
+    make_directory_at, not_link, open_partial, open_source_file, save_partial, scan_dir,
+};
+#[cfg(windows)]
+pub(super) type ReceiveRoot = Path;
+#[cfg(windows)]
+type ReceiveParent = Vec<File>;
+
+#[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -394,11 +407,20 @@ pub(super) fn plan(
 ) -> Result<Holding> {
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "{}", t().features.transfer_resume_task_invalid);
     let relative = safe_relative(&item.rel_path)?;
-    resume::plan(item, policy, old, || root.join(&relative).exists(), |name| {
+    #[cfg(windows)]
+    let exists = || root.join(&relative).exists();
+    #[cfg(target_os = "linux")]
+    let exists = {
+        let present = old.is_none() && !item.directory && policy == wire::conflict::SKIP
+            && root.contains(&relative)?;
+        move || present
+    };
+    resume::plan(item, policy, old, exists, |name| {
         inspect_partial(root, key, name, item.size)
     })
 }
 
+#[cfg(windows)]
 fn inspect_partial(root: &Path, key: &str, name: &str, size: u64) -> Result<Existing> {
     let target = safe_relative(name)?;
     let temp = temp_path(root, &target, key);
@@ -427,8 +449,6 @@ fn inspect_partial(root: &Path, key: &str, name: &str, size: u64) -> Result<Exis
     }
 }
 
-#[cfg(target_os = "linux")]
-use linux::{finalized, make_directory_at, open_partial, resume_file, save_partial, target_exists};
 /// Open the partial file of `partial` positioned at `offset`; the bytes
 /// after `offset` are discarded.
 pub(super) fn open(root: &ReceiveRoot, key: &str, partial: &PartialFile, offset: u64) -> Result<Receiving> {
@@ -548,35 +568,22 @@ pub(super) async fn finish(
     let root = root.to_owned();
     let key = key.to_owned();
     tokio::task::spawn_blocking(move || -> Result<PartialFile> {
-        let relative = safe_relative(&partial.target)?;
-        let source = temp_path(&root, &relative, &key);
-        let mut target = relative.clone();
-        let mut replace = false;
-        if std::fs::symlink_metadata(root.join(&target)).is_ok() {
-            ensure!(
-                not_link(&root.join(&target))?.is_file(),
-                "{}", t().features.transfer_target_became_directory
-            );
-            match resume::on_conflict(&relative, policy, |name| {
-                std::fs::symlink_metadata(root.join(name)).is_ok()
-            })? {
-                Conflict::Overwrite => replace = true,
-                Conflict::Skip => {
-                    std::fs::remove_file(&source)?;
-                    partial.skipped = true;
-                    return Ok(partial);
-                }
-                Conflict::Rename(name) => target = name,
-            }
-        }
-        use std::os::windows::ffi::OsStrExt;
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-        let (from, to) = (wide(&source), wide(&root.join(&target)));
-        use windows::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        #[cfg(windows)]
+        let _locks = parent;
+        #[cfg(windows)]
+        let saved = save_partial(file, &root, &partial, &key, policy)?;
+        #[cfg(target_os = "linux")]
+        let saved = {
+            let relative = safe_relative(&partial.target)?;
+            save_partial(file, root, parent, &relative, &key, policy, partial.info.mtime_ns())?
         };
-        let flags = if replace {
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        if let Some(target) = saved {
+            #[cfg(windows)]
+            let target = target.to_str().context(t().features.transfer_target_name_invalid)?.replace('\\', "/");
+            #[cfg(target_os = "linux")]
+            let target = wire_path(&target)?;
+            partial.target = target;
+            partial.done = true;
         } else {
             partial.skipped = true;
         }
@@ -604,13 +611,15 @@ fn save_partial(
             not_link(&root.join(&target))?.is_file(),
             "{}", t().features.transfer_target_became_directory
         );
-        match policy {
-            conflict::OVERWRITE => replace = true,
-            conflict::SKIP => {
+        match resume::on_conflict(&relative, policy, |name| {
+            std::fs::symlink_metadata(root.join(name)).is_ok()
+        })? {
+            Conflict::Overwrite => replace = true,
+            Conflict::Skip => {
                 std::fs::remove_file(&source)?;
                 return Ok(None);
             }
-            _ => target = unique_name(root, &relative)?,
+            Conflict::Rename(name) => target = name,
         }
     }
     use std::os::windows::ffi::OsStrExt;
@@ -646,9 +655,6 @@ pub(super) fn cleanup(root: &ReceiveRoot, key: &str, items: &[PartialFile]) -> R
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-use linux::cleanup_partial;
-
 #[cfg(windows)]
 fn cleanup_partial(root: &Path, rel: &Path, key: &str) -> Result<()> {
     let _locks = match parents(root, rel, false) {
@@ -678,6 +684,28 @@ fn cleanup_partial(root: &Path, rel: &Path, key: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
+    #[cfg(target_os = "linux")]
+    if path == ":/" {
+        let mut entries = vec![FileEntry {
+            entry_type: entry::DRIVE,
+            name: "/".into(),
+            full_path: "/".into(),
+            icon_type: "disk".into(),
+            ..Default::default()
+        }];
+        if let Some(home) = linux::home_directory().filter(|p| p.as_path() != std::path::Path::new("/")) {
+            let full_path = home.to_str().expect("home directory validated");
+            entries.push(FileEntry {
+                entry_type: entry::DIRECTORY,
+                name: home.file_name().and_then(|n| n.to_str()).unwrap_or(full_path).to_owned(),
+                full_path: full_path.to_owned(),
+                icon_type: String::new(),
+                ..Default::default()
+            });
+        }
+        return Ok(entries);
+    }
+    #[cfg(windows)]
     if path == ":/" {
         let mut entries: Vec<_> = ('A'..='Z')
             .filter_map(|c| {
@@ -704,13 +732,33 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
         );
         return Ok(entries);
     }
-    let root = canonical_dir(std::path::Path::new(path))?;
+    #[cfg(windows)]
+    let entries_on_disk = std::fs::read_dir(canonical_dir(std::path::Path::new(path))?)?;
+    #[cfg(target_os = "linux")]
+    let root = ReceiveRoot::open(&local_path(path)?)?;
+    #[cfg(target_os = "linux")]
+    let entries_on_disk = root.entries()?;
     let mut entries = vec![];
-    for e in std::fs::read_dir(root)? {
+    for e in entries_on_disk {
         let e = e?;
-        let m = std::fs::symlink_metadata(e.path())?;
-        use std::os::windows::fs::MetadataExt;
-        let link = m.file_attributes() & 0x400 != 0;
+        let file_name = e.file_name();
+        #[cfg(windows)]
+        let (entry_path, m, name, link, hidden) = {
+            use std::os::windows::fs::MetadataExt;
+            let path = e.path();
+            let m = std::fs::symlink_metadata(&path)?;
+            let flags = m.file_attributes();
+            (path, m, file_name.to_string_lossy().into_owned(), flags & 0x400 != 0, flags & 0x2 != 0)
+        };
+        #[cfg(target_os = "linux")]
+        let (entry_path, m, name, link, hidden) = {
+            // This browser's String paths cannot address invalid UTF-8 names
+            // without risking operations on a different, similarly named file.
+            let Some(name) = file_name.to_str() else { continue };
+            let m = root.local_metadata(&file_name)?;
+            let link = m.is_symlink();
+            (root.path().join(&file_name), m, name.to_owned(), link, name.starts_with('.'))
+        };
         entries.push(FileEntry {
             entry_type: match (m.is_dir(), link) {
                 (true, true) => entry::DIRECTORY_LINK,
@@ -718,22 +766,21 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
                 (false, true) => entry::FILE_LINK,
                 (false, false) => entry::FILE,
             },
-            name: e.file_name().to_string_lossy().into_owned(),
+            name,
             size: m.len(),
             modified_ns: modified_ns(&m),
-            full_path: e.path().to_string_lossy().into_owned(),
+            full_path: entry_path.to_string_lossy().into_owned(),
             // Files carry their extension (with the dot) as the icon; the
             // root locations above use named icons instead.
             icon_type: if m.is_dir() {
                 String::new()
             } else {
-                e.path()
-                    .extension()
+                entry_path.extension()
                     .filter(|v| !v.is_empty())
                     .map(|v| format!(".{}", v.to_string_lossy()))
                     .unwrap_or_default()
             },
-            hidden: m.file_attributes() & 0x2 != 0,
+            hidden,
         });
         ensure!(entries.len() <= MAX_FILES, "{}", t().features.transfer_too_many_entries);
     }

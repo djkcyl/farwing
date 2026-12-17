@@ -13,6 +13,7 @@ impl StreamControlHandle {
                 && !state.annotation.enabled
                 && !state.annotation.toggling();
             self.endpoints.microphone.disconnect();
+            #[cfg(windows)]
             self.endpoints.clipboard.suspend();
             state.annotation.disconnect();
             state.cursor_sync_needed = false;
@@ -238,15 +239,26 @@ impl StreamControlHandle {
         let clipboard_ready = state.viewing_enabled
             && state.viewer.handshake.status().session_ready()
             && state.peer_supports(crate::protocol::peer::feature::CLIPBOARD);
-        self.endpoints.clipboard.policy(
-            clipboard_ready,
-            clipboard_ready
-                && state.viewer.handshake.status().control_open
-                && state.viewer.transport_connected()
-                && mode != MouseMode::View,
-            state.peer_supports(crate::protocol::peer::feature::CLIPBOARD_FILES)
-                && state.clipboard_files_allowed,
-        );
+        #[cfg(target_os = "linux")]
+        let granted = |cap: &str| {
+            state.viewer.handshake.grants().is_some_and(|grants| grants.iter().any(|g| g == cap))
+        };
+        #[cfg(target_os = "linux")]
+        let clipboard_ready = clipboard_ready && granted(farwing_protocol::caps::CLIPBOARD);
+        let clipboard_auto = clipboard_ready
+            && state.viewer.handshake.status().control_open
+            && state.viewer.transport_connected()
+            && mode != MouseMode::View;
+        #[cfg(target_os = "linux")]
+        let clipboard_auto = clipboard_auto
+            && granted(farwing_protocol::caps::CONTROL)
+            && (!self.participants.others_present() || self.participants.holds_control());
+        let clipboard_files = state.peer_supports(crate::protocol::peer::feature::CLIPBOARD_FILES)
+            && state.clipboard_files_allowed;
+        #[cfg(target_os = "linux")]
+        let clipboard_files = clipboard_files && granted(farwing_protocol::caps::FILES);
+        self.endpoints.clipboard.policy(clipboard_ready, clipboard_auto, clipboard_files);
+        #[cfg(windows)]
         self.endpoints.drag_drop.enable(
             state.viewing_enabled
                 && state.viewer.handshake.status().session_ready()

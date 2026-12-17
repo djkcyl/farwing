@@ -2,8 +2,10 @@
 pub(crate) use farwing_client_core::storage::{read, write};
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::storage::write_bytes;
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use farwing_client_core::storage::{read_bytes, remove};
+#[cfg(all(test, target_os = "linux", feature = "controller"))]
+pub(crate) use farwing_client_core::storage::remove;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 

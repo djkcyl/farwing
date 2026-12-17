@@ -32,7 +32,7 @@ plugins = ["controller", "dep:farwing-plugin-api", "dep:libloading", "dep:object
 farwing-client-core = { path = "crates/client-core", default-features = false }
 farwing-net = { path = "crates/net" }
 farwing-protocol = { path = "crates/protocol", features = ["peer", "crypto"] }
-farwing-codec = { path = "crates/codec" }
+farwing-codec = { path = "crates/codec", default-features = false }
 farwing-rtc-wire = { path = "crates/rtc-wire" }
 anyhow = "1.0"
 bytemuck = { version = "1.25.2", features = ["derive", "min_const_generics"] }
@@ -47,18 +47,10 @@ dpi = "0.1.2"
 egui = { version = "0.36.1", optional = true, default-features = false, features = ["bytemuck"] }
 flate2 = { version = "1.1.10", optional = true }
 futures-util = "0.3.34"
-farwing-amf-sys = { optional = true, path = "vendor/amf-sys" }
-farwing-vpl-sys = { optional = true, path = "vendor/vpl-sys" }
-# The voice "AI noise suppression" level (RNNoise port).
-nnnoiseless = { optional = true, version = "0.5", default-features = false }
-sonora = { version = "0.3", optional = true }
-realfft = { version = "3.5", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif", "webp"] }
-webp = { version = "0.3.1", default-features = false }
 keyring = "4.1.6"
 keyring-core = "=1.0.0"
 opusic-c = "1.6.1"
-qrcode = { optional = true, version = "0.14.1", default-features = false }
 rand = "0.9"
 # Self-signed certificate of the direct endpoint (`docs/protocol/v2-design.md` §12).
 rcgen = { version = "0.13", optional = true }
@@ -80,8 +72,6 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "vendor/webrtc" }
-object = { optional = true, version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
-zip = { optional = true, version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 regex = { version = "1.13.1", optional = true }
 # LAN discovery needs SO_REUSEADDR before bind.
 socket2 = "0.6"
@@ -94,13 +84,20 @@ flate2 = { version = "1.1.10", optional = true }
 sha1 = { version = "0.10.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-farwing-amf-sys = { path = "vendor/amf-sys" }
-farwing-vpl-sys = { path = "vendor/vpl-sys" }
+# The voice "AI noise suppression" level (RNNoise port).
+nnnoiseless = { optional = true, version = "0.5", default-features = false }
+sonora = { version = "0.3", optional = true }
+realfft = { version = "3.5", optional = true }
+webp = { version = "0.3.1", default-features = false }
+qrcode = { optional = true, version = "0.14.1", default-features = false }
+object = { optional = true, version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
+zip = { optional = true, version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
+farwing-amf-sys = { optional = true, path = "vendor/amf-sys" }
+farwing-vpl-sys = { optional = true, path = "vendor/vpl-sys" }
 farwing-bootstrap = { path = "crates/bootstrap" }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
 farwing-plugin-api = { optional = true, path = "plugins/sdk" }
-farwing-codec = { path = "crates/codec", default-features = false }
 libloading = { version = "0.8.9", optional = true }
 memmap2 = { version = "0.9.11", optional = true }
 farwing-nvenc-sys = { optional = true, path = "vendor/nvenc-sys" }
@@ -178,7 +175,8 @@ windows = { version = "0.62.2", default-features = false, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.36.1", default-features = false, features = ["glow", "wayland", "x11"] }
-egui-winit = { version = "0.36.1", default-features = false }
+egui-winit = { version = "0.36.1", optional = true, default-features = false }
+memmap2 = { version = "0.9.11", optional = true }
 farwing-libva-sys = { path = "vendor/libva-sys" }
 fuser = { version = "0.15.1", default-features = false, features = ["abi-7-31"] }
 libc = "0.2"

@@ -9,7 +9,7 @@ use farwing_client_core::account::login;
 
 pub use login::{Credentials, LoginOutcome, LoginProgress};
 pub(crate) use login::LoginCommitGate;
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use login::error_message;
 pub(crate) type PreparedLogin = login::PreparedLogin<KeyringSessionStore>;
 

@@ -1734,6 +1734,7 @@ name = "farwing"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "base64 0.22.1",
  "bytemuck",
  "bytes",
@@ -1754,6 +1755,7 @@ dependencies = [
  "farwing-bootstrap",
  "farwing-client-core",
  "farwing-codec",
+ "farwing-libva-sys",
  "farwing-net",
  "farwing-nvenc-sys",
  "farwing-plugin-api",
@@ -1803,6 +1805,9 @@ dependencies = [
  "windows",
  "windows-core",
  "winit",
+ "wl-clipboard-rs",
+ "x11rb",
+ "yuv",
  "zip",
 ]
 
@@ -1897,6 +1902,13 @@ dependencies = [
 [[package]]
 name = "farwing-h265-syntax"
 version = "0.1.0"
+
+[[package]]
+name = "farwing-libva-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
 
 [[package]]
 name = "farwing-net"

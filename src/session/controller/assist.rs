@@ -21,8 +21,6 @@ pub(super) async fn resolve(
         tracing::warn!(%error, "local display not detected; using 1080p60");
         LocalDisplayInfo::FALLBACK
     });
-    #[cfg(target_os = "linux")]
-    let display = LocalDisplayInfo::FALLBACK;
     let profile = options.resolve(display)?;
     Ok(ResolvedConnection {
         client,
@@ -43,4 +41,53 @@ pub(super) async fn resolve(
         refresh_after_upgrade: false,
         wallpaper_url: None,
     })
+}
+
+#[cfg(target_os = "linux")]
+impl super::ControllerConnection {
+    pub(crate) async fn connect_assistance(
+        client: Arc<AuthenticatedClient>,
+        mut request: AssistRequest,
+        options: ConnectionMediaOptions,
+        visit: &str,
+        record: &super::VisitRecord,
+        reporter: Option<&ConnectionProgressReporter>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(Self, String)> {
+        use super::cancellable;
+        if !client.is_guest() {
+            (request.connect_code, request.expected_publisher_id) = cancellable(
+                cancel,
+                client.resolve_assist_code(
+                    request.target.clone(),
+                    std::mem::take(&mut request.connect_code),
+                    request.expected_publisher_id.take(),
+                ),
+            )
+            .await?;
+        }
+        let label = target_label(&request.target);
+        let mut resolved = cancellable(
+            cancel,
+            resolve(Arc::clone(&client), &label, options, request, reporter),
+        )
+        .await?;
+        visit.clone_into(&mut resolved.visit);
+        let mut retries = 0;
+        let connection = resolved.connect(reporter, cancel, &mut retries).await?;
+        if !client.is_guest() && !cancel.is_cancelled()
+            && let Some(assist) = &mut resolved.assist
+            && let Err(error) = assist.remember_success(&*client).await
+        {
+            tracing::warn!(%error, "connected assistance code was not saved");
+        }
+        record.bind(
+            Some(client),
+            visit,
+            &resolved.target_device_id,
+            &resolved.controller_device_id,
+            None,
+        );
+        Ok((connection, resolved.summary.alias))
+    }
 }

@@ -4,10 +4,12 @@
 use bytes::Bytes;
 
 use crate::media::VideoCodec;
-use crate::media::decoder::{NativeVideoDecoder, PlaybackTarget, preferred_candidates};
-use farwing_client_core::media::decoder::{DecoderCandidate, same_configuration, supports};
+use crate::media::decoder::{
+    DecoderCandidate, NativeVideoDecoder, PlaybackTarget, preferred_candidates, supports,
+};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::video_format::VideoFormatSignature;
+use farwing_client_core::media::decoder::same_configuration;
 
 struct Candidate {
     kind: DecoderCandidate,
@@ -338,6 +340,7 @@ impl DecoderPool {
                 self.frame_rate,
                 self.extra_data.clone(),
                 self.target.clone(),
+                #[cfg(windows)]
                 self.software_slot.clone(),
             ) {
                 Ok(mut decoder) => {

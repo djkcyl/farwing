@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use std::fs;
 
-pub(crate) struct DeviceProfile {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Hardware {
     pub(crate) name: String,
     pub(crate) os: String,
 }
@@ -15,7 +16,16 @@ pub(crate) fn computer_name() -> Result<String> {
     Ok(name.to_owned())
 }
 
-impl DeviceProfile {
+impl Hardware {
+    pub(crate) fn profile(&self) -> crate::platform::DeviceProfile {
+        crate::platform::DeviceProfile {
+            platform: crate::product::PLATFORM,
+            name: self.name.clone(),
+            os: self.os.clone(),
+            hardware: None,
+        }
+    }
+
     pub(crate) fn read() -> Result<Self> {
         let name = computer_name()?;
 
@@ -35,5 +45,25 @@ impl DeviceProfile {
             None => kernel,
         };
         Ok(Self { name, os })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Hardware;
+
+    #[test]
+    fn linux_registration_describes_a_controller_only_device() {
+        let hardware = Hardware {
+            name: "desk.example".to_owned(),
+            os: "Test distribution · Linux 6.12".to_owned(),
+        };
+        // Core owns construction of the wire policy from this capability.
+        assert!(!crate::product::SUPPORTS_HOST);
+        let profile = hardware.profile();
+        assert_eq!(profile.name, "desk.example");
+        assert_eq!(profile.os, "Test distribution · Linux 6.12");
+        assert_eq!(profile.platform, farwing_protocol::Platform::Linux);
+        assert!(profile.hardware.is_none());
     }
 }

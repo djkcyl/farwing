@@ -1,5 +1,5 @@
 pub(crate) mod dsp;
-#[cfg(feature = "publish")]
+#[cfg(all(windows, feature = "publish"))]
 pub(crate) mod echo;
 pub(crate) mod encoder;
 pub(crate) mod mix;

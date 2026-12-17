@@ -31,8 +31,6 @@ pub mod application;
 #[cfg(target_os = "linux")]
 #[path = "application/linux.rs"]
 pub mod application;
-#[path = "application/connection_progress.rs"]
-mod connection_progress;
 pub mod diagnostics;
 pub mod features;
 pub mod i18n;
@@ -42,7 +40,7 @@ pub mod session;
 pub(crate) mod storage;
 pub mod transport;
 
-#[cfg(feature = "plugins")]
+#[cfg(all(windows, feature = "plugins"))]
 pub mod plugins;
 #[cfg(feature = "controller")]
 mod ui;

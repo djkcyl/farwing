@@ -5,12 +5,16 @@ fn main() {
         windows || target_os == "linux",
         "Farwing has no build configuration for {target_os}"
     );
-    windows_resources();
-    build_neteq();
+    if windows {
+        windows_resources();
+    }
+    build_neteq(windows);
     #[cfg(feature = "controller")]
     build_fonts();
     #[cfg(feature = "desktop")]
-    bundle_drivers();
+    if windows {
+        bundle_drivers();
+    }
 }
 
 fn windows_resources() {

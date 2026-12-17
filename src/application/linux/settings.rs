@@ -1,5 +1,5 @@
 use super::DeviceCenter;
-use crate::account::server::ServerConfig;
+use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::features::stream_control::StreamQuality;
 use crate::i18n::{Choice, Language, t};
 use crate::media::selection::ProcessingMode;

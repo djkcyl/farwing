@@ -13,7 +13,7 @@ use crate::account::api::{
     DeviceDetail, DeviceGroups, DeviceInfo, DeviceList, device_id_text, platform_label,
 };
 use crate::account::client::AuthenticatedClient;
-use crate::account::server::ServerConfig;
+use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::i18n::t;
 use crate::ui::center_icon::{Icon, paint_icon};
 use crate::ui::controls::{self, DialogAction, DialogIcon};

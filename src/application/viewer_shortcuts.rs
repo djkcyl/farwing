@@ -19,11 +19,12 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) use watcher::Watcher;
+#[cfg(windows)]
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
     WindowsAndMessaging::GetForegroundWindow,
 };
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
@@ -35,14 +36,16 @@ pub(crate) enum Action {
     Fullscreen,
     Close,
     Performance,
+    #[cfg(windows)]
     MiniWindow,
 }
 impl Action {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: &'static [Self] = &[
         Self::ReleaseMouse,
         Self::Fullscreen,
         Self::Close,
         Self::Performance,
+        #[cfg(windows)]
         Self::MiniWindow,
     ];
     pub fn label(self) -> &'static str {
@@ -52,6 +55,7 @@ impl Action {
             Self::Fullscreen => t.shortcut_fullscreen,
             Self::Close => t.shortcut_close,
             Self::Performance => t.shortcut_performance,
+            #[cfg(windows)]
             Self::MiniWindow => t.shortcut_mini_window,
         }
     }
@@ -96,14 +100,18 @@ impl Binding {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     schema: u8,
-    pub bindings: [Option<Binding>; 5],
+    pub bindings: [Option<Binding>; Action::ALL.len()],
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            schema: 1,
-            bindings: [90, 70, 81, 83, 77].map(|key| Some(Binding { key, modifiers: 7 })),
-        }
+        #[cfg(windows)]
+        let bindings = [90, 70, 81, 83, 77].map(|key| Some(Binding { key, modifiers: 7 }));
+        #[cfg(target_os = "linux")]
+        let bindings = {
+            let mut bindings = [90, 70, 81, 83].map(|key| Some(Binding { key, modifiers: 7 }));
+            bindings[Action::Fullscreen.index()] = Some(Binding { key: 122, modifiers: 0 });
+            bindings
+        };
         Self { schema: 1, bindings }
     }
 }
@@ -188,7 +196,8 @@ pub(crate) fn revision() -> u64 {
 pub(crate) fn match_key(key: u16, modifiers: u8) -> Option<Action> {
     let s = Settings::unpack(revision());
     Action::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .find(|a| s.bindings[a.index()] == Some(Binding { key, modifiers }))
 }
 pub(crate) fn label(action: Action) -> String {
@@ -323,9 +332,9 @@ fn apply_refresh(state: &Runtime, revision: u64, result: Result<Option<Vec<u8>>>
         Err(e) => cache.error = Some(e.to_string()),
     }
 }
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 struct FileGuard(HANDLE);
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 impl Drop for FileGuard {
     fn drop(&mut self) {
         unsafe {
@@ -591,7 +600,7 @@ impl Editor {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.set_width(ui.available_width());
-                for (index, action) in Action::ALL.into_iter().enumerate() {
+                for (index, &action) in Action::ALL.iter().enumerate() {
                     let binding =
                         self.draft.as_ref().unwrap().bindings[action.index()].map(Binding::label);
                     match crate::ui::controls::shortcut_row(

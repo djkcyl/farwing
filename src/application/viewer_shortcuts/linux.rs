@@ -1,6 +1,10 @@
-use super::{Action, Binding, Editor, Watcher, match_key};
+use super::{Action, Binding, Watcher, match_key};
+#[cfg(feature = "desktop")]
+use super::Editor;
+#[cfg(feature = "desktop")]
 use anyhow::{Context, Result};
 use egui::{Context as EguiContext, Event, Key, Modifiers};
+#[cfg(feature = "desktop")]
 use std::{fs::File, path::Path};
 
 // Use the same persisted codes as the shared shortcut model. Egui does not
@@ -72,6 +76,7 @@ pub(super) fn label(binding: Binding) -> String {
     names.join(" + ")
 }
 
+#[cfg(feature = "desktop")]
 pub(super) fn lock_settings(path: &Path) -> Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -160,6 +165,7 @@ impl WindowShortcuts {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl Editor {
     pub(super) fn record_linux(&mut self, ui: &egui::Ui) {
         let (events, released) = ui.input_mut(|input| {
@@ -197,4 +203,24 @@ impl Editor {
         }
         self.finish_recording(released && self.held_modifiers == 0);
     }
+}
+
+#[test]
+fn saved_linux_shortcuts_keep_the_four_action_layout() {
+    use super::Settings;
+
+    let saved: Settings = serde_json::from_str(
+        r#"{"schema":1,"bindings":[
+            {"key":90,"modifiers":7},
+            {"key":122,"modifiers":0},
+            {"key":81,"modifiers":7},
+            {"key":83,"modifiers":7}
+        ]}"#,
+    )
+    .unwrap();
+    saved.validate().unwrap();
+    assert_eq!(Settings::default(), saved);
+    let active = Settings::unpack(saved.packed());
+    assert_eq!(active.bindings[Action::Fullscreen.index()].unwrap().label(), "F11");
+    assert_eq!(active.bindings[Action::Performance.index()].unwrap().key, 83);
 }

@@ -468,8 +468,9 @@ mod tests {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::StreamControlHandle;
+mod linux_tests {
+    use super::super::{ControlEndpoints, StreamControlHandle};
+    use crate::protocol::peer::{self, feature};
     use crate::diagnostics::performance::PerformanceMonitor;
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
     use crate::protocol::host_event::{self, kind};
@@ -480,8 +481,9 @@ mod tests {
         let profile = ConnectionMediaOptions::default()
             .resolve(LocalDisplayInfo::FALLBACK)
             .unwrap();
-        let (control, _outgoing, _echo) =
-            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+        let (control, _outgoing, _echo) = StreamControlHandle::new(
+            profile, PerformanceMonitor::new(""), ControlEndpoints::native(), peer::hello(&[]),
+        );
         let upgrade = control.remote_upgrade();
         let mut announced = std::pin::pin!(upgrade.wait_for_announcement());
         let mut cx = Context::from_waker(Waker::noop());
@@ -504,20 +506,22 @@ mod tests {
     fn clipboard_pull_is_independent_of_the_control_turn() {
         use crate::features::remote_input::MouseMode;
         use crate::features::stream_control::wire::{self, Display, Displays, SessionBody};
-        use crate::protocol::{participants as members, peer};
+        use crate::protocol::participants as members;
         use farwing_protocol::caps::{CLIPBOARD, CONTROL};
 
         let profile = ConnectionMediaOptions::default()
             .resolve(LocalDisplayInfo::FALLBACK)
             .unwrap();
-        let (handle, _outgoing, _echo) =
-            StreamControlHandle::new(profile, PerformanceMonitor::new(""));
+        let hello = peer::hello(&[feature::CLIPBOARD, feature::CLIPBOARD_FILES]);
+        let (handle, _outgoing, _echo) = StreamControlHandle::new(
+            profile, PerformanceMonitor::new(""), ControlEndpoints::native(), hello.clone(),
+        );
         let receive = |frame: Vec<u8>| handle.handle_protocol_message(&frame).unwrap();
         handle.set_data_channel_open(peer::channel::CONTROL, true);
         handle.set_data_channel_open(peer::channel::SESSION, true);
-        handle.set_mouse_transport_ready(true);
+        handle.set_transport_connected(true);
         handle.mouse().set_host_input_allowed(true);
-        receive(peer::hello_response(peer::Role::Controller, 1));
+        receive(peer::hello_response(&hello, 1));
         receive(wire::push(SessionBody::Displays(Displays {
             revision: 1,
             active: 1,

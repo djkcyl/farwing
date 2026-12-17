@@ -1039,5 +1039,5 @@ async fn load_member_pages(inner: &Arc<Inner>, group: Id) -> Option<Vec<farwing_
 mod voice_link;
 #[cfg(windows)]
 pub(crate) use voice_link::ShareTarget;
-#[cfg(feature = "desktop")]
+#[cfg(all(windows, feature = "desktop"))]
 pub(crate) use voice_link::MicTest;

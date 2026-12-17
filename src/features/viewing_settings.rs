@@ -296,7 +296,14 @@ mod tests {
         let profile = ConnectionMediaOptions::default()
             .resolve(LocalDisplayInfo::FALLBACK)
             .unwrap();
-        let viewer = || StreamControlHandle::new(profile, PerformanceMonitor::new("")).0;
+        let viewer = || {
+            StreamControlHandle::new(
+                profile,
+                PerformanceMonitor::new(""),
+                crate::features::stream_control::ControlEndpoints::native(),
+                crate::protocol::peer::hello(&[]),
+            ).0
+        };
 
         let first = viewer();
         store.restore_device(&first).await;

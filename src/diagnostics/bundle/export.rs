@@ -429,8 +429,3 @@ fn export(
     })();
     result
 }
-#[cfg(feature = "desktop")]
-pub(crate) fn open_folder(path: &Path) -> Result<()> {
-    let parent = path.parent().context(crate::i18n::t().session.diag_path_invalid)?;
-    logging::open_folder(parent)
-}

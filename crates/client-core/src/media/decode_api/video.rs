@@ -2,10 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(windows)]
 use crate::media::VideoCodec;
 
-#[cfg(windows)]
 /// Decoder selected by the candidate owner; this layer never falls back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DecoderMode {
@@ -16,7 +14,6 @@ pub enum DecoderMode {
     Software,
 }
 
-#[cfg(windows)]
 /// Parameters for opening a video decoder session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoDecoderConfig {
@@ -43,7 +40,6 @@ impl DecoderNotification {
         Self { cancelled }
     }
 
-    #[cfg(windows)]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }

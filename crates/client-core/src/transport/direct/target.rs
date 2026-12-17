@@ -29,6 +29,7 @@ impl Target {
                 None if tail.is_empty() => default,
                 None => anyhow::bail!("{}", t().session.ipv6_address_format),
             };
+            ensure!(port != 0, "{}", t().session.port_invalid);
             return Ok(Self {
                 host: host.to_owned(),
                 port,
@@ -107,5 +108,6 @@ mod tests {
         assert!(Target::parse("http://x").is_err());
         assert!(Target::parse("a b").is_err());
         assert!(Target::parse("host:0").is_err());
+        assert!(Target::parse("[::1]:0").is_err());
     }
 }

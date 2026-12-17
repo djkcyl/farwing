@@ -771,6 +771,9 @@ impl Inner {
                 self.valid(epoch) && self.auto.load(Ordering::Acquire)
             })? {
                 Some(Push::Offer(offer)) => self.apply_offer(epoch, offer.offer, offer.formats, false)?,
+                #[cfg(target_os = "linux")]
+                Some(Push::Release(_)) => {}
+                #[cfg(windows)]
                 Some(Push::Release(offer)) => {
                     if matches!(self.backend, Backend::Native) {
                         native::post(native::Command::Release(self.id, offer))?;
@@ -787,7 +790,10 @@ impl Inner {
                     active: self.valid(epoch),
                     host: self.host_role.load(Ordering::Acquire),
                     files: self.file_allowed(),
+                    #[cfg(windows)]
                     files_only: self.file_offers.is_some(),
+                    #[cfg(target_os = "linux")]
+                    files_only: self.kind == transfer::kind::DRAG,
                 };
                 if let Err((code, reason)) = access.admit(&body) {
                     self.refuse(id, code, reason);

@@ -3,7 +3,7 @@ use crate::account::{
     api::{DeviceInfo, device_id_text, parse_device_id},
     assist::{AssistRequest, is_short_number, normalize_connect_id},
     client::{AuthenticatedClient, NoSavedSession},
-    server::ServerConfig,
+    server::{ProfileServer as _, ServerConfig},
 };
 use crate::i18n::t;
 use crate::media::ConnectionMediaOptions;
@@ -138,7 +138,21 @@ impl JoinRequest {
                 if let Some(server) = server {
                     // Registration and the guest client must use the same profile
                     // config. Do not replace the trust settings of an existing server.
-                    match ServerConfig::load()? {
+                    let mut configured = ServerConfig::load()?;
+                    if configured.is_none() {
+                        let check = cancel
+                            .run_until_cancelled(crate::account::compat::check(&server))
+                            .await
+                            .ok_or_else(|| anyhow::anyhow!("connection cancelled"))?;
+                        if let Some(warning) = crate::account::compat::admit(&check)
+                            .map_err(anyhow::Error::msg)?
+                        {
+                            tracing::warn!("{warning}");
+                        }
+                        // Another viewer may have saved its server during the check.
+                        configured = ServerConfig::load()?;
+                    }
+                    match configured {
                         None => server.save()?,
                         Some(configured) if configured == server => {}
                         Some(_) => anyhow::bail!("{}", t().center.change_server_title),

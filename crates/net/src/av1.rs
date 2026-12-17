@@ -220,3 +220,31 @@ pub fn rtp_profile(fmtp: &str) -> Option<u8> {
     }
     Some(profile.unwrap_or(0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_keyframe_requires_final_record_and_preserves_visible_size() {
+        // libaom 32x32 sequence header and a black keyframe, without temporal delimiter.
+        let key = vec![
+            0x0a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x27, 0xfe, 0x6d, 0x7c, 0x80, 0x20,
+            0x32, 0x0e, 0x10, 0x00, 0x90, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x3e, 0xfd,
+            0x81, 0xa0,
+        ];
+        let declared = visible::declare(key, (31, 29));
+        let packets = payloads(10, &declared, true).unwrap();
+        let mut records = Vec::new();
+        for packet in &packets {
+            records.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+            records.extend_from_slice(packet);
+        }
+        let last = records.len() - packets.last().unwrap().len() - 4;
+        assert!(assemble(&records[..last]).is_err());
+        let assembled = assemble(&records).unwrap();
+        let stream = format(&assembled).unwrap();
+        assert_eq!((stream.visible_width, stream.visible_height), (31, 29));
+        assert_eq!(assembled, declared);
+    }
+}

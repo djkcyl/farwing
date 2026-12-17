@@ -35,7 +35,7 @@ pub(crate) fn create_encoder(config: Config) -> std::result::Result<Encoder, opu
     Ok(e)
 }
 
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) fn remote_config(
     description: &webrtc::peer_connection::sdp::session_description::RTCSessionDescription,
 ) -> anyhow::Result<Option<Config>> {

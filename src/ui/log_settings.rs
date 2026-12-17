@@ -111,7 +111,7 @@ impl LogSettings {
                             ui.allocate_ui_with_layout(vec2(width, 38.0), egui::Layout::top_down(Align::Min), |ui| {
                                 ui.set_width(width);
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(module.name);
+                                ui.label(module.name.text());
                                 let targets = module.targets.iter().map(|target| target.strip_prefix("farwing::").unwrap_or(target)).collect::<Vec<_>>().join(" / ");
                                 ui.add(egui::Label::new(RichText::new(targets).monospace().small().color(theme::MUTED)).truncate())
                                     .on_hover_text(module.targets.join("\n"));

@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(target_os = "linux", feature = "controller")))]
 mod hosting;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(target_os = "linux", feature = "controller")))]
 pub(crate) use hosting::*;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -50,7 +50,7 @@ fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
 
 /// The trusted devices and known hosts as last read, for a moment: pages
 /// draw them every frame. Every write here drops them.
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(target_os = "linux", feature = "controller")))]
 static TRUSTED_READ: Mutex<Option<(std::time::Instant, Vec<TrustedDevice>)>> = Mutex::new(None);
 static KNOWN_READ: Mutex<Option<(std::time::Instant, Vec<KnownHost>)>> = Mutex::new(None);
 const READ_FOR: std::time::Duration = std::time::Duration::from_secs(1);
@@ -68,7 +68,7 @@ fn keep<T>(slot: &Mutex<Option<(std::time::Instant, T)>>, value: T) {
 }
 
 fn forget_reads() {
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", all(target_os = "linux", feature = "controller")))]
     {
         *TRUSTED_READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

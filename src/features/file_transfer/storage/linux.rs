@@ -1,6 +1,6 @@
 //! Linux pathname operations. Remote names are walked relative to the open
 //! download directory; local names use POSIX rules, not FILE v2/Win32 rules.
-use super::{FileInfo, numbered_names, safe_relative, temp_name, wire::conflict, wire_modified_ns};
+use super::{Existing, safe_relative, temp_name, wire::conflict, wire_modified_ns};
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -336,28 +336,23 @@ pub(in crate::features::file_transfer) fn resume_target(destination: &Path, sele
     }
 }
 
-pub(super) fn target_exists(root: &Directory, relative: &Path) -> Result<bool> {
-    root.contains(relative)
-}
-
-pub(super) fn finalized(root: &Directory, relative: &Path, item: &FileInfo) -> Result<bool> {
-    let Some(entry) = root.find(relative)? else {
-        return Ok(false);
+pub(super) fn inspect_partial(root: &Directory, key: &str, name: &str, size: u64) -> Result<Existing> {
+    let relative = safe_relative(name)?;
+    let Some(parent) = if_present(root.parent(&relative, false))? else {
+        return Ok(Existing::Missing);
     };
-    let meta = entry.metadata()?;
-    Ok(meta.is_file() && meta.len() == item.size && item.mtime_ns() / 100 * 100 == wire_modified_ns(&meta))
-}
-
-pub(super) fn resume_file(root: &Directory, relative: &Path, key: &str) -> Result<Option<(Directory, File)>> {
-    let Some(parent) = if_present(root.parent(relative, false))? else {
-        return Ok(None);
-    };
-    let name = parent.partial_name(relative, key);
-    let Some(entry) = parent.entry(OsStr::new(&name))? else {
-        return Ok(None);
-    };
-    partial_metadata(&entry, t().features.transfer_resume_temp_replaced)?;
-    Ok(Some((parent, reopen_file(&entry, false)?)))
+    let name = parent.partial_name(&relative, key);
+    if let Some(entry) = parent.entry(OsStr::new(&name))? {
+        let offset = partial_metadata(&entry, t().features.transfer_resume_temp_replaced)?.len();
+        return Existing::partial(&mut reopen_file(&entry, false)?, offset, size);
+    }
+    if let Some(entry) = parent.entry(leaf(&relative))? {
+        let meta = entry.metadata()?;
+        if meta.is_file() {
+            return Ok(Existing::Saved { size: meta.len(), modified_ns: wire_modified_ns(&meta) });
+        }
+    }
+    Ok(Existing::Missing)
 }
 
 pub(super) fn open_partial(root: &Directory, relative: &Path, key: &str) -> Result<(Directory, File)> {
@@ -386,6 +381,19 @@ pub(super) fn make_directory_at(root: &Directory, relative: &Path) -> Result<()>
 
 fn same_inode(left: &Metadata, right: &Metadata) -> bool {
     (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+fn numbered_names(relative: &Path) -> Result<impl Iterator<Item = String> + '_> {
+    let stem = relative
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context(t().features.transfer_file_name_invalid)?;
+    let ext = relative
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_default();
+    Ok((1..10000).map(move |n| format!("{stem} ({n}){ext}")))
 }
 
 pub(super) fn save_partial(

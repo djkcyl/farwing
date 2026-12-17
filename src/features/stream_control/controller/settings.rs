@@ -362,8 +362,12 @@ pub(super) fn ensure_hdr(state: &StreamControlState) -> Result<()> {
         "{}",
         t().features.stream_host_hdr_off
     );
+    #[cfg(windows)]
+    let local_hdr = crate::platform::display_hdr::any_hdr();
+    #[cfg(target_os = "linux")]
+    let local_hdr = false;
     anyhow::ensure!(
-        crate::platform::display_supports_hdr(),
+        local_hdr,
         "{}",
         t().features.stream_local_hdr_off
     );

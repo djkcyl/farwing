@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[cfg(feature = "host")]
+#[cfg(all(windows, feature = "host"))]
 pub(crate) mod host;
 #[cfg(feature = "controller")]
 pub(crate) mod service;
