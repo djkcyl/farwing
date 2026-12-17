@@ -16,10 +16,11 @@ pub(crate) struct Editor {
     redo: Vec<Document>,
     pan: Vec2,
     zoom: f32,
-    wire: Option<(Endpoint, bool)>,
+    wire: Option<(Endpoint, bool, bool)>,
     selection_start: Option<Pos2>,
     clipboard: Option<(Vec<Node>, Vec<Edge>)>,
     message: String,
+    message_error: bool,
     fit_pending: bool,
     parameter_edit: Option<egui::Id>,
     wire_routes: wires::Cache,
@@ -105,14 +106,22 @@ impl Editor {
             self.redo.clear();
         }
     }
+    fn set_error(&mut self, msg: impl Into<String>) {
+        self.message = msg.into();
+        self.message_error = true;
+    }
+    fn set_info(&mut self, msg: impl Into<String>) {
+        self.message = msg.into();
+        self.message_error = false;
+    }
     fn refresh(&mut self) {
         match Catalog::load() {
             Ok(c) => self.catalog = Some(c),
-            Err(e) => self.message = format!("{e:#}"),
+            Err(e) => self.set_error(format!("{e:#}")),
         };
         match list() {
             Ok(d) => self.saved = d,
-            Err(e) => self.message = e.to_string(),
+            Err(e) => self.set_error(e.to_string()),
         }
     }
     fn new_document(&mut self) {
@@ -130,8 +139,9 @@ impl Editor {
                     self.zoom = 1.0;
                     self.fit_pending = true;
                     self.message.clear();
+                    self.message_error = false;
                 }
-                Err(e) => self.message = e.to_string(),
+                Err(e) => self.set_error(e.to_string()),
             }
         }
     }
@@ -179,7 +189,7 @@ impl Editor {
                         ui.separator();
                         if ui.button("打开图文件夹").clicked() {
                             if let Err(e) = directory().and_then(|p| open_folder(&p)) {
-                                self.message = e.to_string();
+                                self.set_error(e.to_string());
                             }
                             ui.close();
                         }
@@ -208,20 +218,14 @@ impl Editor {
                             self.save(true);
                         }
                         if ui
-                            .add_sized(
-                                [64.0, crate::ui::controls::HEIGHT],
-                                egui::Button::new("保存"),
-                            )
+                            .add(crate::ui::controls::secondary("保存"))
                             .on_hover_text("仅保存草稿")
                             .clicked()
                         {
                             self.save(false);
                         }
                         if ui
-                            .add_sized(
-                                [64.0, crate::ui::controls::HEIGHT],
-                                egui::Button::new("校验"),
-                            )
+                            .add(crate::ui::controls::secondary("校验"))
                             .on_hover_text("检查节点和连线")
                             .clicked()
                         {
@@ -234,7 +238,7 @@ impl Editor {
                     if ui
                         .add_enabled(
                             !self.undo.is_empty(),
-                            egui::Button::new("撤销")
+                            crate::ui::controls::secondary("撤销")
                                 .min_size(Vec2::new(56.0, crate::ui::controls::HEIGHT)),
                         )
                         .on_hover_text("撤销上一步")
@@ -246,7 +250,7 @@ impl Editor {
                     if ui
                         .add_enabled(
                             !self.redo.is_empty(),
-                            egui::Button::new("重做")
+                            crate::ui::controls::secondary("重做")
                                 .min_size(Vec2::new(56.0, crate::ui::controls::HEIGHT)),
                         )
                         .on_hover_text("重做上一步")
@@ -257,10 +261,7 @@ impl Editor {
                     }
                     ui.separator();
                     if ui
-                        .add_sized(
-                            [96.0, crate::ui::controls::HEIGHT],
-                            egui::Button::new("刷新节点库"),
-                        )
+                        .add(crate::ui::controls::secondary("刷新节点库"))
                         .clicked()
                     {
                         self.refresh();
@@ -289,19 +290,13 @@ impl Editor {
                             ),
                         );
                         if ui
-                            .add_sized(
-                                [72.0, crate::ui::controls::HEIGHT],
-                                egui::Button::new("适应画布"),
-                            )
+                            .add(crate::ui::controls::secondary("适应画布"))
                             .clicked()
                         {
                             self.fit_pending = true;
                         }
                         if ui
-                            .add_sized(
-                                [72.0, crate::ui::controls::HEIGHT],
-                                egui::Button::new("整理节点"),
-                            )
+                            .add(crate::ui::controls::secondary("整理节点"))
                             .on_hover_text("重新排列并清除中继点，可撤销")
                             .clicked()
                         {
@@ -325,11 +320,17 @@ impl Editor {
             }
         }
         if !self.message.is_empty() {
+            let icon = if self.message_error {
+                crate::ui::controls::DialogIcon::Error
+            } else {
+                crate::ui::controls::DialogIcon::Ready
+            };
+            self.message_error = false;
             crate::ui::controls::notice(
                 ui.ctx(),
                 "plugin-editor",
                 "节点图",
-                crate::ui::controls::DialogIcon::Info,
+                icon,
                 std::mem::take(&mut self.message),
             );
         }
@@ -366,6 +367,7 @@ impl Editor {
                 self.zoom = 1.0;
                 self.fit_pending = true;
                 self.message.clear();
+                self.message_error = false;
             }
         }
         self.parameter_edit = None;
@@ -379,7 +381,7 @@ impl Editor {
         let response = egui::Modal::new(egui::Id::new("graph-unsaved-changes"))
             .frame(crate::ui::controls::dialog_frame())
             .show(ctx, |ui| {
-                ui.set_width(360.0);
+                ui.set_width(crate::ui::theme::MESSAGE_DIALOG_WIDTH);
                 cancel = crate::ui::controls::dialog_header(
                     ui,
                     "节点图尚未保存",
@@ -389,11 +391,11 @@ impl Editor {
                 ui.label("切换会丢弃当前修改。可以先继续编辑并保存，再切换节点图。");
                 let (accept, dismiss) = crate::ui::controls::dialog_actions(
                     ui,
-                    Some(crate::ui::controls::DialogAction::new("继续编辑")),
-                    Some("放弃修改并切换"),
+                    Some(crate::ui::controls::DialogAction::new("放弃修改并切换").danger(true)),
+                    Some("继续编辑"),
                 );
-                cancel |= accept;
-                discard = dismiss;
+                discard = accept;
+                cancel |= dismiss;
             });
         if discard {
             self.switch_document(next);
@@ -412,16 +414,11 @@ impl Editor {
         };
         match result {
             Ok(()) => {
-                self.message = if apply {
-                    "已应用"
-                } else {
-                    "已保存草稿"
-                }
-                .into();
                 self.baseline = serde_json::to_value(doc).ok();
+                self.set_info(if apply { "已应用" } else { "已保存草稿" });
                 self.saved = list().unwrap_or_default();
             }
-            Err(e) => self.message = format!("{e:#}"),
+            Err(e) => self.set_error(format!("{e:#}")),
         }
     }
     fn arrange(&mut self) {
@@ -469,20 +466,22 @@ impl Editor {
     }
     fn validate(&mut self) {
         if let (Some(doc), Some(catalog)) = (&self.document, &self.catalog) {
-            self.message = match compile(doc, catalog) {
+            match compile(doc, catalog) {
                 Ok(plan) => {
                     if plan.warnings.is_empty() {
-                        "校验通过".into()
+                        self.set_info("校验通过");
                     } else {
-                        format!("校验通过\n{}", plan.warnings.join("\n"))
+                        self.set_info(format!("校验通过\n{}", plan.warnings.join("\n")));
                     }
                 }
-                Err(errors) => errors
-                    .into_iter()
-                    .map(|d| d.message)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
+                Err(errors) => self.set_error(
+                    errors
+                        .into_iter()
+                        .map(|d| d.message)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+            }
         }
     }
     fn undo(&mut self) {
@@ -530,6 +529,14 @@ impl Editor {
                     };
                     groups.entry(category.to_owned()).or_default().push(ty);
                 }
+                if groups.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new("暂无可用节点")
+                            .size(crate::ui::theme::SMALL)
+                            .color(crate::ui::theme::MUTED),
+                    );
+                }
                 for (category, types) in groups {
                     egui::CollapsingHeader::new(&category)
                         .id_salt((&category, "nodes"))
@@ -539,25 +546,43 @@ impl Editor {
                                 let accent = node_accent(&ty.definition.type_id, Some(ty));
                                 let response = ui
                                     .push_id(&ty.definition.type_id, |ui| {
-                                        ui.add_sized(
-                                            [ui.available_width(), 28.0],
-                                            egui::Button::new(
-                                                egui::RichText::new(&ty.definition.name)
-                                                    .color(accent),
+                                        ui.scope(|ui| {
+                                            let base_fill = crate::ui::theme::SURFACE
+                                                .lerp_to_gamma(accent, 0.10);
+                                            let hover_fill = crate::ui::theme::HOVER
+                                                .lerp_to_gamma(accent, 0.16);
+                                            let active_fill = crate::ui::theme::ACTIVE
+                                                .lerp_to_gamma(accent, 0.22);
+                                            let base_stroke = Stroke::new(
+                                                1.0,
+                                                crate::ui::theme::LINE.lerp_to_gamma(accent, 0.30),
+                                            );
+                                            let hover_stroke = Stroke::new(
+                                                1.0,
+                                                crate::ui::theme::BORDER_FOCUS
+                                                    .lerp_to_gamma(accent, 0.45),
+                                            );
+                                            let w = &mut ui.visuals_mut().widgets;
+                                            w.inactive.bg_fill = base_fill;
+                                            w.inactive.weak_bg_fill = base_fill;
+                                            w.inactive.bg_stroke = base_stroke;
+                                            w.hovered.bg_fill = hover_fill;
+                                            w.hovered.weak_bg_fill = hover_fill;
+                                            w.hovered.bg_stroke = hover_stroke;
+                                            w.active.bg_fill = active_fill;
+                                            w.active.weak_bg_fill = active_fill;
+                                            w.active.bg_stroke = Stroke::new(1.0, accent);
+                                            ui.add_sized(
+                                                [ui.available_width(), 28.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new(&ty.definition.name)
+                                                        .color(accent),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click_and_drag()),
                                             )
-                                            .sense(Sense::click_and_drag())
-                                            .fill(
-                                                crate::ui::theme::SURFACE
-                                                    .lerp_to_gamma(accent, 0.10),
-                                            )
-                                            .stroke(
-                                                Stroke::new(
-                                                    1.0,
-                                                    crate::ui::theme::LINE
-                                                        .lerp_to_gamma(accent, 0.30),
-                                                ),
-                                            ),
-                                        )
+                                        })
+                                        .inner
                                     })
                                     .inner
                                     .on_hover_text(format!(
@@ -590,7 +615,7 @@ impl Editor {
                                                 node,
                                             });
                                         }
-                                        Err(error) => self.message = error.to_string(),
+                                        Err(error) => self.set_error(error.to_string()),
                                     }
                                 }
                             }
@@ -609,7 +634,7 @@ impl Editor {
                 .instantiate(&id, position)
             {
                 Ok(node) => self.insert_node(node),
-                Err(error) => self.message = error.to_string(),
+                Err(error) => self.set_error(error.to_string()),
             }
         }
     }
@@ -619,7 +644,7 @@ impl Editor {
             .as_ref()
             .is_none_or(|doc| doc.nodes.len() >= 64)
         {
-            self.message = "节点数量已达上限".into();
+            self.set_error("节点数量已达上限");
             return;
         }
         self.checkpoint();
@@ -653,7 +678,10 @@ impl Editor {
         };
         let catalog = self.catalog.as_ref().expect("catalog");
         let ty = catalog.types.get(&payload.node.type_id);
-        let inside = canvas.contains(pointer) && !ui.ctx().any_popup_open();
+        let inside = canvas.contains(pointer)
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.ctx().any_popup_open()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none());
         let capacity = self.document.as_ref().is_some_and(|d| d.nodes.len() < 64);
         let valid = inside
             && capacity
@@ -672,7 +700,7 @@ impl Editor {
                 self.insert_node(node);
                 ui.ctx().request_repaint();
             } else if inside && !capacity {
-                self.message = "节点数量已达上限".into();
+                self.set_error("节点数量已达上限");
             }
             return;
         }
@@ -685,17 +713,21 @@ impl Editor {
             let size = node_size(&payload.node, catalog, &[]) * transform.scaling;
             let rect = Rect::from_min_size(transform * position, size);
             let painter = painter.with_clip_rect(canvas);
-            painter.rect_filled(rect, 5.0, crate::ui::theme::SURFACE.gamma_multiply(0.82));
+            painter.rect_filled(
+                rect,
+                crate::ui::theme::CONTROL_RADIUS,
+                crate::ui::theme::SURFACE.gamma_multiply(0.82),
+            );
             painter.rect_stroke(
                 rect,
-                5.0,
+                crate::ui::theme::CONTROL_RADIUS,
                 Stroke::new(1.5, if valid { accent } else { crate::ui::theme::RED }),
                 egui::StrokeKind::Inside,
             );
             let header = Rect::from_min_size(rect.min, Vec2::new(size.x, 30.0 * transform.scaling));
             painter.rect_filled(
                 header,
-                4.0,
+                crate::ui::theme::CONTROL_RADIUS,
                 crate::ui::theme::SURFACE.lerp_to_gamma(accent, 0.42),
             );
             painter.text(
@@ -716,7 +748,11 @@ impl Editor {
                 pointer + Vec2::splat(14.0),
                 galley.size() + Vec2::new(20.0, 12.0),
             );
-            painter.rect_filled(badge, 5.0, crate::ui::theme::SURFACE);
+            painter.rect_filled(
+                badge,
+                crate::ui::theme::CONTROL_RADIUS,
+                crate::ui::theme::SURFACE,
+            );
             painter.galley(badge.min + Vec2::new(10.0, 6.0), galley, accent);
         }
     }
@@ -765,7 +801,9 @@ impl Editor {
         let pointer = ui.input(|i| i.pointer.hover_pos());
         if pointer.is_some_and(|p| rect.contains(p))
             && !ui.ctx().egui_wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
             && !ui.ctx().any_popup_open()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
         {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
@@ -779,6 +817,9 @@ impl Editor {
         }
         if ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle))
             && pointer.is_some_and(|p| rect.contains(p))
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.ctx().any_popup_open()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
         {
             self.pan += ui.input(|i| i.pointer.delta());
         }
@@ -962,11 +1003,17 @@ impl Editor {
             );
             if body.clicked() {
                 self.reroute_selection = None;
-                self.selected = BTreeSet::from([node.id.clone()]);
+                if ui.input(|i| i.modifiers.ctrl) {
+                    if !self.selected.insert(node.id.clone()) {
+                        self.selected.remove(&node.id);
+                    }
+                } else {
+                    self.selected = BTreeSet::from([node.id.clone()]);
+                }
             }
             painter.rect_filled(
                 r,
-                5.0,
+                crate::ui::theme::CONTROL_RADIUS,
                 if node.enabled {
                     base.lerp_to_gamma(accent, 0.06)
                 } else {
@@ -975,7 +1022,7 @@ impl Editor {
             );
             painter.rect_stroke(
                 r,
-                5.0,
+                crate::ui::theme::CONTROL_RADIUS,
                 Stroke::new(
                     if self.selected.contains(&node.id) {
                         2.0
@@ -995,7 +1042,7 @@ impl Editor {
             let header = Rect::from_min_size(r.min, Vec2::new(r.width(), 30.0));
             painter.rect_filled(
                 header,
-                4.0,
+                crate::ui::theme::CONTROL_RADIUS,
                 base.lerp_to_gamma(accent, if node.enabled { 0.42 } else { 0.16 }),
             );
             painter.hline(
@@ -1003,23 +1050,37 @@ impl Editor {
                 header.top() + 1.0,
                 Stroke::new(2.0, accent),
             );
-            painter.with_clip_rect(header.intersect(rect)).text(
-                header.left_center() + Vec2::new(9.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                node_name(node, &catalog),
+            let title_text = node_name(node, &catalog);
+            let title_color = if node.enabled {
+                Color32::WHITE
+            } else {
+                crate::ui::theme::MUTED
+            };
+            let mut title_job = egui::text::LayoutJob::simple_singleline(
+                title_text.to_owned(),
                 egui::FontId::proportional(crate::ui::theme::COMPACT_TEXT),
-                if node.enabled {
-                    Color32::WHITE
-                } else {
-                    crate::ui::theme::MUTED
-                },
+                title_color,
             );
-            let nr = ui.interact(
+            title_job.wrap.max_width = (header.width() - 18.0).max(0.0);
+            title_job.wrap.max_rows = 1;
+            title_job.wrap.break_anywhere = true;
+            let title_galley = painter.layout_job(title_job);
+            let title_elided = title_galley.elided;
+            painter.with_clip_rect(header.intersect(rect)).galley(
+                Pos2::new(header.left() + 9.0, header.center().y - title_galley.size().y / 2.0),
+                title_galley,
+                title_color,
+            );
+            let mut nr = ui.interact(
                 header.intersect(rect),
                 ui.id().with((&node.id, "header")),
                 Sense::click_and_drag(),
             );
+            if title_elided {
+                nr = nr.on_hover_text(title_text);
+            }
             if nr.clicked() {
+                self.reroute_selection = None;
                 if ui.input(|i| i.modifiers.ctrl) {
                     if !self.selected.insert(node.id.clone()) {
                         self.selected.remove(&node.id);
@@ -1152,19 +1213,18 @@ impl Editor {
                                 .find(|n| n.id == edge.from.node)
                                 .map_or("未知节点", |n| node_name(n, &catalog));
                             ui.add_sized([190.0, 26.0], egui::Label::new(name).truncate());
-                            if ui
-                                .add_enabled(i > 0, egui::Button::new("↑"))
-                                .on_hover_text("上移一层")
-                                .on_disabled_hover_text("已是顶层")
-                                .clicked()
+                            if layer_move_button(ui, true, i > 0, "上移一层", "已是顶层").clicked()
                             {
                                 swap = Some((i, i - 1));
                             }
-                            if ui
-                                .add_enabled(i + 1 < layers.len(), egui::Button::new("↓"))
-                                .on_hover_text("下移一层")
-                                .on_disabled_hover_text("已是底层")
-                                .clicked()
+                            if layer_move_button(
+                                ui,
+                                false,
+                                i + 1 < layers.len(),
+                                "下移一层",
+                                "已是底层",
+                            )
+                            .clicked()
                             {
                                 swap = Some((i, i + 1));
                             }
@@ -1225,17 +1285,24 @@ impl Editor {
                         },
                         r.top() + (PORT_TOP + index as f32 * 24.0),
                     );
-                    painter.text(
-                        pos,
-                        if output {
-                            egui::Align2::RIGHT_CENTER
-                        } else {
-                            egui::Align2::LEFT_CENTER
-                        },
-                        &port.name,
+                    let mut port_job = egui::text::LayoutJob::simple_singleline(
+                        port.name.clone(),
                         egui::FontId::proportional(crate::ui::theme::SMALL),
                         crate::ui::theme::TEXT,
                     );
+                    port_job.wrap.max_width = (r.width() * 0.5 - 16.0).max(0.0);
+                    port_job.wrap.max_rows = 1;
+                    port_job.wrap.break_anywhere = true;
+                    let port_galley = painter.layout_job(port_job);
+                    let galley_pos = if output {
+                        Pos2::new(
+                            pos.x - port_galley.size().x,
+                            pos.y - port_galley.size().y / 2.0,
+                        )
+                    } else {
+                        Pos2::new(pos.x, pos.y - port_galley.size().y / 2.0)
+                    };
+                    painter.galley(galley_pos, port_galley, crate::ui::theme::TEXT);
                 }
             }
         }
@@ -1283,7 +1350,7 @@ impl Editor {
             let wire_color = connections
                 .iter()
                 .position(|c| c.id == edge.id)
-                .map_or(Color32::GRAY, |i| wire_colors[i]);
+                .map_or(crate::ui::theme::MUTED, |i| wire_colors[i]);
             for (index, point) in edge.reroutes.iter().take(32).enumerate() {
                 let pos = Pos2::new(point[0], point[1]);
                 if !rect.contains(pos) {
@@ -1354,18 +1421,18 @@ impl Editor {
                 Sense::click_and_drag(),
             );
             if pr.drag_started() {
-                self.wire = Some((port.clone(), *output));
+                self.wire = Some((port.clone(), *output, true));
             }
             if pr.clicked() {
                 match &self.wire {
-                    Some((a, o)) if *o != *output => {
+                    Some((a, o, _)) if *o != *output => {
                         connect = Some(if *o {
                             (a.clone(), port.clone())
                         } else {
                             (port.clone(), a.clone())
                         });
                     }
-                    _ => self.wire = Some((port.clone(), *output)),
+                    _ => self.wire = Some((port.clone(), *output, false)),
                 }
             }
             let describe =
@@ -1412,27 +1479,32 @@ impl Editor {
             self.wire = None;
             self.reroute_selection = None;
         }
-        if let Some((start, output)) = &self.wire
-            && let Some((_, _, pos, kind)) =
-                ports.iter().find(|(p, o, _, _)| p == start && o == output)
-            && let Some(pointer) = pointer
-        {
-            draw_wire(
-                &painter,
-                if *output { *pos } else { pointer },
-                if *output { pointer } else { *pos },
-                color(kind),
-            );
-            if ui.input(|i| i.pointer.any_released())
-                && let Some((end, _, _, _)) = ports
-                    .iter()
-                    .find(|(_, o, p, _)| o != output && p.distance(pointer) < 12.0)
+        if let Some((start, output, dragged)) = self.wire.clone() {
+            if let Some((_, _, pos, kind)) =
+                ports.iter().find(|(p, o, _, _)| p == &start && o == &output)
+                && let Some(pointer) = pointer
             {
-                connect = Some(if *output {
-                    (start.clone(), end.clone())
-                } else {
-                    (end.clone(), start.clone())
-                });
+                draw_wire(
+                    &painter,
+                    if output { *pos } else { pointer },
+                    if output { pointer } else { *pos },
+                    color(kind),
+                );
+            }
+            if ui.input(|i| i.pointer.any_released()) {
+                if let Some(pointer) = pointer
+                    && let Some((end, _, _, _)) = ports
+                        .iter()
+                        .find(|(_, o, p, _)| *o != output && p.distance(pointer) < 12.0)
+                {
+                    connect = Some(if output {
+                        (start.clone(), end.clone())
+                    } else {
+                        (end.clone(), start.clone())
+                    });
+                } else if dragged {
+                    self.wire = None;
+                }
             }
         }
         if let Some((from, to)) = connect {
@@ -1442,7 +1514,12 @@ impl Editor {
                 .as_mut()
                 .expect("document")
                 .connect(&catalog, from, to);
-            self.message = result.err().map_or(String::new(), |e| e.to_string());
+            if let Err(e) = result {
+                self.set_error(e.to_string());
+            } else {
+                self.message.clear();
+                self.message_error = false;
+            }
             self.wire = None;
             self.reroute_selection = None;
         }
@@ -1455,20 +1532,24 @@ impl Editor {
             self.wire = None;
             self.reroute_selection = None;
         }
-        if let (Some(start), Some(end)) = (self.selection_start, pointer) {
-            let selection = Rect::from_two_pos(start, end);
-            painter.rect_stroke(
-                selection,
-                0.0,
-                Stroke::new(1.0, crate::ui::theme::ACCENT),
-                egui::StrokeKind::Inside,
-            );
-            if ui.input(|i| i.pointer.any_released()) {
-                self.selected = rectangles
-                    .iter()
-                    .filter(|(_, r)| selection.intersects(**r))
-                    .map(|(id, _)| id.clone())
-                    .collect();
+        if let Some(start) = self.selection_start {
+            if let Some(end) = pointer {
+                let selection = Rect::from_two_pos(start, end);
+                painter.rect_stroke(
+                    selection,
+                    0.0,
+                    Stroke::new(1.0, crate::ui::theme::ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+                if ui.input(|i| i.pointer.any_released()) {
+                    self.selected = rectangles
+                        .iter()
+                        .filter(|(_, r)| selection.intersects(**r))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    self.selection_start = None;
+                }
+            } else if ui.input(|i| i.pointer.any_released()) {
                 self.selection_start = None;
             }
         }
@@ -1482,9 +1563,10 @@ impl Editor {
             self.wire = None;
             self.reroute_selection = None;
         }
-        if pointer.is_some_and(|p| rect.contains(p))
-            && !ui.ctx().egui_wants_keyboard_input()
+        if !ui.ctx().egui_wants_keyboard_input()
             && !super::parameters::capturing(ui.ctx())
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.ctx().any_popup_open()
             && ui.ctx().memory(|m| m.top_modal_layer().is_none())
         {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1561,7 +1643,7 @@ impl Editor {
             .as_ref()
             .is_none_or(|d| d.nodes.len() + nodes.len() > 64 || d.edges.len() + edges.len() > 256)
         {
-            self.message = "粘贴后会超出图规模限制".into();
+            self.set_error("粘贴后会超出图规模限制");
             return;
         }
         self.checkpoint();
@@ -1588,6 +1670,40 @@ impl Editor {
         doc.edges.extend(edges);
     }
 }
+fn layer_move_button(
+    ui: &mut egui::Ui,
+    up: bool,
+    enabled: bool,
+    hint: &str,
+    disabled_hint: &str,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) =
+            crate::ui::controls::icon_button_area(ui, crate::ui::controls::COMPACT_HEIGHT);
+        let color = if ui.is_enabled() && response.hovered() {
+            crate::ui::theme::TEXT
+        } else {
+            crate::ui::theme::MUTED
+        };
+        let c = rect.center();
+        let dx = 4.0;
+        let dy = if up { 2.0 } else { -2.0 };
+        let stroke = Stroke::new(1.5, color);
+        ui.painter().line_segment(
+            [Pos2::new(c.x - dx, c.y + dy), Pos2::new(c.x, c.y - dy)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [Pos2::new(c.x, c.y - dy), Pos2::new(c.x + dx, c.y + dy)],
+            stroke,
+        );
+        response
+    })
+    .inner
+    .on_hover_text(hint)
+    .on_disabled_hover_text(disabled_hint)
+}
+
 fn draw_wire(p: &egui::Painter, a: Pos2, b: Pos2, color: Color32) {
     let dx = ((b.x - a.x).abs() * 0.5).max(35.0);
     p.add(egui::epaint::CubicBezierShape::from_points_stroke(

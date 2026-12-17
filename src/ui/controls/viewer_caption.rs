@@ -137,18 +137,26 @@ pub(crate) fn viewer_caption_button_state(
             },
         );
     }
+    let response = if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    let accessible_label = if tooltip.is_empty() {
+        match icon {
+            ViewerCaptionIcon::Minimize => "最小化",
+            ViewerCaptionIcon::Maximize => "最大化",
+            ViewerCaptionIcon::Restore => "还原",
+            ViewerCaptionIcon::Close => "关闭",
+            _ => "窗口操作",
+        }
+    } else {
+        tooltip
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), accessible_label)
+    });
     if tooltip.is_empty() {
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                ui.is_enabled(),
-                match icon {
-                    ViewerCaptionIcon::Minimize => "最小化",
-                    ViewerCaptionIcon::Close => "关闭",
-                    _ => "窗口操作",
-                },
-            )
-        });
         response
     } else {
         response.on_hover_text(tooltip)
@@ -339,8 +347,17 @@ fn paint_caption_icon(
                 egui::vec2(9.0, 8.0),
             );
             let front = back.translate(egui::vec2(-2.5, 2.5));
-            painter.rect_stroke(back, 0.5, stroke, egui::StrokeKind::Inside);
-            painter.rect_filled(front, 0.0, crate::ui::theme::SIDEBAR);
+            let inset = 0.5;
+            painter.line(
+                vec![
+                    egui::pos2(back.left() + inset, front.top()),
+                    egui::pos2(back.left() + inset, back.top() + inset),
+                    egui::pos2(back.right() - inset, back.top() + inset),
+                    egui::pos2(back.right() - inset, back.bottom() - inset),
+                    egui::pos2(front.right(), back.bottom() - inset),
+                ],
+                stroke,
+            );
             painter.rect_stroke(front, 0.5, stroke, egui::StrokeKind::Inside);
         }
         ViewerCaptionIcon::Close => {

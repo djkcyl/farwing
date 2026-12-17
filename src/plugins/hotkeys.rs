@@ -365,10 +365,16 @@ pub fn label(binding: &Binding) -> String {
         13 => "Enter".into(),
         27 => "Esc".into(),
         32 => "Space".into(),
+        33 => "PageUp".into(),
+        34 => "PageDown".into(),
+        35 => "End".into(),
+        36 => "Home".into(),
         37 => "←".into(),
         38 => "↑".into(),
         39 => "→".into(),
         40 => "↓".into(),
+        45 => "Insert".into(),
+        46 => "Delete".into(),
         _ => format!("Key {}", binding.key),
     };
     words.push(key);

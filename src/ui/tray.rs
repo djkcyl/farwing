@@ -65,20 +65,34 @@ fn current_icon() -> HICON {
     }
     resource_icon()
 }
-fn data(window: HWND) -> NOTIFYICONDATAW {
+fn tip_text(controlled: bool) -> &'static str {
+    if controlled {
+        "OpenUUYC · 正在被远程控制"
+    } else {
+        "OpenUUYC"
+    }
+}
+fn data_for(window: HWND, controlled: bool, icon: HICON) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: CALLBACK,
-        hIcon: current_icon(),
+        hIcon: icon,
         ..Default::default()
     };
-    for (to, from) in data.szTip.iter_mut().zip("OpenUUYC".encode_utf16()) {
+    for (to, from) in data
+        .szTip
+        .iter_mut()
+        .zip(tip_text(controlled).encode_utf16())
+    {
         *to = from;
     }
     data
+}
+fn data(window: HWND) -> NOTIFYICONDATAW {
+    data_for(window, CONTROLLED.load(Ordering::Relaxed), current_icon())
 }
 fn add(window: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_ADD, &data(window)).as_bool() }
@@ -130,8 +144,7 @@ impl Tray {
         } else {
             resource_icon()
         };
-        let mut update = data(self.window);
-        update.hIcon = icon;
+        let update = data_for(self.window, controlled, icon);
         // Cache only the state accepted by the shell. A failed update must
         // remain pending for the existing UI refresh to try again.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &update) }.as_bool() {

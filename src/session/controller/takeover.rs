@@ -87,7 +87,7 @@ pub(crate) fn confirmation(ctx: &egui::Context, device: &DeviceInfo) -> Option<b
 
             let (accept, cancel) = crate::ui::controls::dialog_actions(
                 ui,
-                Some(crate::ui::controls::DialogAction::new("强制接管")),
+                Some(crate::ui::controls::DialogAction::new("强制接管").danger(true)),
                 Some("取消"),
             );
             if accept {

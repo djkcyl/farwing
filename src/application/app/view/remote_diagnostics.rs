@@ -52,7 +52,9 @@ pub(super) fn popup(
     snapshot: Option<&crate::diagnostics::remote::Snapshot>,
     can_start: bool,
 ) -> bool {
-    let mut start = response.clicked() && can_start && snapshot.is_none_or(|s| s.cancelled);
+    let was_open = egui::Popup::is_id_open(&response.ctx, egui::Popup::default_response_id(response));
+    let mut start =
+        response.clicked() && !was_open && can_start && snapshot.is_none_or(|s| s.cancelled);
     egui::Popup::from_toggle_button_response(response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -89,7 +91,10 @@ pub(super) fn popup(
                             ui.label(&p.stage);
                         });
                     }
-                    if ui.button("取消获取").clicked() {
+                    if ui
+                        .add(crate::ui::controls::secondary("取消获取"))
+                        .clicked()
+                    {
                         crate::diagnostics::remote::service::cancel(controller, target);
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -116,11 +121,15 @@ pub(super) fn popup(
                             .size(theme::SMALL)
                             .color(theme::MUTED),
                         )
-                        .truncate(),
+                        .truncate()
+                        .show_tooltip_when_elided(false),
                     )
                     .on_hover_text(path.display().to_string());
                     ui.horizontal(|ui| {
-                        if ui.button("打开文件夹").clicked() {
+                        if ui
+                            .add(crate::ui::controls::secondary("打开文件夹"))
+                            .clicked()
+                        {
                             if let Err(error) = crate::diagnostics::bundle::open_folder(path) {
                                 tracing::warn!(%error,"open diagnostic folder failed");
                                 crate::ui::controls::notice(
@@ -133,7 +142,8 @@ pub(super) fn popup(
                             }
                         }
                         start |= ui
-                            .add_enabled(can_start, egui::Button::new("重新获取"))
+                            .add_enabled(can_start, crate::ui::controls::secondary("重新获取"))
+                            .on_disabled_hover_text("当前设备离线或不可获取诊断包")
                             .clicked();
                     });
                 }
@@ -142,13 +152,15 @@ pub(super) fn popup(
                         egui::RichText::new(state.error.as_deref().unwrap()).color(theme::AMBER),
                     );
                     start |= ui
-                        .add_enabled(can_start, egui::Button::new("重试"))
+                        .add_enabled(can_start, crate::ui::controls::secondary("重试"))
+                        .on_disabled_hover_text("当前设备离线或不可获取诊断包")
                         .clicked();
                 }
                 Some(_) => {
                     ui.label(egui::RichText::new("已取消本次获取").color(theme::MUTED));
                     start |= ui
-                        .add_enabled(can_start, egui::Button::new("重新获取"))
+                        .add_enabled(can_start, crate::ui::controls::secondary("重新获取"))
+                        .on_disabled_hover_text("当前设备离线或不可获取诊断包")
                         .clicked();
                 }
                 None => {

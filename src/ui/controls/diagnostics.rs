@@ -3,6 +3,15 @@ use super::{LINE, MUTED, TEXT, theme};
 use egui::{Align, RichText, Stroke, vec2};
 
 pub(crate) fn diagnostics_row(ui: &mut egui::Ui, label: &str, value: &str) -> egui::Response {
+    diagnostics_row_with_hint(ui, label, value, None)
+}
+
+pub(crate) fn diagnostics_row_with_hint(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    hint: Option<&str>,
+) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::DIAGNOSTICS_ROW_HEIGHT),
         egui::Sense::hover(),
@@ -13,8 +22,16 @@ pub(crate) fn diagnostics_row(ui: &mut egui::Ui, label: &str, value: &str) -> eg
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     diagnostics_label(&mut row, label);
-    row.add(egui::Label::new(RichText::new(value).size(theme::COMPACT_TEXT).color(TEXT)).truncate())
-        .on_hover_text(value)
+    let resp = row.add(
+        egui::Label::new(RichText::new(value).size(theme::COMPACT_TEXT).color(TEXT))
+            .truncate()
+            .show_tooltip_when_elided(hint.is_none()),
+    );
+    if let Some(hint) = hint {
+        resp.on_hover_text(hint)
+    } else {
+        resp
+    }
 }
 
 pub(crate) fn diagnostics_label(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -78,19 +95,25 @@ pub(crate) fn diagnostics_table(
             );
         }
         for (column, text) in cells.iter().enumerate() {
-            let column_width = 0.76 / (headers.len() - 1) as f32;
-            let start = if column == 0 {
-                0.0
+            let (start, end) = if headers.len() <= 1 {
+                (0.0, 1.0)
             } else {
-                0.24 + (column - 1) as f32 * column_width
-            };
-            let end = if column == 0 {
-                0.24
-            } else {
-                0.24 + column as f32 * column_width
+                let column_width = 0.76 / (headers.len() - 1) as f32;
+                let start = if column == 0 {
+                    0.0
+                } else {
+                    0.24 + (column - 1) as f32 * column_width
+                };
+                let end = if column == 0 {
+                    0.24
+                } else {
+                    0.24 + column as f32 * column_width
+                };
+                (start, end)
             };
             let left = rect.left() + width * start;
-            let right = rect.left() + width * end;
+            let gutter = if column + 1 < cells.len() { 8.0 } else { 0.0 };
+            let right = (rect.left() + width * end - gutter).max(left);
             let mut cell = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(egui::Rect::from_min_max(
@@ -109,7 +132,8 @@ pub(crate) fn diagnostics_table(
                             color(index - 1, column)
                         }),
                 )
-                .truncate(),
+                .truncate()
+                .show_tooltip_when_elided(false),
             )
             .on_hover_text(text);
         }

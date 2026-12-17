@@ -122,18 +122,13 @@ pub(crate) fn dialog_header(
         TEXT,
     );
     let close = if closable {
-        let response = ui.interact(close_rect, ui.id().with("dialog-close"), Sense::click());
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(close_rect, theme::CONTROL_RADIUS, HOVER);
-        }
-        paint_close(
-            ui.painter(),
-            close_rect,
-            if response.hovered() { TEXT } else { MUTED },
-        );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "关闭"));
-        response.on_hover_text("关闭").clicked()
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("dialog-close")
+                .max_rect(close_rect),
+            |ui| super::close_button(ui, "关闭", h).clicked(),
+        )
+        .inner
     } else {
         false
     };
@@ -146,6 +141,7 @@ pub(crate) struct DialogAction<'a> {
     label: &'a str,
     enabled: bool,
     danger: bool,
+    disabled_hint: Option<&'a str>,
 }
 impl<'a> DialogAction<'a> {
     pub fn new(label: &'a str) -> Self {
@@ -153,6 +149,7 @@ impl<'a> DialogAction<'a> {
             label,
             enabled: true,
             danger: false,
+            disabled_hint: None,
         }
     }
     pub fn enabled(mut self, enabled: bool) -> Self {
@@ -161,6 +158,10 @@ impl<'a> DialogAction<'a> {
     }
     pub fn danger(mut self, danger: bool) -> Self {
         self.danger = danger;
+        self
+    }
+    pub fn disabled_hint(mut self, hint: impl Into<Option<&'a str>>) -> Self {
+        self.disabled_hint = hint.into();
         self
     }
 }
@@ -207,7 +208,16 @@ pub(super) fn dialog_actions_with_hint(
             egui::pos2(right - width, row.top()),
             vec2(width, row.height()),
         );
-        clicked.0 = action_button(ui, rect, a.label, a.enabled, true, a.danger, "");
+        clicked.0 = action_button(
+            ui,
+            rect,
+            a.label,
+            a.enabled,
+            true,
+            a.danger,
+            "",
+            a.disabled_hint,
+        );
         right -= width + 8.;
     }
     if let Some((label, hint)) = secondary_label {
@@ -215,7 +225,7 @@ pub(super) fn dialog_actions_with_hint(
             egui::pos2(right - width, row.top()),
             vec2(width, row.height()),
         );
-        clicked.1 = action_button(ui, rect, label, true, false, false, hint);
+        clicked.1 = action_button(ui, rect, label, true, false, false, hint, None);
     }
     clicked
 }
@@ -228,30 +238,35 @@ fn action_button(
     primary: bool,
     danger: bool,
     hint: &str,
+    disabled_hint: Option<&str>,
 ) -> bool {
-    let button = if primary {
-        super::primary(label)
-    } else {
-        super::secondary(label)
-    };
-    let button = if danger {
-        button.fill(theme::DANGER_FILL)
-    } else {
-        button
-    };
     ui.scope_builder(
         egui::UiBuilder::new()
             .id_salt(("dialog-action", label))
             .max_rect(rect),
         |ui| {
             let response = ui
-                .add_enabled_ui(enabled, |ui| ui.put(rect, button.truncate()))
+                .add_enabled_ui(enabled, |ui| {
+                    if danger {
+                        ui.put(rect, super::danger(label).truncate())
+                    } else if primary {
+                        ui.put(rect, super::primary(label).truncate())
+                    } else {
+                        ui.put(rect, super::secondary(label).truncate())
+                    }
+                })
                 .inner;
-            if hint.is_empty() {
-                response.clicked()
+            let response = if hint.is_empty() {
+                response
             } else {
-                response.on_hover_text(hint).clicked()
-            }
+                response.on_hover_text(hint)
+            };
+            let response = if let Some(reason) = disabled_hint {
+                response.on_disabled_hover_text(reason)
+            } else {
+                response
+            };
+            response.clicked()
         },
     )
     .inner

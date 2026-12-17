@@ -94,7 +94,13 @@ pub(crate) fn remote_audio_quality(
         .inner
     {
         if let Err(error) = handle.set_audio_quality(quality) {
-            ui.label(egui::RichText::new(error.to_string()).color(super::theme::AMBER));
+            super::notice(
+                ui.ctx(),
+                "audio-quality-error",
+                "音质设置失败",
+                super::DialogIcon::Error,
+                error.to_string(),
+            );
         }
     }
     if let Some(error) = status.error {
@@ -114,7 +120,7 @@ pub(crate) fn remote_audio_quality_inline(
     let status = handle.audio_quality_snapshot();
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("音质")
+            egui::RichText::new("音质 · kbps")
                 .size(super::theme::SMALL)
                 .color(super::theme::MUTED),
         );
@@ -123,15 +129,24 @@ pub(crate) fn remote_audio_quality_inline(
                 egui::RichText::new("由被控端设置")
                     .size(super::theme::SMALL)
                     .color(super::theme::MUTED),
-            );
+            )
+            .on_hover_text("当前被控端未提供音质切换，需要两端均使用支持此功能的 OpenUUYC。");
             return;
         }
         let mut quality = status.quality;
         let response = ui.add_enabled_ui(!status.pending, |ui| {
-            quality_segments(ui, &mut quality, false)
+            audio_quality_segments(ui, &mut quality)
         });
-        if response.inner {
-            let _ = handle.set_audio_quality(quality);
+        if response.inner
+            && let Err(error) = handle.set_audio_quality(quality)
+        {
+            super::notice(
+                ui.ctx(),
+                "audio-quality-error",
+                "音质设置失败",
+                super::DialogIcon::Error,
+                error.to_string(),
+            );
         }
     });
 }

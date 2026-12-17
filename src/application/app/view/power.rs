@@ -67,41 +67,68 @@ impl DeviceCenterApp {
 
     pub(super) fn power_results(&mut self, ui: &mut egui::Ui) {
         let mut dismiss = Vec::new();
-        for (id, progress) in &self.power_progress {
-            let message = if progress.waiting {
-                format!(
+        for (id, progress) in &mut self.power_progress {
+            let generation = progress.generation;
+            if self.logout_pending || generation != self.login_generation {
+                crate::ui::controls::clear_notice(
+                    ui.ctx(),
+                    ("device-power-waiting", generation, id.as_str()),
+                );
+                crate::ui::controls::clear_notice(
+                    ui.ctx(),
+                    ("device-power-done", generation, id.as_str()),
+                );
+                continue;
+            }
+            if progress.waiting {
+                if progress.hidden {
+                    continue;
+                }
+                let message = format!(
                     "{} · {}\n已等待 {} 秒",
                     display_alias(&progress.device),
                     progress.message,
                     progress.elapsed()
-                )
+                );
+                match crate::ui::controls::observe_notice_action(
+                    ui.ctx(),
+                    ("device-power-waiting", generation, id.as_str()),
+                    "设备电源操作",
+                    crate::ui::controls::DialogIcon::Waiting,
+                    Some(&message),
+                    "停止等待",
+                ) {
+                    Some(true) => dismiss.push((id.clone(), generation)),
+                    Some(false) => progress.hidden = true,
+                    None => {}
+                }
             } else {
-                format!("{} · {}", display_alias(&progress.device), progress.message)
-            };
-            if crate::ui::controls::observe_notice_action(
-                ui.ctx(),
-                ("device-power-result", id),
-                "设备电源操作",
-                if progress.waiting {
-                    crate::ui::controls::DialogIcon::Waiting
-                } else {
-                    crate::ui::controls::DialogIcon::Info
-                },
-                Some(&message),
-                if progress.waiting {
-                    "停止等待"
-                } else {
-                    "知道了"
-                },
-            )
-            .is_some()
-            {
-                dismiss.push(id.clone());
+                crate::ui::controls::clear_notice(
+                    ui.ctx(),
+                    ("device-power-waiting", generation, id.as_str()),
+                );
+                let message = format!("{} · {}", display_alias(&progress.device), progress.message);
+                if crate::ui::controls::observe_notice_dismissed(
+                    ui.ctx(),
+                    ("device-power-done", generation, id.as_str()),
+                    "设备电源操作",
+                    crate::ui::controls::DialogIcon::Info,
+                    Some(&message),
+                ) {
+                    dismiss.push((id.clone(), generation));
+                }
             }
         }
-        for id in dismiss {
+        for (id, generation) in dismiss {
             self.power_progress.remove(&id);
-            crate::ui::controls::clear_notice(ui.ctx(), ("device-power-result", &id));
+            crate::ui::controls::clear_notice(
+                ui.ctx(),
+                ("device-power-waiting", generation, id.as_str()),
+            );
+            crate::ui::controls::clear_notice(
+                ui.ctx(),
+                ("device-power-done", generation, id.as_str()),
+            );
         }
     }
 }

@@ -32,7 +32,6 @@ impl DeviceCenterApp {
         crate::ui::controls::page_scroll("center-diagnostics-scroll").show(ui, |ui| {
             self.diagnostics_panel(ui);
         });
-        self.wol_setup_dialog(ui.ctx());
     }
 
     fn diagnostics_panel(&mut self, ui: &mut egui::Ui) {
@@ -77,7 +76,6 @@ impl DeviceCenterApp {
 
     fn diagnostic_wol(&mut self, ui: &mut egui::Ui) {
         self.wol_setup_entry(ui);
-        ui.separator();
         let state = &mut self.center_ui.diagnostics;
         if let Some(rx) = &state.wol_refresh {
             match rx.try_recv() {
@@ -99,14 +97,27 @@ impl DeviceCenterApp {
         let wol = host.status().wol;
         ui.horizontal(|ui| {
             ui.label("局域网信息登记");
+            let refreshing = wol.reporting || state.wol_refresh.is_some();
+            let can_refresh = host.allowed()
+                && (host.wol_allowed() || host.status().wol_setup.enabled == Some(true))
+                && !refreshing;
+            let disabled_hint = if refreshing {
+                "正在刷新局域网信息登记，请稍候"
+            } else if !host.allowed() {
+                "请先在连接设置中开启“允许被控”"
+            } else {
+                "请先开启远程开机或局域网唤醒协助"
+            };
             if ui
                 .add_enabled(
-                    host.allowed()
-                        && (host.wol_allowed() || host.status().wol_setup.enabled == Some(true))
-                        && !wol.reporting
-                        && state.wol_refresh.is_none(),
-                    egui::Button::new("刷新网络登记"),
+                    can_refresh,
+                    crate::ui::controls::secondary(if refreshing {
+                        "刷新中…"
+                    } else {
+                        "刷新网络登记"
+                    }),
                 )
+                .on_disabled_hover_text(disabled_hint)
                 .clicked()
             {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -204,7 +215,7 @@ impl DeviceCenterApp {
             if ui
                 .add_enabled(
                     state.publication_refresh.is_none(),
-                    egui::Button::new("重新读取并上报"),
+                    crate::ui::controls::secondary("重新读取并上报"),
                 )
                 .clicked()
             {
@@ -360,6 +371,7 @@ impl DeviceCenterApp {
             crate::ui::controls::diagnostics_label(ui, "编码器");
             egui::ComboBox::from_id_salt("diagnostics-encoder")
                 .width(ui.available_width())
+                .truncate()
                 .selected_text(backend_label((adapter, backend)))
                 .show_ui(ui, |ui| {
                     for key in groups {
@@ -377,20 +389,22 @@ impl DeviceCenterApp {
             .iter()
             .find(|a| a.luid == adapter)
             .map_or("软件编码", |a| a.name.as_str());
-        let processing_device = diagnostics_row(
-            ui,
-            "处理设备",
-            if backend == Backend::Software {
-                "CPU"
-            } else {
-                device
-            },
-        );
+        let adapter_hint = format!("{device}\n适配器标识 {adapter:016X}");
         if backend == Backend::Software {
-            diagnostics_row(ui, "图形输入设备", device)
-                .on_hover_text(format!("适配器标识 {adapter:016X}"));
+            diagnostics_row(ui, "处理设备", "CPU");
+            crate::ui::controls::diagnostics_row_with_hint(
+                ui,
+                "图形输入设备",
+                device,
+                Some(&adapter_hint),
+            );
         } else {
-            processing_device.on_hover_text(format!("适配器标识 {adapter:016X}"));
+            crate::ui::controls::diagnostics_row_with_hint(
+                ui,
+                "处理设备",
+                device,
+                Some(&adapter_hint),
+            );
         }
         diagnostics_row(
             ui,
@@ -432,6 +446,7 @@ impl DeviceCenterApp {
                 busy || !self.has_viewers(),
                 if busy { "停止检查" } else { "完整检查" },
             )
+            .on_disabled_hover_text("请先关闭所有播放窗口后再运行完整解码检查")
             .clicked()
             {
                 if busy {
@@ -443,6 +458,14 @@ impl DeviceCenterApp {
         });
         ui.add_space(theme::DIAGNOSTICS_GAP);
         let Some(report) = self.diagnostics.probe.as_ref() else {
+            diagnostics_empty(
+                ui,
+                if self.has_viewers() {
+                    "请先关闭播放窗口，再点击“完整检查”逐项验证硬件与软件解码能力。"
+                } else {
+                    "点击“完整检查”逐项验证本机各解码后端与格式支持情况。"
+                },
+            );
             return;
         };
         let total: usize = report
@@ -479,6 +502,7 @@ impl DeviceCenterApp {
             crate::ui::controls::diagnostics_label(ui, "解码器");
             egui::ComboBox::from_id_salt("diagnostics-decoder")
                 .width(ui.available_width())
+                .truncate()
                 .selected_text(&report.backends[self.center_ui.diagnostics.decoder].name)
                 .show_ui(ui, |ui| {
                     for (index, backend) in report.backends.iter().enumerate() {
@@ -590,7 +614,7 @@ impl DeviceCenterApp {
                 diagnostics_row(ui, "文件传输状态", error);
             }
             if let Some(error) = &host.clipboard.error {
-                ui.colored_label(theme::RED, error);
+                diagnostics_row(ui, "剪贴板状态", error);
             }
             if let Some(error) = &host.input_error {
                 diagnostics_row(ui, "输入状态", error);
@@ -672,7 +696,7 @@ impl DeviceCenterApp {
                     "本次格式首选",
                     match active.preferred_codec {
                         Some(1) => "H.264",
-                        Some(2) => "HEVC",
+                        Some(2) => "H.265",
                         Some(5) => "AV1",
                         _ => "自动",
                     },

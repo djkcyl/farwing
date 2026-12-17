@@ -305,7 +305,8 @@ fn run(uninstall: bool, launch_arguments: Vec<std::ffi::OsString>) -> Result<()>
                 })
                 .with_icon(crate::ui::branding::icon(false))
                 .with_inner_size(crate::ui::theme::MAINTENANCE_WINDOW_SIZE)
-                .with_resizable(false),
+                .with_resizable(false)
+                .with_maximize_button(false),
             centered: true,
             notification: false,
             tray_on_start: false,
@@ -318,6 +319,7 @@ fn run(uninstall: bool, launch_arguments: Vec<std::ffi::OsString>) -> Result<()>
                 removal: Default::default(),
                 pending: None,
                 error: None,
+                reboot_required: false,
                 finished: false,
                 installed_version,
             })
@@ -331,6 +333,7 @@ struct Maintenance {
     removal: components::RemovalOptions,
     pending: Option<Receiver<Result<bool, String>>>,
     error: Option<String>,
+    reboot_required: bool,
     finished: bool,
     installed_version: Option<String>,
 }
@@ -342,6 +345,12 @@ impl crate::ui::App for Maintenance {
         self.pending.is_none()
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
+        if self.pending.is_none()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(result) => {
@@ -353,7 +362,10 @@ impl crate::ui::App for Maintenance {
                                 self.open_installed(ui.ctx());
                             }
                         }
-                        Ok(true) => self.error = Some("需要重启Windows后完成操作".into()),
+                        Ok(true) => {
+                            self.finished = true;
+                            self.reboot_required = true;
+                        }
                         Err(error) => self.error = Some(error),
                     }
                 }
@@ -372,15 +384,28 @@ impl crate::ui::App for Maintenance {
                     .inner_margin(theme::DIALOG_MARGIN),
             )
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(if self.uninstall {
+                controls::dialog_header(
+                    ui,
+                    if self.uninstall {
                         "卸载 OpenUUYC"
                     } else {
                         "更新 OpenUUYC"
-                    })
-                    .size(theme::DIALOG_TITLE),
+                    },
+                    if self.finished {
+                        if self.reboot_required {
+                            controls::DialogIcon::Warning
+                        } else {
+                            controls::DialogIcon::Ready
+                        }
+                    } else if self.pending.is_some() {
+                        controls::DialogIcon::Waiting
+                    } else if self.uninstall {
+                        controls::DialogIcon::Warning
+                    } else {
+                        controls::DialogIcon::Info
+                    },
+                    false,
                 );
-                ui.add_space(theme::DIALOG_HEADER_GAP);
                 if !self.uninstall {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("当前版本").color(theme::MUTED));
@@ -400,28 +425,59 @@ impl crate::ui::App for Maintenance {
                     ui.add_space(12.);
                 }
                 ui.label(if self.finished {
-                    if self.removal.remove_data { "卸载完成，本机数据已清除。" } else { "卸载完成，账号和用户设置已保留。" }
+                    if self.reboot_required {
+                        "操作已完成，需要重启 Windows 后生效。"
+                    } else if self.uninstall {
+                        if self.removal.remove_data {
+                            "卸载完成，本机数据已清除。"
+                        } else {
+                            "卸载完成，账号和用户设置已保留。"
+                        }
+                    } else {
+                        "更新已完成。"
+                    }
                 } else if self.uninstall {
                     "将断开当前连接并退出 OpenUUYC，然后移除程序、后台服务、输入驱动、快捷方式及自启动。"
                 } else {
-                    if is_downgrade(self.installed_version.as_deref()) {"本次版本低于已安装版本。确认后将结束当前连接并降级程序。"}else{"更新将结束当前连接并关闭运行中的 OpenUUYC，完成后自动打开新版本。"}
+                    if is_downgrade(self.installed_version.as_deref()) {
+                        "本次版本低于已安装版本。确认后将结束当前连接并降级程序。"
+                    } else {
+                        "更新将结束当前连接并关闭运行中的 OpenUUYC，完成后自动打开新版本。"
+                    }
                 });
                 ui.add_space(12.);
                 if !self.finished {
                     ui.add_enabled_ui(self.pending.is_none(), |ui| {
                         if self.uninstall {
-                            ui.checkbox(&mut self.removal.remove_display_driver, "同时卸载 OpenUUYC 虚拟显示驱动");
-                            ui.checkbox(&mut self.removal.remove_audio_driver, "同时卸载 OpenUUYC 虚拟声卡" );
-                            ui.checkbox(&mut self.removal.remove_data, "同时删除本机 OpenUUYC 数据");
+                            ui.scope(|ui| {
+                                ui.spacing_mut().interact_size.y = 24.0;
+                                ui.checkbox(
+                                    &mut self.removal.remove_display_driver,
+                                    "同时卸载 OpenUUYC 虚拟显示驱动",
+                                );
+                                ui.checkbox(
+                                    &mut self.removal.remove_audio_driver,
+                                    "同时卸载 OpenUUYC 虚拟声卡",
+                                );
+                                ui.checkbox(
+                                    &mut self.removal.remove_data,
+                                    "同时删除本机 OpenUUYC 数据",
+                                );
+                            });
                             if self.removal.remove_data {
-                                ui.label(egui::RichText::new("删除登录信息、设置、插件、缓存和日志，下次使用需重新登录。").color(theme::AMBER));
+                                ui.label(
+                                    egui::RichText::new(
+                                        "删除登录信息、设置、插件、缓存和日志，下次使用需重新登录。",
+                                    )
+                                    .color(theme::AMBER),
+                                );
                             }
                         } else if ui.link("打开已安装版本").clicked() {
                             self.open_installed(ui.ctx());
                         }
                     });
                 }
-                ui.add_space(12.);
+                ui.add_space(8.);
                 let available = ui.available_height();
                 let body_height = (available
                     - theme::CONTROL_HEIGHT
@@ -436,6 +492,11 @@ impl crate::ui::App for Maintenance {
                             .show(ui, |ui| {
                                 ui.colored_label(theme::RED, error);
                             });
+                    } else if self.reboot_required {
+                        ui.colored_label(
+                            theme::AMBER,
+                            "请保存工作并重启 Windows，以完成剩余组件清理或生效。",
+                        );
                     } else if self.pending.is_some() {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -454,13 +515,16 @@ impl crate::ui::App for Maintenance {
                         .add_enabled_ui(self.pending.is_none(), |ui| {
                             controls::dialog_actions(
                                 ui,
-                                Some(controls::DialogAction::new(if self.uninstall {
-                                    "卸载程序"
-                                } else if is_downgrade(self.installed_version.as_deref()) {
-                                    "降级并打开"
-                                } else {
-                                    "更新并打开"
-                                })),
+                                Some(
+                                    controls::DialogAction::new(if self.uninstall {
+                                        "卸载程序"
+                                    } else if is_downgrade(self.installed_version.as_deref()) {
+                                        "降级并打开"
+                                    } else {
+                                        "更新并打开"
+                                    })
+                                    .danger(self.uninstall),
+                                ),
                                 Some("取消"),
                             )
                         })

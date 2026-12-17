@@ -116,7 +116,7 @@ pub(super) fn wallpaper(
         let uv = wallpaper_uv(source, rect.size(), 1.1, vec2(0.5, 0.5));
         egui::Image::new((texture.id(), source))
             .uv(uv)
-            .corner_radius(8.0)
+            .corner_radius(crate::ui::theme::PANEL_RADIUS)
             .paint_at(ui, rect);
     } else {
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -131,7 +131,7 @@ pub(super) fn wallpaper(
                 Color32::from_rgb(41, 80, 113),
             ],
         };
-        p.rect_filled(rect, 8.0, colors[0]);
+        p.rect_filled(rect, crate::ui::theme::PANEL_RADIUS, colors[0]);
         for i in 0..4 {
             p.circle_stroke(
                 rect.right_center() - vec2(rect.width() * 0.14, rect.height() * 0.2),

@@ -1,6 +1,6 @@
 //! Shared file kinds for local listings, peer metadata and transfer rows.
 use super::{paint_file_icon, theme};
-use egui::{Align2, FontId, Painter, Rect, Shape, Stroke, StrokeKind, vec2};
+use egui::{Painter, Rect, Shape, Stroke, StrokeKind, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -134,20 +134,46 @@ pub(crate) fn paint(p: &Painter, rect: Rect, name: &str, entry_type: i32, marker
                     }
                     line(vec2(0., -2.), vec2(0., 5.));
                 }
-                Kind::Slides | Kind::Pdf | Kind::Code | Kind::Application => {
-                    let label = match kind {
-                        Kind::Slides => "P",
-                        Kind::Pdf => "P",
-                        Kind::Code => "<>",
-                        _ => "+",
-                    };
-                    p.text(
-                        c + vec2(0., 1.),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::monospace(9.),
-                        color,
+                Kind::Slides => {
+                    p.rect_stroke(
+                        Rect::from_center_size(c + vec2(0., 1.), vec2(6.5, 5.)),
+                        0.5,
+                        s,
+                        egui::StrokeKind::Inside,
                     );
+                    line(vec2(0., 3.5), vec2(0., 5.5));
+                    line(vec2(-2., 5.5), vec2(2., 5.5));
+                }
+                Kind::Pdf => {
+                    p.add(Shape::closed_line(
+                        vec![
+                            c + vec2(-2.5, -2.5),
+                            c + vec2(2.5, -2.5),
+                            c + vec2(2.5, 5.),
+                            c + vec2(0., 3.),
+                            c + vec2(-2.5, 5.),
+                        ],
+                        s,
+                    ));
+                }
+                Kind::Code => {
+                    p.add(Shape::line(
+                        vec![c + vec2(-1.5, -1.5), c + vec2(-3.8, 1.), c + vec2(-1.5, 3.5)],
+                        s,
+                    ));
+                    p.add(Shape::line(
+                        vec![c + vec2(1.5, -1.5), c + vec2(3.8, 1.), c + vec2(1.5, 3.5)],
+                        s,
+                    ));
+                }
+                Kind::Application => {
+                    for (x, y) in [(-2., -0.5), (2., -0.5), (-2., 3.5), (2., 3.5)] {
+                        p.rect_filled(
+                            Rect::from_center_size(c + vec2(x, y), vec2(2.4, 2.4)),
+                            0.5,
+                            color,
+                        );
+                    }
                 }
                 Kind::Document => {
                     for y in [-1., 2., 5.] {

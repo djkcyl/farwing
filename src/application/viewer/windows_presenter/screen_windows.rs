@@ -96,6 +96,7 @@ impl ScreenTabBar {
                                 crate::ui::controls::screen_tab(
                                     ui,
                                     name,
+                                    name,
                                     selected,
                                     pending,
                                     true,
@@ -103,7 +104,6 @@ impl ScreenTabBar {
                                 )
                             })
                             .inner;
-                        let response = response.on_hover_text(name);
                         if close_clicked {
                             super::super::stream_menu::topology_menu::request(
                                 ui.ctx(),
@@ -130,16 +130,18 @@ impl ScreenTabBar {
                                 self.error = Some(error);
                             }
                             ui.separator();
-                            if crate::ui::controls::menu_row(
+                            let can_detach = self.tabs.len() > 1;
+                            let detach = crate::ui::controls::menu_row(
                                 ui,
                                 "在独立窗口打开",
                                 "",
                                 None,
-                                self.tabs.len() > 1,
+                                can_detach,
                                 false,
-                            )
-                            .clicked()
-                            {
+                            );
+                            if !can_detach {
+                                detach.on_hover_text("当前窗口仅剩一个屏幕标签");
+                            } else if detach.clicked() {
                                 if let Ok(origin) = window.outer_position() {
                                     self.command = Some(TabCommand::Detach(
                                         *id,

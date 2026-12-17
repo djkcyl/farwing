@@ -457,6 +457,7 @@ pub(crate) struct Editor {
     held_modifiers: u8,
     owner: u64,
     error: Option<String>,
+    recording_error: Option<String>,
 }
 impl Drop for Editor {
     fn drop(&mut self) {
@@ -484,6 +485,7 @@ impl Editor {
         self.pending_unsupported = false;
         self.held_modifiers = 0;
         self.owner = 0;
+        self.recording_error = None;
     }
     fn finish_recording(&mut self, released: bool) {
         if !released {
@@ -498,7 +500,7 @@ impl Editor {
             self.cancel_recording();
         } else if self.pending_unsupported {
             self.pending_unsupported = false;
-            self.error = Some("此按键暂不支持，请尝试其他按键或组合键".into());
+            self.recording_error = Some("此按键暂不支持，请尝试其他按键或组合键".into());
         }
     }
     fn reload(&mut self) {
@@ -526,7 +528,9 @@ impl Editor {
         if self.draft.is_none() {
             self.reload();
         }
-        if !ui.input(|i| i.viewport().focused.unwrap_or(false)) {
+        if !ui.input(|i| i.viewport().focused.unwrap_or(false))
+            || ui.ctx().memory(|m| m.top_modal_layer().is_some())
+        {
             self.cancel_recording();
         }
         let was_recording = self.recording;
@@ -553,7 +557,7 @@ impl Editor {
                         } else {
                             self.held_modifiers &= !(1 << bit);
                         }
-                        self.error = None;
+                        self.recording_error = None;
                         continue;
                     }
                 }
@@ -647,7 +651,7 @@ impl Editor {
                     .into_iter()
                     .all(|vk| unsafe { GetAsyncKeyState(vk) } >= 0);
             if !released {
-                self.error = None;
+                self.recording_error = None;
             }
             self.finish_recording(released);
             ui.ctx().request_repaint_after(Duration::from_millis(30));
@@ -707,13 +711,22 @@ impl Editor {
         } else {
             None
         };
+        let blocking_error = validation.as_deref().or(self.error.as_deref());
         crate::ui::controls::observe_notice(
             ui.ctx(),
             "shortcut-settings-error",
             "快捷键设置",
             crate::ui::controls::DialogIcon::Error,
-            validation.as_deref().or(self.error.as_deref()),
+            blocking_error,
         );
+        if let Some(err) = blocking_error.or(self.recording_error.as_deref()) {
+            ui.label(
+                egui::RichText::new(err)
+                    .size(crate::ui::theme::SMALL)
+                    .color(crate::ui::theme::RED),
+            );
+            ui.add_space(4.0);
+        }
         let dirty = self.draft != self.baseline;
         ui.horizontal(|ui| {
             if ui
@@ -729,17 +742,23 @@ impl Editor {
                 ui.label(
                     egui::RichText::new("未保存")
                         .size(crate::ui::theme::SMALL)
-                        .color(crate::ui::theme::MUTED),
+                        .color(crate::ui::theme::AMBER),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_save = validation.is_none()
+                    && self.recording.is_none()
+                    && (dirty || self.error.is_some());
+                let save_disabled_hint = if let Some(err) = validation.as_deref() {
+                    err
+                } else if self.recording.is_some() {
+                    "请先完成或取消当前快捷键录制"
+                } else {
+                    "当前没有未保存的快捷键更改"
+                };
                 if ui
-                    .add_enabled(
-                        validation.is_none()
-                            && self.recording.is_none()
-                            && (dirty || self.error.is_some()),
-                        crate::ui::controls::primary("保存更改"),
-                    )
+                    .add_enabled(can_save, crate::ui::controls::primary("保存更改"))
+                    .on_disabled_hover_text(save_disabled_hint)
                     .clicked()
                 {
                     match save(&self.expected, self.draft.as_ref().unwrap()) {
@@ -747,13 +766,17 @@ impl Editor {
                         Err(e) => self.error = Some(e.to_string()),
                     }
                 }
-                if (dirty || self.recording.is_some())
-                    && ui.add(crate::ui::controls::secondary("取消修改")).clicked()
-                {
-                    self.reload();
-                }
-                if self.error.is_some()
-                    && ui.add(crate::ui::controls::secondary("重新载入")).clicked()
+                if self.error.is_some() {
+                    if ui
+                        .add(crate::ui::controls::secondary("重新载入"))
+                        .clicked()
+                    {
+                        self.reload();
+                    }
+                } else if (dirty || self.recording.is_some())
+                    && ui
+                        .add(crate::ui::controls::secondary("取消修改"))
+                        .clicked()
                 {
                     self.reload();
                 }

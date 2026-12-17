@@ -32,7 +32,7 @@ fn issue_label(error: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct ViewState {
-    open: bool,
+    pub(super) open: bool,
     generation: u64,
     selected: Option<AdapterKey>,
     confirmed: bool,
@@ -69,7 +69,7 @@ impl DeviceCenterApp {
         form_row(ui, "远程开机", "设置本机的网络唤醒", |ui| {
             ui.horizontal(|ui| {
                 ui.label(text);
-                open = ui.button("设置…").clicked();
+                open = ui.add(crate::ui::controls::secondary("设置…")).clicked();
             });
         });
         if open {
@@ -125,62 +125,206 @@ impl DeviceCenterApp {
         let busy = status.busy || state.pending.is_some();
         let mut action = None;
         let mut close = false;
-        let modal=egui::Modal::new(egui::Id::new("wol-setup")).frame(crate::ui::controls::dialog_frame()).show(ctx,|ui|{
-            ui.set_width(540.);
-            if crate::ui::controls::dialog_header(ui, "远程开机设置", crate::ui::controls::DialogIcon::Info, true) {
-                close = true;
-            }
-            ui.horizontal(|ui|{
-                ui.label(match status.enabled{Some(true)=>"本设备：已允许远程开机",Some(false)=>"本设备：未允许远程开机",None=>"本设备：云端状态尚未确认"});
-                if ui.add_enabled(!busy,egui::Button::new("重新检查")).clicked(){action=Some(Action::Check);state.confirmed=false;}
-            });
-            egui::ScrollArea::vertical().max_height(460.).show(ui,|ui|{
-                ui.add_space(12.);ui.label(RichText::new("1 · 检查与配置有线网卡").strong());
-                if status.checked && status.adapters.is_empty(){ui.colored_label(AMBER,"未找到物理有线网卡。请接入网线后重新检查。");}
-                let before=state.selected.clone();
-                ui.add_enabled_ui(!busy,|ui|{
-                    egui::ComboBox::from_id_salt("wol-adapter").width(510.).selected_text(status.adapters.iter().find(|a|Some(&a.key)==state.selected.as_ref()).map(|a|format!("{} · {}",a.name,a.description)).unwrap_or_else(||"请选择网卡".into())).show_ui(ui,|ui|{
-                        for adapter in &status.adapters {ui.selectable_value(&mut state.selected,Some(adapter.key.clone()),format!("{} · {}",adapter.name,adapter.description));}
+        let modal = egui::Modal::new(egui::Id::new("wol-setup"))
+            .frame(crate::ui::controls::dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(540.);
+                if crate::ui::controls::dialog_header(
+                    ui,
+                    "远程开机设置",
+                    crate::ui::controls::DialogIcon::Info,
+                    !busy,
+                ) {
+                    close = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(match status.enabled {
+                        Some(true) => "本设备：已允许远程开机",
+                        Some(false) => "本设备：未允许远程开机",
+                        None => "本设备：云端状态尚未确认",
                     });
+                    if ui
+                        .add_enabled(!busy, crate::ui::controls::secondary("重新检查"))
+                        .on_disabled_hover_text("正在处理，请稍候")
+                        .clicked()
+                    {
+                        action = Some(Action::Check);
+                        state.confirmed = false;
+                    }
                 });
-                if before!=state.selected{state.confirmed=false;state.configure_confirmation=false;}
-                if let Some(adapter)=status.adapters.iter().find(|a|Some(&a.key)==state.selected.as_ref()) {
-                    ui.label(if adapter.connected{"网线已连接"}else{"网线未连接"});
-                    egui::Grid::new("wol-properties").num_columns(2).min_row_height(20.).spacing(vec2(20.,5.)).show(ui,|ui|{
-                        for p in &adapter.items {
-                            ui.label(p.title());ui.colored_label(match p.enabled(){Some(true)=>GREEN,Some(false)=>AMBER,None=>MUTED},match p.enabled(){Some(true)=>"已开启",Some(false)=>"未开启",None=>"不可读取或驱动不支持"});ui.end_row();
+                egui::ScrollArea::vertical().max_height(460.).show(ui, |ui| {
+                    ui.add_space(12.);
+                    ui.label(RichText::new("1 · 检查与配置有线网卡").strong());
+                    if status.checked && status.adapters.is_empty() {
+                        ui.colored_label(AMBER, "未找到物理有线网卡。请接入网线后重新检查。");
+                    }
+                    let before = state.selected.clone();
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt("wol-adapter")
+                            .width(510.)
+                            .truncate()
+                            .selected_text(
+                                status
+                                    .adapters
+                                    .iter()
+                                    .find(|a| Some(&a.key) == state.selected.as_ref())
+                                    .map(|a| format!("{} · {}", a.name, a.description))
+                                    .unwrap_or_else(|| "请选择网卡".into()),
+                            )
+                            .show_ui(ui, |ui| {
+                                for adapter in &status.adapters {
+                                    ui.selectable_value(
+                                        &mut state.selected,
+                                        Some(adapter.key.clone()),
+                                        format!("{} · {}", adapter.name, adapter.description),
+                                    );
+                                }
+                            });
+                    });
+                    if before != state.selected {
+                        state.confirmed = false;
+                        state.configure_confirmation = false;
+                    }
+                    if let Some(adapter) = status
+                        .adapters
+                        .iter()
+                        .find(|a| Some(&a.key) == state.selected.as_ref())
+                    {
+                        ui.label(if adapter.connected {
+                            "网线已连接"
+                        } else {
+                            "网线未连接"
+                        });
+                        egui::Grid::new("wol-properties")
+                            .num_columns(2)
+                            .min_row_height(20.)
+                            .spacing(vec2(20., 5.))
+                            .show(ui, |ui| {
+                                for p in &adapter.items {
+                                    ui.label(p.title());
+                                    ui.colored_label(
+                                        match p.enabled() {
+                                            Some(true) => GREEN,
+                                            Some(false) => AMBER,
+                                            None => MUTED,
+                                        },
+                                        match p.enabled() {
+                                            Some(true) => "已开启",
+                                            Some(false) => "未开启",
+                                            None => "不可读取或驱动不支持",
+                                        },
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                        for error in &adapter.errors {
+                            ui.colored_label(AMBER, issue_label(error));
+                        }
+                        if ui
+                            .add_enabled(!busy, crate::ui::controls::secondary("配置所选网卡…"))
+                            .on_disabled_hover_text("正在处理，请稍候")
+                            .clicked()
+                        {
+                            state.configure_confirmation = true;
+                        }
+                        if state.configure_confirmation {
+                            ui.label("将启用此网卡支持的魔术包、电源管理和关机唤醒设置；不会重启网卡。部分设置需下次重启才生效。");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(crate::ui::controls::secondary("取消"))
+                                    .clicked()
+                                {
+                                    state.configure_confirmation = false;
+                                }
+                                if ui
+                                    .add_enabled(!busy, crate::ui::controls::primary("确认配置"))
+                                    .on_disabled_hover_text("正在处理，请稍候")
+                                    .clicked()
+                                {
+                                    action = Some(Action::Configure(adapter.key.clone()));
+                                    state.configure_confirmation = false;
+                                    state.confirmed = false;
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(12.);
+                    ui.label(RichText::new("2 · 确认开机条件").strong());
+                    ui.label("在主板 BIOS 中开启 Wake on LAN / PCI-E 唤醒；若 ErP 会切断网卡待机供电，需按主板说明调整。程序无法代替 BIOS 检查。");
+                    ui.label("目标关机后仍需接通电源与网线，并有同网在线协助设备或已配置的 UU 路由器代发唤醒包。");
+                    if status.unattended {
+                        ui.label("常驻服务已就绪，Windows 启动后可自动上线。");
+                    } else {
+                        ui.colored_label(AMBER, "未安装常驻服务：开启时会设置登录自启动，登录 Windows 后才能自动上线。需要登录前被控时请安装常驻服务。");
+                    }
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.checkbox(&mut state.confirmed, "我已了解上述条件，允许本设备被远程开机");
+                    });
+                    if !allowed {
+                        ui.colored_label(AMBER, "请先在连接设置中开启“允许被控”。");
+                    }
+                });
+                ui.add_space(10.);
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在处理，请稍候…");
+                    });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else if !status.message.is_empty() {
+                    ui.label(&status.message);
+                }
+                if let Some(e) = state.error.as_ref().or(status.error.as_ref()) {
+                    ui.colored_label(AMBER, e);
+                }
+                ui.add_space(12.);
+                let can_enable = !busy && state.confirmed && allowed && state.selected.is_some();
+                let enable_disabled_hint = if busy {
+                    "正在处理，请稍候"
+                } else if !allowed {
+                    "请先在连接设置中开启“允许被控”"
+                } else if state.selected.is_none() {
+                    "请先选择一块可用的物理有线网卡"
+                } else {
+                    "请先勾选确认远程开机条件"
+                };
+                let can_disable = !busy && status.enabled == Some(true);
+                let disable_disabled_hint = if busy {
+                    "正在处理，请稍候"
+                } else {
+                    "当前未开启远程开机"
+                };
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_disable, crate::ui::controls::secondary("关闭远程开机"))
+                        .on_disabled_hover_text(disable_disabled_hint)
+                        .clicked()
+                    {
+                        action = Some(Action::Disable);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(can_enable, crate::ui::controls::primary("完成并开启"))
+                            .on_disabled_hover_text(enable_disabled_hint)
+                            .clicked()
+                        {
+                            action = Some(Action::Enable {
+                                adapter: state.selected.clone().unwrap(),
+                                confirmed: true,
+                            });
+                            state.confirmed = false;
+                        }
+                        if ui
+                            .add_enabled(!busy, crate::ui::controls::secondary("关闭"))
+                            .on_disabled_hover_text("正在处理，请稍候")
+                            .clicked()
+                        {
+                            close = true;
                         }
                     });
-                    for error in &adapter.errors{ui.colored_label(AMBER,issue_label(error));}
-                    if ui.add_enabled(!busy,egui::Button::new("配置所选网卡…")).clicked(){state.configure_confirmation=true;}
-                    if state.configure_confirmation {
-                        ui.label("将启用此网卡支持的魔术包、电源管理和关机唤醒设置；不会重启网卡。部分设置需下次重启才生效。");
-                        ui.horizontal(|ui|{
-                            if ui.add_enabled(!busy,egui::Button::new("确认配置")).clicked(){action=Some(Action::Configure(adapter.key.clone()));state.configure_confirmation=false;state.confirmed=false;}
-                            if ui.button("取消").clicked(){state.configure_confirmation=false;}
-                        });
-                    }
-                }
-                ui.add_space(12.);ui.label(RichText::new("2 · 确认开机条件").strong());
-                ui.label("在主板 BIOS 中开启 Wake on LAN / PCI-E 唤醒；若 ErP 会切断网卡待机供电，需按主板说明调整。程序无法代替 BIOS 检查。");
-                ui.label("目标关机后仍需接通电源与网线，并有同网在线协助设备或已配置的 UU 路由器代发唤醒包。");
-                if status.unattended {ui.label("常驻服务已就绪，Windows 启动后可自动上线。");}
-                else {ui.colored_label(AMBER,"未安装常驻服务：开启时会设置登录自启动，登录 Windows 后才能自动上线。需要登录前被控时请安装常驻服务。");}
-                ui.add_enabled_ui(!busy,|ui|{ui.checkbox(&mut state.confirmed,"我已了解上述条件，允许本设备被远程开机");});
-                if !allowed{ui.colored_label(AMBER,"请先在连接设置中开启“允许被控”。");}
+                });
             });
-            ui.add_space(10.);
-            if busy{ui.horizontal(|ui|{ui.spinner();ui.label("正在处理，请稍候…");});ctx.request_repaint_after(std::time::Duration::from_millis(100));}
-            else if !status.message.is_empty(){ui.label(&status.message);}
-            if let Some(e)=state.error.as_ref().or(status.error.as_ref()){ui.colored_label(AMBER,e);}
-            ui.add_space(8.);
-            ui.horizontal(|ui|{
-                if ui.add_enabled(!busy && state.confirmed && allowed && state.selected.is_some(),crate::ui::controls::primary("完成并开启")).clicked(){action=Some(Action::Enable{adapter:state.selected.clone().unwrap(),confirmed:true});state.confirmed=false;}
-                if ui.add_enabled(!busy && status.enabled==Some(true),egui::Button::new("关闭远程开机")).clicked(){action=Some(Action::Disable);}
-                if ui.button("关闭").clicked(){close=true;}
-            });
-        });
-        if close || modal.should_close() {
+        if !busy && action.is_none() && (close || modal.should_close()) {
             self.center_ui.wol_setup.open = false;
         }
         if let Some(action) = action {

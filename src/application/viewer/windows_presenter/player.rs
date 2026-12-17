@@ -128,6 +128,7 @@ impl ThreadedWindowsApp {
             && !self.privacy_panel.open
             && !self.plugin_menu_open
             && !self.display_transition_active(window)
+            && !egui::Popup::is_any_open(&self.egui_context)
             && !self.egui_context.any_popup_open()
             && !self.egui_context.text_edit_focused()
             && !self.stream_control.drag_drop().interactive()
@@ -712,11 +713,21 @@ impl ThreadedWindowsApp {
             ViewerShortcut::Performance => {
                 let prefs = self.stream_control.device_preferences();
                 if !prefs.performance_always_visible {
-                    self.stream_control.set_performance_always_visible(true);
-                } else {
-                    self.performance_mode = prefs.performance_mode.next();
+                    self.performance_mode = crate::application::viewer::PerformancePanelMode::Compact;
                     self.stream_control
                         .set_performance_mode(self.performance_mode);
+                    self.stream_control.set_performance_always_visible(true);
+                } else if prefs.performance_mode
+                    == crate::application::viewer::PerformancePanelMode::Compact
+                {
+                    self.performance_mode = crate::application::viewer::PerformancePanelMode::Detailed;
+                    self.stream_control
+                        .set_performance_mode(self.performance_mode);
+                } else {
+                    self.performance_mode = crate::application::viewer::PerformancePanelMode::Compact;
+                    self.stream_control
+                        .set_performance_mode(self.performance_mode);
+                    self.stream_control.set_performance_always_visible(false);
                 }
             }
             ViewerShortcut::PrevScreen | ViewerShortcut::NextScreen => {
@@ -793,6 +804,7 @@ impl ThreadedWindowsApp {
         if self.last_mouse_mode != mode && mode != crate::features::remote_input::MouseMode::View {
             self.stream_control_ui.open = false;
             self.privacy_panel.open = false;
+            self.plugin_menu_open = false;
             window.request_redraw();
         }
         self.last_mouse_mode = mode;
@@ -834,6 +846,7 @@ impl ThreadedWindowsApp {
             && !self.privacy_panel.open
             && !self.plugin_menu_open
             && !self.screen_tabs.is_pending()
+            && !egui::Popup::is_any_open(&self.egui_context)
             && !self.egui_context.any_popup_open()
             && !self.egui_context.text_edit_focused()
             && let Err(error) = self.stream_control.restore_input_control()
@@ -850,7 +863,8 @@ impl ThreadedWindowsApp {
                 && !self.privacy_panel.open
                 && !display_transition
                 && !self.screen_tabs.is_pending()
-                && !self.egui_context.any_popup_open()
+                && !egui::Popup::is_any_open(&self.egui_context)
+            && !self.egui_context.any_popup_open()
                 && !self.egui_context.text_edit_focused(),
         );
         self.mouse.refresh(
@@ -950,6 +964,8 @@ impl ThreadedWindowsApp {
                 self._session.screen_id(),
                 ui.available_rect_before_wrap(),
             );
+            let top_popover_was_open =
+                self.stream_control_ui.open || self.privacy_panel.open || self.plugin_menu_open;
             let menu_inset = self.fullscreen_chrome.menu_inset(&ctx);
             show_stream_control_window(
                 &ctx,
@@ -975,6 +991,25 @@ impl ThreadedWindowsApp {
                 crate::application::viewer::stream_menu::menu_style,
                 egui::vec2(-182.0 - menu_inset, 52.0),
             );
+            let top_bar_logical = title_bar_height_pixels(window) as f32 / ctx.pixels_per_point();
+            if top_popover_was_open
+                && (self.stream_control_ui.open || self.privacy_panel.open || self.plugin_menu_open)
+                && !egui::Popup::is_any_open(&ctx)
+                && !ctx.any_popup_open()
+                && ctx.memory(|m| m.top_modal_layer().is_none())
+                && ctx.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                && pos.y > top_bar_logical
+                && ctx
+                    .layer_id_at(pos)
+                    .is_none_or(|layer| layer.order == egui::Order::Background)
+            {
+                self.stream_control_ui.open = false;
+                self.privacy_panel.open = false;
+                self.plugin_menu_open = false;
+            }
+            let top_popover_open =
+                self.stream_control_ui.open || self.privacy_panel.open || self.plugin_menu_open;
             let size = window.inner_size();
             let top = title_bar_height_pixels(window);
             if let Some((w, h)) = plugin_video_size {
@@ -1009,9 +1044,8 @@ impl ThreadedWindowsApp {
                 annotation_rect,
                 self.display_transition_visible
                     || self.screen_tabs.is_pending()
-                    || self.stream_control_ui.open
-                    || self.privacy_panel.open
-                    || self.plugin_menu_open
+                    || top_popover_open
+                    || top_popover_was_open
                     || self.stream_control.drag_drop().interactive()
                     || self.egui_context.memory(|m| m.top_modal_layer().is_some())
                     || crate::application::viewer::stream_menu::topology_menu::owns_input(
@@ -1024,9 +1058,10 @@ impl ThreadedWindowsApp {
                     || self
                         .stream_control
                         .display_input_blocked(self._session.track_index, self.bound_screen),
+                top_popover_open,
                 window.has_focus(),
             );
-            crate::application::viewer::show_performance_overlay(
+            if let Some(perf_action) = crate::application::viewer::show_performance_overlay(
                 &ctx,
                 &self.performance,
                 &self.stream_control.audio(),
@@ -1034,7 +1069,17 @@ impl ThreadedWindowsApp {
                 view.performance_always_visible,
                 annotation_rect.unwrap_or_else(|| ui.available_rect_before_wrap()),
                 "performance-grid-d3d11",
-            );
+            ) {
+                match perf_action {
+                    crate::application::viewer::hud::PerformanceOverlayAction::Close => {
+                        view.performance_always_visible = false;
+                    }
+                    crate::application::viewer::hud::PerformanceOverlayAction::Compact => {
+                        view.performance_mode =
+                            crate::application::viewer::PerformancePanelMode::Compact;
+                    }
+                }
+            }
             if let Some(upgrade) = self.stream_control.remote_upgrade() {
                 upgrade.show(&ctx, window.id(), &self.stream_control);
             }

@@ -8,7 +8,8 @@ pub(crate) use audio_quality::{
 };
 mod dialogs;
 pub(crate) use diagnostics::{
-    diagnostics_action, diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_table,
+    diagnostics_action, diagnostics_empty, diagnostics_label, diagnostics_row,
+    diagnostics_row_with_hint, diagnostics_table,
 };
 mod host_notice;
 mod inputs;
@@ -19,7 +20,7 @@ mod notices;
 pub(crate) use inputs::{number_input, singleline};
 pub(crate) use notices::{
     clear_notice, notice, observe_form_notice, observe_notice, observe_notice_action,
-    progress_notice, show_notices,
+    observe_notice_dismissed, progress_notice, show_notices,
 };
 pub(crate) mod file_icons;
 pub(crate) mod files;
@@ -130,30 +131,58 @@ pub(crate) fn compact_switch(ui: &mut egui::Ui, value: &mut bool) -> egui::Respo
     sized_switch(ui, value, theme::COMPACT_SWITCH_SIZE)
 }
 fn sized_switch(ui: &mut egui::Ui, value: &mut bool, size: egui::Vec2) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
-    if response.clicked() {
-        *value = !*value;
-        response.mark_changed();
+    let enabled = ui.is_enabled();
+    let (rect, mut response) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *value = !*value;
+            response.mark_changed();
+        }
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, "")
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, "")
     });
-    paint_switch(ui, rect, *value);
+    paint_switch_state(ui, rect, *value, enabled && (response.hovered() || response.has_focus()));
     response
 }
 
-/// Shared appearance for standalone switches and whole-row menu switches.
-pub(crate) fn paint_switch(ui: &egui::Ui, rect: egui::Rect, value: bool) {
+fn paint_switch_state(ui: &egui::Ui, rect: egui::Rect, value: bool, hovered: bool) {
+    let enabled = ui.is_enabled();
     let radius = rect.height() / 2.0;
-    ui.painter().rect_filled(
-        rect,
-        radius,
-        if value && ui.is_enabled() {
-            theme::ACCENT
+    let track = if !enabled {
+        if value {
+            theme::ACCENT.gamma_multiply(0.4)
         } else {
-            theme::LINE
-        },
-    );
+            theme::SURFACE
+        }
+    } else if value {
+        if hovered {
+            theme::ACCENT_HOVER
+        } else {
+            theme::ACCENT
+        }
+    } else if hovered {
+        theme::HOVER
+    } else {
+        theme::LINE
+    };
+    let stroke = if !enabled {
+        Stroke::new(1.0, theme::LINE)
+    } else if hovered && !value {
+        Stroke::new(1.0, theme::BORDER_FOCUS)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, radius, track, stroke, egui::StrokeKind::Inside);
     ui.painter().circle_filled(
         egui::pos2(
             if value {
@@ -164,7 +193,11 @@ pub(crate) fn paint_switch(ui: &egui::Ui, rect: egui::Rect, value: bool) {
             rect.center().y,
         ),
         radius - 3.0,
-        theme::TEXT,
+        if enabled {
+            Color32::WHITE
+        } else {
+            theme::DISABLED
+        },
     );
 }
 
@@ -389,10 +422,142 @@ pub fn connection_indicator(ui: &mut egui::Ui, failed: bool, ready: bool) {
     }
 }
 
-pub fn quiet_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(theme::SMALL).color(MUTED))
-        .frame(false)
-        .min_size(vec2(84.0, HEIGHT))
+#[derive(Clone, Copy)]
+enum StyledTone {
+    Primary,
+    Danger,
+    Quiet,
+}
+
+/// Button widget that scopes egui widget visuals so hover, active, and disabled
+/// states render cleanly instead of being frozen by `Button::fill` / `.frame(false)`.
+pub struct StyledButton<'a> {
+    label: &'a str,
+    tone: StyledTone,
+    centered: bool,
+    min_size: egui::Vec2,
+    truncate: bool,
+    text_size: Option<f32>,
+}
+
+impl<'a> StyledButton<'a> {
+    pub fn min_size(mut self, min_size: egui::Vec2) -> Self {
+        self.min_size = min_size;
+        self
+    }
+
+    pub fn truncate(mut self) -> Self {
+        self.truncate = true;
+        self
+    }
+
+    pub fn text_size(mut self, size: f32) -> Self {
+        self.text_size = Some(size);
+        self
+    }
+}
+
+impl egui::Widget for StyledButton<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        ui.scope(|ui| {
+            // Clear global override_text_color so egui resolves each state's
+            // fg_stroke.color (Color32::WHITE for Primary/Danger, MUTED/TEXT for Quiet).
+            ui.visuals_mut().override_text_color = None;
+            let widgets = &mut ui.visuals_mut().widgets;
+            match self.tone {
+                StyledTone::Primary => {
+                    widgets.inactive.bg_fill = ACCENT;
+                    widgets.inactive.weak_bg_fill = ACCENT;
+                    widgets.inactive.bg_stroke = Stroke::NONE;
+                    widgets.inactive.fg_stroke.color = Color32::WHITE;
+                    widgets.hovered.bg_fill = theme::ACCENT_HOVER;
+                    widgets.hovered.weak_bg_fill = theme::ACCENT_HOVER;
+                    widgets.hovered.bg_stroke = Stroke::NONE;
+                    widgets.hovered.fg_stroke.color = Color32::WHITE;
+                    widgets.active.bg_fill = theme::ACCENT_ACTIVE;
+                    widgets.active.weak_bg_fill = theme::ACCENT_ACTIVE;
+                    widgets.active.bg_stroke = Stroke::NONE;
+                    widgets.active.fg_stroke.color = Color32::WHITE;
+                    // Keep noninteractive equal to inactive; egui::Ui::disable()
+                    // already applies a single uniform disabled_alpha fade.
+                    widgets.noninteractive = widgets.inactive;
+                }
+                StyledTone::Danger => {
+                    widgets.inactive.bg_fill = theme::DANGER_FILL;
+                    widgets.inactive.weak_bg_fill = theme::DANGER_FILL;
+                    widgets.inactive.bg_stroke = Stroke::NONE;
+                    widgets.inactive.fg_stroke.color = Color32::WHITE;
+                    widgets.hovered.bg_fill = theme::DANGER_HOVER;
+                    widgets.hovered.weak_bg_fill = theme::DANGER_HOVER;
+                    widgets.hovered.bg_stroke = Stroke::NONE;
+                    widgets.hovered.fg_stroke.color = Color32::WHITE;
+                    widgets.active.bg_fill = theme::DANGER_ACTIVE;
+                    widgets.active.weak_bg_fill = theme::DANGER_ACTIVE;
+                    widgets.active.bg_stroke = Stroke::NONE;
+                    widgets.active.fg_stroke.color = Color32::WHITE;
+                    widgets.noninteractive = widgets.inactive;
+                }
+                StyledTone::Quiet => {
+                    widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                    widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    widgets.inactive.bg_stroke = Stroke::NONE;
+                    widgets.inactive.fg_stroke.color = MUTED;
+                    widgets.hovered.bg_fill = HOVER;
+                    widgets.hovered.weak_bg_fill = HOVER;
+                    widgets.hovered.bg_stroke = Stroke::NONE;
+                    widgets.hovered.fg_stroke.color = TEXT;
+                    widgets.active.bg_fill = theme::ACTIVE;
+                    widgets.active.weak_bg_fill = theme::ACTIVE;
+                    widgets.active.bg_stroke = Stroke::NONE;
+                    widgets.active.fg_stroke.color = TEXT;
+                    widgets.noninteractive = widgets.inactive;
+                }
+            }
+            let text = match self.text_size {
+                Some(size) => RichText::new(self.label).size(size),
+                None if matches!(self.tone, StyledTone::Quiet) => {
+                    RichText::new(self.label).size(theme::SMALL)
+                }
+                None => RichText::new(self.label),
+            };
+            let mut button = if self.centered {
+                egui::Button::new((egui::Atom::grow(), text, egui::Atom::grow())).gap(0.0)
+            } else {
+                egui::Button::new(text)
+            }
+            .min_size(self.min_size);
+            if self.truncate {
+                button = button.truncate();
+            }
+            let response = ui.add(button);
+            if response.has_focus() {
+                let stroke = if matches!(self.tone, StyledTone::Quiet) {
+                    Stroke::new(1.0, theme::BORDER_FOCUS)
+                } else {
+                    Stroke::new(1.5, Color32::WHITE)
+                };
+                ui.painter().rect_stroke(
+                    response.rect,
+                    theme::CONTROL_RADIUS,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            response
+        })
+        .inner
+    }
+}
+
+pub fn quiet_button(label: &str) -> StyledButton<'_> {
+    StyledButton {
+        label,
+        tone: StyledTone::Quiet,
+        centered: false,
+        min_size: vec2(84.0, HEIGHT),
+        truncate: false,
+        text_size: None,
+    }
 }
 
 pub fn connection_details_header(ui: &mut egui::Ui, elapsed: &str) -> bool {
@@ -523,15 +688,20 @@ pub fn viewer_device_button_width(ui: &egui::Ui, label: &str) -> f32 {
 
 /// A compact caption action; its background follows the label, not the entire title column.
 pub fn viewer_device_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let full_width = viewer_device_button_width(ui, label);
+    let allocated_width = full_width.min(ui.available_width()).max(24.0);
+    let truncated = allocated_width + 0.5 < full_width;
     let (rect, response) = ui.allocate_exact_size(
-        vec2(
-            viewer_device_button_width(ui, label)
-                .min(ui.available_width())
-                .max(24.0),
-            theme::COMPACT_HEIGHT,
-        ),
+        vec2(allocated_width, theme::COMPACT_HEIGHT),
         egui::Sense::click(),
     );
+    let response = if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     if response.hovered() || response.is_pointer_button_down_on() || open {
         ui.painter()
@@ -547,7 +717,9 @@ pub fn viewer_device_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     text_ui.add(
-        egui::Label::new(RichText::new(label).size(theme::COMPACT_TEXT).color(TEXT)).truncate(),
+        egui::Label::new(RichText::new(label).size(theme::COMPACT_TEXT).color(TEXT))
+            .truncate()
+            .show_tooltip_when_elided(false),
     );
     let center = egui::pos2(rect.right() - 12.0, rect.center().y);
     ui.painter().add(egui::Shape::line(
@@ -558,7 +730,11 @@ pub fn viewer_device_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         ],
         Stroke::new(1.0, MUTED),
     ));
-    response.on_hover_text("切换在线设备")
+    if truncated {
+        response.on_hover_text(format!("{label}\n切换在线设备"))
+    } else {
+        response.on_hover_text("切换在线设备")
+    }
 }
 
 pub fn viewer_caption_separator(ui: &egui::Ui, center: egui::Pos2) {
@@ -566,6 +742,45 @@ pub fn viewer_caption_separator(ui: &egui::Ui, center: egui::Pos2) {
         [center - vec2(0.0, 8.0), center + vec2(0.0, 8.0)],
         Stroke::new(1.0, LINE),
     );
+}
+
+pub fn refresh_icon_button(
+    ui: &mut egui::Ui,
+    hint: &str,
+    size: f32,
+    busy: bool,
+) -> egui::Response {
+    if busy {
+        let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+        ui.put(rect, egui::Spinner::new().size((size - 12.0).max(12.0)).color(MUTED));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, hint));
+        return response.on_hover_text("正在刷新…");
+    }
+    let (rect, response) = icon_button_area(ui, size);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
+    let center = rect.center();
+    let points = (0..=20)
+        .map(|i| {
+            let angle = 0.3 + i as f32 / 20.0 * std::f32::consts::TAU * 0.8;
+            center + vec2(angle.cos(), angle.sin()) * 5.5
+        })
+        .collect::<Vec<_>>();
+    let end = *points.last().unwrap();
+    let color = if !ui.is_enabled() {
+        theme::DISABLED
+    } else if response.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
+    let stroke = Stroke::new(theme::ICON_STROKE, color);
+    ui.painter().add(egui::Shape::line(points, stroke));
+    ui.painter().add(egui::Shape::line(
+        vec![end + vec2(-3.0, -1.0), end, end + vec2(-1.0, 3.0)],
+        stroke,
+    ));
+    response.on_hover_text(hint)
 }
 
 pub fn device_menu_header(ui: &mut egui::Ui, busy: bool) -> bool {
@@ -582,34 +797,13 @@ pub fn device_menu_header(ui: &mut egui::Ui, busy: bool) -> bool {
     );
     let button =
         egui::Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(26.0, 26.0));
-    if busy {
-        ui.put(button, egui::Spinner::new().size(14.0));
-        return false;
-    }
-    let response = ui.interact(
-        button,
-        ui.id().with("refresh-devices"),
-        egui::Sense::click(),
-    );
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(button, theme::CONTROL_RADIUS, HOVER);
-    }
-    let center = button.center();
-    let points = (0..=20)
-        .map(|i| {
-            let angle = 0.3 + i as f32 / 20.0 * std::f32::consts::TAU * 0.8;
-            center + vec2(angle.cos(), angle.sin()) * 5.5
-        })
-        .collect::<Vec<_>>();
-    let end = *points.last().unwrap();
-    let stroke = Stroke::new(1.3, if response.hovered() { TEXT } else { MUTED });
-    ui.painter().add(egui::Shape::line(points, stroke));
-    ui.painter().add(egui::Shape::line(
-        vec![end + vec2(-3.0, -1.0), end, end + vec2(-1.0, 3.0)],
-        stroke,
-    ));
-    response.on_hover_text("刷新设备列表").clicked()
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt("refresh-devices")
+            .max_rect(button),
+        |ui| refresh_icon_button(ui, "刷新设备列表", 26.0, busy).clicked(),
+    )
+    .inner
 }
 
 pub fn device_menu_row(
@@ -619,6 +813,7 @@ pub fn device_menu_row(
     status_color: Color32,
     selected: bool,
     enabled: bool,
+    disabled_reason: Option<&str>,
 ) -> egui::Response {
     let enabled = enabled && ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(
@@ -670,6 +865,7 @@ pub fn device_menu_row(
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let text = ui.painter().layout_job(job);
+    let elided = text.elided;
     ui.painter().galley(
         rect.left_center() + vec2(38.0, -text.size().y / 2.0),
         text,
@@ -694,8 +890,18 @@ pub fn device_menu_row(
             status_color,
         );
     }
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
+    match (elided, disabled_reason) {
+        (true, Some(reason)) => response.on_hover_text(format!("{label}\n{reason}")),
+        (true, None) => response.on_hover_text(label),
+        (false, Some(reason)) => response.on_hover_text(reason),
+        (false, None) => response,
+    }
 }
 
 pub fn configure(style: &mut egui::Style, height: f32) {
@@ -774,11 +980,26 @@ pub(crate) fn release_notes(ui: &mut egui::Ui, notes: &str) {
     }
 }
 
-pub fn primary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).color(Color32::WHITE))
-        .fill(ACCENT)
-        .stroke(Stroke::NONE)
-        .min_size(vec2(64.0, HEIGHT))
+pub fn primary(label: &str) -> StyledButton<'_> {
+    StyledButton {
+        label,
+        tone: StyledTone::Primary,
+        centered: false,
+        min_size: vec2(64.0, HEIGHT),
+        truncate: false,
+        text_size: None,
+    }
+}
+
+pub fn danger(label: &str) -> StyledButton<'_> {
+    StyledButton {
+        label,
+        tone: StyledTone::Danger,
+        centered: false,
+        min_size: vec2(64.0, HEIGHT),
+        truncate: false,
+        text_size: None,
+    }
 }
 
 pub(crate) fn centered_button(label: &str) -> egui::Button<'_> {
@@ -787,16 +1008,15 @@ pub(crate) fn centered_button(label: &str) -> egui::Button<'_> {
         .min_size(vec2(64.0, theme::CONTROL_HEIGHT))
 }
 
-pub(crate) fn centered_primary(label: &str) -> egui::Button<'_> {
-    egui::Button::new((
-        egui::Atom::grow(),
-        RichText::new(label).color(Color32::WHITE),
-        egui::Atom::grow(),
-    ))
-    .gap(0.0)
-    .fill(ACCENT)
-    .stroke(Stroke::NONE)
-    .min_size(vec2(64.0, HEIGHT))
+pub(crate) fn centered_primary(label: &str) -> StyledButton<'_> {
+    StyledButton {
+        label,
+        tone: StyledTone::Primary,
+        centered: true,
+        min_size: vec2(64.0, HEIGHT),
+        truncate: false,
+        text_size: None,
+    }
 }
 
 pub(crate) fn section_frame() -> egui::Frame {
@@ -808,16 +1028,13 @@ pub(crate) fn section_frame() -> egui::Frame {
 
 pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::Response {
     let (_, response) = icon_button_area(ui, HEIGHT);
+    let hint = if *visible {
+        "隐藏验证码"
+    } else {
+        "显示验证码"
+    };
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            ui.is_enabled(),
-            if *visible {
-                "隐藏验证码"
-            } else {
-                "显示验证码"
-            },
-        )
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint)
     });
     if response.clicked() {
         *visible = !*visible;
@@ -849,7 +1066,7 @@ pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::
         ui.painter()
             .line_segment([center + vec2(-8., 8.), center + vec2(8., -8.)], stroke);
     }
-    response
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
 /// A full button target with a vector chevron, independent of font glyphs.
@@ -857,27 +1074,56 @@ pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let text =
         ui.painter()
             .layout_no_wrap(label.into(), egui::FontId::proportional(theme::BODY), TEXT);
-    let response = ui.add_sized(
-        vec2(text.size().x + 48.0, HEIGHT),
-        egui::Button::new("").frame(false),
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
-    let center = response.rect.left_center() + vec2(18.0, 0.0);
-    let color = ui.style().interact(&response).fg_stroke.color;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(text.size().x + 48.0, HEIGHT), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled
+        && (response.hovered() || response.is_pointer_button_down_on() || response.has_focus())
+    {
+        let fill = if response.is_pointer_button_down_on() {
+            theme::ACTIVE
+        } else {
+            HOVER
+        };
+        let stroke = if response.has_focus() {
+            Stroke::new(1.0, theme::BORDER_FOCUS)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().rect(
+            rect,
+            theme::CONTROL_RADIUS,
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let center = rect.left_center() + vec2(18.0, 0.0);
+    let color = if !enabled {
+        theme::DISABLED
+    } else if response.hovered() || response.is_pointer_button_down_on() {
+        TEXT
+    } else {
+        MUTED
+    };
     ui.painter().add(egui::Shape::line(
         vec![
             center + vec2(3.0, -5.0),
             center + vec2(-2.0, 0.0),
             center + vec2(3.0, 5.0),
         ],
-        Stroke::new(1.6, color),
+        Stroke::new(theme::ICON_STROKE, color),
     ));
     ui.painter().galley(
-        response.rect.left_center() + vec2(34.0, -text.size().y / 2.0),
+        rect.left_center() + vec2(34.0, -text.size().y / 2.0),
         text,
-        color,
+        if enabled { TEXT } else { theme::DISABLED },
     );
     response.on_hover_text("返回上一页（Esc）")
 }
@@ -901,7 +1147,13 @@ pub(crate) fn edit_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Res
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
     let center = rect.center();
-    let color = if response.hovered() { TEXT } else { MUTED };
+    let color = if !ui.is_enabled() {
+        theme::DISABLED
+    } else if response.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
     let stroke = Stroke::new(theme::ICON_STROKE, color);
     ui.painter().add(egui::Shape::closed_line(
         vec![
@@ -1000,6 +1252,8 @@ pub fn back_icon_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Respo
 
 pub fn close_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
     let (rect, response) = icon_button_area(ui, size);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
     paint_close(
         ui.painter(),
         rect,
@@ -1026,7 +1280,7 @@ pub(crate) fn audio_output_button(ui: &mut egui::Ui, hint: &str, size: f32) -> e
         MUTED
     };
     paint_headphones(ui.painter(), rect, color);
-    response.on_hover_text(hint).on_disabled_hover_text(hint)
+    response.on_hover_text(hint)
 }
 
 pub(crate) fn paint_headphones(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
@@ -1054,6 +1308,7 @@ pub(crate) fn paint_headphones(painter: &egui::Painter, rect: egui::Rect, color:
 pub fn screen_tab(
     ui: &mut egui::Ui,
     label: &str,
+    tooltip: &str,
     selected: bool,
     pending: bool,
     draggable: bool,
@@ -1076,17 +1331,21 @@ pub fn screen_tab(
     } else {
         rect
     };
-    let response = ui.interact(
-        body,
-        layout.id.with("body"),
-        if draggable {
-            egui::Sense::click_and_drag()
-        } else {
-            egui::Sense::click()
-        },
-    );
-    let close =
-        closable.then(|| ui.interact(close_rect, layout.id.with("close"), egui::Sense::click()));
+    let response = ui
+        .interact(
+            body,
+            layout.id.with("body"),
+            if draggable {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::click()
+            },
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let close = closable.then(|| {
+        ui.interact(close_rect, layout.id.with("close"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    });
     let hovered = layout.contains_pointer()
         || response.hovered()
         || close.as_ref().is_some_and(|r| r.hovered());
@@ -1103,7 +1362,7 @@ pub fn screen_tab(
     {
         if close.hovered() || close.has_focus() {
             ui.painter()
-                .rect_filled(close_rect, theme::CONTROL_RADIUS, HOVER);
+                .rect_filled(close_rect, theme::CONTROL_RADIUS, theme::ACTIVE);
         }
         paint_close(
             ui.painter(),
@@ -1150,7 +1409,11 @@ pub fn screen_tab(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
     });
-    let mut response = response.union(layout);
+    let mut response = if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    };
     let mut closed = false;
     if let Some(close) = close {
         let close_text = close_label.unwrap_or("关闭");
@@ -1158,7 +1421,10 @@ pub fn screen_tab(
         close.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), close_text)
         });
-        response = response.union(close.on_hover_text(close_text));
+        let close = close.on_hover_text(close_text);
+        // Union after per-zone tooltips so right-click context_menu covers the
+        // full tab while hovering the close button never shows dual tooltips.
+        response = response.union(close);
     }
     (response, closed)
 }
@@ -1173,10 +1439,24 @@ pub fn screen_add(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
                 egui::Sense::hover()
             },
         );
+        let response = if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
         if response.hovered() && enabled {
             ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, HOVER);
         }
-        let stroke = Stroke::new(1.3, if enabled { MUTED } else { theme::DISABLED });
+        let stroke = Stroke::new(
+            theme::ICON_STROKE,
+            if !enabled {
+                theme::DISABLED
+            } else if response.hovered() {
+                TEXT
+            } else {
+                MUTED
+            },
+        );
         let center = rect.center();
         ui.painter()
             .line_segment([center - vec2(4.5, 0.0), center + vec2(4.5, 0.0)], stroke);
@@ -1188,6 +1468,45 @@ pub fn screen_add(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         response
     })
     .inner
+}
+
+/// Shared viewer popover switch row.
+pub(crate) fn switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let (row, mut response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme::MENU_HEIGHT),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *value = !*value;
+            response.mark_changed();
+        }
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label)
+    });
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(row, theme::CONTROL_RADIUS, HOVER);
+    }
+    ui.painter().text(
+        row.left_center() + vec2(10.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(theme::COMPACT_TEXT),
+        if enabled { TEXT } else { theme::DISABLED },
+    );
+    let size = theme::COMPACT_SWITCH_SIZE;
+    let rect =
+        egui::Rect::from_center_size(row.right_center() - vec2(8.0 + size.x / 2.0, 0.0), size);
+    paint_switch_state(ui, rect, *value, enabled && response.hovered());
+    response
 }
 
 /// Standard viewer menu row, shared by setting pages and their choice lists.
@@ -1208,6 +1527,18 @@ pub fn menu_row(
             egui::Sense::hover()
         },
     );
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.widget_info(|| {
+        if let Some(is_selected) = selected {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, is_selected, label)
+        } else {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+        }
+    });
     if selected == Some(true) || (response.hovered() && enabled) {
         ui.painter().rect_filled(
             rect,
@@ -1279,7 +1610,7 @@ pub fn menu_row(
     );
     if more {
         let center = rect.right_center() - vec2(12.0, 0.0);
-        let stroke = Stroke::new(1.1, MUTED);
+        let stroke = Stroke::new(1.1, if enabled { MUTED } else { theme::DISABLED });
         ui.painter()
             .line_segment([center + vec2(-2.0, -3.5), center + vec2(1.5, 0.0)], stroke);
         ui.painter()
@@ -1308,8 +1639,7 @@ pub(crate) fn status_row(
     );
     let clicked = action.is_some_and(|label| row.add(secondary(label)).clicked());
     row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.add(egui::Label::new(RichText::new(message).color(color)).truncate())
-            .on_hover_text(message);
+        ui.add(egui::Label::new(RichText::new(message).color(color)).truncate());
     });
     clicked
 }
@@ -1359,27 +1689,50 @@ pub fn setting_row(
     )
     .clicked();
     let apply = if edited {
-        let response = actions.add_sized(
-            vec2(COMPACT_HEIGHT, COMPACT_HEIGHT),
-            egui::Button::new("")
-                .fill(theme::SELECTED)
-                .stroke(Stroke::NONE),
+        let (apply_rect, response) =
+            actions.allocate_exact_size(vec2(COMPACT_HEIGHT, COMPACT_HEIGHT), egui::Sense::click());
+        let enabled = actions.is_enabled();
+        let response = if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
+        let fill = if !enabled {
+            theme::SURFACE
+        } else if response.is_pointer_button_down_on() {
+            theme::ACTIVE
+        } else if response.hovered() {
+            HOVER
+        } else {
+            theme::SELECTED
+        };
+        let stroke = if enabled && (response.hovered() || response.has_focus()) {
+            Stroke::new(1.0, theme::BORDER_FOCUS)
+        } else {
+            Stroke::NONE
+        };
+        actions.painter().rect(
+            apply_rect,
+            theme::CONTROL_RADIUS,
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
-                actions.is_enabled(),
+                enabled,
                 format!("应用{label}"),
             )
         });
-        let center = response.rect.center();
+        let center = apply_rect.center();
         actions.painter().line(
             vec![
                 center + vec2(-4.0, 0.0),
                 center + vec2(-1.0, 3.0),
                 center + vec2(5.0, -3.0),
             ],
-            Stroke::new(1.6, ACCENT),
+            Stroke::new(1.6, if enabled { ACCENT } else { theme::DISABLED }),
         );
         response.on_hover_text(format!("应用{label}")).clicked()
     } else {

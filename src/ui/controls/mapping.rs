@@ -119,8 +119,8 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         centered_line(cells[1]),
         RichText::new(row.name).strong(),
         false,
-    )
-    .on_hover_text(row.name);
+        true,
+    );
     for (index, (label, value)) in [("本地", row.local), ("目标", row.target)]
         .into_iter()
         .enumerate()
@@ -145,6 +145,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                     }),
             )
             .truncate()
+            .show_tooltip_when_elided(index != 0)
             .sense(if index == 0 {
                 Sense::click()
             } else {
@@ -152,6 +153,32 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
             }),
         );
         if index == 0 {
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    if row.url.is_some() {
+                        format!("打开 HTTP 服务 {value}")
+                    } else {
+                        format!("复制本地地址 {value}")
+                    },
+                )
+            });
+            if response.hovered() {
+                cell.painter().hline(
+                    response.rect.x_range(),
+                    response.rect.bottom(),
+                    Stroke::new(
+                        1.0,
+                        if row.url.is_some() {
+                            theme::ACCENT
+                        } else {
+                            theme::MUTED
+                        },
+                    ),
+                );
+            }
             if response.clicked() {
                 if let Some(url) = row.url {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -167,8 +194,6 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                     "复制本地地址"
                 }
             ));
-        } else {
-            response.on_hover_text(value);
         }
     }
     let detail = if row.probing {
@@ -186,6 +211,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         status_rect,
         RichText::new(row.status).color(row.color),
         row.can_probe,
+        false,
     );
     let mut action = if response.clicked() {
         MappingRowAction::Probe
@@ -203,6 +229,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
             pair_line(cells[3], 1),
             RichText::new(detail).color(theme::MUTED),
             false,
+            true,
         );
     }
     for (rect, value) in [(cells[4], row.speed), (cells[5], row.traffic)] {
@@ -217,6 +244,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                 ui,
                 rect,
                 RichText::new(*text).monospace().color(theme::MUTED),
+                false,
                 false,
             )
             .on_hover_text(value);
@@ -282,16 +310,39 @@ fn cell_ui(ui: &mut Ui, rect: Rect) -> Ui {
     cell.set_clip_rect(rect.intersect(ui.clip_rect()));
     cell
 }
-fn line(ui: &mut Ui, rect: Rect, text: RichText, clickable: bool) -> egui::Response {
-    cell_ui(ui, rect).add(
+fn line(
+    ui: &mut Ui,
+    rect: Rect,
+    text: RichText,
+    clickable: bool,
+    show_elided_tooltip: bool,
+) -> egui::Response {
+    let mut cell = cell_ui(ui, rect);
+    let response = cell.add(
         egui::Label::new(text.size(theme::COMPACT_TEXT))
             .truncate()
+            .show_tooltip_when_elided(show_elided_tooltip)
             .sense(if clickable {
                 Sense::click()
             } else {
                 Sense::hover()
             }),
-    )
+    );
+    if clickable {
+        if response.hovered() {
+            cell.painter().hline(
+                response.rect.x_range(),
+                response.rect.bottom(),
+                Stroke::new(1.0, theme::MUTED),
+            );
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "重新探测连通性")
+        });
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub(crate) fn mapping_empty(ui: &mut Ui, alias: &str, height: f32) -> bool {
@@ -312,8 +363,7 @@ pub(crate) fn mapping_empty(ui: &mut Ui, alias: &str, height: f32) -> bool {
                     .max_rect(node.shrink2(vec2(10.0, 8.0)))
                     .layout(Layout::top_down(Align::Center)),
             );
-            cell.add(egui::Label::new(RichText::new(title).size(theme::BODY)).truncate())
-                .on_hover_text(title);
+            cell.add(egui::Label::new(RichText::new(title).size(theme::BODY)).truncate());
             cell.label(
                 RichText::new(subtitle)
                     .size(theme::SMALL)

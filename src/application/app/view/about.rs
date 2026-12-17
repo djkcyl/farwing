@@ -139,7 +139,11 @@ impl DeviceCenterApp {
         let back = crate::ui::controls::back_button(ui, "返回关于").clicked();
         ui.add_space(12.0);
         ui.label(RichText::new(title).size(theme::DIALOG_TITLE).strong());
-        if back || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        let can_escape = ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ui.ctx());
+        if back
+            || (can_escape
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             self.center_ui.legal_document = None;
             ui.ctx().request_repaint();
@@ -193,7 +197,7 @@ impl DeviceCenterApp {
                 false,
                 "检查更新",
             ),
-            State::Failed(_) => ("未能检查更新".into(), MUTED, false, "检查更新"),
+            State::Failed(_) => ("未能检查更新".into(), RED, false, "检查更新"),
             State::Available { info, .. } => (
                 format!(
                     "发现{} v{}",
@@ -260,6 +264,12 @@ impl DeviceCenterApp {
             if !enabled && !busy {
                 response.on_disabled_hover_text(format!("{wait} 秒后可重新检查"));
             }
+            let status_hover = match &self.updates.state {
+                State::Failed(error) if !error.trim().is_empty() => {
+                    format!("未能检查更新：{error}")
+                }
+                _ => message.clone(),
+            };
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 ui.label(RichText::new("软件更新").size(theme::SECTION).strong());
                 ui.add(
@@ -268,9 +278,10 @@ impl DeviceCenterApp {
                             .size(theme::COMPACT_TEXT)
                             .color(color),
                     )
-                    .truncate(),
+                    .truncate()
+                    .show_tooltip_when_elided(false),
                 )
-                .on_hover_text(&message);
+                .on_hover_text(status_hover);
             });
         });
         if clicked {

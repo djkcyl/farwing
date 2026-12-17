@@ -41,9 +41,28 @@ fn ink_button(
     hint: &str,
     size: f32,
 ) -> Response {
+    ink_button_with_disabled_hint(ui, icon, selected, hint, hint, size)
+}
+fn ink_button_with_disabled_hint(
+    ui: &mut Ui,
+    icon: AnnotationIcon,
+    selected: bool,
+    hint: &str,
+    disabled_hint: &str,
+    size: f32,
+) -> Response {
+    let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, hint)
+    });
     let painter = ui.painter();
-    if selected || response.hovered() {
+    if selected || (enabled && response.hovered()) {
         painter.rect_filled(
             rect,
             theme::CONTROL_RADIUS,
@@ -54,8 +73,8 @@ fn ink_button(
             },
         );
     }
-    let color = if !ui.is_enabled() {
-        theme::MUTED.gamma_multiply(0.45)
+    let color = if !enabled {
+        theme::DISABLED
     } else if selected {
         theme::ACCENT
     } else {
@@ -63,7 +82,9 @@ fn ink_button(
     };
     let icon_rect = Rect::from_center_size(rect.center(), vec2(16., 16.));
     paint_annotation_icon(painter, icon_rect, icon, color);
-    response.on_hover_text(hint).on_disabled_hover_text(hint)
+    response
+        .on_hover_text(hint)
+        .on_disabled_hover_text(disabled_hint)
 }
 
 pub(crate) fn annotation_frame() -> egui::Frame {
@@ -121,13 +142,27 @@ pub(crate) fn annotation_header(
         ui.spacing_mut().item_spacing.x = 2.;
         undo = ui
             .add_enabled_ui(can_undo, |ui| {
-                ink_button(ui, AnnotationIcon::Undo, false, "撤销 · Ctrl+Z", height)
+                ink_button_with_disabled_hint(
+                    ui,
+                    AnnotationIcon::Undo,
+                    false,
+                    "撤销 · Ctrl+Z",
+                    "没有可撤销的笔迹",
+                    height,
+                )
             })
             .inner
             .clicked();
         redo = ui
             .add_enabled_ui(can_redo, |ui| {
-                ink_button(ui, AnnotationIcon::Redo, false, "重做 · Ctrl+Y", height)
+                ink_button_with_disabled_hint(
+                    ui,
+                    AnnotationIcon::Redo,
+                    false,
+                    "重做 · Ctrl+Y",
+                    "没有可重做的笔迹",
+                    height,
+                )
             })
             .inner
             .clicked();
@@ -184,26 +219,44 @@ pub(crate) fn annotation_clear_dialog(ctx: &egui::Context, uncertain: bool) -> O
     }
     action
 }
-fn ink_property(ui: &mut Ui, width: f32) -> (Rect, Response) {
+fn ink_property(ui: &mut Ui, width: f32, hint: &str) -> (Rect, Response) {
+    let enabled = ui.is_enabled();
     let (r, response) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
-    ui.painter().rect_filled(
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, hint));
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let fill = if open {
+        theme::SELECTED
+    } else if enabled && response.hovered() {
+        theme::HOVER
+    } else {
+        theme::SURFACE
+    };
+    let stroke = if open {
+        Stroke::new(1., theme::BORDER_FOCUS)
+    } else {
+        Stroke::new(1., theme::LINE)
+    };
+    ui.painter().rect(
         r,
         theme::CONTROL_RADIUS,
-        if response.hovered() {
-            theme::HOVER
-        } else {
-            theme::SURFACE
-        },
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
     );
     let c = pos2(r.right() - 12., r.center().y);
     ui.painter().add(egui::Shape::line(
         vec![c + vec2(-3., -1.5), c + vec2(0., 1.5), c + vec2(3., -1.5)],
         Stroke::new(1., theme::MUTED),
     ));
-    (r, response)
+    (r, response.on_hover_text(hint))
 }
 pub(crate) fn annotation_color(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
-    let (r, response) = ink_property(ui, theme::ANNOTATION_COLOR_WIDTH);
+    let (r, response) = ink_property(ui, theme::ANNOTATION_COLOR_WIDTH, "画笔颜色与透明度");
     let alpha = (u32::from(*opacity) * 255 / 100) as u8;
     let swatch = Rect::from_center_size(pos2(r.left() + 16., r.center().y), vec2(16., 16.));
     egui::color_picker::show_color_at(
@@ -264,6 +317,10 @@ fn annotation_board_content(
             let selected = active.unwrap_or(*color) == rgb;
             let (r, response) =
                 ui.allocate_exact_size(theme::ANNOTATION_BOARD_SWATCH, Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name)
+            });
             ui.painter().rect(
                 r,
                 theme::CONTROL_RADIUS,
@@ -326,7 +383,14 @@ pub(crate) fn annotation_width(
 ) {
     let laser = tool == AnnotationIcon::Laser;
     let pointer = tool == AnnotationIcon::Pointer;
-    let (r, response) = ink_property(ui, theme::ANNOTATION_SIZE_WIDTH);
+    let hint = if pointer {
+        "光标大小"
+    } else if laser {
+        "光点大小"
+    } else {
+        "线条粗细"
+    };
+    let (r, response) = ink_property(ui, theme::ANNOTATION_SIZE_WIDTH, hint);
     let y = r.center().y;
     if pointer {
         paint_annotation_icon(

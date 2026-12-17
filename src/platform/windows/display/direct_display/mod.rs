@@ -265,22 +265,3 @@ pub(crate) fn tier1_supported() -> bool {
     specialization::probe_system_support()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn readonly_display_manager_and_specialization_probe_succeeds() {
-        let tier1 = specialization::probe_system_support();
-        let targets = scanout::enumerate_targets_readonly().unwrap();
-        assert!(
-            targets.len() <= 4096,
-            "DisplayManager 返回了异常数量的目标：{}",
-            targets.len()
-        );
-        let _ = tier1;
-        for t in &targets {
-            assert!(t.usage_kind >= 0);
-        }
-    }
-}

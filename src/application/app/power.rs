@@ -12,6 +12,8 @@ pub(super) struct PowerProgress {
     pub action: PowerAction,
     pub message: String,
     pub waiting: bool,
+    pub hidden: bool,
+    pub generation: u64,
     started: Instant,
     saw_offline: bool,
 }
@@ -93,6 +95,8 @@ impl DeviceCenterApp {
                 action: accepted.action,
                 message,
                 waiting: true,
+                hidden: false,
+                generation: self.login_generation,
                 started: Instant::now(),
                 saw_offline,
             },

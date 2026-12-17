@@ -12,6 +12,7 @@ struct Edit {
     original: Option<Vec<u8>>,
     document: serde_json::Value,
     fields: super::parameters::Fields,
+    had_focus: bool,
 }
 
 #[derive(Default)]
@@ -138,13 +139,19 @@ impl Manager {
             );
             if !self.graphs {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("插件文件夹").clicked()
+                    if ui
+                        .add(crate::ui::controls::secondary("插件文件夹"))
+                        .clicked()
                         && let Err(e) = root().and_then(|p| open_folder(&p))
                     {
                         self.error = Some(e.to_string());
                     }
                     if ui
-                        .add_enabled(self.edit.is_none(), egui::Button::new("刷新"))
+                        .add_enabled(
+                            self.edit.is_none(),
+                            crate::ui::controls::secondary("刷新"),
+                        )
+                        .on_disabled_hover_text("请先保存或取消当前配置编辑")
                         .clicked()
                     {
                         self.refresh();
@@ -282,14 +289,21 @@ impl Manager {
                         egui::Sense::hover(),
                     );
                     if expanded || response.hovered() {
-                        ui.painter().rect_filled(row, 5.0, crate::ui::theme::HOVER);
+                        ui.painter().rect_filled(
+                            row,
+                            crate::ui::theme::CONTROL_RADIUS,
+                            crate::ui::theme::HOVER,
+                        );
                     }
                     let icon = egui::Rect::from_center_size(
                         egui::pos2(row.left() + 28.0, row.center().y),
                         egui::vec2(32.0, 32.0),
                     );
-                    ui.painter()
-                        .rect_filled(icon, 6.0, crate::ui::theme::SELECTED);
+                    ui.painter().rect_filled(
+                        icon,
+                        crate::ui::theme::PANEL_RADIUS,
+                        crate::ui::theme::SELECTED,
+                    );
                     super::paint_plugin_icon(ui.painter(), icon, crate::ui::theme::ACCENT);
                     let title = entry.manifest.as_ref().map_or_else(
                         || {
@@ -325,8 +339,7 @@ impl Manager {
                                         egui::RichText::new(&title).size(crate::ui::theme::BODY),
                                     )
                                     .truncate(),
-                                )
-                                .on_hover_text(&title);
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&subtitle)
@@ -334,8 +347,7 @@ impl Manager {
                                             .color(crate::ui::theme::MUTED),
                                     )
                                     .truncate(),
-                                )
-                                .on_hover_text(&subtitle);
+                                );
                             });
                         },
                     );
@@ -356,12 +368,13 @@ impl Manager {
                                     egui::RichText::new(version).color(crate::ui::theme::MUTED),
                                 )
                                 .truncate(),
-                            )
-                            .on_hover_text(version);
+                            );
                         });
                     }
                     cell(ui, row, columns[3], columns[4] - columns[3] - 4.0, |ui| {
-                        let color = if entry.error.is_some() || !entry.node_errors.is_empty() {
+                        let color = if entry.error.is_some() {
+                            crate::ui::theme::RED
+                        } else if !entry.node_errors.is_empty() {
                             crate::ui::theme::AMBER
                         } else {
                             crate::ui::theme::GREEN
@@ -369,6 +382,18 @@ impl Manager {
                         let (dot, _) =
                             ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 2.5, color);
+                        let status_tip = if let Some(err) = entry.error.as_deref() {
+                            err.to_owned()
+                        } else if !entry.node_errors.is_empty() {
+                            entry
+                                .node_errors
+                                .values()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        } else {
+                            "安装检查通过".to_owned()
+                        };
                         ui.colored_label(
                             color,
                             if entry.error.is_some() {
@@ -379,19 +404,14 @@ impl Manager {
                                 "正常"
                             },
                         )
-                        .on_hover_text(
-                            entry
-                                .error
-                                .as_deref()
-                                .or_else(|| entry.node_errors.values().next().map(String::as_str))
-                                .unwrap_or("安装检查通过"),
-                        );
+                        .on_hover_text(status_tip);
                     });
                     cell(ui, row, columns[4], row.width() - columns[4] - 8.0, |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
                         if ui
-                            .add_sized(
-                                [48.0, crate::ui::controls::HEIGHT],
-                                egui::Button::new(if expanded { "收起" } else { "详情" }),
+                            .add(
+                                crate::ui::controls::secondary(if expanded { "收起" } else { "详情" })
+                                    .min_size(egui::vec2(48.0, crate::ui::controls::COMPACT_HEIGHT)),
                             )
                             .clicked()
                         {
@@ -402,9 +422,9 @@ impl Manager {
                             };
                         }
                         if ui
-                            .add_sized(
-                                [58.0, crate::ui::controls::HEIGHT],
-                                egui::Button::new("文件夹"),
+                            .add(
+                                crate::ui::controls::secondary("文件夹")
+                                    .min_size(egui::vec2(58.0, crate::ui::controls::COMPACT_HEIGHT)),
                             )
                             .clicked()
                         {
@@ -412,9 +432,9 @@ impl Manager {
                         }
                         if entry.manifest.as_ref().is_some_and(configurable)
                             && ui
-                                .add_sized(
-                                    [48.0, crate::ui::controls::HEIGHT],
-                                    egui::Button::new("配置"),
+                                .add(
+                                    crate::ui::controls::secondary("配置")
+                                        .min_size(egui::vec2(48.0, crate::ui::controls::COMPACT_HEIGHT)),
                                 )
                                 .clicked()
                         {
@@ -432,13 +452,18 @@ impl Manager {
                             .fill(crate::ui::theme::BG)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                crate::ui::controls::observe_notice(
-                                    ui.ctx(),
-                                    ("plugin-entry-error", &entry.path),
-                                    "插件检查失败",
-                                    crate::ui::controls::DialogIcon::Error,
-                                    entry.error.as_deref(),
-                                );
+                                if let Some(err) = entry.error.as_deref() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("插件异常：{err}"))
+                                                .size(crate::ui::theme::SMALL)
+                                                .color(crate::ui::theme::RED),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    ui.add_space(4.0);
+                                }
                                 if let Some(m) = &entry.manifest {
                                     if !m.dependencies.is_empty() {
                                         ui.label(format!(
@@ -454,20 +479,23 @@ impl Manager {
                                         ));
                                     }
                                     for node in &m.nodes {
-                                        crate::ui::controls::observe_notice(
-                                            ui.ctx(),
-                                            ("plugin-node-error", &entry.path, &node.type_id),
-                                            "插件节点检查失败",
-                                            crate::ui::controls::DialogIcon::Error,
-                                            entry
-                                                .node_errors
-                                                .get(&node.type_id)
-                                                .map(String::as_str),
-                                        );
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(&node.name);
                                             ui.weak(&node.description);
                                         });
+                                        if let Some(err) = entry.node_errors.get(&node.type_id) {
+                                            ui.indent((&node.type_id, "err"), |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!("· {err}"))
+                                                            .size(crate::ui::theme::SMALL)
+                                                            .color(crate::ui::theme::RED),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                            });
+                                        }
                                     }
                                     ui.add(
                                         egui::Label::new(
@@ -481,9 +509,6 @@ impl Manager {
                                             .weak(),
                                         )
                                         .truncate(),
-                                    )
-                                    .on_hover_text(
-                                        m.path.file_name().unwrap_or_default().to_string_lossy(),
                                     );
                                 }
                                 ui.add(
@@ -493,8 +518,7 @@ impl Manager {
                                             .weak(),
                                     )
                                     .truncate(),
-                                )
-                                .on_hover_text(entry.path.display().to_string());
+                                );
                             });
                     }
                     ui.painter().hline(
@@ -523,6 +547,7 @@ impl Manager {
                     path,
                     original,
                     document,
+                    had_focus: false,
                 })
             })();
             match result {
@@ -540,19 +565,16 @@ impl Manager {
         let mut save = false;
         let mut cancel = false;
         let capturing_before = super::parameters::capturing(ui.ctx());
-        let popup_before = ui.ctx().any_popup_open();
+        super::parameters::clear_capture_frame(ui.ctx());
+        let popup_before = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().any_popup_open();
+        let had_focus = edit.had_focus;
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(
-                    edit.document
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("模块配置"),
-                )
-                .size(crate::ui::theme::DIALOG_TITLE)
-                .strong(),
-            );
+            let name = edit
+                .document
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("模块配置");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 save = ui
                     .add_sized(
@@ -563,9 +585,19 @@ impl Manager {
                 cancel |= ui
                     .add_sized(
                         [72.0, crate::ui::controls::HEIGHT],
-                        egui::Button::new("取消"),
+                        crate::ui::controls::secondary("取消"),
                     )
                     .clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(name)
+                                .size(crate::ui::theme::DIALOG_TITLE)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                });
             });
         });
         ui.weak(
@@ -594,13 +626,17 @@ impl Manager {
         });
         if !capturing_before
             && !popup_before
+            && !had_focus
             && !super::parameters::capturing(ui.ctx())
+            && !egui::Popup::is_any_open(ui.ctx())
             && !ui.ctx().any_popup_open()
+            && !ui.ctx().egui_wants_keyboard_input()
             && ui.ctx().memory(|m| m.top_modal_layer().is_none())
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             cancel = true;
         }
+        edit.had_focus = ui.ctx().egui_wants_keyboard_input();
         if save {
             let result =
                 super::settings::write(&edit.path, &edit.original, &edit.document["config"]);

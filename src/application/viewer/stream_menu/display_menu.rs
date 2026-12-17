@@ -134,107 +134,124 @@ impl DisplayMenu {
             ui.label(RichText::new(name).size(theme::SMALL).color(MUTED));
         });
         ui.add_space(theme::MENU_GROUP_GAP);
-        ui.add_enabled_ui(
-            snapshot.ready && snapshot.display_settings_supported,
-            |ui| {
-                let selected = self.request.resolution.unwrap_or(resolution_base);
-                let (response, apply_resolution, cancel_resolution) = controls::setting_row(
+        let has_resolutions = !info.modes.is_empty()
+            || (snapshot.topology_support.resolution_conversion
+                && (info.initial.is_some() || local_size.is_some()));
+        let res_enabled =
+            snapshot.ready && snapshot.display_settings_supported && has_resolutions;
+        let res_disabled_hint = if !snapshot.ready {
+            "正在等待连接就绪"
+        } else if !snapshot.display_settings_supported {
+            "当前被控端不支持远程调整分辨率"
+        } else {
+            "当前显示器未上报可选分辨率"
+        };
+        ui.add_enabled_ui(res_enabled, |ui| {
+            let selected = self.request.resolution.unwrap_or(resolution_base);
+            let (response, apply_resolution, cancel_resolution) = controls::setting_row(
+                ui,
+                "分辨率",
+                &Self::resolution_label(selected, info),
+                self.request.resolution.is_some(),
+                resolution_pending,
+            );
+            let response = response.on_disabled_hover_text(res_disabled_hint);
+            egui::Popup::menu(&response).width(WIDTH).show(|ui| {
+                menu_style(ui);
+                if let Some(choice) = resolution_options(
                     ui,
-                    "分辨率",
-                    &Self::resolution_label(selected, info),
-                    self.request.resolution.is_some(),
-                    resolution_pending,
-                );
-                egui::Popup::menu(&response).width(WIDTH).show(|ui| {
-                    menu_style(ui);
-                    if let Some(choice) = resolution_options(
+                    info,
+                    local_size,
+                    selected,
+                    snapshot.topology_support.resolution_conversion,
+                ) {
+                    self.request.resolution = (choice != resolution_base).then_some(choice);
+                    self.error = None;
+                    ui.close();
+                }
+            });
+            if self.request.resolution.is_some() {
+                if cancel_resolution {
+                    self.request.resolution = None;
+                    self.error = None;
+                } else if apply_resolution {
+                    self.apply(
                         ui,
-                        info,
-                        local_size,
-                        selected,
-                        snapshot.topology_support.resolution_conversion,
-                    ) {
-                        self.request.resolution = (choice != resolution_base).then_some(choice);
+                        handle,
+                        screen_id,
+                        DisplayChangeRequest {
+                            resolution: self.request.resolution,
+                            dpi: None,
+                        },
+                    );
+                }
+            } else if cancel_resolution {
+                handle.cancel_display_change(screen_id);
+            }
+        });
+        ui.add_space(theme::MENU_GROUP_GAP);
+        let dpi_enabled =
+            snapshot.ready && snapshot.dpi_settings_supported && !info.dpis.is_empty();
+        let dpi_disabled_hint = if !snapshot.ready {
+            "正在等待连接就绪"
+        } else if !snapshot.dpi_settings_supported {
+            "当前被控端不支持远程调整 DPI 缩放"
+        } else {
+            "当前显示器未上报可选 DPI 缩放"
+        };
+        ui.add_enabled_ui(dpi_enabled, |ui| {
+            let selected = self.request.dpi.or(dpi_base);
+            let label = selected.map_or_else(|| "未提供".into(), |d| format!("{d}%"));
+            let (response, apply_dpi, cancel_dpi) = controls::setting_row(
+                ui,
+                "DPI 缩放",
+                &label,
+                self.request.dpi.is_some(),
+                dpi_pending,
+            );
+            let response = response.on_disabled_hover_text(dpi_disabled_hint);
+            egui::Popup::menu(&response).width(WIDTH).show(|ui| {
+                menu_style(ui);
+                for dpi in &info.dpis {
+                    if menu_row(
+                        ui,
+                        &format!("{dpi}%"),
+                        if *dpi == info.recommended_dpi {
+                            "推荐"
+                        } else {
+                            ""
+                        },
+                        Some(selected == Some(*dpi)),
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.request.dpi = (Some(*dpi) != dpi_base).then_some(*dpi);
                         self.error = None;
                         ui.close();
                     }
-                });
-                if self.request.resolution.is_some() {
-                    if cancel_resolution {
-                        self.request.resolution = None;
-                        self.error = None;
-                    } else if apply_resolution {
-                        self.apply(
-                            ui,
-                            handle,
-                            screen_id,
-                            DisplayChangeRequest {
-                                resolution: self.request.resolution,
-                                dpi: None,
-                            },
-                        );
-                    }
-                } else if cancel_resolution {
-                    handle.cancel_display_change(screen_id);
                 }
-                ui.add_space(theme::MENU_GROUP_GAP);
-                ui.add_enabled_ui(
-                    snapshot.dpi_settings_supported && !info.dpis.is_empty(),
-                    |ui| {
-                        let selected = self.request.dpi.or(dpi_base);
-                        let label = selected.map_or_else(|| "未提供".into(), |d| format!("{d}%"));
-                        let (response, apply_dpi, cancel_dpi) = controls::setting_row(
-                            ui,
-                            "DPI 缩放",
-                            &label,
-                            self.request.dpi.is_some(),
-                            dpi_pending,
-                        );
-                        egui::Popup::menu(&response).width(WIDTH).show(|ui| {
-                            menu_style(ui);
-                            for dpi in &info.dpis {
-                                if menu_row(
-                                    ui,
-                                    &format!("{dpi}%"),
-                                    if *dpi == info.recommended_dpi {
-                                        "推荐"
-                                    } else {
-                                        ""
-                                    },
-                                    Some(selected == Some(*dpi)),
-                                    true,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    self.request.dpi = (Some(*dpi) != dpi_base).then_some(*dpi);
-                                    self.error = None;
-                                    ui.close();
-                                }
-                            }
-                        });
-                        if self.request.dpi.is_some() {
-                            if cancel_dpi {
-                                self.request.dpi = None;
-                                self.error = None;
-                            } else if apply_dpi {
-                                self.apply(
-                                    ui,
-                                    handle,
-                                    screen_id,
-                                    DisplayChangeRequest {
-                                        resolution: None,
-                                        dpi: self.request.dpi,
-                                    },
-                                );
-                            }
-                        } else if cancel_dpi {
-                            handle.cancel_display_change(screen_id);
-                        }
-                    },
-                );
-            },
-        );
+            });
+            if self.request.dpi.is_some() {
+                if cancel_dpi {
+                    self.request.dpi = None;
+                    self.error = None;
+                } else if apply_dpi {
+                    self.apply(
+                        ui,
+                        handle,
+                        screen_id,
+                        DisplayChangeRequest {
+                            resolution: None,
+                            dpi: self.request.dpi,
+                        },
+                    );
+                }
+            } else if cancel_dpi {
+                handle.cancel_display_change(screen_id);
+            }
+        });
         if let Some(status) = status {
             crate::ui::controls::observe_notice(
                 ui.ctx(),
@@ -382,12 +399,20 @@ pub(super) fn context_menu(
     let enabled = snapshot.ready
         && snapshot.display_settings_supported
         && screen.is_some_and(|s| !s.display.modes.is_empty());
+    let res_disabled_hint = if !snapshot.ready {
+        "正在等待连接就绪"
+    } else if !snapshot.display_settings_supported {
+        "当前被控端不支持远程调整分辨率"
+    } else {
+        "当前显示器未上报可选分辨率"
+    };
     let mut error = None;
     ui.add_enabled_ui(enabled, |ui| {
         let detail = screen
             .map(|s| format!("{} × {}", s.width, s.height))
             .unwrap_or_default();
-        let response = menu_row(ui, "分辨率", &detail, None, enabled, true);
+        let response = menu_row(ui, "分辨率", &detail, None, enabled, true)
+            .on_disabled_hover_text(res_disabled_hint);
         egui::containers::menu::SubMenu::new().show(ui, &response, |ui| {
             menu_style(ui);
             ui.set_width(WIDTH);
@@ -445,11 +470,19 @@ pub(super) fn context_menu(
     let dpi_enabled = snapshot.ready
         && snapshot.dpi_settings_supported
         && screen.is_some_and(|s| !s.display.dpis.is_empty());
+    let dpi_disabled_hint = if !snapshot.ready {
+        "正在等待连接就绪"
+    } else if !snapshot.dpi_settings_supported {
+        "当前被控端不支持远程调整 DPI 缩放"
+    } else {
+        "当前显示器未上报可选 DPI 缩放"
+    };
     ui.add_enabled_ui(dpi_enabled, |ui| {
         let detail = screen
             .map(|s| format!("{}%", s.display.current_dpi))
             .unwrap_or_default();
-        let response = menu_row(ui, "DPI 缩放", &detail, None, dpi_enabled, true);
+        let response = menu_row(ui, "DPI 缩放", &detail, None, dpi_enabled, true)
+            .on_disabled_hover_text(dpi_disabled_hint);
         egui::containers::menu::SubMenu::new().show(ui, &response, |ui| {
             menu_style(ui);
             ui.set_width(WIDTH);

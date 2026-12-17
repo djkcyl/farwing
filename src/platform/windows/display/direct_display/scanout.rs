@@ -55,20 +55,6 @@ pub(crate) struct TargetSelector {
     pub target: u32,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct DirectDisplayTargetInfo {
-    #[allow(dead_code)]
-    pub device_interface_path: String,
-    #[allow(dead_code)]
-    pub adapter_luid: u64,
-    #[allow(dead_code)]
-    pub adapter_relative_id: u32,
-    #[allow(dead_code)]
-    pub connected: bool,
-    pub usage_kind: i32,
-}
-
 enum ScanoutCmd {
     UpdateContent(DirectContent),
     Reacquire,
@@ -158,44 +144,6 @@ fn init_com_mta() -> ComGuard {
 fn adapter_luid_u64(adapter: &DisplayAdapter) -> Result<u64> {
     let id = adapter.Id()?;
     Ok((u64::from(id.HighPart as u32) << 32) | u64::from(id.LowPart))
-}
-
-/// Read-only enumeration of all `Windows.Devices.Display.Core::DisplayTarget` objects
-/// visible to the current process, useful for capability probes and diagnostics.
-#[cfg(test)]
-pub(crate) fn enumerate_targets_readonly() -> Result<Vec<DirectDisplayTargetInfo>> {
-    let _com = init_com_mta();
-    let manager = DisplayManager::Create(DisplayManagerOptions::None)
-        .context("创建 Windows DisplayManager 失败")?;
-    let targets = manager
-        .GetCurrentTargets()
-        .context("枚举 DisplayManager 目标失败")?;
-    let mut out = Vec::new();
-    for target in targets {
-        let path = target
-            .DeviceInterfacePath()
-            .map(|h| h.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let adapter_luid = target
-            .Adapter()
-            .and_then(|a| {
-                let id = a.Id()?;
-                Ok((u64::from(id.HighPart as u32) << 32) | u64::from(id.LowPart))
-            })
-            .unwrap_or(0);
-        let adapter_relative_id = target.AdapterRelativeId().unwrap_or(0);
-        let connected = target.IsConnected().unwrap_or(false);
-        let usage_kind = target.UsageKind().map(|u| u.0).unwrap_or(-1);
-        out.push(DirectDisplayTargetInfo {
-            device_interface_path: path,
-            adapter_luid,
-            adapter_relative_id,
-            connected,
-            usage_kind,
-        });
-    }
-    let _ = manager.Close();
-    Ok(out)
 }
 
 struct AdapterRuntime {

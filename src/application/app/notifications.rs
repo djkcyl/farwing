@@ -514,6 +514,10 @@ impl Center {
         self.claimed.retain(|t| self.targets.contains_key(t));
         self.preview.retain(|t| self.targets.contains_key(t));
         self.cards = cards;
+        self.worker.update(&self.cards);
+    }
+
+    fn present(&mut self) {
         let shown = self
             .cards
             .iter()
@@ -524,7 +528,6 @@ impl Center {
             .cloned()
             .collect();
         *lock(&self.view) = shown;
-        self.worker.update(&self.cards);
         if !lock(&self.view).is_empty()
             && !self.alive.load(Ordering::Acquire)
             && !self.opening.swap(true, Ordering::AcqRel)
@@ -754,5 +757,6 @@ impl DeviceCenterApp {
                 }
             }
         }
+        self.notifications.present();
     }
 }

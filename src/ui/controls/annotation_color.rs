@@ -8,7 +8,6 @@ struct Editor {
     hsv: HsvaGamma,
     rgb: [u8; 3],
     hex: String,
-    invalid_hex: bool,
 }
 impl Editor {
     fn new(rgb: [u8; 3]) -> Self {
@@ -16,7 +15,6 @@ impl Editor {
             hsv: Color32::from_rgb(rgb[0], rgb[1], rgb[2]).into(),
             rgb,
             hex: hex(rgb),
-            invalid_hex: false,
         }
     }
     fn set_rgb(&mut self, rgb: [u8; 3]) {
@@ -26,7 +24,6 @@ impl Editor {
         let c = Color32::from(self.hsv);
         self.rgb = [c.r(), c.g(), c.b()];
         self.hex = hex(self.rgb);
-        self.invalid_hex = false;
     }
 }
 fn hex(rgb: [u8; 3]) -> String {
@@ -98,6 +95,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
             );
         });
     });
+    let mut picked_by_control = false;
     let (r, response) = ui.allocate_exact_size(
         vec2(width, theme::ANNOTATION_COLOR_PLANE_HEIGHT),
         Sense::click_and_drag(),
@@ -106,6 +104,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
         editor.hsv.s = ((p.x - r.left()) / r.width()).clamp(0., 1.);
         editor.hsv.v = (1. - (p.y - r.top()) / r.height()).clamp(0., 1.);
         editor.apply_hsv();
+        picked_by_control = true;
     }
     let mut mesh = egui::Mesh::default();
     for y in 0..16 {
@@ -148,6 +147,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
     if let Some(p) = drag_position(&response) {
         editor.hsv.h = ((p.x - r.left()) / r.width()).clamp(0., 1.);
         editor.apply_hsv();
+        picked_by_control = true;
     }
     let mut mesh = egui::Mesh::default();
     for x in 0..48 {
@@ -229,60 +229,88 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
                 .suffix("%"),
         );
     });
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("HEX")
-                .size(theme::SMALL)
-                .color(theme::MUTED),
-        );
-        let response = ui.add(
-            super::singleline(&mut editor.hex, theme::COMPACT_HEIGHT)
-                .desired_width(width - 40.)
-                .char_limit(7)
-                .font(egui::FontId::monospace(theme::COMPACT_TEXT)),
-        );
-        if response.lost_focus()
-            || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-        {
-            let text = editor.hex.trim().trim_start_matches('#');
-            if let Ok(value) = u32::from_str_radix(text, 16)
-                && text.len() == 6
-            {
-                editor.set_rgb([(value >> 16) as u8, (value >> 8) as u8, value as u8]);
-            } else {
-                editor.invalid_hex = true;
-            }
-        }
-    });
-    crate::ui::controls::observe_notice(
-        ui.ctx(),
-        "annotation-color-error",
-        "颜色格式无效",
-        crate::ui::controls::DialogIcon::Error,
-        editor.invalid_hex.then_some("请输入六位十六进制颜色"),
-    );
+    let hex_response = ui
+        .horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("HEX")
+                    .size(theme::SMALL)
+                    .color(theme::MUTED),
+            );
+            ui.add(
+                super::singleline(&mut editor.hex, theme::COMPACT_HEIGHT)
+                    .desired_width(width - 40.)
+                    .char_limit(7)
+                    .font(egui::FontId::monospace(theme::COMPACT_TEXT)),
+            )
+        })
+        .inner;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.;
         for preset in theme::ANNOTATION_COLORS {
             let (r, response) = ui.allocate_exact_size(vec2(32., 26.), Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hex = format!("#{:02X}{:02X}{:02X}", preset[0], preset[1], preset[2]);
+            let selected = editor.rgb == preset;
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &hex)
+            });
             ui.painter().rect_filled(
                 r.shrink2(vec2(2., 3.)),
                 theme::CONTROL_RADIUS,
                 Color32::from_rgb(preset[0], preset[1], preset[2]),
             );
-            if editor.rgb == preset {
+            if selected || response.hovered() {
                 ui.painter().rect_stroke(
                     r,
                     theme::CONTROL_RADIUS,
-                    Stroke::new(1., theme::TEXT),
+                    Stroke::new(
+                        1.,
+                        if selected {
+                            theme::TEXT
+                        } else {
+                            theme::BORDER_FOCUS
+                        },
+                    ),
                     egui::StrokeKind::Inside,
                 );
             }
-            if response.clicked() {
+            if response.on_hover_text(&hex).clicked() {
                 editor.set_rgb(preset);
+                picked_by_control = true;
             }
         }
     });
+    if !picked_by_control {
+        if hex_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            editor.hex = hex(editor.rgb);
+        } else if hex_response.lost_focus() {
+            let text = editor.hex.trim().trim_start_matches('#');
+            if let Ok(value) = u32::from_str_radix(text, 16)
+                && text.len() == 6
+            {
+                let parsed = [(value >> 16) as u8, (value >> 8) as u8, value as u8];
+                if parsed != editor.rgb {
+                    editor.set_rgb(parsed);
+                } else {
+                    editor.hex = hex(editor.rgb);
+                }
+            } else {
+                editor.hex = hex(editor.rgb);
+                crate::ui::controls::notice(
+                    ui.ctx(),
+                    "annotation-color-error",
+                    "颜色格式无效",
+                    crate::ui::controls::DialogIcon::Error,
+                    "请输入六位十六进制颜色",
+                );
+            }
+        } else if !hex_response.has_focus() {
+            let expected = hex(editor.rgb);
+            if editor.hex != expected {
+                editor.hex = expected;
+            }
+        }
+    }
     *rgb = editor.rgb;
     ui.data_mut(|d| d.insert_temp(id, editor));
 }

@@ -22,22 +22,30 @@ fn text(
     job.wrap.break_anywhere = true;
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
-fn label(ui: &mut Ui, rect: Rect, galley: Arc<egui::Galley>) {
+fn label(ui: &mut Ui, rect: Rect, galley: Arc<egui::Galley>, show_elided_tooltip: bool) {
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(rect)
             .layout(Layout::top_down(Align::Min)),
     );
-    child.add(egui::Label::new(galley).selectable(false));
+    child.add(
+        egui::Label::new(galley)
+            .selectable(false)
+            .show_tooltip_when_elided(show_elided_tooltip),
+    );
 }
 fn line(ui: &mut Ui, value: &str, size: f32, color: egui::Color32, rows: usize) {
     if value.is_empty() {
         return;
     }
     let galley = text(ui, value, size, color, ui.available_width(), rows);
-    let (rect, _) =
+    let elided = galley.elided;
+    let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
-    label(ui, rect, galley);
+    label(ui, rect, galley, false);
+    if elided {
+        response.on_hover_text(value);
+    }
 }
 fn button(ui: &mut Ui, rect: Rect, title: &str, kind: ButtonKind, enabled: bool) -> bool {
     let mut child = ui.new_child(
@@ -47,17 +55,30 @@ fn button(ui: &mut Ui, rect: Rect, title: &str, kind: ButtonKind, enabled: bool)
     );
     child.spacing_mut().interact_size.y = theme::NOTIFICATION_ACTION_HEIGHT;
     child.spacing_mut().button_padding = vec2(8., 3.);
-    let mut button = egui::Button::new(RichText::new(title).size(theme::SMALL).color(
-        if matches!(kind, ButtonKind::Danger) {
-            theme::RED
-        } else {
-            theme::TEXT
-        },
-    ))
-    .min_size(rect.size());
     if matches!(kind, ButtonKind::Primary) {
-        button = button.fill(theme::ACCENT).stroke(egui::Stroke::NONE);
+        return child
+            .add_enabled(
+                enabled,
+                super::primary(title)
+                    .min_size(rect.size())
+                    .text_size(theme::SMALL)
+                    .truncate(),
+            )
+            .clicked();
     }
+    if matches!(kind, ButtonKind::Danger) {
+        return child
+            .add_enabled(
+                enabled,
+                super::danger(title)
+                    .min_size(rect.size())
+                    .text_size(theme::SMALL)
+                    .truncate(),
+            )
+            .clicked();
+    }
+    let button = egui::Button::new(RichText::new(title).size(theme::SMALL).color(theme::TEXT))
+        .min_size(rect.size());
     child.add_enabled(enabled, button).clicked()
 }
 fn header(ui: &mut Ui, card: &Card) -> bool {
@@ -80,7 +101,7 @@ fn header(ui: &mut Ui, card: &Card) -> bool {
             ),
             galley.size(),
         );
-        label(ui, r, galley);
+        label(ui, r, galley, false);
         end = r.left() - theme::NOTIFICATION_ACTION_GAP;
     }
     let mut logo = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
@@ -97,6 +118,7 @@ fn header(ui: &mut Ui, card: &Card) -> bool {
             galley.size(),
         ),
         galley,
+        true,
     );
     dismiss
 }

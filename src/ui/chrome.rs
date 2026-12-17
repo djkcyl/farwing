@@ -118,12 +118,12 @@ pub(crate) fn window_title_bar_alert(
             crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT,
         ),
     );
-    let (caption_rect, controls_rect) = title_regions(
-        rect,
-        window
-            .enabled_buttons()
-            .contains(winit::window::WindowButtons::MAXIMIZE),
-    );
+    let can_maximize = window.fullscreen().is_some()
+        || (window.is_resizable()
+            && window
+                .enabled_buttons()
+                .contains(winit::window::WindowButtons::MAXIMIZE));
+    let (caption_rect, controls_rect) = title_regions(rect, can_maximize);
     let drag = ui.interact(
         caption_rect,
         ui.id().with("window-title-drag"),
@@ -160,7 +160,8 @@ pub(crate) fn window_title_bar_alert(
                 .size(crate::ui::theme::SMALL)
                 .color(crate::ui::theme::TEXT),
         )
-        .truncate(),
+        .truncate()
+        .show_tooltip_when_elided(tooltips),
     );
     if let Some(alert) = alert {
         let margin = crate::ui::theme::WINDOW_TITLE_MARGIN;
@@ -171,7 +172,24 @@ pub(crate) fn window_title_bar_alert(
         let inset = (brand_rect.right() - centered.left())
             .max(centered.right() - controls_rect.left())
             + crate::ui::theme::CONTROLLED_TITLE_GAP;
-        paint_title_alert(ui, alert, centered.shrink2(egui::vec2(inset, 0.0)));
+        let symmetric = centered.shrink2(egui::vec2(inset, 0.0));
+        let available = egui::Rect::from_min_max(
+            egui::pos2(
+                brand_rect.right() + crate::ui::theme::CONTROLLED_TITLE_GAP,
+                rect.top(),
+            ),
+            egui::pos2(
+                controls_rect.left() - crate::ui::theme::CONTROLLED_TITLE_GAP,
+                rect.bottom(),
+            ),
+        );
+        if let Some(alert_rect) = paint_title_alert(ui, alert, symmetric, available)
+            && tooltips
+            && ui.rect_contains_pointer(alert_rect)
+            && !drag.dragged()
+        {
+            drag.on_hover_text_at_pointer(format!("{} · {}", alert.source, alert.duration));
+        }
     }
     let mut controls = ui.new_child(
         egui::UiBuilder::new()
@@ -184,22 +202,37 @@ pub(crate) fn window_title_bar_alert(
     close
 }
 
-pub(crate) fn paint_title_alert(ui: &egui::Ui, alert: &TitleBarAlert, rect: egui::Rect) {
-    if rect.width() <= 0.0 {
-        return;
+pub(crate) fn paint_title_alert(
+    ui: &egui::Ui,
+    alert: &TitleBarAlert,
+    symmetric: egui::Rect,
+    available: egui::Rect,
+) -> Option<egui::Rect> {
+    if available.width() <= 0.0 {
+        return None;
     }
     let color = crate::ui::theme::CONTROLLED_TITLE_TEXT;
     let font = egui::FontId::proportional(crate::ui::theme::COMPACT_TEXT);
     let suffix =
         ui.painter()
             .layout_no_wrap(format!("  ·  {}", alert.duration), font.clone(), color);
+    let unwrapped = ui
+        .painter()
+        .layout_no_wrap(alert.source.clone(), font.clone(), color);
+    let rect = if symmetric.width() > 0.0
+        && unwrapped.size().x + suffix.size().x <= symmetric.width()
+    {
+        symmetric
+    } else {
+        available
+    };
     let width = (rect.width() - suffix.size().x).max(0.0);
     let mut job = egui::text::LayoutJob::simple(alert.source.clone(), font, color, width);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let source = ui.painter().layout_job(job);
     let total = source.size().x + suffix.size().x;
-    let x = rect.center().x - total / 2.0;
+    let x = (rect.center().x - total / 2.0).max(rect.left());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.galley(
         egui::pos2(x, rect.center().y - source.size().y / 2.0),
@@ -211,6 +244,10 @@ pub(crate) fn paint_title_alert(ui: &egui::Ui, alert: &TitleBarAlert, rect: egui
         suffix,
         color,
     );
+    Some(egui::Rect::from_min_max(
+        egui::pos2(x, rect.top()),
+        egui::pos2((x + total).min(rect.right()), rect.bottom()),
+    ))
 }
 
 fn title_regions(rect: egui::Rect, maximize: bool) -> (egui::Rect, egui::Rect) {
@@ -277,9 +314,11 @@ fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bo
     if minimize.clicked() {
         window.set_minimized(true);
     }
-    if window
-        .enabled_buttons()
-        .contains(winit::window::WindowButtons::MAXIMIZE)
+    if window.fullscreen().is_some()
+        || (window.is_resizable()
+            && window
+                .enabled_buttons()
+                .contains(winit::window::WindowButtons::MAXIMIZE))
     {
         let maximize = title_icon_button(
             ui,
@@ -483,6 +522,14 @@ pub(crate) fn resize_regions(
         (
             egui::Rect::from_min_max(
                 egui::pos2(rect.max.x - corner, rect.min.y),
+                egui::pos2(rect.max.x, rect.min.y + edge),
+            ),
+            ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(rect.max.x - edge, rect.min.y + edge),
                 egui::pos2(rect.max.x, rect.min.y + corner),
             ),
             ResizeDirection::NorthEast,
@@ -603,10 +650,22 @@ pub(crate) fn update_nonmodal_window_move(
     if response.drag_started() {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
-            && let Ok(origin) = window.outer_position()
+            && let Ok(mut origin) = window.outer_position()
         {
             if window.is_maximized() {
+                let max_width = f64::from(window.outer_size().width.max(1));
+                let ratio = (f64::from(cursor.x - origin.x) / max_width).clamp(0.0, 1.0);
                 window.set_maximized(false);
+                let restored_width = window.outer_size().width.max(1) as i32;
+                let max_offset = (restored_width - 120).max(16);
+                let offset_x = ((ratio * f64::from(restored_width)).round() as i32)
+                    .clamp(16, max_offset);
+                let caption_center = (title_bar_height_pixels(window) as i32 / 2).max(12);
+                origin = constrain_drag_position(
+                    PhysicalPosition::new(cursor.x - offset_x, cursor.y - caption_center),
+                    cursor,
+                );
+                window.set_outer_position(origin);
             }
             state.start = Some((cursor, origin));
             tracing::debug!(x = origin.x, y = origin.y, "local title drag started");

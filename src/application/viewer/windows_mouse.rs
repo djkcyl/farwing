@@ -903,6 +903,7 @@ impl WindowMouse {
             || mode == MouseMode::View
             || control.drag_drop().interactive()
             || menu_open
+            || egui::Popup::is_any_open(context)
             || context.any_popup_open()
             || context.memory(|m| m.top_modal_layer().is_some())
             || context.text_edit_focused()

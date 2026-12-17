@@ -132,6 +132,10 @@ impl UiPresenter {
         })
     }
 
+    pub(crate) fn is_attached(&self) -> bool {
+        self.attached
+    }
+
     pub(crate) fn resize(&mut self, size: PhysicalSize<u32>) -> Result<()> {
         if size.width > 0 && size.height > 0 {
             self.requested_size = size;

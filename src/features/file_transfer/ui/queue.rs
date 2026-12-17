@@ -112,6 +112,7 @@ pub(super) fn show(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(counts[2] > 0, controls::quiet_button("清除已完成"))
+                    .on_disabled_hover_text("暂无已完成的传输任务")
                     .clicked()
                 {
                     action = Some(Action::Command(Command::ClearCompleted));
@@ -125,6 +126,11 @@ pub(super) fn show(
                         s.connected && counts[1] + counts[3] > 0,
                         controls::quiet_button("全部继续"),
                     )
+                    .on_disabled_hover_text(if !s.connected {
+                        "当前未连接，无法继续传输"
+                    } else {
+                        "没有已暂停或失败的传输任务"
+                    })
                     .clicked()
                 {
                     action = Some(Action::Command(Command::ResumeAll));

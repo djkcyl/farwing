@@ -35,13 +35,17 @@ impl Manager {
     }
     /// 协助链接的接管与交回都不需要提权，也不该拖累服务安装：注册失败只提示，
     /// 服务照装——程序本体还在，链接随时能改。
-    fn apply_link_takeover(&mut self) {
+    fn apply_link_takeover(&mut self, ctx: Option<&egui::Context>) {
         let result = if self.link_takeover() {
             crate::platform::windows::assist_link::enable()
         } else {
             crate::platform::windows::assist_link::disable()
         };
         if let Err(error) = result {
+            self.takeover_links = None;
+            if let Some(ctx) = ctx {
+                crate::ui::controls::clear_notice(ctx, "component-error");
+            }
             self.error = Some(format!("注册 uuremote:// 协助链接失败：{error:#}"));
         }
     }
@@ -104,7 +108,7 @@ impl Manager {
                             self.reboot |= reboot;
                             self.completed = true;
                             if kind == Kind::Suite && operation == Operation::Install {
-                                self.apply_link_takeover();
+                                self.apply_link_takeover(None);
                             }
                             self.handoff = kind == Kind::Suite
                                 && operation == Operation::Install
@@ -172,29 +176,58 @@ impl Manager {
         section(ui, "服务管理");
         if self.status.as_ref().is_some_and(|s| s.installed) {
             let mut takeover = self.link_takeover();
-            if ui
-                .add_enabled(
-                    self.pending.is_none(),
-                    egui::Checkbox::new(&mut takeover, "用 OpenUUYC 打开 UU 远程协助邀请链接"),
-                )
-                .changed()
-            {
-                self.takeover_links = Some(takeover);
-                self.error = None;
-                self.apply_link_takeover();
-            }
+            form_row(
+                ui,
+                "远程协助邀请链接",
+                "使用 OpenUUYC 打开 uuremote:// 邀请链接",
+                |ui| {
+                    if ui
+                        .add_enabled_ui(self.pending.is_none(), |ui| {
+                            crate::ui::controls::switch(ui, &mut takeover)
+                        })
+                        .inner
+                        .on_disabled_hover_text("正在执行服务维护，请稍候")
+                        .changed()
+                    {
+                        self.takeover_links = Some(takeover);
+                        self.error = None;
+                        self.apply_link_takeover(Some(ui.ctx()));
+                    }
+                },
+            );
         }
-        let label = self
-            .status
-            .as_ref()
-            .map_or("正在检查…", |s| s.label.as_str());
+        let check_failed =
+            self.status.is_none() && self.error.is_some() && self.pending.is_none();
+        let label = if check_failed {
+            "检查失败"
+        } else {
+            self.status
+                .as_ref()
+                .map_or("正在检查…", |s| s.label.as_str())
+        };
         let removable = self.status.as_ref().is_some_and(|s| s.removable);
+        let service_disabled_hint = if active {
+            "请先结束本机被控会话"
+        } else if self.reboot {
+            "组件变更将在重启 Windows 后生效"
+        } else if self.pending.is_some() {
+            "正在执行服务维护，请稍候"
+        } else if check_failed {
+            "无法获取常驻服务状态，请先点击重试"
+        } else {
+            "常驻服务尚未安装"
+        };
+        let mut retry_status = false;
         form_row(ui, "常驻服务", label, |ui| {
+            if check_failed && ui.add(crate::ui::controls::secondary("重试")).clicked() {
+                retry_status = true;
+            }
             if ui
                 .add_enabled(
                     removable && !active && !self.reboot && self.pending.is_none(),
-                    egui::Button::new("修复安装"),
+                    crate::ui::controls::secondary("修复安装"),
                 )
+                .on_disabled_hover_text(service_disabled_hint)
                 .clicked()
             {
                 self.confirm = Some(Operation::Install);
@@ -202,19 +235,18 @@ impl Manager {
             if ui
                 .add_enabled(
                     removable && !active && !self.reboot && self.pending.is_none(),
-                    egui::Button::new("卸载服务"),
+                    crate::ui::controls::secondary("卸载服务"),
                 )
-                .on_disabled_hover_text(if active {
-                    "请先结束本机被控会话"
-                } else {
-                    "服务未安装或正在处理"
-                })
+                .on_disabled_hover_text(service_disabled_hint)
                 .clicked()
             {
                 self.removal = Default::default();
                 self.confirm = Some(Operation::Uninstall);
             }
         });
+        if retry_status {
+            self.work(None, ui.ctx().clone());
+        }
         self.audio_management(ui, active);
     }
     fn audio_management(&mut self, ui: &mut egui::Ui, active: bool) {
@@ -231,17 +263,25 @@ impl Manager {
             Some(Err(error)) => format!("检查失败：{error}"),
             None => "正在检查…".into(),
         };
+        let audio_disabled_hint = if active {
+            "请先结束本机被控会话"
+        } else if self.pending.is_some() {
+            "正在执行组件维护，请稍候"
+        } else {
+            "虚拟声卡尚未安装"
+        };
         form_row(ui, "虚拟声卡", &label, |ui| {
             if !audio.is_some_and(|status| status.ready)
                 && ui
                     .add_enabled(
                         !active && self.pending.is_none(),
-                        egui::Button::new(if installed {
+                        crate::ui::controls::secondary(if installed {
                             "更新驱动"
                         } else {
                             "安装驱动"
                         }),
                     )
+                    .on_disabled_hover_text(audio_disabled_hint)
                     .clicked()
             {
                 self.audio_confirm = Some(Operation::Install);
@@ -249,8 +289,9 @@ impl Manager {
             if ui
                 .add_enabled(
                     !active && self.pending.is_none() && removable,
-                    egui::Button::new("卸载驱动"),
+                    crate::ui::controls::secondary("卸载驱动"),
                 )
+                .on_disabled_hover_text(audio_disabled_hint)
                 .clicked()
             {
                 self.audio_confirm = Some(Operation::Uninstall);
@@ -284,8 +325,20 @@ impl Manager {
                     ui.label(if operation == Operation::Install {
                         "安装 OpenUUYC 虚拟扬声器和虚拟麦克风。此构建使用测试签名驱动，需要在允许测试驱动的启动环境中安装；是否允许加载由 Windows 判断。"
                     } else { "移除 OpenUUYC 虚拟扬声器和虚拟麦克风。请先关闭正在使用它们的应用。" });
-                    let (yes, close) = crate::ui::controls::dialog_actions(ui,
-                        Some(crate::ui::controls::DialogAction::new(title).enabled(!active && self.pending.is_none())), Some("取消"));
+                    let (yes, close) = crate::ui::controls::dialog_actions(
+                        ui,
+                        Some(
+                            crate::ui::controls::DialogAction::new(title)
+                                .enabled(!active && self.pending.is_none())
+                                .danger(operation == Operation::Uninstall)
+                                .disabled_hint(if active {
+                                    "请先结束本机被控会话"
+                                } else {
+                                    "正在执行组件维护，请稍候"
+                                }),
+                        ),
+                        Some("取消"),
+                    );
                     accepted = yes;
                     dismissed |= close;
                 });
@@ -343,7 +396,15 @@ impl Manager {
             let mut dismiss = false;
             let result = egui::Modal::new(egui::Id::new("component-confirm")).frame(crate::ui::controls::dialog_frame()).show(ctx, |ui| {
                 ui.set_width(480.0);
-                let verb = if operation == Operation::Uninstall { "卸载服务" } else if self.status.as_ref().is_some_and(|s| s.installed) { "更新服务" } else { "安装服务" };
+                let verb = if operation == Operation::Uninstall {
+                    "卸载服务"
+                } else if self.status.as_ref().is_some_and(|s| s.installed && s.ready) {
+                    "修复安装"
+                } else if self.status.as_ref().is_some_and(|s| s.installed) {
+                    "更新服务"
+                } else {
+                    "安装服务"
+                };
                 dismiss = crate::ui::controls::dialog_header(ui,verb,crate::ui::controls::DialogIcon::Warning,true);
                 if operation == Operation::Install {
                     ui.label("安装被控服务、输入驱动及虚拟显示驱动，登录后自动启动托盘。允许被控时，重启后无需登录 Windows 即可连接。");
@@ -371,8 +432,43 @@ impl Manager {
                     ui.checkbox(&mut self.removal.remove_audio_driver, "同时卸载 OpenUUYC 虚拟声卡" );
                     ui.label("保留程序本体、当前账号和设置，仍可在普通桌面以便携模式使用。");
                 }
-                for (kind,status) in &self.components { ui.horizontal(|ui| { ui.label(kind.label()); ui.label(match status { Ok(s) => s.label.as_str(), Err(e) => e.as_str() }); }); }
-                let (yes, close) = crate::ui::controls::dialog_actions(ui,Some(crate::ui::controls::DialogAction::new(verb).enabled(!active && self.pending.is_none())),Some("取消")); accepted = yes; dismiss |= close;
+                for (kind, status) in &self.components {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(kind.label());
+                        match status {
+                            Ok(s) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(s.label.as_str()).color(MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Err(e) => {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(e.as_str()).color(RED))
+                                        .wrap(),
+                                );
+                            }
+                        }
+                    });
+                }
+                let (yes, close) = crate::ui::controls::dialog_actions(
+                    ui,
+                    Some(
+                        crate::ui::controls::DialogAction::new(verb)
+                            .enabled(!active && self.pending.is_none())
+                            .danger(operation == Operation::Uninstall)
+                            .disabled_hint(if active {
+                                "请先结束本机被控会话"
+                            } else {
+                                "正在执行服务维护，请稍候"
+                            }),
+                    ),
+                    Some("取消"),
+                );
+                accepted = yes;
+                dismiss |= close;
             });
             if accepted {
                 self.confirm = None;
@@ -402,7 +498,7 @@ impl DeviceCenterApp {
             && self.needs_login()
             && !self.logout_pending
         {
-            self.begin_login();
+            self.begin_login(ctx);
         }
         if self.needs_login() || self.logout_pending {
             self.center_ui.components.confirm = None;

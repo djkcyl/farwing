@@ -81,6 +81,7 @@ pub(super) struct UpdateCheck {
     pub state: State,
     pub dialog_open: bool,
     notified_version: Option<String>,
+    notified_ready_version: Option<String>,
     pending: Option<Receiver<Result<State>>>,
     cancel: Option<oneshot::Sender<()>>,
     download_rx: Option<Receiver<download::DownloadEvent>>,
@@ -105,6 +106,7 @@ impl UpdateCheck {
             state: State::Checking,
             dialog_open: false,
             notified_version: None,
+            notified_ready_version: None,
             pending: None,
             cancel: None,
             download_rx: None,
@@ -172,6 +174,7 @@ impl UpdateCheck {
         if enabled
             && let State::Available { info, .. } = &self.state
             && info.asset.is_some()
+            && openuuyc_bootstrap::release::official_public_key().is_some()
         {
             self.start_download(true, ctx);
         }
@@ -188,6 +191,7 @@ impl UpdateCheck {
         self.settings_error = None;
         self.dialog_open = false;
         self.notified_version = None;
+        self.notified_ready_version = None;
         self.state = State::Checking;
         self.retry_at = Instant::now();
     }
@@ -263,12 +267,18 @@ impl UpdateCheck {
             && package::verify_signed_package(&cached, Some(env!("CARGO_PKG_VERSION")))
                 .is_ok_and(|env| env.version == info.version)
         {
+            let version = info.version.clone();
             self.state = State::ReadyToInstall {
-                info: info.clone(),
+                info,
                 package_path: cached,
                 apply_error: None,
             };
-            self.notify_once(&info.version);
+            if !silent {
+                self.notified_ready_version = Some(version);
+                self.dialog_open = true;
+            } else {
+                self.notify_ready_once(&version);
+            }
             return;
         }
         self.cancel_download_task();
@@ -350,6 +360,28 @@ impl UpdateCheck {
         }
     }
 
+    fn notify_ready_once(&mut self, version: &str) {
+        if self.notified_ready_version.as_deref() != Some(version) {
+            self.notified_ready_version = Some(version.to_owned());
+            self.notified_version = Some(version.to_owned());
+            self.dialog_open = true;
+        }
+    }
+
+    pub fn fail_apply(&mut self, error: String) {
+        if let State::Applying { info, .. } = &self.state {
+            let info = info.clone();
+            let path = package::cached_package_path(&info.version).unwrap_or_default();
+            self.apply_rx = None;
+            self.state = State::ReadyToInstall {
+                info,
+                package_path: path,
+                apply_error: Some(error),
+            };
+            self.dialog_open = true;
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         // 1. Poll release check
         if let Some(rx) = &self.pending {
@@ -369,7 +401,7 @@ impl UpdateCheck {
                 match &self.state {
                     State::ReadyToInstall { info, .. } => {
                         let version = info.version.clone();
-                        self.notify_once(&version);
+                        self.notify_ready_once(&version);
                     }
                     State::Available { info, .. } => {
                         let has_asset = info.asset.is_some();
@@ -391,13 +423,13 @@ impl UpdateCheck {
         // 2. Poll active download
         if let Some(rx) = self.download_rx.take() {
             let mut keep = true;
-            while let Ok(event) = rx.try_recv() {
-                match event {
-                    download::DownloadEvent::Progress {
+            loop {
+                match rx.try_recv() {
+                    Ok(download::DownloadEvent::Progress {
                         downloaded,
                         total,
                         bytes_per_sec,
-                    } => {
+                    }) => {
                         if let State::Downloading {
                             downloaded: d,
                             total: t,
@@ -412,26 +444,34 @@ impl UpdateCheck {
                             *speed = bytes_per_sec;
                         }
                     }
-                    download::DownloadEvent::Verifying => {
+                    Ok(download::DownloadEvent::Verifying) => {
                         if let State::Downloading { verifying, .. } = &mut self.state {
                             *verifying = true;
                         }
                     }
-                    download::DownloadEvent::Ready { path } => {
+                    Ok(download::DownloadEvent::Ready { path }) => {
                         keep = false;
                         self.download_cancel = None;
-                        if let State::Downloading { info, .. } = &self.state {
+                        if let State::Downloading { info, silent, .. } = &self.state {
                             let info = info.clone();
+                            let silent = *silent;
                             let version = info.version.clone();
                             self.state = State::ReadyToInstall {
                                 info,
                                 package_path: path,
                                 apply_error: None,
                             };
-                            self.notify_once(&version);
+                            if !silent {
+                                self.notified_ready_version = Some(version.clone());
+                                self.notified_version = Some(version);
+                                self.dialog_open = true;
+                            } else {
+                                self.notify_ready_once(&version);
+                            }
                         }
+                        break;
                     }
-                    download::DownloadEvent::Cancelled => {
+                    Ok(download::DownloadEvent::Cancelled) => {
                         keep = false;
                         self.download_cancel = None;
                         if let State::Downloading { info, .. } = &self.state {
@@ -440,8 +480,9 @@ impl UpdateCheck {
                                 download_error: None,
                             };
                         }
+                        break;
                     }
-                    download::DownloadEvent::Failed(message) => {
+                    Ok(download::DownloadEvent::Failed(message)) => {
                         keep = false;
                         self.download_cancel = None;
                         if let State::Downloading { info, silent, .. } = &self.state {
@@ -456,8 +497,31 @@ impl UpdateCheck {
                                 // Silent download failed (e.g. GitHub network or unsigned build):
                                 // still notify user once so they can retry or use browser download.
                                 self.notify_once(&version);
+                            } else {
+                                self.dialog_open = true;
                             }
                         }
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep = false;
+                        self.download_cancel = None;
+                        if let State::Downloading { info, silent, .. } = &self.state {
+                            let info = info.clone();
+                            let silent = *silent;
+                            let version = info.version.clone();
+                            self.state = State::Available {
+                                info,
+                                download_error: Some("下载任务意外中断，请重试。".into()),
+                            };
+                            if silent {
+                                self.notify_once(&version);
+                            } else {
+                                self.dialog_open = true;
+                            }
+                        }
+                        break;
                     }
                 }
             }

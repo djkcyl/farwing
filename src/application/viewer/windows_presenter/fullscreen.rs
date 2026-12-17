@@ -61,12 +61,15 @@ impl FullscreenChrome {
         let menu_open = bar.stream_control_ui.open
             || bar.privacy_panel.open
             || *bar.plugin_menu_open
+            || egui::Popup::is_any_open(ctx)
             || ctx.any_popup_open()
             || ctx.memory(|m| m.top_modal_layer().is_some());
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
         let busy = menu_open
             || bar.screens.is_pending()
             || bar.screens.error.is_some()
-            || ctx.input(|i| i.pointer.any_down());
+            || ctx.dragged_id().is_some()
+            || (hovering && pointer_down);
         if hovering || busy {
             self.last_used = Some(now);
         }
@@ -110,7 +113,12 @@ impl FullscreenChrome {
                     // explicitly narrow top-edge activation strip.
                     let inside =
                         ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| hit_rect.contains(p)));
-                    if !mouse_grabbed && inside && (expand.hovered() || expand.clicked()) {
+                    let can_expand = !pointer_down || expand.is_pointer_button_down_on();
+                    if !mouse_grabbed
+                        && inside
+                        && can_expand
+                        && (expand.hovered() || expand.clicked())
+                    {
                         self.expanded = true;
                         self.last_used = Some(now);
                         ctx.request_repaint();

@@ -30,6 +30,7 @@ struct Group {
 struct Geometry {
     position: winit::dpi::PhysicalPosition<i32>,
     size: winit::dpi::PhysicalSize<u32>,
+    placement: Option<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>,
     maximized: bool,
     fullscreen: Option<winit::window::Fullscreen>,
 }
@@ -38,21 +39,65 @@ impl Geometry {
         if window.is_minimized().unwrap_or(false) {
             return None;
         }
+        let placement = crate::ui::d3d11::window_hwnd(window).ok().and_then(|hwnd| {
+            let mut wp = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
+                length: std::mem::size_of::<
+                    windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT,
+                >() as u32,
+                ..Default::default()
+            };
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(hwnd, &mut wp) }
+                .ok()
+                .map(|()| wp)
+        });
         Some(Self {
             position: window.outer_position().ok()?,
             size: window.inner_size(),
+            placement,
             maximized: window.is_maximized(),
             fullscreen: window.fullscreen(),
         })
+    }
+    fn normal_size(&self) -> winit::dpi::PhysicalSize<u32> {
+        if (self.maximized || self.fullscreen.is_some())
+            && let Some(wp) = self.placement
+        {
+            let width = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(1) as u32;
+            let height = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(1) as u32;
+            return winit::dpi::PhysicalSize::new(width, height);
+        }
+        self.size
     }
     fn apply(&self, window: &Window) {
         window.set_minimized(false);
         crate::ui::chrome::set_fullscreen(window, self.fullscreen.clone());
         if self.fullscreen.is_none() {
-            window.set_maximized(false);
-            window.set_outer_position(self.position);
-            let _ = window.request_inner_size(self.size);
-            window.set_maximized(self.maximized);
+            if self.maximized {
+                if let Some(mut wp) = self.placement
+                    && let Ok(hwnd) = crate::ui::d3d11::window_hwnd(window)
+                {
+                    if window.is_maximized() && window.outer_position().ok() != Some(self.position)
+                    {
+                        window.set_maximized(false);
+                    }
+                    wp.showCmd =
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
+                    let _ = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::SetWindowPlacement(hwnd, &wp)
+                    };
+                } else if !window.is_maximized() {
+                    window.set_outer_position(self.position);
+                    window.set_maximized(true);
+                } else if window.outer_position().ok() != Some(self.position) {
+                    window.set_maximized(false);
+                    window.set_outer_position(self.position);
+                    window.set_maximized(true);
+                }
+            } else {
+                window.set_maximized(false);
+                window.set_outer_position(self.position);
+                let _ = window.request_inner_size(self.size);
+            }
         }
     }
 }
@@ -118,7 +163,8 @@ impl Viewers {
         config.connection_tabs = group.tabs.clone();
         let mut runner = ConnectingWindowsRunner::new(config, true, proxy, true);
         if let Some(geometry) = &group.geometry {
-            runner.initial_geometry(geometry.position, geometry.size);
+            runner.initial_geometry(geometry.position, geometry.normal_size());
+            runner.set_root_visible(false);
         }
         runner.resumed(event_loop);
         let opened = !runner.closed();
@@ -238,7 +284,13 @@ impl Viewers {
             && let Some(geometry) = geometry
             && let Some(window) = viewer.runner.primary_window()
         {
-            geometry.apply(window);
+            if geometry.maximized || geometry.fullscreen.is_some() {
+                crate::ui::chrome::set_fullscreen(window, None);
+                window.set_maximized(false);
+                let _ = window.request_inner_size(geometry.normal_size());
+            } else {
+                geometry.apply(window);
+            }
         }
         if user_requested {
             viewer.runner.detach_position(at);

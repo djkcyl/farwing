@@ -361,6 +361,7 @@ impl Controller {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && !egui::Popup::is_any_open(ctx)
             && !ctx.any_popup_open()
             && !ctx.text_edit_focused()
             && ctx.memory(|m| m.top_modal_layer().is_none())
@@ -369,7 +370,7 @@ impl Controller {
             return;
         }
         let mut close = false;
-        egui::Window::new("节点图")
+        egui::Window::new("节点图插件")
             .id(egui::Id::new("viewer-plugin-menu"))
             .open(open)
             .title_bar(false)
@@ -381,13 +382,17 @@ impl Controller {
                     .fill(crate::ui::theme::BG)
                     .stroke(egui::Stroke::new(1.0, crate::ui::theme::LINE))
                     .corner_radius(crate::ui::theme::PANEL_RADIUS)
-                    .inner_margin(12),
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
                 style(ui);
                 ui.set_width(320.0);
                 ui.horizontal(|ui| {
-                    ui.strong("节点图");
+                    ui.label(
+                        egui::RichText::new("节点图插件")
+                            .size(crate::ui::theme::COMPACT_TEXT)
+                            .strong(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = crate::ui::controls::close_button(
                             ui,
@@ -397,6 +402,9 @@ impl Controller {
                         .clicked();
                     });
                 });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .max_height((ctx.content_rect().height() - 120.0).clamp(100.0, 530.0))
                     .show(ui, |ui| self.menu(ui));
@@ -409,6 +417,7 @@ impl Controller {
         let before = self.selected.clone();
         egui::ComboBox::from_id_salt("graph-preset")
             .width(ui.available_width())
+            .truncate()
             .selected_text(
                 self.saved
                     .iter()
@@ -416,8 +425,16 @@ impl Controller {
                     .map_or("选择节点图", |d| d.name.as_str()),
             )
             .show_ui(ui, |ui| {
-                for doc in &self.saved {
-                    ui.selectable_value(&mut self.selected, Some(doc.graph_id.clone()), &doc.name);
+                if self.saved.is_empty() {
+                    ui.weak("暂无已保存的节点图");
+                } else {
+                    for doc in &self.saved {
+                        ui.selectable_value(
+                            &mut self.selected,
+                            Some(doc.graph_id.clone()),
+                            &doc.name,
+                        );
+                    }
                 }
             });
         if self.selected != before && self.enabled {
@@ -430,10 +447,11 @@ impl Controller {
         }
         let mut enabled = self.enabled;
         if ui
-            .add_enabled(
-                self.selected.is_some(),
-                egui::Checkbox::new(&mut enabled, "启用节点图"),
-            )
+            .add_enabled_ui(self.selected.is_some(), |ui| {
+                crate::ui::controls::switch_row(ui, "启用节点图", &mut enabled)
+            })
+            .inner
+            .on_disabled_hover_text("请先选择一个节点图预设")
             .changed()
         {
             if enabled {
@@ -443,7 +461,15 @@ impl Controller {
             }
         }
         if let Some(active) = &mut self.active {
-            ui.weak(format!("运行：{}", active.plan.document.name));
+            let running = format!("运行：{}", active.plan.document.name);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&running)
+                        .size(crate::ui::theme::SMALL)
+                        .color(crate::ui::theme::MUTED),
+                )
+                .truncate(),
+            );
             for analysis in &mut active.analyses {
                 ui.push_id(analysis.id, |ui| {
                     egui::CollapsingHeader::new(&analysis.name)
@@ -460,23 +486,44 @@ impl Controller {
             }
         }
         ui.horizontal(|ui| {
-            if ui.button("刷新列表").clicked() {
+            let btn_size = egui::vec2(64.0, crate::ui::controls::COMPACT_HEIGHT);
+            if ui
+                .add(crate::ui::controls::secondary("刷新列表").min_size(btn_size))
+                .clicked()
+            {
                 match super::graph::list() {
-                    Ok(saved) => self.saved = saved,
+                    Ok(saved) => {
+                        self.saved = saved;
+                        if let Some(selected) = &self.selected
+                            && !self.saved.iter().any(|d| &d.graph_id == selected)
+                        {
+                            self.selected = None;
+                            if self.enabled {
+                                self.stop();
+                            }
+                        }
+                    }
                     Err(e) => self.error = Some(e.to_string()),
                 }
             }
             if ui
                 .add_enabled(
                     self.enabled && self.latest.is_some(),
-                    egui::Button::new("重新应用"),
+                    crate::ui::controls::secondary("重新应用").min_size(btn_size),
                 )
+                .on_disabled_hover_text(if !self.enabled {
+                    "请先启用节点图"
+                } else {
+                    "尚未加载可应用的节点图"
+                })
                 .clicked()
                 && let Some(plan) = self.latest.clone()
             {
                 self.prepare(plan);
             }
-            if ui.button("图文件夹").clicked()
+            if ui
+                .add(crate::ui::controls::secondary("图文件夹").min_size(btn_size))
+                .clicked()
                 && let Err(e) = super::graph::directory().and_then(|p| open_folder(&p))
             {
                 self.error = Some(e.to_string());
@@ -633,8 +680,9 @@ impl Controller {
             .movable(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_black_alpha(190))
-                    .corner_radius(5.0)
+                    .fill(crate::ui::theme::VIEWER_SCRIM)
+                    .stroke(egui::Stroke::new(1.0, crate::ui::theme::LINE))
+                    .corner_radius(crate::ui::theme::CONTROL_RADIUS)
                     .inner_margin(8)
                     .show(ui, |ui| {
                         for (name, key, on, status) in rows {
@@ -642,17 +690,21 @@ impl Controller {
                                 ui.label(name);
                                 ui.colored_label(
                                     if on {
-                                        egui::Color32::LIGHT_GREEN
+                                        crate::ui::theme::GREEN
                                     } else {
-                                        egui::Color32::GRAY
+                                        crate::ui::theme::MUTED
                                     },
                                     status,
                                 );
                                 ui.weak(key);
                             });
-                            if !self.input_allowed {
-                                ui.small("等待前台相对鼠标控制");
-                            }
+                        }
+                        if !self.input_allowed {
+                            ui.label(
+                                egui::RichText::new("等待前台相对鼠标控制")
+                                    .size(crate::ui::theme::TINY)
+                                    .color(crate::ui::theme::MUTED),
+                            );
                         }
                     });
             });

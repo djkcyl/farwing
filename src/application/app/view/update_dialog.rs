@@ -15,6 +15,9 @@ impl DeviceCenterApp {
         let State::Applying { info, started } = &self.updates.state else {
             return;
         };
+        let elapsed = started.elapsed();
+        let version = info.version.clone();
+        let mut cancel_wait = false;
         egui::Modal::new(egui::Id::new("client-release-applying"))
             .frame(dialog_frame())
             .show(ctx, |ui| {
@@ -29,7 +32,7 @@ impl DeviceCenterApp {
                     false,
                 );
                 ui.label(
-                    RichText::new(format!("正在安装 OpenUUYC v{} 并重启…", info.version))
+                    RichText::new(format!("正在安装 OpenUUYC v{version} 并重启…"))
                         .size(theme::COMPACT_TEXT),
                 );
                 ui.add_space(6.0);
@@ -42,13 +45,25 @@ impl DeviceCenterApp {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new(format!("已耗时 {} 秒", started.elapsed().as_secs()))
+                        RichText::new(format!("已耗时 {} 秒", elapsed.as_secs()))
                             .size(theme::SMALL)
                             .color(MUTED),
                     );
+                    if elapsed >= Duration::from_secs(30) {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            cancel_wait = ui
+                                .add(crate::ui::controls::secondary("取消等待"))
+                                .clicked();
+                        });
+                    }
                 });
             });
-        ctx.request_repaint_after(Duration::from_millis(200));
+        if cancel_wait {
+            self.updates
+                .fail_apply("等待更新程序超时，请重试或前往 GitHub 手动下载。".into());
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
     }
 
     pub(in crate::application::app) fn update_dialog(&mut self, ctx: &egui::Context) {
@@ -56,9 +71,14 @@ impl DeviceCenterApp {
             return;
         }
         let id = egui::Id::new("client-release-update");
-        // Let account confirmations and existing popups finish first.
-        if ctx.memory(|memory| memory.top_modal_layer().is_some_and(|layer| layer.id != id))
-            || egui::Popup::is_any_open(ctx)
+        let notice_modal = egui::Id::new("operation-notice-modal");
+        let top_modal = ctx.memory(|memory| memory.top_modal_layer().map(|layer| layer.id));
+        // Let account confirmations and existing popups finish first, while keeping
+        // the dialog mounted underneath a nested operation notice.
+        if top_modal.is_some_and(|top| top != id && top != notice_modal)
+            || (top_modal != Some(id)
+                && top_modal != Some(notice_modal)
+                && egui::Popup::is_any_open(ctx))
         {
             return;
         }
@@ -171,7 +191,7 @@ fn render_release_modal(
                 State::Available { download_error, .. } => {
                     if let Some(err) = download_error {
                         ui.label(
-                            RichText::new(format!("自动下载失败：{err}"))
+                            RichText::new(format!("下载失败：{err}"))
                                 .size(theme::SMALL)
                                 .color(RED),
                         );
@@ -181,7 +201,11 @@ fn render_release_modal(
                         && openuuyc_bootstrap::release::official_public_key().is_some()
                     {
                         ui.horizontal(|ui| {
-                            if ui.link("改为浏览器下载").clicked() {
+                            if ui
+                                .link("改为浏览器下载")
+                                .on_hover_text(&info.url)
+                                .clicked()
+                            {
                                 action = DialogActionResult::OpenBrowser(info.url.clone());
                             }
                         });
@@ -289,7 +313,11 @@ fn render_release_modal(
                         ui.add_space(6.0);
                     }
                     ui.horizontal(|ui| {
-                        if ui.link("前往 GitHub 发布页").clicked() {
+                        if ui
+                            .link("前往 GitHub 发布页")
+                            .on_hover_text(&info.url)
+                            .clicked()
+                        {
                             action = DialogActionResult::OpenBrowser(info.url.clone());
                         }
                     });

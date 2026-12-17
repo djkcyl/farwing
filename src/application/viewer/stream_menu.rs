@@ -1,5 +1,5 @@
 //! Viewer-only stream settings UI. Protocol decisions stay in stream_control.
-use egui::{Align, FontId, RichText, Sense, Stroke, vec2};
+use egui::{Align, RichText, Sense, Stroke, vec2};
 
 use crate::features::stream_control::{
     ClipboardStatus, MouseMode, StreamControlHandle, StreamControlSettings, StreamQuality,
@@ -103,19 +103,30 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, hint: &str) -> egui::Response {
         }
         Icon::Info => {}
     }
-    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-    if response.hovered() && ui.is_enabled() {
-        ui.painter().rect_filled(rect, 4.0, HOVER);
+    let enabled = ui.is_enabled();
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+    if response.hovered() && enabled {
+        ui.painter()
+            .rect_filled(rect, crate::ui::theme::CONTROL_RADIUS, HOVER);
     }
     let center = rect.center();
-    let stroke = Stroke::new(1.3, if response.hovered() { TEXT } else { MUTED });
+    let stroke = Stroke::new(
+        crate::ui::theme::ICON_STROKE,
+        if !enabled {
+            crate::ui::theme::DISABLED
+        } else if response.hovered() {
+            TEXT
+        } else {
+            MUTED
+        },
+    );
     let point = |x, y| center + vec2(x, y);
     ui.painter().circle_stroke(center, 6.0, stroke);
     ui.painter()
         .circle_filled(point(0.0, -2.5), 0.8, stroke.color);
     ui.painter()
         .line_segment([point(0.0, 0.0), point(0.0, 3.0)], stroke);
-    response.on_hover_text(hint)
+    response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
 fn separator(ui: &mut egui::Ui) {
@@ -132,42 +143,11 @@ fn section_separator(ui: &mut egui::Ui) {
     ui.add_space(SECTION_GAP);
 }
 
-use crate::ui::controls::menu_row;
-
-fn switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let (row, mut response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    if enabled && response.clicked() {
-        *value = !*value;
-        response.mark_changed();
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label)
-    });
-    if enabled && response.hovered() {
-        ui.painter().rect_filled(row, 4.0, HOVER);
-    }
-    ui.painter().text(
-        row.left_center() + vec2(10.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(crate::ui::theme::COMPACT_TEXT),
-        if enabled {
-            TEXT
-        } else {
-            crate::ui::theme::DISABLED
-        },
-    );
-    let size = crate::ui::theme::COMPACT_SWITCH_SIZE;
-    let rect =
-        egui::Rect::from_center_size(row.right_center() - vec2(8.0 + size.x / 2.0, 0.0), size);
-    crate::ui::controls::paint_switch(ui, rect, *value);
-    response
-}
+use crate::ui::controls::{menu_row, switch_row};
 
 fn speaker_button(ui: &mut egui::Ui, volume: u8, muted: &mut bool) {
     let (rect, mut response) = ui.allocate_exact_size(vec2(ROW_HEIGHT, ROW_HEIGHT), Sense::click());
+    response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         *muted = !*muted;
         response.mark_changed();
@@ -176,7 +156,8 @@ fn speaker_button(ui: &mut egui::Ui, volume: u8, muted: &mut bool) {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *muted, "静音")
     });
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 4.0, HOVER);
+        ui.painter()
+            .rect_filled(rect, crate::ui::theme::CONTROL_RADIUS, HOVER);
     }
     let stage = if *muted || volume == 0 {
         0
@@ -672,18 +653,19 @@ pub(super) fn show_stream_control_window(
     let mut back = false;
     let mut close = false;
     if ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        && !egui::Popup::is_any_open(ctx)
         && !ctx.any_popup_open()
         && !ctx.text_edit_focused()
         && ctx.memory(|m| m.top_modal_layer().is_none())
         && state.format_confirm.is_none()
     {
-        open = false;
+        if state.page != Page::Quality {
+            back = true;
+        } else {
+            open = false;
+        }
     }
-    let menu_width = if state.page == Page::Microphone {
-        crate::ui::theme::AUDIO_MENU_WIDTH
-    } else {
-        WIDTH
-    };
+    let menu_width = WIDTH;
     egui::Window::new("串流画质")
         .id(egui::Id::new("runtime-stream-settings-window"))
         .open(&mut open)
@@ -697,14 +679,14 @@ pub(super) fn show_stream_control_window(
                 .fill(crate::ui::theme::BG)
                 .stroke(Stroke::new(1.0, LINE))
                 .corner_radius(crate::ui::theme::PANEL_RADIUS)
-                .inner_margin(egui::Margin::symmetric(12, 6)),
+                .inner_margin(egui::Margin::symmetric(12, 8)),
         )
         .show(ctx, |ui| {
             menu_style(ui);
             ui.set_width(menu_width);
             ui.horizontal(|ui| {
                 if state.page != Page::Quality {
-                    back =
+                    back |=
                         icon_button(ui, Icon::Back, if matches!(state.page, Page::Mouse | Page::Microphone | Page::DisplayAspect) { "返回高级设置" } else { "返回画质菜单；未应用的修改会取消" }).clicked();
                 }
                 let title = if state.page == Page::Display {
@@ -723,6 +705,8 @@ pub(super) fn show_stream_control_window(
                     close = icon_button(ui, Icon::Close, "关闭").clicked();
                 });
             });
+            ui.add_space(SECTION_GAP);
+            separator(ui);
             ui.add_space(SECTION_GAP);
             ui.scope(|ui| {
                 ui.set_width(menu_width);
@@ -795,28 +779,35 @@ pub(super) fn show_stream_control_window(
                                             action = Some(Action::Apply);
                                         }
                                     }
-                                    if more && !snapshot.custom_bitrate_supported {
+                                    if !snapshot.ready {
+                                        response.on_hover_text("正在等待连接就绪");
+                                    } else if more && !snapshot.custom_bitrate_supported {
                                         response.on_hover_text("此被控端不支持自定义码率");
                                     }
                                 }
                                 ui.add_space(crate::ui::theme::MENU_GROUP_GAP);
-                                if menu_row(
+                                let display_row = menu_row(
                                     ui,
                                     "显示器分辨率与 DPI",
                                     "当前屏幕",
                                     None,
                                     snapshot.display_settings_supported,
                                     true,
-                                )
-                                .clicked()
-                                {
+                                );
+                                if display_row.clicked() {
                                     state.page = Page::Display;
+                                } else if !snapshot.display_settings_supported {
+                                    display_row.on_hover_text(if !snapshot.ready {
+                                        "正在等待连接就绪"
+                                    } else {
+                                        "当前被控端不支持远程调整分辨率与 DPI"
+                                    });
                                 }
                                 ui.add_space(crate::ui::theme::MENU_GROUP_GAP);
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("帧率上限")
-                                            .size(crate::ui::theme::TINY)
+                                            .size(crate::ui::theme::SMALL)
                                             .color(MUTED),
                                     )
                                     .on_hover_text(
@@ -841,8 +832,9 @@ pub(super) fn show_stream_control_window(
                                     .into_iter()
                                     .filter(|choice| *choice != FrameRateChoice::Auto)
                                     .collect::<Vec<_>>();
-                                let width = (WIDTH
-                                    - 6.0 * (choices.len().saturating_sub(1)) as f32)
+                                let width = (ui.available_width()
+                                    - ui.spacing().item_spacing.x
+                                        * (choices.len().saturating_sub(1)) as f32)
                                     / choices.len().max(1) as f32;
                                 ui.add_enabled_ui(snapshot.ready, |ui| {
                                     ui.horizontal(|ui| {
@@ -877,7 +869,7 @@ pub(super) fn show_stream_control_window(
                                     ui.add_space(crate::ui::theme::MENU_GROUP_GAP);
                                     ui.label(
                                         RichText::new("色度采样")
-                                            .size(crate::ui::theme::TINY)
+                                            .size(crate::ui::theme::SMALL)
                                             .color(MUTED),
                                     );
                                     ui.add_space(ROW_GAP);
@@ -890,6 +882,9 @@ pub(super) fn show_stream_control_window(
                                         snapshot.ready && snapshot.pending_sequence.is_none(),
                                         |ui| {
                                             ui.horizontal(|ui| {
+                                                let half = (ui.available_width()
+                                                    - ui.spacing().item_spacing.x)
+                                                    / 2.0;
                                                 for (enabled, label, hint) in [
                                                     (
                                                         true,
@@ -904,7 +899,7 @@ pub(super) fn show_stream_control_window(
                                                 ] {
                                                     if ui
                                                         .add_sized(
-                                                            [(WIDTH - 6.0) / 2.0, ROW_HEIGHT],
+                                                            [half, ROW_HEIGHT],
                                                             egui::Button::new(label).selected(
                                                                 settings.true_color == enabled,
                                                             ),
@@ -1072,12 +1067,14 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                 switch_row(ui, "性能监控常驻", &mut view.performance_always_visible)
                                     .on_hover_text("关闭后仅在异常时临时显示");
                                 ui.horizontal(|ui| {
+                                    let half =
+                                        (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
                                     for (mode, label) in [
                                         (super::PerformancePanelMode::Compact, "精简"),
                                         (super::PerformancePanelMode::Detailed, "详细"),
                                     ] {
                                         if ui.add_sized(
-                                            [(WIDTH - 6.0) / 2.0, ROW_HEIGHT],
+                                            [half, ROW_HEIGHT],
                                             egui::Button::new(label).selected(view.performance_mode == mode),
                                         ).clicked() {
                                             view.performance_mode = mode;
@@ -1122,7 +1119,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                 }
                                 if mic.enabled {
                                     let label=if mic.pending {"等待远端确认"}else if mic.capturing {"麦克风正在发送"}else if mic.remote_active {"正在打开本机麦克风"}else{"等待远端应用使用麦克风"};
-                                    ui.label(RichText::new(label).color(MUTED));
+                                    ui.label(RichText::new(label).size(crate::ui::theme::TINY).color(MUTED));
                                     if mic.capturing {
                                         ui.add(egui::ProgressBar::new(mic.level.clamp(0.0,1.0)).text(&mic.device));
                                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1185,7 +1182,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                         ClipboardStatus::Disabled { .. } => None,
                                     };
                                     if let Some(label) = status_label {
-                                        ui.label(RichText::new(label).color(MUTED));
+                                        ui.label(RichText::new(label).size(crate::ui::theme::TINY).color(MUTED));
                                     }
                                     let mut files = clip.files;
                                     let files_hint = if snapshot.pb_connected
@@ -1227,10 +1224,10 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                     "请先开启键鼠控制"
                                 };
                                 if handle.mouse().supports_ctrl_alt_del() {
-                                    ui.add_space(4.0);
+                                    section_separator(ui);
                                     ui.label(RichText::new("远端快捷操作").size(crate::ui::theme::SMALL).color(MUTED));
                                     ui.horizontal(|ui| {
-                                        let w = (WIDTH - 6.0) / 2.0;
+                                        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
                                         if ui
                                             .add_enabled(can_sys, egui::Button::new("显示桌面").min_size(egui::vec2(w, ROW_HEIGHT)))
                                             .on_disabled_hover_text(can_sys_reason)
@@ -1255,7 +1252,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        let w = (WIDTH - 6.0) / 2.0;
+                                        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
                                         let can_lock = can_sys
                                             && handle.supports_feature(crate::account::feature_ability::Feature::DeviceLock);
                                         let can_tm = can_sys
@@ -1292,43 +1289,6 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                         }
                                     });
                                 }
-                                let can_protect = snapshot.ready;
-                                let can_protect_reason = "正在等待连接就绪";
-                                ui.add_enabled_ui(can_protect, |ui| {
-                                    if handle.supports_feature(crate::account::feature_ability::Feature::RemoteMute) {
-                                        let mut muted = snapshot.remote_mute_system;
-                                        if switch_row(ui, "被控端静音", &mut muted)
-                                            .on_hover_text("静音或恢复被控端本机扬声器")
-                                            .on_disabled_hover_text(can_protect_reason)
-                                            .changed()
-                                            && let Err(e) = handle.send_simple_action(if muted { 14 } else { 16 }, None)
-                                        {
-                                            state.local_error = Some(e.to_string());
-                                        }
-                                        if muted {
-                                            let mut permanent = snapshot.remote_mute_permanent;
-                                            if switch_row(ui, "断开后保持静音", &mut permanent)
-                                                .on_hover_text("开启后断开连接不会自动取消被控端静音")
-                                                .on_disabled_hover_text(can_protect_reason)
-                                                .changed()
-                                                && let Err(e) = handle.send_simple_action(if permanent { 17 } else { 18 }, None)
-                                            {
-                                                state.local_error = Some(e.to_string());
-                                            }
-                                        }
-                                    }
-                                    if handle.supports_feature(crate::account::feature_ability::Feature::DisconnectLock) {
-                                        let mut auto_lock = snapshot.remote_auto_lock;
-                                        if switch_row(ui, "断开后自动锁屏", &mut auto_lock)
-                                            .on_hover_text("断开远控连接后自动锁定被控端屏幕")
-                                            .on_disabled_hover_text(can_protect_reason)
-                                            .changed()
-                                            && let Err(e) = handle.send_simple_action(19, Some(if auto_lock { 2 } else { 1 }))
-                                        {
-                                            state.local_error = Some(e.to_string());
-                                        }
-                                    }
-                                });
                             });
                     }
                     Page::DisplayAspect => {
@@ -1472,11 +1432,19 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                         let mut changed = switch_row(ui, "鼠标发送节流", &mut throttle).changed();
                         ui.add_enabled_ui(throttle, |ui| {
                             ui.horizontal(|ui| {
+                                let cell_w = (ui.available_width()
+                                    - ui.spacing().item_spacing.x * 2.0)
+                                    / 3.0;
                                 for choice in crate::features::remote_input::MouseThrottleRate::ALL {
-                                    if ui.add_sized(
-                                        [(WIDTH - 12.0) / 3.0, ROW_HEIGHT],
-                                        egui::Button::new(choice.label()).selected(rate == choice),
-                                    ).clicked() {
+                                    if ui
+                                        .add_sized(
+                                            [cell_w, ROW_HEIGHT],
+                                            egui::Button::new(choice.label())
+                                                .selected(rate == choice),
+                                        )
+                                        .on_disabled_hover_text("请先开启鼠标发送节流")
+                                        .clicked()
+                                    {
                                         changed |= rate != choice;
                                         rate = choice;
                                     }
@@ -1524,11 +1492,14 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                     if ui
                                         .add_enabled(
                                             can_apply,
-                                            egui::Button::new("应用")
-                                                .fill(if can_apply { ACCENT } else { HOVER })
-                                                .stroke(Stroke::NONE)
+                                            crate::ui::controls::primary("应用")
                                                 .min_size(vec2(76.0, 30.0)),
                                         )
+                                        .on_disabled_hover_text(if !snapshot.ready {
+                                            "正在等待连接就绪"
+                                        } else {
+                                            "当前码率已生效，无需重复应用"
+                                        })
                                         .clicked()
                                     {
                                         action = Some(Action::Apply);

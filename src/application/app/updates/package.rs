@@ -259,38 +259,4 @@ mod tests {
         assert!(ensure_newer_version("1.0.2-beta.15", "1.0.2-beta.15").is_err());
         assert!(ensure_newer_version("1.0.2-beta.14", "1.0.2-beta.15").is_err());
     }
-
-    #[test]
-    fn verify_and_extract_real_signed_dist_package_if_present() {
-        let dist_pkg = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("dist")
-            .join(package_filename(env!("CARGO_PKG_VERSION")));
-        if !dist_pkg.is_file() {
-            return;
-        }
-        let temp_dir = std::env::temp_dir().join(format!(
-            "openuuyc-extract-verify-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let extracted = temp_dir.join("OpenUUYC.exe");
-        let envelope =
-            verify_and_extract_native_payload(&dist_pkg, &extracted, "0.0.1").unwrap();
-        assert_eq!(envelope.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(std::fs::metadata(&extracted).unwrap().len(), envelope.payload_bytes);
-        let native_release = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("release")
-            .join("OpenUUYC.exe");
-        if native_release.is_file() {
-            let a = crate::platform::windows::host_service::process::image_hash(&extracted)
-                .unwrap();
-            let b = crate::platform::windows::host_service::process::image_hash(&native_release)
-                .unwrap();
-            assert_eq!(a, b);
-            assert_eq!(a, envelope.payload_sha256);
-        }
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
 }

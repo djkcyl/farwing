@@ -205,8 +205,28 @@ impl DeviceSwitcher {
                     self.refresh(ui.ctx(), window);
                 }
                 ui.add_space(4.0);
-                if state.devices.is_empty() && !state.loading {
-                    ui.weak("没有其他在线电脑");
+                if state.devices.is_empty() {
+                    if state.loading {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Spinner::new()
+                                    .size(14.0)
+                                    .color(crate::ui::theme::ACCENT),
+                            );
+                            ui.weak("正在加载在线设备…");
+                        });
+                    } else if let Some(error) = &state.error {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(error)
+                                    .size(crate::ui::theme::SMALL)
+                                    .color(crate::ui::theme::RED),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.weak("没有其他在线电脑");
+                    }
                 }
                 // Reserve the actual row height after an asynchronous refresh.
                 // Otherwise the popup's previous loading size constrains the scroll
@@ -265,6 +285,21 @@ impl DeviceSwitcher {
                                         &self.client.device_id(),
                                     );
                                 let detail = device_status.label();
+                                let row_enabled = !selected
+                                    && unavailable.is_none()
+                                    && !state.loading
+                                    && !state.switching;
+                                let disabled_reason = if selected {
+                                    Some("当前正在观看此设备")
+                                } else if let Some(reason) = unavailable {
+                                    Some(reason)
+                                } else if state.switching {
+                                    Some("正在切换设备…")
+                                } else if state.loading {
+                                    Some("正在刷新设备列表…")
+                                } else {
+                                    None
+                                };
                                 let response = ui
                                     .push_id(&device.device_id, |ui| {
                                         crate::ui::controls::device_menu_row(
@@ -273,10 +308,8 @@ impl DeviceSwitcher {
                                             detail,
                                             device_status.color(),
                                             selected,
-                                            !selected
-                                                && unavailable.is_none()
-                                                && !state.loading
-                                                && !state.switching,
+                                            row_enabled,
+                                            disabled_reason,
                                         )
                                     })
                                     .inner;

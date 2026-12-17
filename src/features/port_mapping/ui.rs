@@ -91,6 +91,7 @@ struct Form {
     enabled: bool,
     protocol: super::Protocol,
     new: bool,
+    focus: bool,
 }
 impl From<&Rule> for Form {
     fn from(r: &Rule) -> Self {
@@ -104,6 +105,7 @@ impl From<&Rule> for Form {
             enabled: r.enabled,
             protocol: r.protocol,
             new: false,
+            focus: true,
         }
     }
 }
@@ -155,6 +157,7 @@ impl Editor {
             enabled: true,
             protocol: super::Protocol::Tcp,
             new: true,
+            focus: true,
         });
         self.error = None;
     }
@@ -168,8 +171,7 @@ impl Editor {
                 |ui| {
                     ui.label(RichText::new("端口转发").size(theme::DIALOG_TITLE).strong());
                     ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(alias).color(theme::MUTED)).truncate())
-                        .on_hover_text(alias);
+                    ui.add(egui::Label::new(RichText::new(alias).color(theme::MUTED)).truncate());
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -229,7 +231,9 @@ impl Editor {
             crate::ui::controls::DialogIcon::Error,
             snapshot.error.as_deref(),
         );
-        if let Some(error) = self.error.take() {
+        if self.form.is_none()
+            && let Some(error) = self.error.take()
+        {
             crate::ui::controls::notice(
                 ui.ctx(),
                 "mapping-operation",
@@ -461,7 +465,14 @@ impl Editor {
                         crate::ui::controls::DialogIcon::Edit,
                         true,
                     );
-                    field(ui, "规则名称", &mut form.name, "例如：开发服务");
+                    let mut enter_submit = false;
+                    let name_resp = field(ui, "规则名称", &mut form.name, "例如：开发服务");
+                    if form.focus {
+                        name_resp.request_focus();
+                        form.focus = false;
+                    }
+                    enter_submit |= name_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         ui.label("协议");
                         egui::ComboBox::from_id_salt("mapping-protocol")
@@ -501,9 +512,11 @@ impl Editor {
                                         .color(theme::MUTED),
                                 );
                                 ui.add_space(12.0);
-                                field(ui, "监听地址", &mut form.local_addr, "127.0.0.1");
+                                let r1 = field(ui, "监听地址", &mut form.local_addr, "127.0.0.1");
                                 ui.add_space(10.0);
-                                field(ui, "本地端口", &mut form.local, "例如：8080");
+                                let r2 = field(ui, "本地端口", &mut form.local, "例如：8080");
+                                enter_submit |= (r1.lost_focus() || r2.lost_focus())
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             });
                         egui::Frame::new()
                             .fill(theme::SIDEBAR)
@@ -519,19 +532,22 @@ impl Editor {
                                         .color(theme::MUTED),
                                 );
                                 ui.add_space(12.0);
-                                field(ui, "目标 IP", &mut form.target, "127.0.0.1");
+                                let r3 = field(ui, "目标 IP", &mut form.target, "127.0.0.1");
                                 ui.add_space(10.0);
-                                field(ui, "目标端口", &mut form.remote, "例如：8000");
+                                let r4 = field(ui, "目标端口", &mut form.remote, "例如：8000");
+                                enter_submit |= (r3.lost_focus() || r4.lost_focus())
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             });
                     });
                     ui.add_space(12.0);
-                    if let Some(error) = self.error.take() {
-                        crate::ui::controls::notice(
-                            ui.ctx(),
-                            "mapping-operation",
-                            "端口转发",
-                            crate::ui::controls::DialogIcon::Error,
-                            error,
+                    if let Some(error) = &self.error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(error)
+                                    .size(theme::SMALL)
+                                    .color(theme::RED),
+                            )
+                            .wrap(),
                         );
                     }
                     let (accept, dismiss) = crate::ui::controls::dialog_actions(
@@ -543,7 +559,7 @@ impl Editor {
                         })),
                         Some("取消"),
                     );
-                    save = accept;
+                    save = accept || enter_submit;
                     cancel |= dismiss;
                 });
             if save {
@@ -599,7 +615,7 @@ fn bytes(n: u64) -> String {
     }
 }
 
-fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
     ui.label(
         RichText::new(label)
             .size(theme::COMPACT_TEXT)
@@ -608,5 +624,5 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.add_sized(
         vec2(ui.available_width(), controls::HEIGHT),
         controls::singleline(value, controls::HEIGHT).hint_text(hint),
-    );
+    )
 }

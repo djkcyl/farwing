@@ -92,7 +92,11 @@ fn is_legacy_service_unsupported(error: &anyhow::Error) -> bool {
 /// UIAccess can confirm the single UAC prompt when upgrading from a legacy service.
 fn launch_pre_elevated_updater(package_path: &Path) -> Result<()> {
     use windows::{
-        Win32::UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
+        Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+            UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
+        },
         core::{PCWSTR, w},
     };
     let canonical = dunce::canonicalize(package_path)?;
@@ -107,7 +111,7 @@ fn launch_pre_elevated_updater(package_path: &Path) -> Result<()> {
         .collect();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(exe.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
@@ -115,6 +119,14 @@ fn launch_pre_elevated_updater(package_path: &Path) -> Result<()> {
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }.context("未能启动管理员更新程序（可能已取消 UAC 授权）")?;
+    if !info.hProcess.is_invalid() {
+        let handle = info.hProcess;
+        let _ = unsafe { WaitForSingleObject(handle, INFINITE) };
+        let mut exit_code = 0u32;
+        let _ = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        let _ = unsafe { CloseHandle(handle) };
+        bail!("管理员更新程序提前退出（退出码 {exit_code}），未能完成更新");
+    }
     Ok(())
 }
 
