@@ -8,6 +8,8 @@ use egui::{Align, Color32, FontId, RichText, Sense, Stroke, vec2};
 mod about;
 mod assist;
 mod assist_components;
+// Installing the service and drivers is part of the Windows setup.
+#[cfg(windows)]
 mod components;
 mod device_details;
 mod device_visuals;
@@ -21,6 +23,8 @@ mod port_mapping;
 mod power;
 mod remote_diagnostics;
 mod startup;
+#[cfg(target_os = "linux")]
+mod unattended_linux;
 mod update_dialog;
 mod wol_setup;
 
@@ -63,6 +67,7 @@ impl Page {
 
 #[derive(Default)]
 pub(super) struct CenterUi {
+    #[cfg(windows)]
     pub(super) components: components::Manager,
     page: Page,
     device_lists: [devices::ListUi; 2],
@@ -77,6 +82,8 @@ pub(super) struct CenterUi {
     diagnostics: diagnostics_panel::ViewState,
     wol_setup: wol_setup::ViewState,
     startup: startup::ViewState,
+    #[cfg(target_os = "linux")]
+    login_screen: unattended_linux::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
     host_assist_window_protection: Option<host_assist::WindowProtectionEditor>,
     host_assist_settings_open: bool,
@@ -840,11 +847,14 @@ impl DeviceCenterApp {
                 ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
                     self.draw_account_footer(ui);
                     ui.add_space(8.0);
-                    let active = self
-                        .host
-                        .as_ref()
-                        .is_some_and(|h| h.status().session_active);
-                    self.center_ui.components.button(ui, active);
+                    #[cfg(windows)]
+                    {
+                        let active = self
+                            .host
+                            .as_ref()
+                            .is_some_and(|h| h.status().session_active);
+                        self.center_ui.components.button(ui, active);
+                    }
                 });
             });
     }
@@ -1038,7 +1048,10 @@ impl DeviceCenterApp {
             State::ReadyToInstall { info, .. } => (
                 "重启更新".into(),
                 GREEN,
-                format!("新版本 v{} 已下载并验签完成\n点击立即重启更新", info.version),
+                format!(
+                    "新版本 v{} 已下载并验签完成\n点击立即重启更新",
+                    info.version
+                ),
                 Some(info.url.clone()),
             ),
             State::Applying { info, .. } => (
@@ -1285,26 +1298,38 @@ impl DeviceCenterApp {
             self.host_settings(ui);
             self.notification_settings(ui);
             section(ui, "本机作为主控");
+            // Linux opens each device in its own window, so there is nothing
+            // to choose there (see `ViewerWindowMode::SHARED_AVAILABLE`).
+            if crate::application::viewer::ViewerWindowMode::SHARED_AVAILABLE {
+                form_row(
+                    ui,
+                    "设备窗口模式",
+                    "仅影响新连接；现有观看窗口保持不变",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("viewer-window-mode")
+                            .width(238.0)
+                            .selected_text(self.viewer_window_mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    crate::application::viewer::ViewerWindowMode::Shared,
+                                    crate::application::viewer::ViewerWindowMode::Separate,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.viewer_window_mode,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            });
+                    },
+                );
+            }
             form_row(
                 ui,
-                "设备窗口模式",
-                "仅影响新连接；现有观看窗口保持不变",
+                "全屏悬浮球",
+                "触屏全屏时点右侧圆球展开操作栏",
                 |ui| {
-                    egui::ComboBox::from_id_salt("viewer-window-mode")
-                        .width(238.0)
-                        .selected_text(self.viewer_window_mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                crate::application::viewer::ViewerWindowMode::Shared,
-                                crate::application::viewer::ViewerWindowMode::Separate,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.viewer_window_mode,
-                                    mode,
-                                    mode.label(),
-                                );
-                            }
-                        });
+                    crate::ui::controls::switch(ui, &mut self.media.fullscreen_floating_ball);
                 },
             );
             form_row(ui, "串流帧率", "以远端实际刷新率为准", |ui| {
@@ -1433,11 +1458,14 @@ impl DeviceCenterApp {
                         });
                 },
             );
-            let active = self
-                .host
-                .as_ref()
-                .is_some_and(|h| h.status().session_active);
-            self.center_ui.components.management(ui, active);
+            #[cfg(windows)]
+            {
+                let active = self
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.status().session_active);
+                self.center_ui.components.management(ui, active);
+            }
         });
         if self.viewer_window_mode != original_window_mode
             && let Err(error) = self.viewer_window_mode.save()
@@ -1448,7 +1476,7 @@ impl DeviceCenterApp {
         if self.media != original_media {
             if let Err(error) = crate::media::preferences::save(self.media) {
                 self.media = original_media;
-                self.status = StatusMessage::error(format!("保存编解码设置失败：{error:#}"));
+                self.status = StatusMessage::error(format!("保存连接设置失败：{error:#}"));
             }
         }
     }
@@ -1765,7 +1793,9 @@ impl DeviceCenterApp {
                         && !egui::Popup::is_any_open(ui.ctx());
                     if crate::ui::controls::back_button(ui, "返回登录").clicked()
                         || (can_escape
-                            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            }))
                     {
                         self.center_ui.guest_assist_open = false;
                         return;

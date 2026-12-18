@@ -41,9 +41,7 @@ pub(crate) fn is_valid_update_filename(name: &str) -> bool {
 }
 
 pub(crate) fn updates_dir() -> Result<PathBuf> {
-    let base = openuuyc_bootstrap::known_folder(
-        &windows::Win32::UI::Shell::FOLDERID_LocalAppData,
-    )?;
+    let base = openuuyc_bootstrap::known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)?;
     let app = base.join("OpenUUYC");
     let dir = app.join("updates");
     reject_reparse(&base)?;
@@ -185,10 +183,7 @@ fn read_pe_rcdata(pe_bytes: &[u8], resource_id: u16) -> Result<&[u8]> {
     let slice = sections
         .pe_data_at(pe_bytes, rva)
         .with_context(|| format!("定位更新包内嵌资源 {resource_id} 数据失败"))?;
-    ensure!(
-        slice.len() >= size,
-        "更新包内嵌资源 {resource_id} 数据截断"
-    );
+    ensure!(slice.len() >= size, "更新包内嵌资源 {resource_id} 数据截断");
     Ok(&slice[..size])
 }
 

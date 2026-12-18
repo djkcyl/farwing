@@ -91,7 +91,9 @@ fn build_control_frames_with_id(
         "openuuyc_audio_control": 1,
         "openuuyc_annotation": 1,
         "openuuyc_display_geometry": 1,
-        "openuuyc_diagnostics": 1,
+        // 终端会话必须把 BINARY_DATA_CHANNEL 留给 TERM 帧；被控端看到
+        // 这个扩展就会把同一条通道绑定到诊断下载，终端请求没人接。
+        "openuuyc_diagnostics": if purpose == ControlPurpose::Terminal { 0 } else { 1 },
         "openuuyc_drag_drop": 1,
         "openuuyc_terminal": 1,
         "device_capability": decoder_support

@@ -11,7 +11,10 @@ use windows::{
         },
         Security::*,
         System::{
-            Registry::{HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW},
+            Registry::{
+                HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW,
+                RegQueryValueExW,
+            },
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     },
@@ -189,8 +192,8 @@ pub(super) fn configure_device(device: &ID3D11Device) {
     let _privilege = PriorityPrivilege::enable().ok();
     let dxgi = device.cast::<IDXGIDevice>();
     if let Ok(dxgi_device) = &dxgi {
-        if let Ok(vendor) = unsafe { dxgi_device.GetAdapter().and_then(|a| a.GetDesc()) }
-            .map(|desc| desc.VendorId)
+        if let Ok(vendor) =
+            unsafe { dxgi_device.GetAdapter().and_then(|a| a.GetDesc()) }.map(|desc| desc.VendorId)
         {
             if vendor == NVIDIA_VENDOR_ID && hags_enabled() && !state.auto_hags_compatible {
                 tracing::info!(

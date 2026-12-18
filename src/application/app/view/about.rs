@@ -31,8 +31,12 @@ impl DeviceCenterApp {
                     ui.label(
                         RichText::new(format!(
                             "v{}  ·  {} {}",
-                            env!("CARGO_PKG_VERSION"),
-                            "Windows",
+                            super::super::updates::version_label(),
+                            if cfg!(target_os = "linux") {
+                                "Linux"
+                            } else {
+                                "Windows"
+                            },
                             std::env::consts::ARCH
                         ))
                         .size(crate::ui::theme::SMALL)
@@ -56,9 +60,9 @@ impl DeviceCenterApp {
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.hyperlink_to("GitHub 项目", "https://github.com/djkcyl/farwing");
+                ui.hyperlink_to("GitHub 项目", super::super::updates::PROJECT);
                 ui.add_space(16.0);
-                ui.hyperlink_to("版本发布", "https://github.com/djkcyl/farwing/releases");
+                ui.hyperlink_to("版本发布", super::super::updates::RELEASES);
             });
 
             ui.add_space(28.0);
@@ -143,7 +147,8 @@ impl DeviceCenterApp {
             && !egui::Popup::is_any_open(ui.ctx());
         if back
             || (can_escape
-                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+                && ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             self.center_ui.legal_document = None;
             ui.ctx().request_repaint();
@@ -291,17 +296,19 @@ impl DeviceCenterApp {
                 self.updates.request(ui.ctx());
             }
         }
-        let mut auto_dl = self.updates.auto_download();
-        form_row_content(
-            ui,
-            "静默下载新版本",
-            "发现新版本后自动在后台下载并校验签名，就绪后提示重启更新",
-            |ui| {
-                if crate::ui::controls::switch(ui, &mut auto_dl).changed() {
-                    let _ = self.updates.set_auto_download(auto_dl, ui.ctx());
-                }
-            },
-        );
+        if super::super::updates::SELF_UPDATE_SUPPORTED {
+            let mut auto_dl = self.updates.auto_download();
+            form_row_content(
+                ui,
+                "静默下载新版本",
+                "发现新版本后自动在后台下载并校验签名，就绪后提示重启更新",
+                |ui| {
+                    if crate::ui::controls::switch(ui, &mut auto_dl).changed() {
+                        let _ = self.updates.set_auto_download(auto_dl, ui.ctx());
+                    }
+                },
+            );
+        }
         let mut allow = self.updates.allow_prerelease();
         form_row_content(
             ui,

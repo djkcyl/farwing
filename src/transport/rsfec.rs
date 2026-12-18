@@ -619,7 +619,9 @@ pub(crate) fn cm256_recover_missing<S: ByteSlice>(
         "short CM256 repair shard"
     );
     ensure!(
-        sources.values().all(|shard| shard.as_bytes().len() >= shard_size),
+        sources
+            .values()
+            .all(|shard| shard.as_bytes().len() >= shard_size),
         "short CM256 source shard"
     );
 
@@ -911,7 +913,10 @@ unsafe fn multiply_add_avx2(
                 _mm256_shuffle_epi8(low_tbl, lo),
                 _mm256_shuffle_epi8(high_tbl, hi),
             );
-            _mm256_storeu_si256(output.as_mut_ptr().add(off).cast(), _mm256_xor_si256(out, prod));
+            _mm256_storeu_si256(
+                output.as_mut_ptr().add(off).cast(),
+                _mm256_xor_si256(out, prod),
+            );
         }
         chunks * 32
     }
@@ -941,7 +946,10 @@ unsafe fn multiply_add_ssse3(
                 _mm_shuffle_epi8(low_tbl, lo),
                 _mm_shuffle_epi8(high_tbl, hi),
             );
-            _mm_storeu_si128(output.as_mut_ptr().add(off).cast(), _mm_xor_si128(out, prod));
+            _mm_storeu_si128(
+                output.as_mut_ptr().add(off).cast(),
+                _mm_xor_si128(out, prod),
+            );
         }
         chunks * 16
     }

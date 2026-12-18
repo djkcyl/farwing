@@ -22,6 +22,11 @@ use super::power_request as power;
 mod recovery;
 mod session;
 
+/// Capture never asks the local user on Windows.
+pub(crate) fn needs_consent() -> bool {
+    false
+}
+
 /// Read the state of this process's interactive session. Unknown/failure is
 /// not an unlocked session; callers retain their last confirmed report.
 pub(crate) fn session_locked() -> Option<bool> {
@@ -191,6 +196,12 @@ fn outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput1, Screen)>> {
         }
         Ok(result)
     }
+}
+
+/// Windows 这一侧从来不是 Wayland 会话。共享代码用这个问题挑「摆窗口接取拖放」
+/// 还是「走 OLE 那条路」，这里永远是后者（见 `features::drag_drop`）。
+pub(crate) fn wayland_session() -> bool {
+    false
 }
 
 pub(crate) fn screens() -> Result<Vec<Screen>> {
@@ -368,11 +379,20 @@ pub(crate) fn encoding_adapters() -> Result<Vec<EncodingAdapter>> {
     }
 }
 
+/// The graphics device that captured frames live on.
+pub(crate) type Device = ID3D11Device;
+
+/// Whether `device` was removed (driver reset, adapter gone) and every
+/// resource on it has to be recreated.
+pub(crate) fn device_lost(device: &Device) -> bool {
+    unsafe { device.GetDeviceRemovedReason() }.is_err()
+}
+
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub width: u32,
     pub height: u32,
-    pub texture: ID3D11Texture2D,
+    pub image: ID3D11Texture2D,
     pub captured: std::time::Instant,
     pub is_new: bool,
     pub hdr_metadata: Option<crate::media::video_color::HdrMetadata>,
@@ -524,7 +544,11 @@ impl Desktop {
         &mut self,
         mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Option<super::window_mask::MaskPayload> {
-        let cursor_pos = self.cursor.as_ref().filter(|p| p.showing).map(|p| (p.x, p.y));
+        let cursor_pos = self
+            .cursor
+            .as_ref()
+            .filter(|p| p.showing)
+            .map(|p| (p.x, p.y));
         let mask = mask_policy.and_then(|p| {
             super::window_mask::compute_screen_mask(
                 self.screen.left,
@@ -816,7 +840,9 @@ impl Desktop {
                     return Ok(None);
                 }
                 if self.recovery.failed(std::time::Instant::now()) {
-                    tracing::info!("DXGI raw capture recovery was short-lived; backing off recovery probes");
+                    tracing::info!(
+                        "DXGI raw capture recovery was short-lived; backing off recovery probes"
+                    );
                 }
                 let replacement = Backend::Gdi(super::gdi::Capture::new(&self.screen)?);
                 tracing::info!(device=%self.screen.device_name,
@@ -978,8 +1004,9 @@ impl Duplication {
             hdr,
         };
         let mask_changed = self.last_mask.as_ref() != mask;
-        let changed =
-            update.presented_at.is_some() || (cursor_capture && update.pointer_changed) || mask_changed;
+        let changed = update.presented_at.is_some()
+            || (cursor_capture && update.pointer_changed)
+            || mask_changed;
         if !changed && self.quality == Some(request) && self.cursor_capture == cursor_capture {
             return Ok(None);
         }
@@ -1014,7 +1041,7 @@ impl Duplication {
         Ok(Some(Frame {
             width: output.Width,
             height: output.Height,
-            texture,
+            image: texture,
             captured,
             is_new: changed,
             hdr_metadata: if hdr { self.source_hdr } else { None },

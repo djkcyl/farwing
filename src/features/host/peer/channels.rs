@@ -550,7 +550,11 @@ pub(super) async fn bind_channel(
                     false,
                 )
                 .await;
-                (responses, guard.cursor_capture(), guard.current_entitlements())
+                (
+                    responses,
+                    guard.cursor_capture(),
+                    guard.current_entitlements(),
+                )
             };
             privacy_screen.on_cursor_capture_changed(cursor_capture);
             privacy_screen.update_entitlements(latest_entitlements);

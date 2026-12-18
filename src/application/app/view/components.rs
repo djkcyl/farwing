@@ -196,8 +196,7 @@ impl Manager {
                 },
             );
         }
-        let check_failed =
-            self.status.is_none() && self.error.is_some() && self.pending.is_none();
+        let check_failed = self.status.is_none() && self.error.is_some() && self.pending.is_none();
         let label = if check_failed {
             "检查失败"
         } else {

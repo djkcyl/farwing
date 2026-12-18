@@ -417,7 +417,11 @@ async fn run(
         }
         power_state = now;
 
-        if should_connect && !now.suspended && pending_connect.is_none() && active_transport.is_none() {
+        if should_connect
+            && !now.suspended
+            && pending_connect.is_none()
+            && active_transport.is_none()
+        {
             should_connect = false;
             attempt = stop.child_token();
             let cancel = attempt.clone();
@@ -494,7 +498,8 @@ async fn run(
                             id: new_takeover_id(),
                             device: required.0.clone(),
                         });
-                        s.phase = Phase::Disconnected("目标设备正在被其他设备控制，需确认接管".into());
+                        s.phase =
+                            Phase::Disconnected("目标设备正在被其他设备控制，需确认接管".into());
                     } else {
                         let raw = format!("{error:#}");
                         if raw.contains("remote soac events: 0") {
@@ -779,11 +784,14 @@ async fn handle_incoming(
                 }
                 3 => {
                     let mut s = lock(state);
-                    s.phase = Phase::Disconnected("被控端尚未登录系统桌面，无法启动远程终端".into());
+                    s.phase =
+                        Phase::Disconnected("被控端尚未登录系统桌面，无法启动远程终端".into());
                     s.busy = false;
                 }
                 5 => {
-                    let msg = if message.trim().is_empty() || message == "terminal_component_unavailable" {
+                    let msg = if message.trim().is_empty()
+                        || message == "terminal_component_unavailable"
+                    {
                         "被控端未开启远程终端或终端组件不可用".to_owned()
                     } else {
                         message
@@ -906,8 +914,8 @@ async fn handle_incoming(
                             .find(|s| s.is_running())
                             .map(|s| s.session_id)
                             .unwrap_or(0);
-                        let (cols, rows) = lock(viewport_grid)
-                            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+                        let (cols, rows) =
+                            lock(viewport_grid).unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
                         let req = PendingOpen {
                             shell: String::new(),
                             name: String::new(),
@@ -947,22 +955,27 @@ async fn handle_incoming(
                     let (existing_meta, native_meta) = {
                         let s = lock(state);
                         (
-                            s.sessions
-                                .iter()
-                                .find(|m| m.session_id == sid)
-                                .cloned(),
+                            s.sessions.iter().find(|m| m.session_id == sid).cloned(),
                             s.native_meta.get(&sid).cloned(),
                         )
                     };
                     let name = existing_meta
                         .as_ref()
                         .map(|m| m.name.clone())
-                        .or_else(|| req.as_ref().filter(|r| !r.name.is_empty()).map(|r| r.name.clone()))
+                        .or_else(|| {
+                            req.as_ref()
+                                .filter(|r| !r.name.is_empty())
+                                .map(|r| r.name.clone())
+                        })
                         .unwrap_or_else(|| format!("终端 {sid}"));
                     let shell = existing_meta
                         .as_ref()
                         .map(|m| m.shell.clone())
-                        .or_else(|| req.as_ref().filter(|r| !r.shell.is_empty()).map(|r| r.shell.clone()))
+                        .or_else(|| {
+                            req.as_ref()
+                                .filter(|r| !r.shell.is_empty())
+                                .map(|r| r.shell.clone())
+                        })
                         .unwrap_or_default();
                     let shell_label = native_meta
                         .as_ref()

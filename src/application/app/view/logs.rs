@@ -236,10 +236,7 @@ impl DeviceCenterApp {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("没有匹配的日志模块").color(MUTED));
                     ui.add_space(8.0);
-                    if ui
-                        .add(crate::ui::controls::secondary("清除搜索"))
-                        .clicked()
-                    {
+                    if ui.add(crate::ui::controls::secondary("清除搜索")).clicked() {
                         state.search.clear();
                     }
                 });

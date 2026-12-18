@@ -227,7 +227,11 @@ pub(super) fn decoder_manager(
     tracing::debug!(codec = ?config.codec, decoder = ?config.decoder,
         "native decoder initialization deferred until the first frame's parameter sets");
     let mut active_codec = config.codec;
-    let mut last_reported_format: Option<(VideoCodec, crate::media::video_format::VideoFormatSignature)> = None;
+    // Only log and report the format when it actually changes, not once per frame.
+    let mut last_reported_format: Option<(
+        VideoCodec,
+        crate::media::video_format::VideoFormatSignature,
+    )> = None;
     // Open against real SPS/PPS/VPS and coded dimensions. The local display
     // is only a startup hint, not the compressed stream's allocation geometry.
     let mut pool: Option<DecoderPool> = None;
@@ -420,6 +424,7 @@ pub(super) fn decoder_manager(
         }
         if frame.codec != active_codec {
             active_codec = frame.codec;
+            last_reported_format = None;
             performance.set_video_codec(match active_codec {
                 VideoCodec::H264 => "H.264/AVC",
                 VideoCodec::H265 => "H.265/HEVC",
@@ -430,7 +435,9 @@ pub(super) fn decoder_manager(
             && last_reported_format != Some((active_codec, format))
         {
             last_reported_format = Some((active_codec, format));
-            performance.set_video_format(video_format_label(active_codec, format));
+            let label = video_format_label(active_codec, format);
+            tracing::info!(format = %label, "video format in use");
+            performance.set_video_format(label);
         }
 
         let cutover = cutover_state.evaluate(&frame, format);
@@ -560,6 +567,8 @@ pub(super) fn extract_parameter_sets(codec: VideoCodec, data: &[u8]) -> Option<B
     }
     let mut out = Vec::new();
     let mut cursor = 0usize;
+    let mut has_sps = false;
+    let mut has_pps = false;
     while cursor + 3 <= data.len() {
         if !nal_start(data, cursor) {
             cursor += 1;
@@ -579,9 +588,21 @@ pub(super) fn extract_parameter_sets(codec: VideoCodec, data: &[u8]) -> Option<B
             };
             if keep {
                 out.extend_from_slice(&data[cursor..end]);
+                if codec == VideoCodec::H264 {
+                    match header & 0x1f {
+                        7 => has_sps = true,
+                        8 => has_pps = true,
+                        _ => {}
+                    }
+                }
             }
         }
         cursor = end;
+    }
+    // H.264 需要 SPS 与 PPS 都齐备才算完整参数集：部分 host（macOS）
+    // 用单独的单 NAL 包分别下发二者，只拿到一半时打开解码器会失败。
+    if codec == VideoCodec::H264 && !(has_sps && has_pps) {
+        return None;
     }
     (!out.is_empty()).then(|| Bytes::from(out))
 }
@@ -642,6 +663,7 @@ pub(super) fn open_decoder_with_metadata(
 }
 
 pub(super) fn video_format_label(codec: VideoCodec, format: VideoFormatSignature) -> String {
+    let codec_kind = codec;
     let codec = match codec {
         VideoCodec::H264 => "H.264/AVC",
         VideoCodec::H265 => "H.265/HEVC",
@@ -662,9 +684,33 @@ pub(super) fn video_format_label(codec: VideoCodec, format: VideoFormatSignature
         String::new()
     };
     format!(
-        "{codec} · {}×{}{} · {chroma} · {}-bit",
-        format.visible_width, format.visible_height, coded, format.bit_depth_luma
+        "{codec} · {}×{}{} · {chroma} · {}-bit · {}",
+        format.visible_width,
+        format.visible_height,
+        coded,
+        format.bit_depth_luma,
+        profile_name(codec_kind, format.profile_idc)
     )
+}
+
+/// The profile decides which hardware decode path a backend can ask for, so it
+/// belongs next to the resolution in every diagnostic.
+fn profile_name(codec: VideoCodec, profile_idc: u8) -> String {
+    let name = match (codec, profile_idc) {
+        (VideoCodec::H264, 66) => "Baseline",
+        (VideoCodec::H264, 77) => "Main",
+        (VideoCodec::H264, 88) => "Extended",
+        (VideoCodec::H264, 100) => "High",
+        (VideoCodec::H264, 110) => "High 10",
+        (VideoCodec::H264, 122) => "High 4:2:2",
+        (VideoCodec::H264, 244) => "High 4:4:4",
+        (VideoCodec::H265, 1) => "Main",
+        (VideoCodec::H265, 2) => "Main 10",
+        (VideoCodec::H265, 3) => "Main Still Picture",
+        (VideoCodec::H265, 4) => "Range Extensions",
+        _ => return format!("profile {profile_idc}"),
+    };
+    format!("{name} profile")
 }
 
 pub(super) fn process_decoded_batch(

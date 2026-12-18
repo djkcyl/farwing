@@ -440,21 +440,23 @@ impl Session {
                     })
                     .collect();
                 if self.client.is_guest() && options.connect_type != 2 {
-                    Self::notify_termination(signal).await;
-                    anyhow::bail!("游客身份仅接受远程协助");
+                    return Self::refuse(signal, &client_id, &ice_id, "游客身份仅接受远程协助")
+                        .await;
                 }
                 let authorization = if options.connect_type == 2 {
                     authorization.for_assistance()?
                 } else {
                     authorization
                 };
-                if file_only && !authorization.file_access() {
-                    Self::notify_termination(signal).await;
-                    anyhow::bail!("本机未允许文件传输");
-                }
-                if ports_only && !authorization.port_policy().0 {
-                    Self::notify_termination(signal).await;
-                    anyhow::bail!("本机未允许端口转发");
+                let refusal = if file_only && !authorization.file_access() {
+                    Some("本机未允许文件传输")
+                } else if ports_only && !authorization.port_policy().0 {
+                    Some("本机未允许端口转发")
+                } else {
+                    None
+                };
+                if let Some(reason) = refusal {
+                    return Self::refuse(signal, &client_id, &ice_id, reason).await;
                 }
                 // Note: for `terminal_only` (`kind == 8`), allow the lightweight `data_only`
                 // WebRTC channel to establish even when `remote_terminal` is disabled so
@@ -466,7 +468,7 @@ impl Session {
                     peer.close().await;
                 }
                 let owner = authorization.peer_lease()?;
-                owner.controller(&options.device_id, &client_id);
+                owner.controller(&options.device_id, &client_id, terminal_only);
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let lease = owner.with_cancellation(cancel.clone());
                 let update_resume = (!audio_only && !data_only)
@@ -582,6 +584,7 @@ impl Session {
                             options.private_screen_level(),
                             options.file_capabilities(),
                             data_only,
+                            terminal_only,
                             update_resume,
                             crate::protocol::entitlements::Schedule::parse(&options.entitlement_data)
                                 .and_then(|data|crate::protocol::entitlements::Snapshot::new(data,options.current_server_time))
@@ -746,6 +749,33 @@ impl Session {
         };
         Self::notify_termination(signal).await;
         peer.close().await;
+    }
+
+    /// Turn down a connection this host will not serve, telling the
+    /// controller why first. UU's signalling has no refusal message, so an
+    /// official controller only sees the connection never come up; an
+    /// OpenUUYC controller reads the `openuuyc_refusal` notice and shows the
+    /// reason at once. The refusal is still the returned error, logged by the
+    /// caller.
+    async fn refuse(
+        signal: &mut SignalSession,
+        client_id: &str,
+        ice_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let notice = super::negotiation::REFUSAL;
+        let payload = serde_json::json!({"client_id":client_id,"data":{"type":notice,notice:{
+            "ice_id":ice_id,"reason":reason}}});
+        let sent = async {
+            signal
+                .send_text(encode_event("forward_setting", &[payload], None)?)
+                .await
+        }
+        .await;
+        if let Err(error) = sent {
+            tracing::warn!(%error, "host refusal notice not sent");
+        }
+        anyhow::bail!("{reason}")
     }
 
     async fn notify_termination(signal: &mut SignalSession) {

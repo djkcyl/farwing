@@ -137,8 +137,7 @@ impl DisplayMenu {
         let has_resolutions = !info.modes.is_empty()
             || (snapshot.topology_support.resolution_conversion
                 && (info.initial.is_some() || local_size.is_some()));
-        let res_enabled =
-            snapshot.ready && snapshot.display_settings_supported && has_resolutions;
+        let res_enabled = snapshot.ready && snapshot.display_settings_supported && has_resolutions;
         let res_disabled_hint = if !snapshot.ready {
             "正在等待连接就绪"
         } else if !snapshot.display_settings_supported {

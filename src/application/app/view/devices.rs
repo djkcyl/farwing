@@ -493,7 +493,10 @@ fn row(
             button.on_disabled_hover_text(issue);
         }
     }
-    if buttons.add(crate::ui::controls::secondary("详情")).clicked() {
+    if buttons
+        .add(crate::ui::controls::secondary("详情"))
+        .clicked()
+    {
         action = Some(Action::Details);
     }
     action.or_else(|| response.clicked().then_some(Action::Details))

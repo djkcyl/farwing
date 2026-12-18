@@ -11,16 +11,12 @@ pub const MAX_TOTAL_MIB: u64 = 256;
 pub const RETENTION_DAYS: u64 = 14;
 
 pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
-    if crate::platform::windows::host_service::vault::applies()? {
-        let base = crate::platform::windows::host_service::vault::root()?;
+    if crate::platform::host_service::vault::applies()? {
+        let base = crate::platform::host_service::vault::root()?;
         return Ok((base.clone(), base.join("logs")));
     }
     {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .context("LOCALAPPDATA must be an absolute directory")?
-            .join("OpenUUYC");
+        let base = crate::platform::paths::require_local_app_data()?.join("OpenUUYC");
         Ok((base.clone(), base.join("logs")))
     }
 }
@@ -50,6 +46,7 @@ fn state_directory(directory: &Path) -> io::Result<PathBuf> {
     let state = directory.join(".state");
     fs::create_dir_all(&state)?;
 
+    #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::{
@@ -60,6 +57,7 @@ fn state_directory(directory: &Path) -> io::Result<PathBuf> {
         unsafe { SetFileAttributesW(PCWSTR(path.as_ptr()), FILE_ATTRIBUTE_HIDDEN) }
             .map_err(io::Error::other)?;
     }
+    // The leading dot already hides the directory on Linux desktops.
     Ok(state)
 }
 
@@ -77,6 +75,7 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
         drop(file);
 
+        #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
             use windows::{
@@ -95,6 +94,11 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
                 )
             }?;
         }
+        #[cfg(not(windows))]
+        {
+            // rename(2) replaces the target atomically within one filesystem.
+            fs::rename(&temporary, path)?;
+        }
 
         Ok(())
     })();
@@ -105,6 +109,7 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub(super) fn open_directory(directory: &Path) -> Result<()> {
+    #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::{
@@ -125,6 +130,16 @@ pub(super) fn open_directory(directory: &Path) -> Result<()> {
         };
         if result.0 as isize <= 32 {
             bail!("打开日志文件夹失败（{}）", result.0 as isize);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(directory)
+            .status()
+            .context("启动 xdg-open")?;
+        if !status.success() {
+            bail!("打开日志文件夹失败（{status}）");
         }
     }
 
@@ -192,6 +207,10 @@ pub(super) struct Writer {
     size: u64,
     day: chrono::NaiveDate,
     status: Arc<Mutex<Status>>,
+    /// Lines lost to write errors since the last one that made it, and the
+    /// first error of that run.
+    lost: u64,
+    lost_error: Option<String>,
 }
 // All file mutations are serialized on the log directory lock, exclusively on
 // background log-writer threads. The producer remains the bounded nonblocking queue.
@@ -246,6 +265,8 @@ impl Writer {
             size,
             day,
             status,
+            lost: 0,
+            lost_error: None,
         };
         drop(creation_lock);
         if writer.stem.is_some() {
@@ -359,9 +380,34 @@ fn current_sequence(directory: &Path, stem: &str) -> io::Result<u32> {
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let result = self.write_inner(bytes);
-        if let Err(e) = &result {
-            self.status.lock().unwrap_or_else(|e| e.into_inner()).error =
-                Some(format!("日志写盘失败：{e}"));
+        match &result {
+            Err(e) => {
+                if self.lost == 0 {
+                    // The queue's worker drops the line without a word, so
+                    // the reason goes to stderr (the journal for a desktop or
+                    // systemd launch) and, once writing works again, into the
+                    // file itself.
+                    eprintln!("OpenUUYC 日志写盘失败，之后的日志可能丢失：{e}");
+                    self.lost_error = Some(e.to_string());
+                }
+                self.lost += 1;
+                self.status.lock().unwrap_or_else(|e| e.into_inner()).error =
+                    Some(format!("日志写盘失败：{e}"));
+            }
+            Ok(_) if self.lost > 0 => {
+                let lost = std::mem::take(&mut self.lost);
+                let error = self.lost_error.take().unwrap_or_default();
+                let notice = format!(
+                    "pid={} {} WARN openuuyc::diagnostics::logging: 日志写盘失败，丢失 {lost} 行 error={error}\n",
+                    std::process::id(),
+                    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ"),
+                );
+                if self.write_inner(notice.as_bytes()).is_err() {
+                    self.lost = lost + 1;
+                    self.lost_error = Some(error);
+                }
+            }
+            Ok(_) => {}
         }
         result
     }
@@ -452,4 +498,37 @@ fn prune(directory: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line the file refused is counted, and the first line that makes it
+    /// afterwards is followed by a notice saying how many were lost and why.
+    #[test]
+    fn lost_lines_are_recorded_once_writing_works_again() {
+        let directory = std::env::temp_dir().join(format!("openuuyc-log-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("explicit.log");
+        let status = Arc::new(Mutex::new(Status::default()));
+        let mut writer = Writer::new(&directory, Some(&path), status.clone(), "unused").unwrap();
+        writer.write_all(b"before\n").unwrap();
+        // Every write takes the lock in `.state`; without it the line fails.
+        let state = directory.join(".state");
+        let away = directory.join(".state-away");
+        fs::rename(&state, &away).unwrap();
+        assert!(writer.write_all(b"lost one\n").is_err());
+        assert!(writer.write_all(b"lost two\n").is_err());
+        assert!(status.lock().unwrap().error.is_some());
+        fs::rename(&away, &state).unwrap();
+        writer.write_all(b"after\n").unwrap();
+        drop(writer);
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[..2], ["before", "after"], "{text}");
+        assert!(lines[2].contains("日志写盘失败，丢失 2 行"), "{text}");
+        assert_eq!(lines.len(), 3, "{text}");
+        fs::remove_dir_all(&directory).unwrap();
+    }
 }

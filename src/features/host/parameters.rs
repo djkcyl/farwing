@@ -377,8 +377,7 @@ impl TierPolicy {
                 let mut q_probe = if initial {
                     next_q.maximum
                 } else {
-                    (((f64::from(downgrade_threshold(next_q.maximum))
-                        + f64::from(next_q.maximum))
+                    (((f64::from(downgrade_threshold(next_q.maximum)) + f64::from(next_q.maximum))
                         * 0.8) as u32)
                         .min(next_q.maximum)
                 };
@@ -626,8 +625,7 @@ impl TierPolicy {
                     let floor = Self::sustain_floor(&tiers, cand);
                     if probe_bps >= floor && f64::from(probe_bps) > f64::from(cand.min_bps) * 1.5 {
                         if best.is_none_or(|b| {
-                            cand.fps > b.fps
-                                || (cand.fps == b.fps && cand.quality > b.quality)
+                            cand.fps > b.fps || (cand.fps == b.fps && cand.quality > b.quality)
                         }) {
                             best = Some(cand);
                         }
@@ -718,16 +716,7 @@ impl TierPolicy {
             };
             for target in candidates {
                 let floor = Self::sustain_floor(&tiers, target).max(target.min_bps);
-                if Self::window_passes(
-                    &self.fps_window,
-                    5,
-                    floor,
-                    true,
-                    0.01,
-                    0.03,
-                    0.02,
-                    0.055,
-                ) {
+                if Self::window_passes(&self.fps_window, 5, floor, true, 0.01, 0.03, 0.02, 0.055) {
                     self.current_quality = target.quality;
                     self.current_fps = target.fps;
                     self.clear_windows();

@@ -65,7 +65,11 @@ impl Drop for PooledTextureLease {
 }
 
 struct StagingRing {
-    key: (u32, u32, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT),
+    key: (
+        u32,
+        u32,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ),
     slots: [ID3D11Texture2D; 3],
     next: usize,
 }

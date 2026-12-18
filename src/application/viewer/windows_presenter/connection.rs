@@ -730,7 +730,7 @@ impl WindowsConnectionApp {
         );
         let surface_writer = crate::platform::surface::D3D11SurfaceWriter::new()?;
         let (renderer_device, renderer_context) = surface_writer.create_renderer_device()?;
-        let presenter = UiPresenter::new(window, renderer_device, renderer_context)?;
+        let presenter = UiPresenter::from_device(window, renderer_device, renderer_context)?;
         Ok((
             Self {
                 connection_tabs: Default::default(),
@@ -824,12 +824,9 @@ impl WindowsConnectionApp {
         self.egui_winit
             .handle_platform_output(window, platform_output);
         let layout_elapsed = started.elapsed();
-        let presented = self.presenter.render_or_recover(
-            window,
-            &self.egui_context,
-            renderer_output,
-            false,
-        )?;
+        let presented =
+            self.presenter
+                .render_or_recover(window, &self.egui_context, renderer_output, false)?;
         if self.allow_show && presented.ready() && window.is_visible() == Some(false) {
             window.set_visible(true);
         }

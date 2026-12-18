@@ -281,14 +281,7 @@ impl Converter {
                 }
             }
             context.UpdateSubresource(&self.params, 0, None, values.as_ptr().cast(), 0, 0);
-            context.UpdateSubresource(
-                &self.mask_params,
-                0,
-                None,
-                mask_buf.as_ptr().cast(),
-                0,
-                0,
-            );
+            context.UpdateSubresource(&self.mask_params, 0, None, mask_buf.as_ptr().cast(), 0, 0);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.IASetInputLayout(None);
             context.VSSetShader(&self.vertex, None);

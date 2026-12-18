@@ -117,7 +117,11 @@ impl ControlIngress {
                     crate::features::stream_control::publisher::system_control_action(bytes)?
                 {
                     control_tx
-                        .send((stream_id, generation, ControlWork::SystemControl(action, value)))
+                        .send((
+                            stream_id,
+                            generation,
+                            ControlWork::SystemControl(action, value),
+                        ))
                         .context("host CONTROL system control queue closed")?;
                     return Ok(());
                 }
@@ -224,9 +228,7 @@ impl ControlIngress {
                 let (code, req_type, cur_type) = privacy_rpc
                     .handle_setting_request(req.privacy_type, &req.setting_source)
                     .await;
-                if privacy_input.generation(id) != Some(generation)
-                    || privacy_stop.is_cancelled()
-                {
+                if privacy_input.generation(id) != Some(generation) || privacy_stop.is_cancelled() {
                     continue;
                 }
                 if let Err(error) = channels::send_setting_response(

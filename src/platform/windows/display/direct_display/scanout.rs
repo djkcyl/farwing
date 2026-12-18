@@ -80,7 +80,14 @@ impl ScanoutHandle {
         let worker = std::thread::Builder::new()
             .name("direct-display-scanout".into())
             .spawn(move || {
-                run_worker(selectors, initial_content, wait_timeout, worker_tx, rx, ready_tx);
+                run_worker(
+                    selectors,
+                    initial_content,
+                    wait_timeout,
+                    worker_tx,
+                    rx,
+                    ready_tx,
+                );
             })
             .context("创建直驱显示扫描输出线程失败")?;
         match ready_rx.recv() {
@@ -209,7 +216,9 @@ fn create_d3d11_for_luid(luid_u64: u64) -> Result<(ID3D11Device1, ID3D11DeviceCo
     Ok((device1, context))
 }
 
-fn pick_best_mode(modes: &windows_collections::IVectorView<DisplayModeInfo>) -> Option<DisplayModeInfo> {
+fn pick_best_mode(
+    modes: &windows_collections::IVectorView<DisplayModeInfo>,
+) -> Option<DisplayModeInfo> {
     let mut best: Option<(u64, i64, DisplayModeInfo)> = None;
     for mode in modes {
         let Ok(is_stereo) = mode.IsStereo() else {
@@ -235,8 +244,10 @@ fn pick_best_mode(modes: &windows_collections::IVectorView<DisplayModeInfo>) -> 
             .PresentationRate()
             .ok()
             .and_then(|r| {
-                (r.VerticalSyncRate.Denominator != 0)
-                    .then(|| f64::from(r.VerticalSyncRate.Numerator) / f64::from(r.VerticalSyncRate.Denominator))
+                (r.VerticalSyncRate.Denominator != 0).then(|| {
+                    f64::from(r.VerticalSyncRate.Numerator)
+                        / f64::from(r.VerticalSyncRate.Denominator)
+                })
             })
             .unwrap_or(60.0);
         // Prefer native resolution with a gentle, stable refresh rate near 60Hz.
@@ -268,7 +279,9 @@ fn wait_for_special_targets(
         let mut observed_summary: Vec<String> = Vec::new();
         for target in current {
             let connected = target.IsConnected().unwrap_or(false);
-            let usage = target.UsageKind().unwrap_or(DisplayMonitorUsageKind::Standard);
+            let usage = target
+                .UsageKind()
+                .unwrap_or(DisplayMonitorUsageKind::Standard);
             let path = target
                 .DeviceInterfacePath()
                 .map(|h| h.to_string_lossy().to_ascii_lowercase())
@@ -390,7 +403,10 @@ fn present_content(
             );
         }
         wait_for_gpu_upload(&rt.d3d_device1, &rt.d3d_context);
-        let task = item.task_pool.CreateTask().context("创建直驱扫描任务失败")?;
+        let task = item
+            .task_pool
+            .CreateTask()
+            .context("创建直驱扫描任务失败")?;
         task.SetScanout(&item.scanout)
             .context("绑定直驱扫描表面失败")?;
         let res = item
@@ -424,7 +440,11 @@ fn setup_session(
     selectors: &[TargetSelector],
     initial_content: &DirectContent,
     wait_timeout: Duration,
-) -> Result<(DisplayState, HashMap<u64, AdapterRuntime>, Vec<ActiveTarget>)> {
+) -> Result<(
+    DisplayState,
+    HashMap<u64, AdapterRuntime>,
+    Vec<ActiveTarget>,
+)> {
     let targets = wait_for_special_targets(manager, selectors, wait_timeout)?;
     let iterable: IIterable<DisplayTarget> =
         targets.iter().cloned().map(Some).collect::<Vec<_>>().into();
@@ -562,7 +582,11 @@ fn setup_session(
 
 fn release_active_session(
     manager: &DisplayManager,
-    session: &mut Option<(DisplayState, HashMap<u64, AdapterRuntime>, Vec<ActiveTarget>)>,
+    session: &mut Option<(
+        DisplayState,
+        HashMap<u64, AdapterRuntime>,
+        Vec<ActiveTarget>,
+    )>,
 ) {
     if let Some((state, adapters, active_targets)) = session.take() {
         let targets_to_release: Vec<DisplayTarget> =

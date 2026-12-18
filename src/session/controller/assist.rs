@@ -139,6 +139,7 @@ pub(super) async fn resolve(
         target_platform: 0,
         target_version: String::new(),
         refresh_after_upgrade: false,
+        waiting_for_session: false,
         background: None,
         takeover: None,
     })

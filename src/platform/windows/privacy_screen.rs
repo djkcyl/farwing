@@ -33,9 +33,9 @@ use windows::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-                MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-                VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+                GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+                RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+                VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -149,8 +149,8 @@ fn sync_initial_physical_modifiers() {
 unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let is_keyup = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP)
-            || (kb.flags.0 & LLKHF_UP.0) != 0;
+        let is_keyup =
+            matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP) || (kb.flags.0 & LLKHF_UP.0) != 0;
         let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
         match classify_keyboard_event(
             kb.vkCode,
@@ -170,7 +170,12 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LP
                     if raw != 0 {
                         let hwnd = HWND(raw as *mut std::ffi::c_void);
                         let _ = unsafe {
-                            PostMessageW(Some(hwnd), WM_PRIVACY_EMERGENCY_EXIT, WPARAM(0), LPARAM(0))
+                            PostMessageW(
+                                Some(hwnd),
+                                WM_PRIVACY_EMERGENCY_EXIT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
                         };
                     }
                 }
@@ -253,7 +258,9 @@ pub(crate) fn check_os_support() -> bool {
     };
     if let Ok(lib) = lib {
         let func: Result<
-            libloading::os::windows::Symbol<unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32>,
+            libloading::os::windows::Symbol<
+                unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32,
+            >,
             _,
         > = unsafe { lib.get(b"RtlGetVersion\0") };
         if let Ok(rtl_get_version) = func {
@@ -297,6 +304,10 @@ pub(crate) fn has_ui_access() -> bool {
 }
 
 /// Returns true when the current interactive session is a Remote Desktop (RDP) session.
+pub(crate) fn advertised_level() -> i32 {
+    2
+}
+
 pub(crate) fn is_rdp_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
@@ -818,11 +829,7 @@ fn create_privacy_window_hidden(mon: &MonitorRect) -> Result<HWND> {
     let height = (mon.rect.bottom - mon.rect.top).max(1);
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST
-                | WS_EX_TRANSPARENT
-                | WS_EX_LAYERED
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("OpenUUYC.PrivacyScreen.Overlay"),
             w!("OpenUUYC 隐私屏"),
             WS_POPUP,
@@ -962,10 +969,14 @@ fn paint_cover_image(hdc: HDC, dst_w: i32, dst_h: i32, img: &DecodedImage) {
     let dst_ratio = dst_w as f64 / dst_h as f64;
     let src_ratio = src_w as f64 / src_h as f64;
     let (crop_x, crop_y, crop_w, crop_h) = if src_ratio > dst_ratio {
-        let w = ((src_h as f64) * dst_ratio).round().clamp(1.0, src_w as f64) as i32;
+        let w = ((src_h as f64) * dst_ratio)
+            .round()
+            .clamp(1.0, src_w as f64) as i32;
         ((src_w - w) / 2, 0, w, src_h)
     } else {
-        let h = ((src_w as f64) / dst_ratio).round().clamp(1.0, src_h as f64) as i32;
+        let h = ((src_w as f64) / dst_ratio)
+            .round()
+            .clamp(1.0, src_h as f64) as i32;
         (0, (src_h - h) / 2, src_w, h)
     };
     let row_bytes = (src_w as usize) * 4;
@@ -1038,7 +1049,8 @@ fn run_privacy_thread(
     ready_tx: mpsc::SyncSender<Result<isize>>,
     alive: Arc<AtomicBool>,
 ) {
-    let prev_dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let prev_dpi =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
     if let Err(error) = ensure_window_classes() {
         alive.store(false, Ordering::Release);
@@ -1114,8 +1126,9 @@ fn run_privacy_thread(
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
-        wts_registered =
-            unsafe { WTSRegisterSessionNotification(listener_hwnd, NOTIFY_FOR_THIS_SESSION).is_ok() };
+        wts_registered = unsafe {
+            WTSRegisterSessionNotification(listener_hwnd, NOTIFY_FOR_THIS_SESSION).is_ok()
+        };
     }
 
     let hotkey_registered = unsafe {
@@ -1137,11 +1150,13 @@ fn run_privacy_thread(
     sync_initial_physical_modifiers();
     EMERGENCY_POSTED.store(false, Ordering::Release);
     let module = unsafe { GetModuleHandleW(None) }.ok().map(Into::into);
-    let keyboard_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), module, 0) }
-        .map_err(|error| {
-            tracing::warn!(%error, "failed to install privacy WH_KEYBOARD_LL local input blocker");
-        })
-        .ok();
+    let keyboard_hook = unsafe {
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), module, 0)
+    }
+    .map_err(|error| {
+        tracing::warn!(%error, "failed to install privacy WH_KEYBOARD_LL local input blocker");
+    })
+    .ok();
     let mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), module, 0) }
         .map_err(|error| {
             tracing::warn!(%error, "failed to install privacy WH_MOUSE_LL local input blocker");

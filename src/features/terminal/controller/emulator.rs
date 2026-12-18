@@ -386,7 +386,11 @@ fn brighten_named(named: NamedColor) -> Option<NamedColor> {
     })
 }
 
-fn resolve_color(color: Color, colors: &alacritty_terminal::term::color::Colors, is_fg: bool) -> [u8; 3] {
+fn resolve_color(
+    color: Color,
+    colors: &alacritty_terminal::term::color::Colors,
+    is_fg: bool,
+) -> [u8; 3] {
     match color {
         Color::Spec(Rgb { r, g, b }) => [r, g, b],
         Color::Indexed(idx) => {
@@ -508,7 +512,11 @@ pub(crate) fn encode_mouse(
     // Wheel fallback in Alternate Screen when mouse tracking is off.
     if matches!(button, MouseButton::WheelUp | MouseButton::WheelDown) && !mouse_active {
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
-            let code = if button == MouseButton::WheelUp { 'A' } else { 'B' };
+            let code = if button == MouseButton::WheelUp {
+                'A'
+            } else {
+                'B'
+            };
             let seq = encode_cursor_key(code, mode.contains(TermMode::APP_CURSOR), 1);
             let mut out = Vec::with_capacity(seq.len() * 3);
             for _ in 0..3 {
@@ -589,11 +597,7 @@ pub(crate) fn encode_mouse(
 
 /// Encodes an egui key press into VT/xterm escape bytes (returns `None` if text
 /// event should handle ordinary printable characters instead).
-pub(crate) fn encode_key(
-    key: egui::Key,
-    mods: egui::Modifiers,
-    mode: TermMode,
-) -> Option<Vec<u8>> {
+pub(crate) fn encode_key(key: egui::Key, mods: egui::Modifiers, mode: TermMode) -> Option<Vec<u8>> {
     use egui::Key;
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let m = xterm_modifier(mods);
@@ -613,7 +617,11 @@ pub(crate) fn encode_key(
     }
 
     match key {
-        Key::Enter => Some(if mods.alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() }),
+        Key::Enter => Some(if mods.alt {
+            b"\x1b\r".to_vec()
+        } else {
+            b"\r".to_vec()
+        }),
         Key::Backspace => {
             if mods.ctrl {
                 Some(vec![0x08])
@@ -752,5 +760,9 @@ fn key_ascii_letter(key: egui::Key, shift: bool) -> Option<u8> {
         Key::Z => b'z',
         _ => return None,
     };
-    Some(if shift { lower.to_ascii_uppercase() } else { lower })
+    Some(if shift {
+        lower.to_ascii_uppercase()
+    } else {
+        lower
+    })
 }

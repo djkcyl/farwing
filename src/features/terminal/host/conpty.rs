@@ -21,8 +21,8 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -88,11 +88,7 @@ fn resolve_shell(requested: &str) -> (String, String, String) {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_owned());
-        return (
-            "cmd".to_owned(),
-            "CMD".to_owned(),
-            format!("\"{comspec}\""),
-        );
+        return ("cmd".to_owned(), "CMD".to_owned(), format!("\"{comspec}\""));
     }
     if lower == "pwsh" || lower == "pwsh.exe" {
         if let Some(found) = find_pwsh() {
@@ -230,7 +226,11 @@ fn discover_wsl_distros() -> Vec<String> {
     let mut distros = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim().trim_matches('\u{feff}').trim_matches('\0');
-        if is_valid_wsl_distro(trimmed) && !distros.iter().any(|d: &String| d.eq_ignore_ascii_case(trimmed)) {
+        if is_valid_wsl_distro(trimmed)
+            && !distros
+                .iter()
+                .any(|d: &String| d.eq_ignore_ascii_case(trimmed))
+        {
             distros.push(trimmed.to_owned());
             if distros.len() >= 8 {
                 break;
@@ -339,7 +339,10 @@ impl ConPtyProcess {
         unsafe {
             let _ = InitializeProcThreadAttributeList(None, 1, Some(0), &mut attr_size);
         }
-        ensure!(attr_size > 0, "InitializeProcThreadAttributeList 返回空大小");
+        ensure!(
+            attr_size > 0,
+            "InitializeProcThreadAttributeList 返回空大小"
+        );
         let word_len = attr_size.div_ceil(std::mem::size_of::<usize>());
         let mut attr_buf = vec![0usize; word_len];
         let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr().cast::<c_void>());
@@ -506,10 +509,7 @@ impl ConPtyProcess {
             return Ok(());
         }
         let guard = self.pty_in.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = guard
-            .as_ref()
-            .context("终端输入管道已关闭")?
-            .raw();
+        let handle = guard.as_ref().context("终端输入管道已关闭")?.raw();
         let mut offset = 0;
         while offset < data.len() {
             let mut written: u32 = 0;
@@ -605,9 +605,8 @@ fn create_pipe() -> Result<(OwnedHandle, OwnedHandle)> {
     let mut read = INVALID_HANDLE_VALUE;
     let mut write = INVALID_HANDLE_VALUE;
     unsafe {
-        CreatePipe(&mut read, &mut write, None, 0).with_context(|| {
-            format!("CreatePipe 失败: {:?}", GetLastError())
-        })?;
+        CreatePipe(&mut read, &mut write, None, 0)
+            .with_context(|| format!("CreatePipe 失败: {:?}", GetLastError()))?;
     }
     Ok((OwnedHandle(read), OwnedHandle(write)))
 }

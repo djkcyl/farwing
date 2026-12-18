@@ -2,79 +2,181 @@
 
 ![OpenUUYC](assets/banner.png)
 
-OpenUUYC 是用 Rust 编写的 UU 远程第三方 Windows 客户端，支持主控、被控和远程协助。
-
-后续计划支持 Linux 等其他平台，移植工作请先通过 [Issue](https://github.com/djkcyl/farwing/issues) 沟通。
+OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 Linux，提供主控、被控及远程协助能力。
 
 ## 下载与使用
 
-从 [Releases](https://github.com/djkcyl/farwing/releases) 下载 Windows x64 单文件客户端，扫码或短信登录后即可连接设备，与 UU 官方客户端互通；无需登录也可在登录页开启“接受远程协助”。
-
+- **下载**：Windows x64 从 [Releases](https://github.com/djkcyl/farwing/releases) 下载单文件客户端，Linux 从对应 `v*-linux.*` Release（deb / 压缩包）或本地 AUR 配方安装。支持扫码/短信登录并与官方端互通；无需登录也可在登录页开启“接受远程协助”。
 - **最新稳定版**：[v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)
-- **最新测试版**：[v1.0.2-beta.20](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.20) — 对齐官方 4.51 协议，新增被控端敏感窗口保护（零注入 GPU 实时遮罩、键鼠/剪贴板拦截与悬停禁止提示）、远程终端（独立用户会话守护进程更新不断连、512 KiB 历史回滚与多 Shell 自动发现）、签名自更新与后台静默下载、多设备共享窗口与跨机剪贴板按需中继、主被控隐私屏保与关闭显示屏、远端静音与断连锁屏、主控 PC 触摸透传等。
+- **最新测试版**：[v1.0.2-beta.20](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.20) — 对齐官方 4.51 协议，新增被控端敏感窗口保护（Windows 零注入 GPU 实时遮罩、键鼠/剪贴板拦截与悬停禁止提示）、内置多标签远程终端（512 KiB 历史回滚与多 Shell 自动发现，Windows 支持独立守护进程更新不断连）、签名自更新与后台静默下载（Windows）、多设备共享窗口与跨机剪贴板按需中继、主被控隐私屏保与关闭显示屏、远端静音与断连锁屏、主控 PC 触摸透传、观看窗口全屏按钮与切屏快捷键等。
+- **更新设置**：在「关于」中可开启“允许测试版”（默认关闭）以接收测试版更新；Windows 端“静默下载新版本”默认开启，下载并校验签名后提示重启更新（Linux 仅检查提醒并打开发布页）。
+- **兼容性提示**：协议基线已升级至 `4.51.0.7252` / SDK `V5.1.6`。旧构建连接官方端若提示“客户端版本太低”，请更新到新版并完全退出旧进程后重启。从 `alpha.6` 或更早版本升级需重新登录，并手动删除旧设备条目。
 
-在“关于”中可开启“允许测试版”（默认关闭）以接收测试版更新；“静默下载新版本”默认开启，下载并校验签名后提示重启更新。
+## Windows / Linux 功能矩阵
 
-## 能力表
+对应本分支（[v1.0.2-beta.20](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.20) + Linux 移植）在各平台与角色下的能力。实际可用功能取决于双方能力、权限与当前账号权益（会员购买与续费仍通过 UU 远程官方客户端办理）。
 
-可用功能取决于双方能力、权限与当前账号权益（会员购买与续费仍通过 UU 远程官方客户端办理）。
+图例：✅ 支持，⚠️ 部分支持或有前提，❌ 不支持，— 不涉及。Linux 的安装、权限与运行前提见 [构建 → Linux](#linux)。
 
-| 功能 | 主控端 | 被控端 | 说明 |
-| --- | --- | --- | --- |
-| 同账号远程连接 | 多设备共享窗口 / 独立窗口 | 支持 | 在连接设置中开启“允许被控” |
-| 远程协助 | 主动连接 / 直接打开邀请链接 | 账号及游客协助 | 支持随机或自定义验证码、本机确认、最近连接与收藏，可接管 `uuremote://` 邀请链接 |
-| 画面传输 | 接收与播放 | 采集与编码 | H.264 / H.265 / AV1、真彩及 HDR，可调画质、码率与帧率；AV1 与 SDR 自动 10 位需双方 OpenUUYC 支持 |
-| 编解码 | DXVA11 硬解 / Rust 软解 | NVENC、AMF、QSV 硬编 / Rust H.264 软编 | 可选格式与显卡首选；软解支持 H.264 / AV1、多窗口并行及最高 4K 协商 |
-| 键鼠与触摸 | 键鼠控制与 Windows 触摸屏透传 | 键鼠及原生触摸接收 | 相对/绝对鼠标、组合键、光标同步、多点触控；可选 125 / 500 / 1000 Hz 鼠标节流 |
-| 多显示器与观看控制 | 切屏、多窗口、全屏、比例拉伸、分辨率及 DPI 调整 | 多屏采集与设置接收 | 屏幕标签可拖出独立窗口；支持顶栏全屏按钮与 `Ctrl+Alt+左/右` 切屏（可自定义） |
-| 虚拟屏、超级屏与无屏接管 | 操作远端 | 支持 | 需虚拟显示驱动；无物理屏时自动建立兜底屏并在可用屏幕恢复后回收；Windows 企业版 / 专业工作站版在超级屏与关闭显示屏期间支持原生显示器专用化接管 |
-| 隐私屏保与关闭显示屏 | 模式切换与云端屏保管理 | 防窥遮罩 / 屏保与关闭物理屏 | 开启期间屏蔽本机物理键鼠并隐藏光标，保留 `Ctrl+Alt+Shift+P` 紧急退出并锁屏；隐私屏保需后台服务与 Windows 10 2004+，关闭显示屏需虚拟显示驱动 |
-| 敏感窗口保护 | 原生兼容（被控端生效） | 零注入 GPU 遮罩与输入/剪贴板拦截 | 默认仅远程协助生效，可选扩展至非远程协助连接；支持深色隐私块、马赛克、纯黑遮罩热切换、任务栏/Alt+Tab 预览遮罩及远端悬停禁止提示，不影响本机操作 |
-| 远端静音与断连锁屏 | 顶栏快捷开关 | 会话静音恢复与断连自动锁屏 | 可一键静音被控端并在断开后恢复，或设置断开连接后自动锁屏 |
-| 桌面声音 | 播放与远程音质调整 | 采集与发送 | 支持 64 / 128 / 192 / 256 kbps 与音频设备自动恢复；远程调音质需双方 OpenUUYC |
-| 仅音频连接 | 支持 | 支持 | 默认 256 kbps，支持波形、电平、RTT、精简模式，可随时恢复画面 |
-| 麦克风与虚拟声卡 | 选择麦克风、调音质并发送 | 虚拟扬声器及远程麦克风接收 | 被控端需选装虚拟音频驱动，可配置默认设备切换策略 |
-| 剪贴板与文件拖放 | 支持 | 支持 | 顶栏可直接开关剪贴板同步；支持文字、富文本、图片与文件复制；OpenUUYC 双端支持双向拖放，向官方被控端拖入文件需开启控制、剪贴板同步与文件复制 |
-| 独立文件传输 | 支持 | 支持官方多端收发 | 目录浏览、收发、文件管理及暂停续传；被控端需已登录 Windows |
-| 端口转发 | 支持 | 支持 | TCP 与官方互通；UDP 需双方 OpenUUYC（复用可靠通道）；被控端需开启许可 |
-| 远程终端 | 多标签页终端模拟器 | 独立用户会话 ConPTY 守护进程 | 与官方 4.51 互通，支持更新/重启 OpenUUYC 不中断任务、后台会话保持、锁屏验证与 SGR/X10 滚轮鼠标透传；OpenUUYC 互通额外支持 512 KiB 历史回滚、PowerShell 7 / CMD / Git Bash / WSL 自动发现与标题同步；被控端默认开启（可在访问权限中关闭） |
-| 批注与指示工具 | 发送 | 接收 | 画笔、形状、撤销重做、白板、激光笔与鼠标指示；被控端需已登录 Windows |
-| 远程电源操作 | 开机、关机与重启 | 关机、重启、远程开机设置与局域网唤醒协助 | WoL 需 BIOS 开启及同网协助设备或已配置的 UU 路由器 |
+| 功能 | Windows 主控 | Windows 被控 | Linux 主控 | Linux 被控（Xorg） | Linux 被控（Wayland） |
+| --- | --- | --- | --- | --- | --- |
+| 登录与同账号连接 | ✅ 扫码/短信；多设备共享或独立窗口 | ✅ 需开“允许被控” | ⚠️ 扫码/短信；每设备独立窗口，无共享窗口 | ✅ 需开“允许被控” | ✅ 需开“允许被控” |
+| 远程协助与邀请链接 | ✅ 设备 ID/验证码（含最近/收藏）；可选接管 `uuremote://` | ✅ 账号及游客协助 | ✅ 同左；经 `.desktop` 登记 `uuremote://` | ✅ 账号及游客协助 | ✅ 账号及游客协助 |
+| 画面采集 | — | ✅ DXGI 桌面复制 | — | ✅ NvFBC → MIT-SHM → 门户 | ⚠️ wlr-screencopy → 门户（需 XWayland；缩放桌面需 ≥ 23.1） |
+| 视频编码 | — | ✅ NVENC / AMF / QSV 硬编；H.264 软编 | — | ✅ NVENC / VA-API H.264 硬编；H.264 软编 | ✅ 同左 |
+| 视频解码 | ✅ DXVA11 H.264/H.265/AV1；Rust 软解 H.264/AV1 | — | ⚠️ 仅 VA-API H.264 硬解；软解 H.264 及 8 位 4:2:0 AV1 | — | — |
+| 显卡选择 / GPU 调度 | ✅ | ✅ | ⚠️ 自动（桌面显卡） | ⚠️ 自动，无 GPU 调度 | ⚠️ 同左 |
+| H.265 | ✅ 硬解 | ✅ 硬编 | ❌ | ⚠️ 仅 NVENC | ⚠️ 仅 NVENC |
+| AV1 | ✅ 硬解 / 软解 | ✅ 硬编（视显卡） | ⚠️ 软解 8 位 4:2:0（最高 4K） | ⚠️ 仅 NVENC 4:2:0（RTX 40 系+） | ⚠️ 同左 |
+| 10 位 / HDR | ✅ | ✅ | ❌ | ❌ | ❌ |
+| 4:4:4 真彩 | ✅ | ✅ 硬编 | ⚠️ H.264 软解（最高 4K） | ⚠️ 仅 NVENC | ⚠️ 仅 NVENC |
+| 键盘与鼠标 | ✅ 组合键、光标同步、相对/绝对鼠标、可选节流 | ✅ | ✅ 同左 | ✅ XTest（免设置） | ⚠️ uinput 需权限（否则仅 XWayland）；绝对定位需 xdg-output |
+| 手柄与震动 | ❌ | ❌ | ✅ 最多 4 个标准手柄（连支持手柄的官方被控） | ❌ | ❌ |
+| 触摸（多点） | ✅ Windows 触摸屏原生多点透传（可开关，不支持时回退鼠标） | ✅ 原生多点 | ⚠️ 支持“触摸屏原生透传”开关（当前屏原生多点，其余单指模拟） | ⚠️ 单指模拟 | ⚠️ 单屏未旋转时多点 |
+| 移动端输入法文字输入 | — | ✅ | — | ✅ XTest | ⚠️ 虚拟键盘协议（GNOME 回退 XTest） |
+| 快捷键与按键拦截 | ✅ 自定义/全局快捷键（含 `Ctrl+Alt+左/右` 切屏）、拦截本机快捷键 | — | ⚠️ 快捷键（含切屏）仅播放窗聚焦时生效；拦截需 Xorg 抓键盘或合成器协议 | — | — |
+| 多屏与设备切换 | ✅ 切屏、标签拖出独立窗口、顶栏全屏按钮、播放中切设备 | ✅ 多屏采集 | ⚠️ 切屏、标签拖出独立窗口（仅硬解；Wayland 摆位由合成器定）、顶栏全屏按钮、播放中切设备（未实测） | ✅ | ✅ 门户需共享多屏 |
+| 分辨率 / DPI / 1:1 像素 | ✅ 远端调整、本地拉伸、1:1 像素 | ✅ | ⚠️ 远端调整、本地拉伸；无 1:1 像素（置灰） | ⚠️ 仅 RandR 分辨率，无 DPI | ⚠️ 物理屏不可改，虚拟屏经 niri；无 DPI |
+| 虚拟屏 / 超级屏 / 无屏兜底 | ✅ 操作远端 | ✅ 需显示驱动；企业版/专业工作站版支持原生显示器专用化接管物理屏 | ✅ 操作远端 | ❌ | ⚠️ 仅 niri（内核 ≥ 6.19 且启用 `openuuyc-vkms`） |
+| 敏感窗口保护 | ✅ 原生兼容（被控端生效） | ✅ 零注入 GPU 遮罩、输入/剪贴板拦截与悬停提示（默认仅远程协助，可选全连接） | ✅ 原生兼容（被控端生效） | ❌ 暂仅支持 Windows 被控 | ❌ 暂仅支持 Windows 被控 |
+| 隐私屏保与关闭显示屏 | ✅ 顶栏切换模式及管理云端屏保 | ✅ 隐私屏保（需后台服务 `TokenUIAccess` 及 Win10 2004+）；关闭显示屏（需虚拟显示驱动，屏蔽本机物理键鼠并保留 `Ctrl+Alt+Shift+P` 紧急退出锁屏） | ✅ 同左（自定义屏保选图需 `zenity` / `kdialog`） | ⚠️ 纯黑防窥（RandR CRTC 全零伽马 + XInput2 屏蔽本机物理键鼠 + `Ctrl+Alt+Shift+P` 退出锁屏 + 崩溃恢复看门狗）；无屏保图与关闭物理屏 | ❌ 无捕获排除遮罩与物理屏隔离 |
+| 远端静音与断连自动锁屏 | ✅ 顶栏隐私面板快捷开关 | ✅ WASAPI 会话静音恢复与断连自动锁屏 | ✅ 同左 | ⚠️ 静音需 `pactl` / `wpctl`；断连锁屏经 logind | ⚠️ 同左 |
+| 桌面声音与仅音频连接 | ✅ 播放、调音质、仅音频模式 | ✅ | ✅ Pulse / PipeWire / ALSA | ✅ 录监听源 | ✅ 录监听源 |
+| 麦克风 / 虚拟声卡 | ✅ 发送麦克风 | ⚠️ 选装测试签名驱动 | ✅ 发送麦克风 | ❌ 无虚拟声卡 | ❌ 无虚拟声卡 |
+| 剪贴板 | ✅ 文字/富文本/图片/文件；标题栏开关 | ✅ 同左 | ⚠️ 无富文本，文件经 FUSE；标题栏开关 | ⚠️ 无富文本，文件经 FUSE | ⚠️ 同左，图片可能无法到 XWayland |
+| 文件拖放与队列发文件 | ✅ 拖入/拖出/拖回 | ✅ 含队列浮窗发文件 | ⚠️ 拖入/拖出，无拖回 | ⚠️ 拖入/拖出，无拖回；含队列浮窗 | ⚠️ 仅拖出（需 layer-shell）；无队列浮窗 |
+| 独立文件传输 | ✅ | ✅ 需已登录桌面 | ✅ | ✅ 根为 `\`（对外反斜杠） | ✅ 同左 |
+| 远程终端 | ✅ 内置多标签页终端模拟器（512 KiB 回滚、多 Shell、鼠标透传） | ✅ 独立用户会话 ConPTY 守护进程（更新不断连、锁屏验证，默认开启可关闭） | ✅ 内置多标签页终端模拟器（同左） | ⚠️ 进程内 POSIX pty（支持多 Shell 自动发现与 512 KiB 回滚；不支持更新不断连与远程密码解锁，root 不可用） | ⚠️ 同左 |
+| 端口转发 | ✅ TCP / UDP（UDP 需双端 OpenUUYC） | ✅ 需开许可 | ✅ TCP / UDP | ✅ 需开许可 | ✅ 需开许可 |
+| 批注 / 白板 | ✅ 发送 | ✅ 接收 | ❌ | ❌ 拒绝请求 | ❌ 拒绝请求 |
+| 远程电源与 WoL | ✅ 关机/重启/开机 | ✅ 含网卡 WoL 配置 | ✅ 同左 | ⚠️ 关机/重启经 logind（受 polkit 约束）；WoL 需手动 `ethtool` | ⚠️ 同左 |
+| 息屏点亮与防休眠 | ✅ 观看时防休眠 | ✅ | ✅ 观看时防休眠 | ✅ DPMS 点亮 | ⚠️ 视桌面（Hyprland 等不支持点亮） |
+| 开机自启与登录界面被控 | ✅ 登录后进托盘 | ✅ 装服务后开机及锁屏可接入 | ✅ 登录后进托盘 | ⚠️ 登录后被控；GDM X11 装后台服务后支持登录界面（仅画面与键鼠） | ⚠️ 仅登录后被控（登录界面须为 X11） |
+| 托盘、通知与观看辅助 | ✅ 托盘、性能监控、异常图标、全屏栏 | ✅ 浮窗/系统通知、红角标 | ✅ SNI 托盘（GNOME 需扩展）、监控与全屏栏 | ✅ 浮窗/桌面通知、红角标 | ✅ 同左（浮窗位置由合成器定） |
+| 诊断包 / 插件 / 设备资料 | ✅ 脱敏诊断包（含解码检查）、[插件与节点图](plugins/README.md) | ✅ 远端诊断包、资料与壁纸 | ⚠️ 无解码检查页；可管理插件，无节点图 | ⚠️ 壁纸仅部分桌面；支持远端诊断包 | ⚠️ 同左 |
+| 凭据、安装与更新 | ✅ 凭据管理器；一键装服务/驱动；Ed25519 签名零 UAC / 便携自更新 | ✅ 同左 | ⚠️ Secret Service（无明文回退）；deb / AUR；仅更新提醒 | ⚠️ 同左 | ⚠️ 同左 |
 
-- **通知与监控**：支持浮窗或 Windows 系统通知（连接确认、断开及文件收发）、被控托盘红标提示、设备管理、性能监控、本机编解码诊断，以及本机/远端脱敏诊断包导出（ZIP / zstd，最多 32 MiB）。
-- **扩展能力**：支持[插件与节点图](plugins/README.md)及自定义快捷键。
+> 提示：向官方被控端拖入文件需同时开启键鼠控制、剪贴板同步和文件复制；远端获取脱敏诊断包需双方 beta.3+ 并开启被控端文件访问权限；AV1 与 SDR 自动 10 位需双端 OpenUUYC 支持。
 
-## 安装、服务与更新
+## Windows 安装与服务
 
-- **安装与常驻被控**：在主页点击“安装服务”会将程序安装到 `Program Files\OpenUUYC`，同时部署后台服务、输入与虚拟显示驱动并配置开机自启。安装服务并开启被控后，支持锁屏、PIN 界面及重启未登录 Windows 时接入。关闭主窗口默认隐藏到托盘，托盘右键“退出”结束程序。
-- **开机自启与协议接管**：可在“连接设置”中独立控制登录后是否启动托盘图标（不影响常驻服务在线被控），以及是否接管本用户的 `uuremote://` 远程协助邀请链接（取消或卸载时自动恢复原有注册）。
-- **自动更新与手动更新**：官方发布包内置 Ed25519 签名；已安装常驻服务支持零 UAC 无感升级并自动重开控制中心，便携版支持原子自替换。也可直接运行新版 EXE 点击“更新并打开”。
-- **驱动选装与卸载**：虚拟声卡在“连接设置 → 服务管理”中选装；卸载时可选择保留虚拟显示驱动、虚拟声卡或用户数据。
+- **服务与驱动**：主页点击“安装服务”可将程序安装至 `Program Files\OpenUUYC`，一并安装后台服务、输入/显示驱动并配置托盘自启（需管理员权限及驱动证书信任）。开启被控后支持锁屏、PIN 界面及开机未登录接入；虚拟声卡可在「连接设置 → 服务管理」中选装，卸载时可选择保留驱动或用户数据。
+- **开机自启与邀请链接**：自启可在「连接设置 → 启动」开关；关闭后不再自动显示托盘，但已授权的常驻服务仍可开机被控。安装或设置中可勾选接管本用户 `uuremote://` 协议（仅写 HKCU，不动官方 HKLM 登记，取消或卸载时自动恢复）。
+- **自动更新与命令行静默更新**：官方发布包内置 Ed25519 签名；已安装常驻服务支持零 UAC 无感升级并自动重开控制中心，便携版支持原子自替换；也可直接运行新版 EXE 点击“更新并打开”。无人值守场景支持命令行静默更新（会中断当前连接，不自动打开界面或重启）：
+  - `OpenUUYC.exe update --silent`（非管理员运行时弹 UAC）
+  - `OpenUUYC.exe update --silent --no-elevate`（在管理员终端执行，无权限返回 `740`）
+  - 退出码：`0` 成功、`3010` 需重启、`170` 已有安装操作、`1605` 未安装、`2404` 驱动占用、`1` 其他失败。
 
 ### 虚拟音频驱动的使用条件
 
-**虚拟音频驱动使用测试签名，尚未取得 Microsoft 正式签名。** 仅使用虚拟扬声器或接收远程麦克风时需要启用测试启动环境（普通画面、键鼠和桌面声音不需要）：
+**虚拟音频驱动当前仅含测试签名，未获 Microsoft 正式签名。** 仅在使用虚拟扬声器或接收远程麦克风时需要开启测试环境（普通画面、键鼠和桌面声音无需此设置）：
 
-- **临时启用**：Shift + 重启 → 疑难解答 → 高级选项 → 启动设置 → 重启 → **7 / F7 禁用驱动程序强制签名**（仅本次启动有效，详见 [Windows 说明](https://support.microsoft.com/en-us/windows/experience/startup-boot/windows-startup-settings)）。
-- **持续启用**：管理员终端执行 `bcdedit /set testsigning on` 后重启；恢复时执行 `bcdedit /set testsigning off` 并重启（受 Secure Boot / BitLocker / 组织策略限制，详见 [微软说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)）。
+- **临时测试**：Shift + 重启 → 疑难解答 → 高级选项 → 启动设置 → 重启 → 按 **7 / F7 禁用驱动程序强制签名**（仅本次有效，见[微软说明](https://support.microsoft.com/en-us/windows/experience/startup-boot/windows-startup-settings)）。
+- **持续测试**：管理员执行 `bcdedit /set testsigning on` 后重启；关闭则执行 `bcdedit /set testsigning off` 并重启（受 Secure Boot / BitLocker / 组织策略限制，见[微软说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)）。
 
-### 命令行静默更新
-
-从新版 EXE 运行 `OpenUUYC.exe update --silent` 可静默更新已有安装（会中断当前连接，不自动打开控制中心或重启；非管理员运行需确认 UAC）。
-
-无人值守脚本可在管理员终端执行 `OpenUUYC.exe update --silent --no-elevate`（权限不足返回 `740` 而不弹 UAC）。退出码：`0` 成功、`3010` 需重启、`170` 已有安装操作、`1605` 未安装、`2404` 驱动占用，其他失败为 `1`。
+测试模式会降低内核驱动校验保护，程序不会自动修改上述系统配置。
 
 ## 构建
 
-环境要求：Rust stable（MSVC）、Visual Studio C++ 构建工具、Windows SDK、CMake 与 NASM（均需在 `PATH` 中）。
+### Windows
+
+需要 Rust stable（MSVC）、Visual Studio C++ 构建工具、Windows SDK、CMake 和 NASM（均需在 PATH 中）。
 
 ```powershell
 git clone https://github.com/djkcyl/farwing.git
 cd farwing
-cargo dist
+cargo dist          # 产物在 target/dist/；仅编原生 EXE 可用 cargo dist --native
 ```
 
-产物位于 `target/dist/`；仅构建原生 EXE 可执行 `cargo dist --native`（更多参数见 `--help`）。源码已包含签名驱动包与公钥证书，社区本地构建不需要发布签名私钥；驱动修改与验证见 [drivers/README.md](drivers/README.md)。
+源码已包含签名驱动包与公钥证书，社区本地构建不需要发布签名私钥；驱动修改与验证见 [drivers/README.md](drivers/README.md)。
+
+### Linux
+
+需要 Rust stable（edition 2024）与 C/C++ 工具链。Linux 直接使用 `cargo build`（`cargo dist` 仅用于 Windows）。
+
+#### Arch / EndeavourOS / Omarchy
+
+- **本地 AUR 构建**（[`packaging/aur/`](packaging/aur/README.md)，含 `openuuyc-bin` 与跟踪 `linux-port` 的 `openuuyc-git`）：
+  ```bash
+  cd packaging/aur/openuuyc-bin && makepkg -si
+  ```
+- **Omarchy**：运行 `./install-omarchy.sh` 安装程序、桌面入口、uinput 规则及菜单项（`--uninstall` 卸载），或将 [`packaging/omarchy/omarchy-menu.jsonc`](packaging/omarchy/omarchy-menu.jsonc) 加入 `~/.config/omarchy/extensions/omarchy-menu.jsonc`。
+- **源码编译**：
+  ```bash
+  sudo pacman -S --needed base-devel cmake clang nasm pkgconf rust \
+      libva libx11 libxcb libxrandr libxi libxcursor libxfixes \
+      libxkbcommon libxkbcommon-x11 wayland libglvnd vulkan-icd-loader \
+      dbus alsa-lib openssl fuse3 noto-fonts-cjk
+  cargo build --release --bin OpenUUYC
+  ```
+
+#### Debian / Ubuntu（22.04+）
+
+```bash
+sudo apt install build-essential cmake clang nasm pkg-config libva-dev \
+    libasound2-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev \
+    libgl1-mesa-dev libvulkan-dev libudev-dev libssl-dev fonts-noto-cjk fuse3
+cargo build --release --bin OpenUUYC
+./target/release/OpenUUYC gui
+```
+
+打包为 deb（GitHub Actions 亦会在 Ubuntu 22.04 上原生构建 amd64 与 arm64 deb，其中 arm64 仅通过编译与安装检查）：
+
+```bash
+cargo install cargo-deb
+cargo deb --no-build
+sudo apt install ./target/debian/openuuyc_*.deb
+```
+
+#### Wayland 权限与画面采集
+
+- **输入权限（Wayland 必需）**：键鼠经 `/dev/uinput` 注入。安装包自带 [`60-openuuyc-uinput.rules`](packaging/linux/60-openuuyc-uinput.rules)（使用 `TAG+="uaccess"`，由 systemd-logind 自动授权当前会话，**无需加入 `input` 组或重新登录**；源码安装需手动复制到 `/etc/udev/rules.d/`）。启用方式：
+  ```bash
+  sudo udevadm control --reload-rules && sudo modprobe uinput
+  echo uinput | sudo tee /etc/modules-load.d/uinput.conf
+  ```
+  无权限时会回退至 XTest（仅作用于 XWayland 窗口）。Xorg 会话无需此步骤。
+- **画面采集**：Wayland 优先使用 wlroots screencopy（Sway、Hyprland、niri 等免弹窗）；GNOME / KDE 等不支持的合成器自动改走 XDG 屏幕共享门户，需安装对应的 `xdg-desktop-portal-{gnome,kde,hyprland,wlr}`，首次授权后令牌会持久化到 `~/.local/share/OpenUUYC/screencast-restore-token`。
+
+#### 被控端虚拟显示器（可选）
+
+支持主控添加虚拟屏以及无物理显示器时的自动兜底屏，由套接字激活的辅助程序 `openuuyc-vkms` 在按需时拉起。前提：**Linux ≥ 6.19**（含 `CONFIG_DRM_VKMS` configfs）、systemd，且当前合成器为 **niri**。
+
+deb / AUR 包已附带该组件但默认不启用；启用方式：
+
+```bash
+sudo systemctl enable --now openuuyc-vkms.socket
+```
+
+源码手动安装：
+
+```bash
+(cd crates/vkms && CARGO_TARGET_DIR=../../target cargo build --release --locked)
+sudo install -Dm755 target/release/openuuyc-vkms /usr/bin/openuuyc-vkms
+sudo install -Dm644 packaging/linux/openuuyc-vkms.socket \
+    packaging/linux/openuuyc-vkms.service /usr/lib/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now openuuyc-vkms.socket
+```
+
+#### 硬件解码 / 编码
+
+- **解码**：H.264 走 VA-API（AMD 用 `mesa`，Intel 用 `intel-media-driver`，NVIDIA 用 `libva-nvidia-driver` / `nvidia-vaapi-driver` 并设 `NVD_BACKEND=direct`，无需手动设 `LIBVA_DRIVER_NAME`）。
+- **编码（被控）**：优先 NVENC，其次 VA-API H.264（AMD `mesa`、Intel `intel-media-driver` / `libva-intel-driver`），均不可用时回退软件编码。
+- **老 Intel GPU / 虚拟机**：默认放行未通过一致性认证的 Vulkan 驱动（设 `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=0` 恢复默认隐藏）；无法向 Wayland surface 呈现时可装 `vulkan-swrast` 并用 `OPENUUYC_BACKEND=gl|vulkan` 切换后端。
+
+#### 运行前提与开关
+
+- **运行环境**：登录态存系统密钥环（Secret Service，无明文回退）；托盘使用 StatusNotifierItem（GNOME 需 AppIndicator 扩展，无托盘时关窗即退出）；粘贴远端文件需 `fuse3`，拖出预览图需 `gio` 与 `rsvg-convert`；Wayland 被控需 XWayland（缩放桌面需 XWayland ≥ 23.1 且具备 `WAYLAND_DISPLAY`）。
+- **开机自启**：桌面接入 `graphical-session.target` 时使用 systemd 用户单元 `app-openuuyc.service`（日志见 `journalctl --user -u app-openuuyc`），否则写 `~/.config/autostart/openuuyc.desktop`；无管理的合成器请自行启动 `OpenUUYC gui --background`。
+- **登录界面被控**：在「设置 → 启动」经 pkexec 安装后台服务 `openuuyc-host.service`（仅支持 deb / AUR 包与 GDM 的 X11 登录界面；若为 Wayland 需在 `/etc/gdm3/custom.conf` 或 `/etc/gdm/custom.conf` 的 `[daemon]` 设 `WaylandEnable=false` 并重启）。服务以非 root 的 `openuuyc` 用户运行，登录界面仅开放画面与键鼠（没有桌面声音），日志见 `journalctl -u openuuyc-host`。登录后连接要交给桌面里的控制中心，原连接会断开：被控端先发出「系统会话变化」通知，OpenUUYC 主控会等设备重新上线（约 10 秒）后自动重连，官方主控需手动重连。
+- **远程终端（主控 / 被控）**：
+  - 主控端使用与 Windows 相同的内置多标签页终端模拟器（`alacritty_terminal`），可从设备详情页直接打开，支持 512 KiB 历史回滚、多 Shell 自动发现与 SGR/X10 鼠标透传。
+  - 被控端在桌面用户进程内经 POSIX pty 运行（默认开启、可在访问权限中关闭，root 与登录界面服务不可用），暂不支持 Windows 的独立守护进程（更新不断连）与锁屏密码远程解锁。
+- **休眠、电源与隐私控制**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`；被控端远端静音依赖 `pactl` 或 `wpctl`，断连自动锁屏经 `systemd-logind` 触发；Xorg 被控端「隐私屏保」通过 RandR CRTC 全零伽马实现纯黑防窥、经 XInput2 仅抓取物理键鼠（不影响 XTest 远控注入），并以独立看门狗进程 `OpenUUYC privacy-recovery` 保证崩溃后自动还原屏幕，按本机 `Ctrl+Alt+Shift+P` 可随时退出并锁屏；主控端隐私面板上传自定义屏保图片需系统安装 `zenity` 或 `kdialog`。
+- **邀请链接与更新**：安装包通过 `openuuyc.desktop` 注册 `uuremote://`（可用 `xdg-mime default` 更改）；「关于」页检查本 fork Release，仅提醒并打开发布页，不自动安装。
+- **Gamescope 与手柄**：SteamOS 游戏模式将原生程序添加为非 Steam 游戏即可，无需兼容层；Linux 主控通过系统 SDL2（`sdl2-compat` / `libsdl2-2.0-0`，≥ 2.0.6，震动 ≥ 2.0.9）转发标准手柄，焦点位于播放窗口并开启远控输入后生效。
+- **环境变量与探测**：`OPENUUYC_CAPTURE` 指定采集顺序（如 `nvfbc`、`wlr`、`x11,portal`）；`OPENUUYC_BACKEND=gl|vulkan` 指定界面后端；`OPENUUYC_ZEROCOPY=1` 开启 VA-API dmabuf 零拷贝（仅 Intel 验证）；`OPENUUYC_CAPTURE_DMABUF=1` 与 `OPENUUYC_GPU_CONVERT=1` 为门户采集实验开关。零拷贝与 GPU 转换探测工具见 [`devtools/probes/`](devtools/probes/README.md)。
 
 ## 反馈与许可
 
@@ -84,14 +186,12 @@ OpenUUYC 非网易官方项目。源码公开，但项目整体未采用开源�
 
 ## 鸣谢
 
-感谢以下团队、项目和贡献者为 OpenUUYC 提供的参考、技术基础与开发支持：
+感谢以下团队、项目和贡献者提供的参考与支持：
 
-- [网易 UU 远程](https://uuyc.163.com/)：本项目的协议兼容目标，也是远程连接功能与交互行为的参考。
-- [SudoVDA](https://github.com/SudoMaker/SudoVDA) 与 [Microsoft Windows Driver Samples](https://github.com/microsoft/Windows-driver-samples)：虚拟显示驱动的源码基础，以及虚拟音频驱动的示例参考。
-- [FFmpeg](https://ffmpeg.org/)：视频编解码基础算法及硬件解码适配的重要来源。
-- [rav1d](https://github.com/memorysafety/rav1d) / dav1d：AV1 软件解码核心及 SIMD 实现。
-- [Cisco OpenH264](licenses/openh264-algorithms.txt)：软件编码器的码率控制、屏幕变化检测与运动搜索等算法参考。
-- [WebRTC](https://webrtc.googlesource.com/src/+/refs/branch-heads/5481/)、[WebRTC-rs](https://github.com/webrtc-rs/webrtc) 与 [goog_cc](https://github.com/kixelated/goog_cc)：实时传输、音频接收处理与拥塞控制基础。
+- [网易 UU 远程](https://uuyc.163.com/)：协议兼容目标及交互参考。
+- [SudoVDA](https://github.com/SudoMaker/SudoVDA) 与 [Microsoft Windows Driver Samples](https://github.com/microsoft/Windows-driver-samples)：虚拟显示与音频驱动参考。
+- [FFmpeg](https://ffmpeg.org/)、[rav1d](https://github.com/memorysafety/rav1d) / dav1d、[Cisco OpenH264](licenses/openh264-algorithms.txt)：视频编解码核心与算法参考。
+- [WebRTC](https://webrtc.googlesource.com/src/+/refs/branch-heads/5481/)、[WebRTC-rs](https://github.com/webrtc-rs/webrtc)、[goog_cc](https://github.com/kixelated/goog_cc)：实时传输与拥塞控制基础。
 - Opus / [SpeexDSP](src/media/audio/COPYING.SpeexDSP)：音频编解码与重采样算法。
 - egui / [egui-directx11](https://github.com/NekomaruQwQ/egui-directx11)：图形界面与渲染基础。
 - [OpenAI](https://openai.com/)：Codex 为本项目的开发提供 AI 编程辅助。

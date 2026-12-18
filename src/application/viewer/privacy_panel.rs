@@ -262,8 +262,7 @@ impl PrivacyPanelUi {
                             self.set_notice("自定义屏保已审核通过");
                             let _ = handle.request_update_screensaver();
                         } else if status == ReviewStatus::Rejected {
-                            self.local_error =
-                                Some("自定义屏保图片审核未通过，请更换图片".into());
+                            self.local_error = Some("自定义屏保图片审核未通过，请更换图片".into());
                         }
                     }
                 }
@@ -357,11 +356,7 @@ impl PrivacyPanelUi {
         });
     }
 
-    fn start_pick_file(
-        &mut self,
-        ctx: &egui::Context,
-        owner_hwnd: Option<windows::Win32::Foundation::HWND>,
-    ) {
+    fn start_pick_file(&mut self, ctx: &egui::Context, owner_raw: Option<usize>) {
         if self.picking_file || self.uploading || self.saving || self.loading_detail {
             return;
         }
@@ -369,13 +364,10 @@ impl PrivacyPanelUi {
         self.local_error = None;
         let tx = self.sender();
         let repaint = ctx.clone();
-        let owner_raw = owner_hwnd.map(|h| h.0 as usize);
         let spawned = std::thread::Builder::new()
             .name("screensaver-file-picker".into())
             .spawn(move || {
-                let owner = owner_raw
-                    .map(|raw| windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void));
-                let path = pick_image_file_dialog(owner);
+                let path = pick_image_file_dialog(owner_raw);
                 let _ = tx.send(BgEvent::FilePicked(path));
                 repaint.request_repaint();
             });
@@ -549,7 +541,7 @@ pub(in crate::application::viewer) fn show_privacy_panel_window(
     ctx: &egui::Context,
     handle: &StreamControlHandle,
     state: &mut PrivacyPanelUi,
-    owner_hwnd: Option<windows::Win32::Foundation::HWND>,
+    owner_hwnd: Option<usize>,
     anchor_offset: egui::Vec2,
 ) {
     state.drain_events(ctx, handle);
@@ -784,8 +776,7 @@ fn draw_main_privacy_page(
     );
     if normal_resp.clicked() && privacy.mode != PrivacyScreenMode::Normal {
         state.clear_feedback();
-        if let Err(err) =
-            handle.set_privacy_mode(PrivacyScreenMode::Normal, "privacy_status_panel")
+        if let Err(err) = handle.set_privacy_mode(PrivacyScreenMode::Normal, "privacy_status_panel")
         {
             state.local_error = Some(err.to_string());
         }
@@ -851,7 +842,8 @@ fn draw_main_privacy_page(
     }
 
     // Consolidated Security & Sound section (5A)
-    let supports_mute = handle.supports_feature(crate::account::feature_ability::Feature::RemoteMute);
+    let supports_mute =
+        handle.supports_feature(crate::account::feature_ability::Feature::RemoteMute);
     let supports_lock =
         handle.supports_feature(crate::account::feature_ability::Feature::DisconnectLock);
     if supports_mute || supports_lock {
@@ -908,12 +900,16 @@ fn draw_screensaver_page(
     handle: &StreamControlHandle,
     privacy: &crate::features::stream_control::PrivacyScreenSnapshot,
     state: &mut PrivacyPanelUi,
-    owner_hwnd: Option<windows::Win32::Foundation::HWND>,
+    owner_hwnd: Option<usize>,
 ) {
     if state.loading_detail {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new("正在加载云端屏保配置…").size(SMALL).color(MUTED));
+            ui.label(
+                RichText::new("正在加载云端屏保配置…")
+                    .size(SMALL)
+                    .color(MUTED),
+            );
         });
         return;
     }
@@ -1096,7 +1092,11 @@ fn screensaver_card(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), 54.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let response = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1141,7 +1141,8 @@ fn screensaver_card(
             } else {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
             };
-            ui.painter().image(tex.id(), thumb, uv, egui::Color32::WHITE);
+            ui.painter()
+                .image(tex.id(), thumb, uv, egui::Color32::WHITE);
         }
         ThumbState::Loading => {
             ui.painter()
@@ -1214,7 +1215,11 @@ fn screensaver_card(
     if selected {
         let c = rect.right_center() - vec2(14.0, 0.0);
         ui.painter().add(egui::Shape::line(
-            vec![c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0), c + vec2(4.5, -3.5)],
+            vec![
+                c + vec2(-4.0, 0.0),
+                c + vec2(-1.0, 3.0),
+                c + vec2(4.5, -3.5),
+            ],
             Stroke::new(1.6, ACCENT),
         ));
     }
@@ -1289,7 +1294,9 @@ fn validate_custom_image(path: &PathBuf) -> Result<bytes::Bytes, String> {
         .into_dimensions()
         .map_err(|_| "无法解析图片分辨率".to_owned())?;
     if u64::from(w) * u64::from(h) > MAX_DECODED_IMAGE_PIXELS {
-        return Err(format!("图片像素过大（当前 {w}×{h}），请使用常规分辨率图片"));
+        return Err(format!(
+            "图片像素过大（当前 {w}×{h}），请使用常规分辨率图片"
+        ));
     }
     if w < MIN_CUSTOM_SCREENSAVER_WIDTH || h < MIN_CUSTOM_SCREENSAVER_HEIGHT {
         return Err(format!(
@@ -1299,7 +1306,50 @@ fn validate_custom_image(path: &PathBuf) -> Result<bytes::Bytes, String> {
     Ok(bytes::Bytes::from(bytes))
 }
 
-fn pick_image_file_dialog(owner: Option<windows::Win32::Foundation::HWND>) -> Option<PathBuf> {
+#[cfg(not(windows))]
+fn pick_image_file_dialog(_owner_raw: Option<usize>) -> Option<PathBuf> {
+    use std::process::Command;
+
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=选择自定义隐私屏保图片",
+            "--file-filter=图片文件 (*.jpg;*.jpeg;*.png) | *.jpg *.jpeg *.png *.JPG *.JPEG *.PNG",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        return None;
+    }
+
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            ".",
+            "*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG|图片文件 (*.jpg;*.jpeg;*.png)",
+            "--title",
+            "选择自定义隐私屏保图片",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn pick_image_file_dialog(owner_raw: Option<usize>) -> Option<PathBuf> {
+    let owner = owner_raw.map(|raw| windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void));
     use windows::{
         Win32::{
             System::Com::{

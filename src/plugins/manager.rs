@@ -147,10 +147,7 @@ impl Manager {
                         self.error = Some(e.to_string());
                     }
                     if ui
-                        .add_enabled(
-                            self.edit.is_none(),
-                            crate::ui::controls::secondary("刷新"),
-                        )
+                        .add_enabled(self.edit.is_none(), crate::ui::controls::secondary("刷新"))
                         .on_disabled_hover_text("请先保存或取消当前配置编辑")
                         .clicked()
                     {
@@ -410,8 +407,12 @@ impl Manager {
                         ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
                         if ui
                             .add(
-                                crate::ui::controls::secondary(if expanded { "收起" } else { "详情" })
-                                    .min_size(egui::vec2(48.0, crate::ui::controls::COMPACT_HEIGHT)),
+                                crate::ui::controls::secondary(if expanded {
+                                    "收起"
+                                } else {
+                                    "详情"
+                                })
+                                .min_size(egui::vec2(48.0, crate::ui::controls::COMPACT_HEIGHT)),
                             )
                             .clicked()
                         {
@@ -423,8 +424,10 @@ impl Manager {
                         }
                         if ui
                             .add(
-                                crate::ui::controls::secondary("文件夹")
-                                    .min_size(egui::vec2(58.0, crate::ui::controls::COMPACT_HEIGHT)),
+                                crate::ui::controls::secondary("文件夹").min_size(egui::vec2(
+                                    58.0,
+                                    crate::ui::controls::COMPACT_HEIGHT,
+                                )),
                             )
                             .clicked()
                         {
@@ -432,10 +435,10 @@ impl Manager {
                         }
                         if entry.manifest.as_ref().is_some_and(configurable)
                             && ui
-                                .add(
-                                    crate::ui::controls::secondary("配置")
-                                        .min_size(egui::vec2(48.0, crate::ui::controls::COMPACT_HEIGHT)),
-                                )
+                                .add(crate::ui::controls::secondary("配置").min_size(egui::vec2(
+                                    48.0,
+                                    crate::ui::controls::COMPACT_HEIGHT,
+                                )))
                                 .clicked()
                         {
                             configure = Some(entry.path.clone());

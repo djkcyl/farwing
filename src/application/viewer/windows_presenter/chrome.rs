@@ -1,7 +1,7 @@
 //! Viewer caption and window geometry.
 use super::screen_windows::ScreenTabBar;
-use crate::application::viewer::{PrivacyPanelUi, StreamControlUi};
 use crate::application::viewer::connection_tabs::{ConnectionTabState, ConnectionTabs};
+use crate::application::viewer::{PrivacyPanelUi, StreamControlUi};
 use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::{ClipboardStatus, StreamControlHandle};
@@ -340,12 +340,12 @@ pub(in crate::application::viewer) fn player_title_bar(
         bar.screens.cancel_drag();
     }
     if metrics_rect.width() > 0.0 {
-        let codec_info =
-            if stats.video_format.contains("264") || stats.video_format.contains("265") {
-                &stats.video_format
-            } else {
-                &stats.video_codec
-            };
+        let codec_info = if stats.video_format.contains("264") || stats.video_format.contains("265")
+        {
+            &stats.video_format
+        } else {
+            &stats.video_codec
+        };
         let codec = if codec_info.contains("AV1") {
             "AV1"
         } else if codec_info.contains("265") || codec_info.contains("HEVC") {
@@ -428,7 +428,10 @@ pub(in crate::application::viewer) fn player_title_bar(
             format!("隐私与安全：{error}（点击管理）")
         }
     } else if privacy_active {
-        format!("隐私与安全：已开启{}（点击管理）", control.privacy.mode.label())
+        format!(
+            "隐私与安全：已开启{}（点击管理）",
+            control.privacy.mode.label()
+        )
     } else if control.remote_mute_system && control.remote_auto_lock {
         "隐私与安全：被控端已静音 · 断开自动锁屏（点击管理）".to_owned()
     } else if control.remote_mute_system {
@@ -438,8 +441,13 @@ pub(in crate::application::viewer) fn player_title_bar(
     } else {
         "隐私屏、屏保、被控端静音与自动锁屏".to_owned()
     };
-    if title_icon_button_state(&mut actions, TitleIcon::Privacy, privacy_visual, &privacy_hint)
-        .clicked()
+    if title_icon_button_state(
+        &mut actions,
+        TitleIcon::Privacy,
+        privacy_visual,
+        &privacy_hint,
+    )
+    .clicked()
     {
         bar.privacy_panel.open = !bar.privacy_panel.open;
         if bar.privacy_panel.open {
@@ -583,8 +591,7 @@ pub(in crate::application::viewer) fn player_title_bar(
         ),
         ClipboardStatus::PausedByAnnotation => (
             TitleIconState::Standby { warning: false },
-            "剪贴板同步已开启，批注期间已暂停（关闭批注并恢复键鼠控制后生效），点击关闭"
-                .to_owned(),
+            "剪贴板同步已开启，批注期间已暂停（关闭批注并恢复键鼠控制后生效），点击关闭".to_owned(),
         ),
         ClipboardStatus::RemoteUnsupported => (
             TitleIconState::Standby { warning: true },
@@ -733,8 +740,8 @@ pub(in crate::application::viewer) fn player_title_bar(
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::application::viewer) struct PlayerChromeAction {
-    pub(in crate::application::viewer) toggle_fullscreen: bool,
     pub(in crate::application::viewer) exit_fullscreen: bool,
+    pub(in crate::application::viewer) toggle_fullscreen: bool,
     pub(in crate::application::viewer) close: bool,
     pub(in crate::application::viewer) one_to_one: bool,
     pub(in crate::application::viewer) toggle_mouse: bool,

@@ -30,6 +30,7 @@ mod diagnostics;
 pub(crate) mod notifications;
 
 pub mod instance;
+#[cfg(windows)]
 pub(crate) mod maintenance;
 mod phone;
 mod power;
@@ -49,6 +50,15 @@ pub struct GuiOptions {
 }
 
 pub fn run(options: GuiOptions) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    crate::platform::linux::gamescope::prepare_wallet();
+    // Login startup enabled by an earlier version moves to the unit name the
+    // portal recognizes. It runs systemctl, so it does not hold up startup.
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(crate::platform::host_service::startup::migrate);
+    // The installed Windows service's user-side backend and its migration
+    // recovery; Linux has no installed service.
+    #[cfg(windows)]
     if !options.resume_resident
         && matches!(
             crate::platform::windows::host_service::resident::paused(),
@@ -57,10 +67,14 @@ pub fn run(options: GuiOptions) -> Result<()> {
     {
         return Ok(());
     }
+    #[cfg(windows)]
     let _user_backend = crate::platform::windows::host_service::user_backend::Server::start()?;
+    #[cfg(windows)]
     let _migration = crate::platform::windows::components::migration::UserRecovery::start();
     // 接管过 `uuremote://` 的话，把注册的命令改回当前这份程序（更新或换目录之后
     // 路径会变）。没接管过就什么都不做，不能因为启动一次就去抢别人的协议。
+    // Linux 的协议登记在安装包的 .desktop 里，路径不随程序走。
+    #[cfg(windows)]
     crate::platform::windows::assist_link::retarget_on_start();
     let _shortcuts = crate::application::viewer_shortcuts::Watcher::new()?;
     crate::features::host::displays::fallback::start_background();
@@ -95,16 +109,21 @@ pub fn run(options: GuiOptions) -> Result<()> {
         .context("invalid initial GUI media options")?;
 
     let background = options.background && options.link.is_none();
-    let tray_on_start = tray_startup::show_on_launch(background, || {
-        use crate::platform::windows::host_service::startup::{self, State};
-        match startup::state() {
-            Ok(state) => state == State::Enabled,
-            Err(error) => {
-                tracing::warn!(%error, "login startup state unreadable; deferring tray");
-                false
+    // Windows' resident starts the user backend at logon; with login startup
+    // off it must not show a tray icon then. Nothing starts a Linux control
+    // center but the user (an autostart entry, a compositor's exec line, the
+    // command line), so its tray always comes up.
+    let tray_on_start = !cfg!(windows)
+        || tray_startup::show_on_launch(background, || {
+            use crate::platform::host_service::startup::{self, State};
+            match startup::state() {
+                Ok(state) => state == State::Enabled,
+                Err(error) => {
+                    tracing::warn!(%error, "login startup state unreadable; deferring tray");
+                    false
+                }
             }
-        }
-    });
+        });
     let viewport = egui::ViewportBuilder::default()
         .with_visible(!background)
         .with_title(format!("{} · 控制中心", crate::APP_NAME))
@@ -116,6 +135,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
             viewport,
             centered: true,
             notification: false,
+            floating: false,
             tray_on_start,
         },
         Box::new(move |ctx, graphics| {
@@ -140,6 +160,9 @@ pub fn run(options: GuiOptions) -> Result<()> {
         }),
     )
 }
+/// A Windows toast button relaunches the program with its protocol URI; Linux
+/// desktop notifications report their actions to the running process.
+#[cfg(windows)]
 pub fn notification_activation(uri: &str) -> Result<()> {
     notifications::Action::parse(uri)?;
     instance::deliver_uri(uri)
@@ -711,6 +734,7 @@ impl DeviceCenterApp {
                                 self.assist.list_failure(error.clone());
                             } else {
                                 self.assist.last_list_error = None;
+                                self.assist.user_refresh = false;
                             }
                             self.assist.lists = Some(lists);
                         }
@@ -762,7 +786,7 @@ impl DeviceCenterApp {
             };
             if self.devices.is_some() && !self.logout_pending {
                 self.refresh_pending = self.worker.commands.send(GuiCommand::Refresh).is_ok();
-                self.request_assist_refresh();
+                self.request_assist_refresh_quietly();
             }
         }
         if self.takeover_confirmation.is_none() && !self.logout_pending && !self.exit_requested {
@@ -799,15 +823,15 @@ impl DeviceCenterApp {
     }
 
     fn begin_login(&mut self, ctx: &egui::Context) {
-        if self.center_ui.components.busy()
+        if self.maintenance_busy()
             || self.logout_pending
             || self.has_viewers()
             || self.mutation_pending
         {
             return;
         }
-        let preserved_assist =
-            (self.devices.is_none() && self.catalog.is_none()).then(|| std::mem::take(&mut self.assist));
+        let preserved_assist = (self.devices.is_none() && self.catalog.is_none())
+            .then(|| std::mem::take(&mut self.assist));
         self.clear_catalog(ctx, preserved_assist.is_none());
         if let Some(assist) = preserved_assist {
             self.assist = assist;
@@ -879,7 +903,7 @@ impl DeviceCenterApp {
     }
 
     fn logout(&mut self) {
-        if self.center_ui.components.busy()
+        if self.maintenance_busy()
             || self.mutation_pending
             || (self.assist.busy && !self.assist.querying)
         {
@@ -944,10 +968,7 @@ impl DeviceCenterApp {
             );
         }
         if clear_assist {
-            crate::ui::controls::clear_notice(
-                ctx,
-                ("assist-query", self.assist.query_generation),
-            );
+            crate::ui::controls::clear_notice(ctx, ("assist-query", self.assist.query_generation));
         }
         self.takeover_confirmation = None;
         self.takeover_waiting.clear();
@@ -1211,12 +1232,19 @@ impl DeviceCenterApp {
             self.status = StatusMessage::error("设备后台服务已停止");
         }
     }
-    fn prepare_exit(&mut self) {
-        if !self.exit_requested
-            || self.exit_pending
-            || self.exit_ready
-            || self.center_ui.components.busy()
+    /// An install, update or uninstall of the Windows components is running.
+    pub(super) fn maintenance_busy(&self) -> bool {
+        #[cfg(windows)]
         {
+            self.center_ui.components.busy()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    fn prepare_exit(&mut self) {
+        if !self.exit_requested || self.exit_pending || self.exit_ready || self.maintenance_busy() {
             return;
         }
         self.exit_pending = self.worker.commands.send(GuiCommand::PrepareExit).is_ok();
@@ -1252,6 +1280,11 @@ impl crate::ui::App for DeviceCenterApp {
         self.exit_ready
     }
     fn on_close_requested(&mut self) -> bool {
+        if !self.exit_requested {
+            // 所有退出路径（托盘「退出」、信号、没有托盘时关窗口）都经过这里；
+            // 来源各自另记一条，日志里只有这一条时就是关了窗口。
+            tracing::info!(target: "openuuyc", "control center exit requested");
+        }
         self.exit_requested = true;
         self.prepare_exit();
         self.exit_ready
@@ -1279,6 +1312,7 @@ impl crate::ui::App for DeviceCenterApp {
         self.tick_power();
         self.draw_center(ui);
         self.draw_dialogs(&ctx);
+        #[cfg(windows)]
         self.component_dialogs(&ctx);
         self.prepare_exit();
         if self.updates.is_applying() {
@@ -1290,6 +1324,8 @@ impl crate::ui::App for DeviceCenterApp {
     }
 
     fn on_exit(&mut self) {
+        // 先说一声要退出了：之后的会话收尾不必再为无屏去建兜底屏。
+        crate::features::host::displays::fallback::exiting();
         for session in &self.viewers.active {
             session.handle.request_close();
         }

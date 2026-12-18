@@ -44,7 +44,7 @@ pub(in crate::application::viewer) fn viewer_shortcut(
 }
 
 pub(in crate::application::viewer) struct ThreadedWindowsApp {
-    fullscreen_chrome: super::fullscreen::FullscreenChrome,
+    fullscreen_chrome: crate::application::viewer::fullscreen_chrome::FullscreenChrome,
     drag: Option<crate::application::viewer::windows_drag::WindowDrag>,
     _shortcuts: crate::application::viewer_shortcuts::Watcher,
     pub(in crate::application::viewer) annotation:
@@ -159,7 +159,7 @@ impl ThreadedWindowsApp {
         let points: Vec<_> = self.active_touches.values().copied().collect();
         self.active_touches.clear();
         if let Some(owner) = hwnd_owner {
-            self.stream_control.mouse().touch(owner, 4, points);
+            self.stream_control.mouse().touch_frame(owner, 4, points);
         }
         self.mouse.clear_touch_activity();
     }
@@ -315,7 +315,7 @@ impl ThreadedWindowsApp {
                 // Official 4.51 & OpenUUYC host semantics: kind=1 starts a new gesture
                 // (cancelling any prior contacts); additional fingers join via kind=2.
                 let kind = if was_empty { 1 } else { 2 };
-                if !self.stream_control.mouse().touch(owner, kind, points) {
+                if !self.stream_control.mouse().touch_frame(owner, kind, points) {
                     return false;
                 }
                 self.active_touches.insert(touch.id, new_point);
@@ -334,7 +334,7 @@ impl ThreadedWindowsApp {
                     existing.pressure = pressure;
                 }
                 let points: Vec<_> = self.active_touches.values().copied().collect();
-                self.stream_control.mouse().touch(owner, 2, points);
+                self.stream_control.mouse().touch_frame(owner, 2, points);
                 true
             }
             winit::event::TouchPhase::Ended => {
@@ -351,11 +351,13 @@ impl ThreadedWindowsApp {
                 // Only emit kind=3 (UP) when the last finger lifts; lifting one finger
                 // while others remain held must send kind=2 with the remaining contacts.
                 if self.active_touches.is_empty() {
-                    self.stream_control.mouse().touch(owner, 3, vec![point]);
+                    self.stream_control
+                        .mouse()
+                        .touch_frame(owner, 3, vec![point]);
                     self.mouse.note_touch_activity(false);
                 } else {
                     let remaining: Vec<_> = self.active_touches.values().copied().collect();
-                    self.stream_control.mouse().touch(owner, 2, remaining);
+                    self.stream_control.mouse().touch_frame(owner, 2, remaining);
                     self.mouse.note_touch_activity(true);
                 }
                 true
@@ -491,7 +493,8 @@ impl ThreadedWindowsApp {
         );
         let last_touch_capture_gen = mouse.touch_capture_generation();
         Ok(Self {
-            fullscreen_chrome: super::fullscreen::FullscreenChrome::default(),
+            fullscreen_chrome:
+                crate::application::viewer::fullscreen_chrome::FullscreenChrome::default(),
             drag: Some(crate::application::viewer::windows_drag::WindowDrag::new(
                 window,
                 &stream_control,
@@ -578,6 +581,15 @@ impl ThreadedWindowsApp {
                     self.refresh_mouse(window, event_loop);
                 }
             }
+            return Ok(());
+        }
+        // A touch on the fullscreen ball or strip belongs to the local bar,
+        // never to the remote: the whole gesture skips egui and the video.
+        if self
+            .fullscreen_chrome
+            .intercept_touch(&self.egui_context, event)
+        {
+            window.request_redraw();
             return Ok(());
         }
         if let WindowEvent::Touch(touch) = event
@@ -713,18 +725,21 @@ impl ThreadedWindowsApp {
             ViewerShortcut::Performance => {
                 let prefs = self.stream_control.device_preferences();
                 if !prefs.performance_always_visible {
-                    self.performance_mode = crate::application::viewer::PerformancePanelMode::Compact;
+                    self.performance_mode =
+                        crate::application::viewer::PerformancePanelMode::Compact;
                     self.stream_control
                         .set_performance_mode(self.performance_mode);
                     self.stream_control.set_performance_always_visible(true);
                 } else if prefs.performance_mode
                     == crate::application::viewer::PerformancePanelMode::Compact
                 {
-                    self.performance_mode = crate::application::viewer::PerformancePanelMode::Detailed;
+                    self.performance_mode =
+                        crate::application::viewer::PerformancePanelMode::Detailed;
                     self.stream_control
                         .set_performance_mode(self.performance_mode);
                 } else {
-                    self.performance_mode = crate::application::viewer::PerformancePanelMode::Compact;
+                    self.performance_mode =
+                        crate::application::viewer::PerformancePanelMode::Compact;
                     self.stream_control
                         .set_performance_mode(self.performance_mode);
                     self.stream_control.set_performance_always_visible(false);
@@ -864,7 +879,7 @@ impl ThreadedWindowsApp {
                 && !display_transition
                 && !self.screen_tabs.is_pending()
                 && !egui::Popup::is_any_open(&self.egui_context)
-            && !self.egui_context.any_popup_open()
+                && !self.egui_context.any_popup_open()
                 && !self.egui_context.text_edit_focused(),
         );
         self.mouse.refresh(
@@ -910,23 +925,35 @@ impl ThreadedWindowsApp {
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             if fullscreen {
-                chrome_action = self.fullscreen_chrome.show(
-                    &ctx,
-                    PlayerTitleBar {
-                        screens: &mut self.screen_tabs,
-                        connections: &self.connection_tabs,
-                        window,
-                        title: &self.title,
-                        performance: &self.performance,
-                        stream_control: &self.stream_control,
-                        stream_control_ui: &mut self.stream_control_ui,
-                        privacy_panel: &mut self.privacy_panel,
-                        plugin_menu_open: &mut self.plugin_menu_open,
-                        annotation_panel_open: self.annotation.is_open(),
-                        move_state: None,
-                    },
-                    self.mouse.grabbed(),
-                );
+                let mouse_grabbed = self.mouse.grabbed();
+                if self.fullscreen_chrome.dismisses_menu(&ctx) {
+                    self.stream_control_ui.open = false;
+                    self.privacy_panel.open = false;
+                    self.plugin_menu_open = false;
+                }
+                let menu_open =
+                    self.stream_control_ui.open || self.privacy_panel.open || self.plugin_menu_open;
+                let pending = self.screen_tabs.is_pending() || self.screen_tabs.error.is_some();
+                chrome_action =
+                    self.fullscreen_chrome
+                        .show(&ctx, mouse_grabbed, menu_open, pending, |ui| {
+                            player_title_bar(
+                                ui,
+                                PlayerTitleBar {
+                                    screens: &mut self.screen_tabs,
+                                    connections: &self.connection_tabs,
+                                    window,
+                                    title: &self.title,
+                                    performance: &self.performance,
+                                    stream_control: &self.stream_control,
+                                    stream_control_ui: &mut self.stream_control_ui,
+                                    privacy_panel: &mut self.privacy_panel,
+                                    plugin_menu_open: &mut self.plugin_menu_open,
+                                    annotation_panel_open: self.annotation.is_open(),
+                                    move_state: None,
+                                },
+                            )
+                        });
             } else {
                 let _ =
                     borderless_resize(ui, window, Some((&mut self.window_resize, resize_aspect)));
@@ -982,7 +1009,7 @@ impl ThreadedWindowsApp {
                 &ctx,
                 &self.stream_control,
                 &mut self.privacy_panel,
-                window_hwnd(window).ok(),
+                window_hwnd(window).ok().map(|h| h.0 as usize),
                 egui::vec2(-148.0 - menu_inset, 52.0),
             );
             self.renderer.plugins.window(

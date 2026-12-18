@@ -77,7 +77,9 @@ impl Pipe {
         ensure!(
             sid.starts_with("S-1-")
                 && sid.len() <= 128
-                && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S'),
+                && sid
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S'),
             "无效的用户 SID"
         );
         let sddl_wide = wide(&format!("D:P(A;;GA;;;{sid})"));
@@ -104,9 +106,7 @@ impl Pipe {
                     }));
                 }
                 Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(None),
-                Err(e)
-                    if e.code() == ERROR_PIPE_BUSY.to_hresult() && Instant::now() < deadline =>
-                {
+                Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() && Instant::now() < deadline => {
                     let _ = unsafe { WaitNamedPipeW(PCWSTR(wide(name).as_ptr()), 50) };
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -114,12 +114,7 @@ impl Pipe {
             }
         }
     }
-    fn listener_with_sddl(
-        name: &str,
-        sddl: PCWSTR,
-        instances: u32,
-        first: bool,
-    ) -> Result<Self> {
+    fn listener_with_sddl(name: &str, sddl: PCWSTR, instances: u32, first: bool) -> Result<Self> {
         unsafe {
             let mut descriptor = PSECURITY_DESCRIPTOR::default();
             ConvertStringSecurityDescriptorToSecurityDescriptorW(

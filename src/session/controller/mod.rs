@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use viewing::run_viewer_window;
 pub use viewing::run_saved_viewer_window;
+use viewing::run_viewer_window;
 
 pub type ConnectionProgressReporter = Arc<dyn Fn(ConnectionProgress) + Send + Sync>;
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
@@ -215,8 +215,7 @@ impl ControllerConnection {
                 }
             })?;
         let international_connect = room.international_connect;
-        let expiration = international_connect
-            .then(|| client.membership.cross_border_room());
+        let expiration = international_connect.then(|| client.membership.cross_border_room());
         let bitrate_limit = if international_connect {
             match cancellable(cancel, client.international_bitrate_limit()).await {
                 Ok(limit) => limit,

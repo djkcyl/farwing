@@ -2,7 +2,7 @@
 use crate::{
     account::api::screensaver::{ScreensaverDetail, download_screensaver_image},
     features::host::{Lease, displays, lock},
-    platform::windows::privacy_screen::{
+    platform::privacy_screen::{
         self as native, DecodedImage, PrivacyNativeSession, ScreensaverBitmaps,
         decode_screensaver_image,
     },
@@ -48,13 +48,12 @@ impl Default for Persisted {
 
 impl Persisted {
     fn portable_dir() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(base).join("OpenUUYC"))
+        crate::platform::paths::local_app_data()
     }
 
     fn base_dir() -> Option<PathBuf> {
-        if crate::platform::windows::host_service::resident::is_owner() {
-            return crate::platform::windows::host_service::vault::root().ok();
+        if crate::platform::host_service::resident::is_owner() {
+            return crate::platform::host_service::vault::root().ok();
         }
         Self::portable_dir()
     }
@@ -128,6 +127,12 @@ impl Persisted {
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn transfer_preferences(_to_service: bool) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
 pub(crate) fn transfer_preferences(to_service: bool) -> anyhow::Result<()> {
     let Some(portable) = Persisted::portable_dir() else {
         return Ok(());
@@ -309,10 +314,7 @@ impl PrivacyScreen {
     }
 
     pub(crate) fn on_cursor_capture_changed(&self, cursor_capture: bool) {
-        let previous = self
-            .0
-            .cursor_capture
-            .swap(cursor_capture, Ordering::AcqRel);
+        let previous = self.0.cursor_capture.swap(cursor_capture, Ordering::AcqRel);
         if previous == cursor_capture {
             return;
         }
@@ -332,7 +334,9 @@ impl PrivacyScreen {
 
     /// Weak-backed emergency exit callback for `access::Handle` so registration
     /// cannot create an `Arc` cycle that keeps `PrivacyScreen` alive past `Peer::drop`.
-    pub(crate) fn emergency_callback_checked(&self) -> Arc<dyn Fn() -> bool + Send + Sync + 'static> {
+    pub(crate) fn emergency_callback_checked(
+        &self,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync + 'static> {
         let weak = Arc::downgrade(&self.0);
         Arc::new(move || {
             let Some(inner) = weak.upgrade() else {
@@ -349,10 +353,18 @@ impl PrivacyScreen {
 
     /// Handles `RpcRequest` tag 7 (`PrivateScreenSettingRequest`).
     /// Returns `(error_code, req_privacy_type, cur_privacy_type)`.
-    pub(crate) async fn handle_setting_request(&self, req_type: i32, source: &str) -> (i32, i32, i32) {
+    pub(crate) async fn handle_setting_request(
+        &self,
+        req_type: i32,
+        source: &str,
+    ) -> (i32, i32, i32) {
         let cur = self.current_type();
         if self.0.is_assistance && req_type != PS_NOT_SET {
-            tracing::info!(req_type, source, "privacy screen blocked in assistance session");
+            tracing::info!(
+                req_type,
+                source,
+                "privacy screen blocked in assistance session"
+            );
             return (ERR_ASSISTANCE_BLOCKED, req_type, cur);
         }
         if !matches!(req_type, PS_NOT_SET | PS_NORMAL | PS_ENHANCED) {
@@ -366,7 +378,11 @@ impl PrivacyScreen {
             return (ERR_NO_SESSION, req_type, cur);
         }
         let Ok(mut state) = self.0.transition.try_lock() else {
-            tracing::debug!(req_type, source, "privacy screen transition already in progress");
+            tracing::debug!(
+                req_type,
+                source,
+                "privacy screen transition already in progress"
+            );
             return (ERR_BUSY, req_type, cur);
         };
         if state.closed || self.0.closed.load(Ordering::Acquire) {
@@ -633,7 +649,9 @@ impl PrivacyScreen {
                     return (ERR_NO_UI_ACCESS, cur);
                 }
                 if !crate::features::host::clipboard::agent::desktop_available() {
-                    tracing::warn!("normal privacy screen denied: WinSta0\\Default desktop is not active");
+                    tracing::warn!(
+                        "normal privacy screen denied: WinSta0\\Default desktop is not active"
+                    );
                     return (ERR_NO_SESSION, cur);
                 }
                 if cur == PS_ENHANCED || self.0.displays.is_enhanced_privacy_active() {
@@ -734,7 +752,13 @@ impl PrivacyScreen {
                     if state.closed || self.0.closed.load(Ordering::Acquire) {
                         state.native.take();
                         if self.0.displays.is_enhanced_privacy_active() {
-                            let _ = self.0.screens.lock().await.exit_enhanced_privacy(false).await;
+                            let _ = self
+                                .0
+                                .screens
+                                .lock()
+                                .await
+                                .exit_enhanced_privacy(false)
+                                .await;
                         }
                         self.0.current_type.store(PS_NOT_SET, Ordering::Release);
                         self.0.lease.privacy_mode(PS_NOT_SET);
@@ -764,7 +788,13 @@ impl PrivacyScreen {
                 }
                 if state.closed || self.0.closed.load(Ordering::Acquire) {
                     state.native.take();
-                    let _ = self.0.screens.lock().await.exit_enhanced_privacy(false).await;
+                    let _ = self
+                        .0
+                        .screens
+                        .lock()
+                        .await
+                        .exit_enhanced_privacy(false)
+                        .await;
                     self.0.current_type.store(PS_NOT_SET, Ordering::Release);
                     self.0.lease.privacy_mode(PS_NOT_SET);
                     return (ERR_NO_SESSION, PS_NOT_SET);
@@ -861,7 +891,9 @@ impl PrivacyScreen {
         {
             session.update_bitmaps(guard.bitmaps.clone());
         } else if self.current_type() == PS_ENHANCED {
-            self.0.displays.update_privacy_bitmaps(guard.bitmaps.clone());
+            self.0
+                .displays
+                .update_privacy_bitmaps(guard.bitmaps.clone());
         }
         Ok(())
     }

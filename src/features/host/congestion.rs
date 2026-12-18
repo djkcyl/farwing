@@ -40,7 +40,9 @@ fn field_trials() -> FieldTrials {
     // and well below ceiling (<75%), avoiding 40s 1.08x/s crawls on continuous motion.
     field_trials.probing_configuration.recovery_probe_interval = TimeDelta::from_seconds(4);
     field_trials.probing_configuration.recovery_probe_scale = 1.6;
-    field_trials.probing_configuration.recovery_probe_max_fraction = 0.75;
+    field_trials
+        .probing_configuration
+        .recovery_probe_max_fraction = 0.75;
     field_trials.min_alloc_as_lower_bound = false;
     field_trials.ignore_probes_lower_than_network_state_estimate = false;
     field_trials.limit_probes_lower_than_throughput_estimate = false;
@@ -402,9 +404,11 @@ impl Controller {
         let base = unwrap(feedback.base_sequence_number.into(), 16, self.sequence - 1);
         let has_match = statuses.iter().enumerate().any(|(index, status)| {
             let received = *status != SymbolTypeTcc::PacketNotReceived;
-            self.history.get(&(base + index as i64)).is_some_and(|stored| {
-                stored.reported != Some(true) && stored.reported != Some(received)
-            })
+            self.history
+                .get(&(base + index as i64))
+                .is_some_and(|stored| {
+                    stored.reported != Some(true) && stored.reported != Some(received)
+                })
         });
         if !has_match {
             return;
@@ -421,7 +425,8 @@ impl Controller {
             delta_sum = delta_sum.saturating_add(d.delta);
             min_delta = min_delta.min(delta_sum);
         }
-        let min_offset = 0i64.saturating_sub(reference.saturating_mul(64_000).saturating_add(min_delta));
+        let min_offset =
+            0i64.saturating_sub(reference.saturating_mul(64_000).saturating_add(min_delta));
         let anchor = (now.us() - reference.saturating_mul(64_000) - delta_sum).max(min_offset);
         let offset = match self.remote_offset {
             Some(existing) if existing >= min_offset => existing,
@@ -601,10 +606,7 @@ impl Pressure {
             .collect();
         let all_sent: u32 = window_stats.iter().map(|(s, _)| *s).sum();
         let all_lost: u32 = window_stats.iter().map(|(_, l)| *l).sum();
-        let valid: Vec<(u32, u32)> = window_stats
-            .into_iter()
-            .filter(|(s, _)| *s >= 10)
-            .collect();
+        let valid: Vec<(u32, u32)> = window_stats.into_iter().filter(|(s, _)| *s >= 10).collect();
         let total: u32 = valid.iter().map(|(s, _)| *s).sum();
         let mut correlation = None;
         let mut loss = if all_sent > 0 {
@@ -636,8 +638,8 @@ impl Pressure {
                 correlation = Some(xy / (xx * yy).sqrt());
             }
         }
-        let low_loss = (valid.len() >= 14 && total >= 200 || all_sent >= 200)
-            && loss < MIN_PRESSURE_LOSS_RATE;
+        let low_loss =
+            (valid.len() >= 14 && total >= 200 || all_sent >= 200) && loss < MIN_PRESSURE_LOSS_RATE;
         let over = !low_loss && correlation.is_some_and(|r| r > PRESSURE_ENTER_THRESHOLD);
         match self.state {
             0 if over => {

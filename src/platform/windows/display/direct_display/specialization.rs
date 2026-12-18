@@ -10,13 +10,10 @@ use std::mem::size_of;
 use windows::{
     Win32::{
         Devices::Display::{
-            DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION,
-            DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION, DISPLAYCONFIG_DEVICE_INFO_HEADER,
             DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION,
-            DISPLAYCONFIG_GET_MONITOR_SPECIALIZATION,
-            DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION,
-            DisplayConfigGetDeviceInfo,
-            DisplayConfigSetDeviceInfo,
+            DISPLAYCONFIG_GET_MONITOR_SPECIALIZATION, DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION,
+            DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
         },
         Foundation::LUID,
     },
@@ -111,7 +108,11 @@ fn set_specialization_luid(adapter: LUID, target_id: u32, enable: bool) -> Resul
 
 /// Re-resolves a monitor by its stable `monitorDevicePath` identity (surviving adapter
 /// LUID changes across reboots) and clears specialization if currently enabled.
-pub(crate) fn disable_by_identity(identity: &str, fallback_adapter: u64, fallback_target: u32) -> Result<bool> {
+pub(crate) fn disable_by_identity(
+    identity: &str,
+    fallback_adapter: u64,
+    fallback_target: u32,
+) -> Result<bool> {
     let normalized = identity.to_ascii_lowercase();
     if let Ok(targets) = Topology::query(false).and_then(|t| t.metadata())
         && let Some(found) = targets.into_iter().find(|t| t.identity == normalized)

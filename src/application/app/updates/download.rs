@@ -161,7 +161,8 @@ async fn download_and_verify(
 
     // Reuse an already-downloaded, fully signature-verified package on disk.
     if final_path.is_file()
-        && let Ok(env) = package::verify_signed_package(&final_path, Some(env!("CARGO_PKG_VERSION")))
+        && let Ok(env) =
+            package::verify_signed_package(&final_path, Some(env!("CARGO_PKG_VERSION")))
         && env.version == spec.version
     {
         return Ok(final_path);
@@ -251,7 +252,9 @@ async fn download_and_verify(
     ctx.request_repaint();
 
     let envelope = package::verify_signed_package(&partial_path, Some(env!("CARGO_PKG_VERSION")))
-        .context("更新包签名校验未通过（仅支持官方已签名发布包的自动更新，可改用浏览器手动下载）")?;
+        .context(
+        "更新包签名校验未通过（仅支持官方已签名发布包的自动更新，可改用浏览器手动下载）",
+    )?;
     ensure!(
         envelope.version == spec.version,
         "更新包签名版本（v{}）与目标版本（v{}）不匹配",

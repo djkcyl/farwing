@@ -609,7 +609,10 @@ impl Pool {
             let pic_desc = self.commit(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, picture)?;
             let tile_desc = self.commit(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, tiles)?;
             let mut bits = Buffer::new(self, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM)?;
-            ensure!(bits.len >= padded_len, "DXVA AV1 bitstream buffer too small");
+            ensure!(
+                bits.len >= padded_len,
+                "DXVA AV1 bitstream buffer too small"
+            );
             bits.bytes()[..bitstream.len()].copy_from_slice(bitstream);
             if padded_len > bitstream.len() {
                 bits.bytes()[bitstream.len()..padded_len].fill(0);

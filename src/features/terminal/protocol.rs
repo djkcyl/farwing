@@ -112,7 +112,11 @@ impl Frame {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() >= FRAME_HEADER_LEN, "终端帧长度不足");
         ensure!(&bytes[0..4] == FRAME_MAGIC, "无效终端帧魔数");
-        ensure!(bytes[4] == FRAME_VERSION, "不支持的终端帧版本: {}", bytes[4]);
+        ensure!(
+            bytes[4] == FRAME_VERSION,
+            "不支持的终端帧版本: {}",
+            bytes[4]
+        );
         let kind = FrameType::from_byte(bytes[5])?;
         let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
         let session_id = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
@@ -539,7 +543,10 @@ impl Packet {
 pub(crate) fn normalize_session_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "会话名称不能为空");
-    ensure!(trimmed.chars().count() <= 64, "会话名称长度不能超过 64 个字符");
+    ensure!(
+        trimmed.chars().count() <= 64,
+        "会话名称长度不能超过 64 个字符"
+    );
     ensure!(
         !trimmed.chars().any(|ch| ch.is_control()),
         "会话名称不能包含控制字符"

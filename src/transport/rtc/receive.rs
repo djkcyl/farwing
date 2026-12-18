@@ -2,7 +2,7 @@
 use super::clock::{RemoteNtpEstimator, frame_sender_timing};
 use super::feedback::{
     ACTIVE_STREAM_WINDOW, KEYFRAME_PACKET_WINDOW, NackRequester, RTP_NACK_PROCESS_INTERVAL,
-    RtcpFeedbackBuffer, send_picture_loss_indication,
+    RtcpFeedbackBuffer, send_full_intra_request, send_picture_loss_indication,
 };
 use super::ingress::{
     MediaRecoveryFlags, OrderedVideoIngress, PendingMediaPacket, RedPacket, VideoIngressOrigin,
@@ -644,8 +644,7 @@ pub(super) async fn forward_official_video_track(
                 if !recovered {
                     let jitter_micros =
                         rtp_jitter.record(media.packet.header.timestamp, media.received_at);
-                    performance
-                        .record_video_rtp_arrival_stats(media.received_at, jitter_micros);
+                    performance.record_video_rtp_arrival_stats(media.received_at, jitter_micros);
                 }
                 let sequence_number = media.packet.header.sequence_number;
                 let payload_type = media.packet.header.payload_type;
@@ -840,6 +839,8 @@ pub(super) async fn emit_official_receiver_result(
     }
     if result.request_keyframe {
         let _ = send_picture_loss_indication(connection, media_ssrc).await;
+        // 部分 host（macOS）只对 FIR 生成关键帧，因此同时发送。
+        let _ = send_full_intra_request(connection, media_ssrc).await;
     }
     performance.record_predecode_drops(result.predecode_drops);
     performance.set_frame_buffer_frames(result.frame_buffer_frames);
@@ -870,11 +871,8 @@ pub(super) async fn emit_official_receiver_result(
                     }
                 }), "keyframe clock mapping");
         }
-        let sender_timing = frame_sender_timing(
-            capture_at,
-            frame.video_timing,
-            frame.last_received_at,
-        );
+        let sender_timing =
+            frame_sender_timing(capture_at, frame.video_timing, frame.last_received_at);
         performance.record_received_frame(
             frame.last_received_at.duration_since(frame.received_at),
             frame.rtp_timestamp,

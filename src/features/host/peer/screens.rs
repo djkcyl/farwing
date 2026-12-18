@@ -43,7 +43,15 @@ impl Inventory {
         let targets = Topology::query(false)?.metadata()?;
         let metadata_ms = started.elapsed().as_millis();
         let started = std::time::Instant::now();
-        let mut screens = capture::screens()?
+        // Linux：零输出是合法状态，兜底屏要处理的正是它。枚举不到屏时按空清单
+        // 继续；连 X11 都连不上时上面的 query 已经报过错了。
+        let screens = match capture::screens() {
+            Ok(screens) => screens,
+            #[cfg(not(windows))]
+            Err(_) if targets.iter().all(|t| !t.active) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let mut screens = screens
             .into_iter()
             .map(|screen| {
                 let target = targets
@@ -116,7 +124,7 @@ pub(super) struct Reports {
     pub current: AtomicI32,
     pub sequence: Arc<std::sync::atomic::AtomicI64>,
     pub publications: Vec<Mutex<Option<watch::Receiver<Published>>>>,
-    pub pointers: Vec<Arc<Mutex<Option<crate::platform::windows::cursor_shape::Snapshot>>>>,
+    pub pointers: Vec<Arc<Mutex<Option<crate::platform::cursor_shape::Snapshot>>>>,
     pub changed: watch::Sender<u64>,
 }
 impl Reports {
@@ -444,9 +452,10 @@ impl Screens {
     }
 
     pub fn update_entitlements(&mut self, data: &str, server_time: i64) -> Result<()> {
-        let snapshot = crate::protocol::entitlements::Schedule::parse(data).and_then(|schedule| {
-            crate::protocol::entitlements::Snapshot::new(schedule, server_time)
-        })?;
+        let snapshot =
+            crate::protocol::entitlements::Schedule::parse(data).and_then(|schedule| {
+                crate::protocol::entitlements::Snapshot::new(schedule, server_time)
+            })?;
         tracing::info!(
             features = snapshot.schedule.features.len(),
             server_time = snapshot.server_time(),

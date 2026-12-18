@@ -7,9 +7,11 @@ pub(crate) use audio_quality::{
     audio_quality, audio_quality_segments, remote_audio_quality, remote_audio_quality_inline,
 };
 mod dialogs;
+#[cfg(windows)]
+pub(crate) use diagnostics::diagnostics_action;
 pub(crate) use diagnostics::{
-    diagnostics_action, diagnostics_empty, diagnostics_label, diagnostics_row,
-    diagnostics_row_with_hint, diagnostics_table,
+    diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_row_with_hint,
+    diagnostics_table,
 };
 mod host_notice;
 mod inputs;
@@ -150,7 +152,12 @@ fn sized_switch(ui: &mut egui::Ui, value: &mut bool, size: egui::Vec2) -> egui::
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, "")
     });
-    paint_switch_state(ui, rect, *value, enabled && (response.hovered() || response.has_focus()));
+    paint_switch_state(
+        ui,
+        rect,
+        *value,
+        enabled && (response.hovered() || response.has_focus()),
+    );
     response
 }
 
@@ -700,8 +707,9 @@ pub fn viewer_device_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     } else {
         response
     };
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     if response.hovered() || response.is_pointer_button_down_on() || open {
         ui.painter()
@@ -744,15 +752,15 @@ pub fn viewer_caption_separator(ui: &egui::Ui, center: egui::Pos2) {
     );
 }
 
-pub fn refresh_icon_button(
-    ui: &mut egui::Ui,
-    hint: &str,
-    size: f32,
-    busy: bool,
-) -> egui::Response {
+pub fn refresh_icon_button(ui: &mut egui::Ui, hint: &str, size: f32, busy: bool) -> egui::Response {
     if busy {
         let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
-        ui.put(rect, egui::Spinner::new().size((size - 12.0).max(12.0)).color(MUTED));
+        ui.put(
+            rect,
+            egui::Spinner::new()
+                .size((size - 12.0).max(12.0))
+                .color(MUTED),
+        );
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, hint));
         return response.on_hover_text("正在刷新…");
     }
@@ -1033,9 +1041,8 @@ pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::
     } else {
         "显示验证码"
     };
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
     if response.clicked() {
         *visible = !*visible;
     }
@@ -1492,8 +1499,7 @@ pub(crate) fn switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> eg
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label)
     });
     if enabled && response.hovered() {
-        ui.painter()
-            .rect_filled(row, theme::CONTROL_RADIUS, HOVER);
+        ui.painter().rect_filled(row, theme::CONTROL_RADIUS, HOVER);
     }
     ui.painter().text(
         row.left_center() + vec2(10.0, 0.0),
@@ -1719,11 +1725,7 @@ pub fn setting_row(
             egui::StrokeKind::Inside,
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                enabled,
-                format!("应用{label}"),
-            )
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, format!("应用{label}"))
         });
         let center = apply_rect.center();
         actions.painter().line(

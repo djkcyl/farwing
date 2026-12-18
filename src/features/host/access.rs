@@ -77,6 +77,15 @@ pub(crate) struct ConnectionInfo {
     pub client_id: String,
     pub elapsed_seconds: Option<u64>,
     pub observation_lost: bool,
+    /// A terminal connection (`kind = 8`): the controller runs a shell here
+    /// rather than watching the screen, and the access notice says so.
+    #[serde(default)]
+    pub terminal: bool,
+    /// The terminal connection is attached to a shell opened on this machine
+    /// (see `Handle::terminal_local_allowed`), so the notice says the other
+    /// side is in the local user's own terminal.
+    #[serde(default)]
+    pub local_terminal: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -295,6 +304,26 @@ fn clear_session(state: &mut Ownership) {
 }
 
 impl Handle {
+    /// Before this host goes away because the system session changed (the
+    /// Linux login-screen service at login), tell a connected controller so
+    /// it can wait and reconnect to the host that takes over.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn announce_session_change(&self) {
+        let notice = {
+            let state = lock(&self.ownership);
+            (state.status.connected && !state.status.assistance)
+                .then(|| state.update_notice.clone())
+                .flatten()
+        };
+        if let Some(notice) = notice {
+            match notice.send_session_change().await {
+                Ok(()) => tracing::info!("session change announced to the controller"),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "session change notice not delivered")
+                }
+            }
+        }
+    }
     pub(crate) async fn prepare_update(&self) -> anyhow::Result<()> {
         let notice = {
             let mut state = lock(&self.ownership);
@@ -326,6 +355,9 @@ impl Handle {
     pub(crate) fn scope(&self) -> &str {
         &self.scope
     }
+    // Only the installed Windows service's resident owner cancels an update;
+    // a desktop client's update exit never returns.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn cancel_update(&self) {
         let mut state = lock(&self.ownership);
         state.updating = false;
@@ -345,7 +377,7 @@ impl Handle {
     }
     pub(crate) async fn apply_remote(
         &self,
-        snapshot: crate::platform::windows::host_service::resident::Snapshot,
+        snapshot: crate::platform::host_service::resident::Snapshot,
     ) {
         self.media.replace(snapshot.capabilities).await;
         let mut state = lock(&self.ownership);
@@ -393,10 +425,17 @@ impl Handle {
         &self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
-        if crate::platform::windows::host_service::resident::managed() {
+        if crate::platform::host_service::resident::managed() {
             return Ok(());
         }
         tokio::task::spawn_blocking(super::displays::recovery::recover_abandoned).await??;
+        if capture::needs_consent() {
+            // Opening capture would ask the local user to share the screen
+            // (the ScreenCast portal before its first grant); login must not
+            // wait on that. An authorized incoming session prepares media.
+            tracing::info!("host media probe deferred until an authorized incoming session");
+            return Ok(());
+        }
         let screens = capture::screens()?;
         let Some(screen) = screens
             .iter()
@@ -514,7 +553,7 @@ impl Handle {
     }
     pub(crate) fn wol_setup_action(&self, action: super::wol::setup::Action) -> anyhow::Result<()> {
         anyhow::ensure!(!self.guest && lock(&self.ownership).active, "请先登录");
-        use crate::platform::windows::host_service::resident;
+        use crate::platform::host_service::resident;
         if resident::managed() {
             resident::call(resident::Request::WolSetup {
                 account: self.account.clone(),
@@ -736,7 +775,7 @@ impl Handle {
     pub(crate) async fn refresh_audio_devices(&self) {
         let result =
             tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<super::audio::Device>> {
-                let devices = crate::platform::windows::loopback::Devices::new()?;
+                let devices = crate::platform::loopback::Devices::new()?;
                 let mut result: Vec<_> = devices
                     .list()?
                     .into_iter()
@@ -786,8 +825,9 @@ impl Handle {
     }
     pub(crate) fn set_allowed(&self, allowed: bool) {
         if !allowed {
+            // A shell is remote control too; it does not outlive the switch.
             self.power.invalidate();
-            if !crate::platform::windows::host_service::resident::managed() {
+            if !crate::platform::host_service::resident::managed() {
                 if let Err(error) = super::update_resume::clear(&self.scope) {
                     tracing::warn!(%error, "revoked update media handoff cleanup failed");
                 }
@@ -867,9 +907,9 @@ impl Handle {
                     state.wol,
                 )
             };
-            let result = if crate::platform::windows::host_service::resident::managed() {
-                crate::platform::windows::host_service::resident::request(
-                    crate::platform::windows::host_service::resident::Request::Settings {
+            let result = if crate::platform::host_service::resident::managed() {
+                crate::platform::host_service::resident::request(
+                    crate::platform::host_service::resident::Request::Settings {
                         account: self.account.clone(),
                         allowed,
                         encoding,
@@ -921,7 +961,7 @@ impl Handle {
         }
     }
     pub(crate) fn retry(&self) {
-        if crate::platform::windows::host_service::resident::managed() {
+        if crate::platform::host_service::resident::managed() {
             lock(&self.ownership).remote_action = Some(RemoteAction::Retry);
             return;
         }
@@ -943,8 +983,7 @@ impl Handle {
         self.power.invalidate();
         self.assistance.unavailable();
         let mut state = lock(&self.ownership);
-        let clear_update =
-            !state.updating && !crate::platform::windows::host_service::resident::managed();
+        let clear_update = !state.updating && !crate::platform::host_service::resident::managed();
         state.active = false;
         state.permission = state.permission.wrapping_add(1);
         finish_session(&mut state);
@@ -952,6 +991,9 @@ impl Handle {
         state.status.message = "本机离线".into();
         self.desired.send_replace(None);
         drop(state);
+        // Every way a login generation ends (sign-out, another account,
+        // unbinding, an expired credential) comes through here; its shells
+        // end with it rather than outliving the login that opened them.
         if clear_update {
             if let Err(error) = super::update_resume::clear(&self.scope) {
                 tracing::warn!(%error, "retired update media handoff cleanup failed");
@@ -981,13 +1023,16 @@ impl Handle {
         }
     }
     pub(crate) fn disconnect_session(&self, session: &str) -> bool {
-        let managed = crate::platform::windows::host_service::resident::managed();
-        disconnect_session(&mut lock(&self.ownership), session, managed)
+        let managed = crate::platform::host_service::resident::managed();
+        let disconnected = disconnect_session(&mut lock(&self.ownership), session, managed);
+        // The local user sent the controller away; its shells go with it.
+        if disconnected {}
+        disconnected
     }
     pub(crate) fn disable_privacy_and_lock(&self) -> bool {
-        if crate::platform::windows::host_service::resident::managed() {
-            return crate::platform::windows::host_service::resident::call(
-                crate::platform::windows::host_service::resident::Request::DisablePrivacyAndLock {
+        if crate::platform::host_service::resident::managed() {
+            return crate::platform::host_service::resident::call(
+                crate::platform::host_service::resident::Request::DisablePrivacyAndLock {
                     account: self.account.clone(),
                 },
             )
@@ -1073,7 +1118,7 @@ impl Drop for SessionLease {
     }
 }
 impl Lease {
-    pub(crate) fn controller(&self, device_id: &str, client_id: &str) {
+    pub(crate) fn controller(&self, device_id: &str, client_id: &str, terminal: bool) {
         self.modify(|state| {
             let session_id = state
                 .status
@@ -1089,6 +1134,7 @@ impl Lease {
                     String::new()
                 },
                 client_id: client_id.to_owned(),
+                terminal,
                 ..Default::default()
             });
         });
@@ -1129,6 +1175,8 @@ impl Lease {
     pub(crate) fn display_scope(&self) -> &str {
         &self.handle.scope
     }
+    /// The account this lease acts for. Terminal sessions are scoped to it so
+    /// a second account controlling the same machine cannot reach them.
     pub(crate) fn begin_stream(&self, track: usize) -> anyhow::Result<Self> {
         let mut state = lock(&self.handle.ownership);
         anyhow::ensure!(self.current(&state), "本次被控许可已失效");
@@ -1303,6 +1351,15 @@ impl Lease {
             state.port_revision,
         )
     }
+    /// Whether this lease may open a shell on the controlled machine.
+    ///
+    /// A terminal is a shell, so it is refused for guest assistance and for
+    /// a controller that is not currently the active one, exactly like the
+    /// other privileged grants.
+    /// Whether this lease may also reach the shells opened on this machine;
+    /// see [`Handle::terminal_local_allowed`].
+    /// Records whether this terminal connection is attached to a shell opened
+    /// on this machine, for the access notice.
     pub(crate) fn port_status(&self, status: crate::features::port_mapping::host::Status) {
         self.modify(|s| s.status.ports = status);
     }
@@ -1384,6 +1441,18 @@ impl Lease {
     }
     pub(crate) fn input_status(&self, backend: Option<&str>, error: Option<String>) {
         self.modify(|state| {
+            // Input failures otherwise only change a status field; record each
+            // transition so a controller that "cannot move anything" can be
+            // explained from the log.
+            if state.status.input_backend.as_deref() != backend {
+                tracing::info!(backend, "host input backend");
+            }
+            if state.status.input_error != error {
+                match &error {
+                    Some(error) => tracing::warn!(backend, %error, "host input failed"),
+                    None => tracing::info!(backend, "host input recovered"),
+                }
+            }
             state.status.input_backend = backend.map(str::to_owned);
             state.status.input_error = error;
         });

@@ -99,7 +99,12 @@ fn specification(
     let value_rect = egui::Rect::from_min_max(
         egui::pos2(value_x, rect.top()),
         egui::pos2(
-            rect.right() - if copy { theme::COMPACT_HEIGHT + 4.0 } else { 0.0 },
+            rect.right()
+                - if copy {
+                    theme::COMPACT_HEIGHT + 4.0
+                } else {
+                    0.0
+                },
             rect.bottom(),
         ),
     );

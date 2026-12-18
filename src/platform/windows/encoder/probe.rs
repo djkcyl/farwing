@@ -465,9 +465,7 @@ fn probe_isolated_child(
         match child.try_wait() {
             Ok(Some(status)) => {
                 drop(job.take());
-                let output = reader
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
+                let output = reader.and_then(|h| h.join().ok()).unwrap_or_default();
                 if status.success()
                     && let Some(caps) = parse_worker_output(&output)
                 {
@@ -524,8 +522,11 @@ fn probe_isolated_child(
 }
 
 impl ProbeCache {
+    /// `_screen` is for Linux, which probes on a frame of the selected desktop;
+    /// Windows probes every adapter with a synthetic texture.
     pub(crate) fn prepare(
         &mut self,
+        _screen: &crate::platform::windows::capture::Screen,
         source_adapter: u64,
         render_adapter: u64,
         adapters: &[EncodingAdapter],
@@ -640,23 +641,15 @@ impl ProbeCache {
         ensure!(is_active(), "被控准备已取消");
         if self.software.is_none() {
             probed = true;
-            let sw_caps = match probe_isolated_child(
-                source_adapter,
-                0,
-                gpu_compatibility,
-                true,
-                &is_active,
-            )? {
-                ChildOutcome::Completed(caps) => caps,
-                ChildOutcome::FailedOrCrashed => Vec::new(),
-                ChildOutcome::SpawnUnavailable => probe_in_process(
-                    source_adapter,
-                    0,
-                    gpu_compatibility,
-                    true,
-                    &is_active,
-                )?,
-            };
+            let sw_caps =
+                match probe_isolated_child(source_adapter, 0, gpu_compatibility, true, &is_active)?
+                {
+                    ChildOutcome::Completed(caps) => caps,
+                    ChildOutcome::FailedOrCrashed => Vec::new(),
+                    ChildOutcome::SpawnUnavailable => {
+                        probe_in_process(source_adapter, 0, gpu_compatibility, true, &is_active)?
+                    }
+                };
             self.software = sw_caps.into_iter().next();
         }
         if let Some(capability) = &self.software {
@@ -737,6 +730,7 @@ fn verify(
         } else {
             Encoder::hardware_format(
                 device,
+                backend,
                 SAMPLE_SIZE,
                 format,
                 rate,

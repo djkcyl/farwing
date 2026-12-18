@@ -31,6 +31,22 @@ type Result<T> = std::result::Result<T, Error>;
 type Writer = Arc<dyn RTPWriter + Send + Sync>;
 const FORMAT_EPOCH_ATTRIBUTE: usize = 0x5555_484f_5354_4550;
 
+#[cfg(not(target_os = "windows"))]
+mod timer {
+    use std::time::Instant;
+
+    #[derive(Default)]
+    pub(super) struct HighResTimer;
+
+    impl HighResTimer {
+        pub(super) async fn sleep_until(&mut self, deadline: Instant) {
+            if deadline > Instant::now() {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod timer {
     use std::{
@@ -1032,8 +1048,7 @@ impl Transport {
         }
         let id = self.0.tcc_id.load(Ordering::Relaxed) as u8;
         let mut packet = packet.clone();
-        let [absolute, timing, _, offset] =
-            self.0.timing_ids.load(Ordering::Relaxed).to_le_bytes();
+        let [absolute, timing, _, offset] = self.0.timing_ids.load(Ordering::Relaxed).to_le_bytes();
         let now = Instant::now();
         let capture = {
             let h = lock(&self.0.history);
@@ -1518,11 +1533,8 @@ impl Transport {
         }
     }
     fn prune_history(&self, history: &mut History) {
-        let minimum = Duration::from_micros(
-            self.effective_rtt_us()
-                .saturating_mul(3)
-                .max(1_000_000),
-        );
+        let minimum =
+            Duration::from_micros(self.effective_rtt_us().saturating_mul(3).max(1_000_000));
         while let Some(&(seq, serial)) = history.order.front() {
             let Some(packet) = history.packets.get(&seq).filter(|p| p.serial == serial) else {
                 history.order.pop_front();

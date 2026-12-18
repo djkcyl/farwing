@@ -333,10 +333,9 @@ impl Controller {
         anchor_offset: egui::Vec2,
     ) {
         self.update();
-        let video_bypass = self
-            .active
-            .as_ref()
-            .is_some_and(|active| self.shared.video_failed.load(Ordering::Acquire) == active.revision);
+        let video_bypass = self.active.as_ref().is_some_and(|active| {
+            self.shared.video_failed.load(Ordering::Acquire) == active.revision
+        });
         crate::ui::controls::observe_notice(
             ctx,
             "plugin-video-bypass",

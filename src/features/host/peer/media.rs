@@ -59,7 +59,8 @@ pub(super) fn spawn_rtcp_reader(
     tokio::spawn(async move {
         let mut keyframes = crate::features::host::keyframe::Feedback::default();
         loop {
-            let reports = tokio::select! { _ = cancel.cancelled() => break, r = sender.read_rtcp() => r };
+            let reports =
+                tokio::select! { _ = cancel.cancelled() => break, r = sender.read_rtcp() => r };
             let reports = match reports {
                 Ok((reports, _)) => reports,
                 Err(webrtc::Error::Interceptor(webrtc::interceptor::Error::Rtcp(error))) => {
@@ -101,9 +102,9 @@ pub(super) fn spawn_rtcp_reader(
                 if let Some(raw) = report
                     .as_any()
                     .downcast_ref::<webrtc::rtcp::raw_packet::RawPacket>()
-                    && let Some((ssrc, rtp_ts)) = crate::transport::rtc::parse_iwq_app_packet(&raw.0)
-                    && (compound_matches_sender
-                        || params.encodings.iter().any(|e| e.ssrc == ssrc))
+                    && let Some((ssrc, rtp_ts)) =
+                        crate::transport::rtc::parse_iwq_app_packet(&raw.0)
+                    && (compound_matches_sender || params.encodings.iter().any(|e| e.ssrc == ssrc))
                 {
                     // Official streamer.dll `sub_18052DC68`: 90 kHz delta -> ms (< 10001 ms).
                     let delta_ticks = timeline.rtp_now().wrapping_sub(rtp_ts);
@@ -183,7 +184,7 @@ impl Worker {
         negotiated: Arc<crate::features::host::format::Negotiated>,
         transport: crate::features::host::transport::Transport,
         publication: tokio::sync::watch::Sender<Published>,
-        pointer: Arc<Mutex<Option<crate::platform::windows::cursor_shape::Snapshot>>>,
+        pointer: Arc<Mutex<Option<crate::platform::cursor_shape::Snapshot>>>,
         keyframe: Arc<AtomicBool>,
     ) -> Result<Self> {
         let worker_started = Instant::now();
@@ -434,9 +435,7 @@ impl Worker {
                 };
                 let mtu = transport.payload_limit(header, repair_header);
                 let payloads = match frame.format.codec {
-                    crate::features::host::format::Codec::H264 => {
-                        h264_payloads(mtu, &frame.data)
-                    }
+                    crate::features::host::format::Codec::H264 => h264_payloads(mtu, &frame.data),
                     crate::features::host::format::Codec::H265 => {
                         crate::features::host::hevc::payloads(mtu, &frame.data)
                     }
@@ -459,9 +458,7 @@ impl Worker {
                     payloads
                         .iter()
                         .enumerate()
-                        .map(|(i, p)| {
-                            transport.wire_size(p.len() + packet_header_size(i, count))
-                        })
+                        .map(|(i, p)| transport.wire_size(p.len() + packet_header_size(i, count)))
                         .sum(),
                 );
                 let target_fps = u64::from(sending_publication.borrow().fps.max(1));
@@ -474,11 +471,9 @@ impl Worker {
                         } else {
                             last_captured_at
                                 .map(|prev| {
-                                    let gap_ms = t
-                                        .captured
-                                        .saturating_duration_since(prev)
-                                        .as_millis()
-                                        as u64;
+                                    let gap_ms =
+                                        t.captured.saturating_duration_since(prev).as_millis()
+                                            as u64;
                                     // Ignore long idle/pause gaps (> 500ms) so static desktop
                                     // transitions do not report bogus capture stalls.
                                     if gap_ms > 500 {
@@ -576,13 +571,10 @@ impl Worker {
                                 .into_iter()
                                 .enumerate()
                         {
-                            let delta = ((at
-                                .saturating_duration_since(timing.captured)
-                                .as_micros()
-                                + 500)
-                                / 1000)
-                                .min(u16::MAX.into())
-                                as u16;
+                            let delta =
+                                ((at.saturating_duration_since(timing.captured).as_micros() + 500)
+                                    / 1000)
+                                    .min(u16::MAX.into()) as u16;
                             value[1 + i * 2..3 + i * 2].copy_from_slice(&delta.to_be_bytes());
                         }
                         set_ext(id, Bytes::copy_from_slice(&value));
@@ -627,9 +619,8 @@ impl Worker {
                             break;
                         }
                     }
-                    queued.sent(transport.wire_size(
-                        payload_len + packet_header_size(index, count),
-                    ));
+                    queued
+                        .sent(transport.wire_size(payload_len + packet_header_size(index, count)));
                     frame_packets += 1;
                     frame_octets += payload_len as u64;
                 }

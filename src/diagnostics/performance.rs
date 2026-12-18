@@ -276,9 +276,8 @@ impl FrameDelayPeriod {
         }
         // UU GetStats reads integer averages and resets interval counters.
         // No samples means zero for that interval, not a held last-frame value.
-        self.published = Some(
-            (self.processing_sum_ms / u128::from(self.processing_count.max(1))) as u64,
-        );
+        self.published =
+            Some((self.processing_sum_ms / u128::from(self.processing_count.max(1))) as u64);
         *start = now;
         self.processing_sum_ms = 0;
         self.processing_count = 0;
@@ -453,8 +452,10 @@ pub(crate) struct RtpJitterTracker {
 impl RtpJitterTracker {
     pub(crate) fn record(&mut self, timestamp: u32, arrived_at: Instant) -> u64 {
         if let Some(prev_arrival) = self.last_arrival {
-            let arrival_delta =
-                arrived_at.saturating_duration_since(prev_arrival).as_secs_f64() * 90_000.0;
+            let arrival_delta = arrived_at
+                .saturating_duration_since(prev_arrival)
+                .as_secs_f64()
+                * 90_000.0;
             let rtp_delta = f64::from(timestamp.wrapping_sub(self.last_timestamp) as i32);
             let delta = (arrival_delta - rtp_delta).abs();
             self.jitter_ticks += (delta - self.jitter_ticks) / 16.0;

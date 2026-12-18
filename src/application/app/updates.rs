@@ -7,17 +7,36 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+#[cfg(windows)]
 pub(crate) mod apply;
+#[cfg(windows)]
 mod download;
+#[cfg(windows)]
 pub(crate) mod package;
 mod settings;
+mod version;
+use version::ReleaseVersion;
 
 // Repository identity survives the OpenUUYC -> Farwing rename. Name-based API
 // URLs return 301, while this client deliberately does not follow redirects.
+// Windows and Linux publish to the same repository; their tags tell them apart
+// (v<version> and v<version>-linux.<n>, see `version::ReleaseVersion`).
 const LATEST_RELEASE: &str = "https://api.github.com/repositories/1364197594/releases/latest";
 const RELEASE_LIST: &str = "https://api.github.com/repositories/1364197594/releases";
-const RELEASES: &str = "https://github.com/djkcyl/farwing/releases";
+pub(super) const PROJECT: &str = "https://github.com/djkcyl/farwing";
+pub(super) const RELEASES: &str = "https://github.com/djkcyl/farwing/releases";
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// In-app signed package download & zero-UAC self-replacement is Windows-only;
+/// Linux builds are installed and upgraded via distribution packages (deb / AUR).
+pub(super) const SELF_UPDATE_SUPPORTED: bool = cfg!(windows);
+
+pub(super) fn version_label() -> &'static str {
+    let version = option_env!("OPENUUYC_RELEASE_TAG")
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    version.strip_prefix('v').unwrap_or(version)
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct ReleaseInfo {
@@ -26,12 +45,20 @@ pub(super) struct ReleaseInfo {
     pub notes: String,
     pub published: Option<String>,
     pub prerelease: bool,
+    #[cfg(windows)]
     asset: Option<download::AssetSpec>,
 }
 
 impl ReleaseInfo {
-    pub fn has_asset(&self) -> bool {
-        self.asset.is_some()
+    pub fn can_self_update(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.asset.is_some() && openuuyc_bootstrap::release::official_public_key().is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 }
 
@@ -44,6 +71,13 @@ pub(super) enum State {
         info: ReleaseInfo,
         download_error: Option<String>,
     },
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Only Windows downloads signed in-app update packages."
+        )
+    )]
     Downloading {
         info: ReleaseInfo,
         downloaded: u64,
@@ -52,11 +86,25 @@ pub(super) enum State {
         verifying: bool,
         silent: bool,
     },
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Only Windows installs signed in-app update packages."
+        )
+    )]
     ReadyToInstall {
         info: ReleaseInfo,
         package_path: PathBuf,
         apply_error: Option<String>,
     },
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Only Windows applies signed in-app update packages."
+        )
+    )]
     Applying {
         info: ReleaseInfo,
         started: Instant,
@@ -81,11 +129,15 @@ pub(super) struct UpdateCheck {
     pub state: State,
     pub dialog_open: bool,
     notified_version: Option<String>,
+    #[cfg(windows)]
     notified_ready_version: Option<String>,
     pending: Option<Receiver<Result<State>>>,
     cancel: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
     download_rx: Option<Receiver<download::DownloadEvent>>,
+    #[cfg(windows)]
     download_cancel: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
     apply_rx: Option<Receiver<Result<apply::ApplyOutcome, String>>>,
     retry_at: Instant,
     settings: settings::Settings,
@@ -94,6 +146,7 @@ pub(super) struct UpdateCheck {
 
 impl UpdateCheck {
     pub fn start(ctx: &egui::Context) -> Self {
+        #[cfg(windows)]
         std::thread::Builder::new()
             .name("update-cache-cleanup".into())
             .spawn(|| package::cleanup_old_downloads(env!("CARGO_PKG_VERSION")))
@@ -106,11 +159,15 @@ impl UpdateCheck {
             state: State::Checking,
             dialog_open: false,
             notified_version: None,
+            #[cfg(windows)]
             notified_ready_version: None,
             pending: None,
             cancel: None,
+            #[cfg(windows)]
             download_rx: None,
+            #[cfg(windows)]
             download_cancel: None,
+            #[cfg(windows)]
             apply_rx: None,
             retry_at: Instant::now(),
             settings,
@@ -124,6 +181,10 @@ impl UpdateCheck {
         self.settings.allow_prerelease
     }
 
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "Silent download setting is Windows-only.")
+    )]
     pub fn auto_download(&self) -> bool {
         self.settings.auto_download
     }
@@ -157,6 +218,10 @@ impl UpdateCheck {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "Silent download setting is Windows-only.")
+    )]
     pub fn set_auto_download(&mut self, enabled: bool, ctx: &egui::Context) -> Result<()> {
         if enabled == self.auto_download() {
             return Ok(());
@@ -173,8 +238,7 @@ impl UpdateCheck {
         self.settings_error = None;
         if enabled
             && let State::Available { info, .. } = &self.state
-            && info.asset.is_some()
-            && openuuyc_bootstrap::release::official_public_key().is_some()
+            && info.can_self_update()
         {
             self.start_download(true, ctx);
         }
@@ -191,16 +255,22 @@ impl UpdateCheck {
         self.settings_error = None;
         self.dialog_open = false;
         self.notified_version = None;
-        self.notified_ready_version = None;
+        #[cfg(windows)]
+        {
+            self.notified_ready_version = None;
+        }
         self.state = State::Checking;
         self.retry_at = Instant::now();
     }
 
     fn cancel_download_task(&mut self) {
-        if let Some(cancel) = self.download_cancel.take() {
-            let _ = cancel.send(());
+        #[cfg(windows)]
+        {
+            if let Some(cancel) = self.download_cancel.take() {
+                let _ = cancel.send(());
+            }
+            self.download_rx = None;
         }
-        self.download_rx = None;
     }
 
     pub fn request(&mut self, ctx: &egui::Context) {
@@ -249,6 +319,7 @@ impl UpdateCheck {
         }
     }
 
+    #[cfg(windows)]
     pub fn start_download(&mut self, silent: bool, ctx: &egui::Context) {
         let info = match &self.state {
             State::Available { info, .. } => info.clone(),
@@ -257,7 +328,9 @@ impl UpdateCheck {
         let Some(asset) = info.asset.clone() else {
             self.state = State::Available {
                 info,
-                download_error: Some("该版本未提供 Windows x86_64 安装包，请使用浏览器查看。".into()),
+                download_error: Some(
+                    "该版本未提供 Windows x86_64 安装包，请使用浏览器查看。".into(),
+                ),
             };
             return;
         };
@@ -305,6 +378,9 @@ impl UpdateCheck {
         }
     }
 
+    #[cfg(not(windows))]
+    pub fn start_download(&mut self, _silent: bool, _ctx: &egui::Context) {}
+
     pub fn cancel_download(&mut self) {
         self.cancel_download_task();
         if let State::Downloading { info, .. } = &self.state {
@@ -315,6 +391,7 @@ impl UpdateCheck {
         }
     }
 
+    #[cfg(windows)]
     pub fn start_apply(&mut self, ctx: &egui::Context) {
         let (info, package_path) = match &self.state {
             State::ReadyToInstall {
@@ -329,8 +406,7 @@ impl UpdateCheck {
         let worker = std::thread::Builder::new()
             .name("release-apply".into())
             .spawn(move || {
-                let res =
-                    apply::apply_verified_package(&apply_path).map_err(|e| format!("{e:#}"));
+                let res = apply::apply_verified_package(&apply_path).map_err(|e| format!("{e:#}"));
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });
@@ -353,6 +429,9 @@ impl UpdateCheck {
         }
     }
 
+    #[cfg(not(windows))]
+    pub fn start_apply(&mut self, _ctx: &egui::Context) {}
+
     fn notify_once(&mut self, version: &str) {
         if self.notified_version.as_deref() != Some(version) {
             self.notified_version = Some(version.to_owned());
@@ -360,6 +439,7 @@ impl UpdateCheck {
         }
     }
 
+    #[cfg(windows)]
     fn notify_ready_once(&mut self, version: &str) {
         if self.notified_ready_version.as_deref() != Some(version) {
             self.notified_ready_version = Some(version.to_owned());
@@ -368,6 +448,7 @@ impl UpdateCheck {
         }
     }
 
+    #[cfg(windows)]
     pub fn fail_apply(&mut self, error: String) {
         if let State::Applying { info, .. } = &self.state {
             let info = info.clone();
@@ -381,6 +462,9 @@ impl UpdateCheck {
             self.dialog_open = true;
         }
     }
+
+    #[cfg(not(windows))]
+    pub fn fail_apply(&mut self, _error: String) {}
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         // 1. Poll release check
@@ -399,17 +483,15 @@ impl UpdateCheck {
                 });
                 self.state = next_state;
                 match &self.state {
+                    #[cfg(windows)]
                     State::ReadyToInstall { info, .. } => {
                         let version = info.version.clone();
                         self.notify_ready_once(&version);
                     }
                     State::Available { info, .. } => {
-                        let has_asset = info.asset.is_some();
+                        let can_self_update = info.can_self_update();
                         let version = info.version.clone();
-                        if self.auto_download()
-                            && has_asset
-                            && openuuyc_bootstrap::release::official_public_key().is_some()
-                        {
+                        if self.auto_download() && can_self_update {
                             self.start_download(true, ctx);
                         } else {
                             self.notify_once(&version);
@@ -420,6 +502,7 @@ impl UpdateCheck {
             }
         }
 
+        #[cfg(windows)]
         // 2. Poll active download
         if let Some(rx) = self.download_rx.take() {
             let mut keep = true;
@@ -530,6 +613,7 @@ impl UpdateCheck {
             }
         }
 
+        #[cfg(windows)]
         // 3. Poll apply result
         if let Some(rx) = &self.apply_rx {
             let received = match rx.try_recv() {
@@ -553,8 +637,8 @@ impl UpdateCheck {
                     Err(error) => {
                         if let State::Applying { info, .. } = &self.state {
                             let info = info.clone();
-                            let path = package::cached_package_path(&info.version)
-                                .unwrap_or_default();
+                            let path =
+                                package::cached_package_path(&info.version).unwrap_or_default();
                             self.state = State::ReadyToInstall {
                                 info,
                                 package_path: path,
@@ -581,12 +665,14 @@ impl Drop for UpdateCheck {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
+        #[cfg(windows)]
         if let Some(cancel) = self.download_cancel.take() {
             let _ = cancel.send(());
         }
     }
 }
 
+#[cfg(windows)]
 #[derive(Deserialize)]
 struct ReleaseAsset {
     name: String,
@@ -603,6 +689,7 @@ struct Release {
     prerelease: bool,
     body: Option<String>,
     published_at: Option<String>,
+    #[cfg(windows)]
     #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
@@ -616,9 +703,11 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         .user_agent(concat!("OpenUUYC/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("无法创建更新检查连接")?;
-    if !allow_prerelease {
+    // The repository's latest release is the Windows one (Linux releases are
+    // published with make_latest off), so Linux always reads the list.
+    if !allow_prerelease && !cfg!(target_os = "linux") {
         return match fetch(&client, LATEST_RELEASE, 512 * 1024).await? {
-            Some(body) => release_state(&body, env!("CARGO_PKG_VERSION")),
+            Some(body) => release_state(&body, version_label()),
             None => Ok(State::NoRelease),
         };
     }
@@ -639,7 +728,7 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         let complete = batch.len() < 100;
         releases.extend(batch);
         if complete {
-            return select_release(releases, env!("CARGO_PKG_VERSION"));
+            return select_release(releases, version_label(), allow_prerelease);
         }
     }
     bail!("GitHub 版本列表过长，未完成检查")
@@ -686,20 +775,18 @@ async fn fetch(
     Ok(Some(body))
 }
 
-fn select_release(releases: Vec<Release>, current: &str) -> Result<State> {
+fn select_release(releases: Vec<Release>, current: &str, allow_prerelease: bool) -> Result<State> {
     let selected = releases
         .into_iter()
         .filter_map(|release| {
             if release.draft || release.published_at.is_none() {
                 return None;
             }
-            let version = semver::Version::parse(
-                release
-                    .tag_name
-                    .strip_prefix('v')
-                    .unwrap_or(&release.tag_name),
-            )
-            .ok()?;
+            let version =
+                ReleaseVersion::parse(&release.tag_name, cfg!(target_os = "linux")).ok()?;
+            if !allow_prerelease && (release.prerelease || !version.base.pre.is_empty()) {
+                return None;
+            }
             Some((version, release))
         })
         .max_by(|(a, ra), (b, rb)| {
@@ -718,17 +805,13 @@ fn release_state(body: &[u8], current: &str) -> Result<State> {
         !release.draft && !release.prerelease,
         "GitHub 未返回正式版本"
     );
-    let version = semver::Version::parse(
-        release
-            .tag_name
-            .strip_prefix('v')
-            .unwrap_or(&release.tag_name),
-    )
-    .context("GitHub 正式版本号格式不正确")?;
-    ensure!(version.pre.is_empty(), "GitHub 最新版本不是正式版本");
+    let version = ReleaseVersion::parse(&release.tag_name, cfg!(target_os = "linux"))
+        .context("GitHub 正式版本号格式不正确")?;
+    ensure!(version.base.pre.is_empty(), "GitHub 最新版本不是正式版本");
     state_for_release(release, version, current)
 }
 
+#[cfg(windows)]
 fn match_windows_asset(version: &str, assets: Vec<ReleaseAsset>) -> Option<download::AssetSpec> {
     let expected_name = package::package_filename(version);
     let asset = assets
@@ -753,8 +836,9 @@ fn match_windows_asset(version: &str, assets: Vec<ReleaseAsset>) -> Option<downl
     })
 }
 
-fn state_for_release(release: Release, version: semver::Version, current: &str) -> Result<State> {
-    let current_ver = semver::Version::parse(current).context("当前程序版本号格式不正确")?;
+fn state_for_release(release: Release, version: ReleaseVersion, current: &str) -> Result<State> {
+    let current_ver = ReleaseVersion::current(current, cfg!(target_os = "linux"))
+        .context("当前程序版本号格式不正确")?;
     match version.cmp_precedence(&current_ver) {
         std::cmp::Ordering::Equal => Ok(State::Current),
         std::cmp::Ordering::Less => Ok(State::Ahead),
@@ -764,10 +848,15 @@ fn state_for_release(release: Release, version: semver::Version, current: &str) 
                 .expect("GitHub base URL")
                 .push("tag")
                 .push(&release.tag_name);
-            let version_str = version.to_string();
+            let version_str = release
+                .tag_name
+                .strip_prefix('v')
+                .unwrap_or(&release.tag_name)
+                .to_owned();
+            #[cfg(windows)]
             let asset = match_windows_asset(&version_str, release.assets);
             let info = ReleaseInfo {
-                prerelease: release.prerelease || !version.pre.is_empty(),
+                prerelease: release.prerelease || !version.base.pre.is_empty(),
                 version: version_str.clone(),
                 url: url.to_string(),
                 notes: release.body.unwrap_or_default(),
@@ -776,10 +865,12 @@ fn state_for_release(release: Release, version: semver::Version, current: &str) 
                         .ok()
                         .map(|date| date.format("%Y-%m-%d").to_string())
                 }),
+                #[cfg(windows)]
                 asset,
             };
             // If this exact release was already silently downloaded & verified in cache,
             // transition directly to ReadyToInstall without re-downloading.
+            #[cfg(windows)]
             if let Ok(cached) = package::cached_package_path(&version_str)
                 && cached.is_file()
                 && package::verify_signed_package(&cached, Some(current))
@@ -796,5 +887,111 @@ fn state_for_release(release: Release, version: semver::Version, current: &str) 
                 download_error: None,
             })
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn release(tag: &str, prerelease: bool) -> Release {
+        Release {
+            tag_name: tag.to_owned(),
+            draft: false,
+            prerelease,
+            body: Some("release notes".into()),
+            published_at: Some("2026-10-31T00:00:00Z".into()),
+        }
+    }
+
+    #[test]
+    fn same_linux_build_does_not_prompt_to_update() {
+        let state = select_release(
+            vec![release("v1.0.2-beta.5-linux.10", true)],
+            "1.0.2-beta.5-linux.10",
+            true,
+        )
+        .unwrap();
+        assert!(matches!(state, State::Current));
+    }
+
+    #[test]
+    fn next_linux_build_is_selected_numerically() {
+        let state = select_release(
+            vec![
+                release("v1.0.2-beta.5-linux.10", true),
+                release("v1.0.2-beta.5-linux.9", true),
+                release("v9.0.0", false),
+            ],
+            "1.0.2-beta.5-linux.9",
+            true,
+        )
+        .unwrap();
+        let State::Available { info, .. } = state else {
+            panic!("expected a Linux update");
+        };
+        assert_eq!(info.version, "1.0.2-beta.5-linux.10");
+        assert_eq!(
+            info.url,
+            "https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.5-linux.10"
+        );
+        assert!(info.prerelease);
+    }
+
+    #[test]
+    fn stable_linux_release_is_available_on_stable_channel() {
+        let state = select_release(
+            vec![release("v1.0.3-linux.1", false)],
+            "1.0.2-beta.5-linux.10",
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            state,
+            State::Available {
+                info: ReleaseInfo {
+                    prerelease: false,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stable_endpoint_accepts_linux_build_suffix() {
+        let body = br#"{"tag_name":"v1.0.3-linux.1","draft":false,"prerelease":false,"published_at":"2026-10-31T00:00:00Z"}"#;
+        assert!(matches!(
+            release_state(body, "1.0.2-beta.5-linux.10").unwrap(),
+            State::Available {
+                info: ReleaseInfo {
+                    prerelease: false,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stable_channel_excludes_linux_betas() {
+        let state = select_release(
+            vec![release("v1.0.3-beta.1-linux.1", true)],
+            "1.0.2-linux.1",
+            false,
+        )
+        .unwrap();
+        assert!(matches!(state, State::NoRelease));
+    }
+
+    #[test]
+    fn older_linux_build_does_not_request_a_downgrade() {
+        let state = select_release(
+            vec![release("v1.0.2-beta.5-linux.9", true)],
+            "1.0.2-beta.5-linux.10",
+            true,
+        )
+        .unwrap();
+        assert!(matches!(state, State::Ahead));
     }
 }

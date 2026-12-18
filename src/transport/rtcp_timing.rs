@@ -388,18 +388,17 @@ impl RtcpTiming {
             };
             // A module report can also contain RTX blocks. Observe only the
             // primary SSRC's original-packet counters, before repair reinjection.
-            let has_media_report = if let Some(report) =
-                rr.reports.iter().find(|report| report.ssrc == module_ssrc)
-            {
-                stream.receive_loss = Some(ReceiveLossReport {
-                    highest_sequence: report.last_sequence_number,
-                    lost_packets: report.total_lost,
-                    observed_at,
-                });
-                true
-            } else {
-                false
-            };
+            let has_media_report =
+                if let Some(report) = rr.reports.iter().find(|report| report.ssrc == module_ssrc) {
+                    stream.receive_loss = Some(ReceiveLossReport {
+                        highest_sequence: report.last_sequence_number,
+                        lost_packets: report.total_lost,
+                        observed_at,
+                    });
+                    true
+                } else {
+                    false
+                };
             if let Some(local_ssrc) = stream.local_ssrc {
                 rr.ssrc = local_ssrc;
             } else {

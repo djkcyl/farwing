@@ -309,6 +309,7 @@ fn run(uninstall: bool, launch_arguments: Vec<std::ffi::OsString>) -> Result<()>
                 .with_maximize_button(false),
             centered: true,
             notification: false,
+            floating: false,
             tray_on_start: false,
         },
         Box::new(move |ctx, _| {

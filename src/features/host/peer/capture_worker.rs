@@ -121,11 +121,12 @@ pub(super) fn capture_loop(
     transport: crate::features::host::transport::Transport,
     negotiated: Arc<crate::features::host::format::Negotiated>,
     publication: tokio::sync::watch::Sender<Published>,
-    pointer: Arc<Mutex<Option<crate::platform::windows::cursor_shape::Snapshot>>>,
+    pointer: Arc<Mutex<Option<crate::platform::cursor_shape::Snapshot>>>,
 ) -> Result<()> {
-    let _activity = crate::platform::windows::host_service::activity::Work::new();
+    let _activity = crate::platform::host_service::activity::Work::new();
     // Standalone OpenUUYCHost.exe does not run the viewer's 1ms timer guard;
     // without it, Windows quantizes AcquireNextFrame/sleep waits to 15.625ms.
+    #[cfg(target_os = "windows")]
     let _timer_resolution = TimerResolutionGuard::acquire_1ms();
     let mut runtime = encoder::Runtime::new()?;
     let mut desktop = None;
@@ -145,7 +146,7 @@ pub(super) fn capture_loop(
     let mut initial_auto = true;
     let mut admission = crate::features::host::parameters::WindowAdmission::default();
     let mut generation = 0;
-    let mut encoding_device = None::<(u64, windows::Win32::Graphics::Direct3D11::ID3D11Device)>;
+    let mut encoding_device = None::<(u64, capture::Device)>;
     let mut transfer = None::<crate::features::host::transfer::Transfer>;
     let mut frame_metadata = std::collections::BTreeMap::new();
     let mut last_diagnostics = None;
@@ -414,7 +415,7 @@ pub(super) fn capture_loop(
         // 里被换掉（GDI↔DXGI 恢复），所以每次都要拿当时的采集源重算一次。
         let isolated_nvenc = hardware
             && candidate.capability.backend == crate::features::host::format::Backend::Nvidia;
-        type Device = windows::Win32::Graphics::Direct3D11::ID3D11Device;
+        type Device = capture::Device;
         let select_device = |source: &Device,
                              source_adapter: u64,
                              encoding_device: &mut Option<(u64, Device)>|
@@ -604,6 +605,9 @@ pub(super) fn capture_loop(
             *lock(&pointer) = capture_state.cursor.clone();
             let raw = match raw {
                 Ok(raw) => raw,
+                // Only Windows shares capture textures with a separate
+                // encoding thread; elsewhere there is no pipeline to give up.
+                #[cfg(windows)]
                 Err(error)
                     if error.is::<crate::platform::windows::transfer::pipeline::Unavailable>() =>
                 {
@@ -866,16 +870,24 @@ pub(super) fn capture_loop(
         }
         let (width, height) = output_size(screen.width, screen.height, wanted.quality);
         let size = crate::media::geometry::fit_size(width, height, wanted.maximum);
+        #[cfg(windows)]
         {
-            let mut tex_desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+            let mut tex_desc =
+                windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
             unsafe {
-                frame.texture.GetDesc(&mut tex_desc);
+                frame.image.GetDesc(&mut tex_desc);
             }
             if (frame.width, frame.height) != size || (tex_desc.Width, tex_desc.Height) != size {
                 cached = None;
                 pending_new = false;
                 continue;
             }
+        }
+        #[cfg(not(windows))]
+        if (frame.width, frame.height) != size {
+            cached = None;
+            pending_new = false;
+            continue;
         }
         // 采集源可能刚被换掉（GDI↔DXGI 恢复），设备要按这一帧所属的采集源取。
         let (source_adapter, source_handle) = {
@@ -935,6 +947,7 @@ pub(super) fn capture_loop(
             let created = if hardware {
                 encoder::Encoder::hardware_format(
                     &device,
+                    candidate.capability.backend,
                     size,
                     wanted.format,
                     crate::features::host::format::Rate {
@@ -1065,9 +1078,7 @@ pub(super) fn capture_loop(
                 frame_metadata.pop_first();
             }
             let encoded = active_encoder.encode_cancellable(
-                delivery
-                    .as_ref()
-                    .map_or(&frame.texture, |d| &d.frame.texture),
+                delivery.as_ref().map_or(&frame.image, |d| &d.frame.image),
                 timestamp,
                 force,
                 &encode_cancel,
@@ -1125,7 +1136,7 @@ pub(super) fn capture_loop(
                     continue;
                 }
 
-                if unsafe { source_device.GetDeviceRemovedReason() }.is_err() {
+                if capture::device_lost(&source_device) {
                     tracing::warn!(%error,"capture graphics device was removed; recreating selected source");
                     encoder = None;
                     pipeline = None;
@@ -1159,7 +1170,7 @@ pub(super) fn capture_loop(
                 std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(wanted.fps)));
                 if encode_errors >= 10
                     || error.downcast_ref::<encoder::SwitchCandidate>().is_some()
-                    || unsafe { device.GetDeviceRemovedReason() }.is_err()
+                    || capture::device_lost(&device)
                 {
                     // T C2C610: disable the failed candidate. Do not endlessly
                     // reopen that same encoder after its consecutive failures.

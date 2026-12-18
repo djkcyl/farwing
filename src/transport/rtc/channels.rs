@@ -486,19 +486,7 @@ pub(super) async fn send_remote_input(
             _ = mouse.epoch_cancelled(epoch) => Err(anyhow::anyhow!("鼠标连接代次已变更")),
             result = tokio::time::timeout(event.event.send_timeout(),
                 async {
-                    let release = matches!(
-                        event.event,
-                        crate::features::remote_input::InputEvent::Button { down: false, .. }
-                            | crate::features::remote_input::InputEvent::Key { down: false, .. }
-                            | crate::features::remote_input::InputEvent::AssistButton {
-                                down: false,
-                                ..
-                            }
-                            | crate::features::remote_input::InputEvent::Touch {
-                                kind: 3 | 4,
-                                ..
-                            }
-                    );
+                    let release = event.event.release();
                     if !release {
                         if kcp.is_negotiated() {
                             kcp.wait_input_capacity().await?;
@@ -537,6 +525,7 @@ pub(super) async fn send_remote_input(
             use crate::features::remote_input::InputEvent;
             let kind = match event.event {
                 InputEvent::Key { .. } => "keyboard",
+                InputEvent::CapsLock { .. } => "keyboard_lock_state",
                 InputEvent::Button { .. } | InputEvent::AssistButton { .. } => "button",
                 InputEvent::Relative { .. }
                 | InputEvent::Absolute { .. }
@@ -544,6 +533,7 @@ pub(super) async fn send_remote_input(
                 InputEvent::Wheel { .. } => "wheel",
                 InputEvent::Touch { .. } => "touch_event",
                 InputEvent::Heartbeat => "keyboard_heartbeat",
+                InputEvent::Gamepad(_) => "gamepad",
             };
             tracing::warn!(target: "openuuyc::transport::rtc::input", %error, input_kind=kind,
                 carrier=if kcp.is_negotiated(){"mixed_kcp"}else{"sctp"},

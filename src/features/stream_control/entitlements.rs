@@ -59,11 +59,8 @@ impl StreamControlHandle {
                 Some(t) => (Some(t.snapshot.clone()), true),
                 None => (
                     Some(
-                        Snapshot::new(
-                            crate::protocol::entitlements::Schedule::builtin_free(),
-                            0,
-                        )
-                        .expect("static rights"),
+                        Snapshot::new(crate::protocol::entitlements::Schedule::builtin_free(), 0)
+                            .expect("static rights"),
                     ),
                     true,
                 ),

@@ -70,10 +70,10 @@ impl Encoder {
         let Some(update) = self.rate_control.decide(rate) else {
             return Ok(false);
         };
-        let target = update
-            .rate
-            .target
-            .clamp(update.rate.fps.max(1), openuuyc_codec::encoder::MAXIMUM_BITRATE);
+        let target = update.rate.target.clamp(
+            update.rate.fps.max(1),
+            openuuyc_codec::encoder::MAXIMUM_BITRATE,
+        );
         self.core.configure(update.rate.fps, target)?;
         let key = update.quality_changed || self.rate.quality != update.rate.quality;
         self.rate = update.rate;

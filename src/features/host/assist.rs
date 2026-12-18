@@ -107,10 +107,7 @@ impl ProtectedProcess {
     pub fn normalized(process_name: &str, label: &str) -> Option<Self> {
         let trimmed = process_name.trim().trim_matches('"').trim();
         let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
-        if basename.is_empty()
-            || basename.len() > 260
-            || basename.chars().any(|c| c.is_control())
-        {
+        if basename.is_empty() || basename.len() > 260 || basename.chars().any(|c| c.is_control()) {
             return None;
         }
         let mut lower = basename.to_ascii_lowercase();

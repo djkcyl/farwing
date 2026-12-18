@@ -74,9 +74,13 @@ pub(crate) fn render_bgra(width: u32, height: u32, content: &DirectContent) -> R
         ..Default::default()
     };
     let mut bits_ptr: *mut core::ffi::c_void = ptr::null_mut();
-    let dib = unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
-        .context("创建直驱 DIB 画布失败")?;
-    ensure!(!dib.is_invalid() && !bits_ptr.is_null(), "直驱 DIB 像素缓冲区无效");
+    let dib =
+        unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+            .context("创建直驱 DIB 画布失败")?;
+    ensure!(
+        !dib.is_invalid() && !bits_ptr.is_null(),
+        "直驱 DIB 像素缓冲区无效"
+    );
 
     struct BitmapGuard(HDC, HGDIOBJ, HBITMAP);
     impl Drop for BitmapGuard {
@@ -153,7 +157,10 @@ pub(crate) fn render_bgra(width: u32, height: u32, content: &DirectContent) -> R
 }
 
 fn blit_cover_image(dc: HDC, dst_w: i32, dst_h: i32, img: &DecodedImage) {
-    if img.width == 0 || img.height == 0 || img.bgra.len() < (img.width as usize * img.height as usize * 4) {
+    if img.width == 0
+        || img.height == 0
+        || img.bgra.len() < (img.width as usize * img.height as usize * 4)
+    {
         return;
     }
     let src_w = img.width as f64;
@@ -163,10 +170,20 @@ fn blit_cover_image(dc: HDC, dst_w: i32, dst_h: i32, img: &DecodedImage) {
 
     let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
         let cw = (src_h * dst_aspect).round().clamp(1.0, src_w);
-        (((src_w - cw) * 0.5).round() as i32, 0, cw as i32, img.height as i32)
+        (
+            ((src_w - cw) * 0.5).round() as i32,
+            0,
+            cw as i32,
+            img.height as i32,
+        )
     } else {
         let ch = (src_w / dst_aspect).round().clamp(1.0, src_h);
-        (0, ((src_h - ch) * 0.5).round() as i32, img.width as i32, ch as i32)
+        (
+            0,
+            ((src_h - ch) * 0.5).round() as i32,
+            img.width as i32,
+            ch as i32,
+        )
     };
 
     let bmi = BITMAPINFO {

@@ -22,8 +22,7 @@ impl DeviceCenterApp {
             .frame(dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(
-                    theme::REMOTE_UPGRADE_WIDTH
-                        .min((ctx.content_rect().width() - 80.0).max(260.0)),
+                    theme::REMOTE_UPGRADE_WIDTH.min((ctx.content_rect().width() - 80.0).max(260.0)),
                 );
                 crate::ui::controls::dialog_header(
                     ui,
@@ -51,9 +50,8 @@ impl DeviceCenterApp {
                     );
                     if elapsed >= Duration::from_secs(30) {
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            cancel_wait = ui
-                                .add(crate::ui::controls::secondary("取消等待"))
-                                .clicked();
+                            cancel_wait =
+                                ui.add(crate::ui::controls::secondary("取消等待")).clicked();
                         });
                     }
                 });
@@ -148,10 +146,9 @@ fn render_release_modal(
                     },
                     crate::ui::controls::DialogIcon::Ready,
                 ),
-                State::Downloading { .. } => (
-                    "正在下载更新",
-                    crate::ui::controls::DialogIcon::Waiting,
-                ),
+                State::Downloading { .. } => {
+                    ("正在下载更新", crate::ui::controls::DialogIcon::Waiting)
+                }
                 _ => (
                     if info.prerelease {
                         "发现测试版"
@@ -169,7 +166,7 @@ fn render_release_modal(
                     .size(theme::SECTION)
                     .strong(),
             );
-            let mut subtitle = format!("当前版本 v{}", env!("CARGO_PKG_VERSION"));
+            let mut subtitle = format!("当前版本 v{}", super::super::updates::version_label());
             if let Some(date) = &info.published {
                 subtitle.push_str(&format!("  ·  发布于 {date}"));
             }
@@ -197,15 +194,9 @@ fn render_release_modal(
                         );
                         ui.add_space(8.0);
                     }
-                    if info.has_asset()
-                        && openuuyc_bootstrap::release::official_public_key().is_some()
-                    {
+                    if info.can_self_update() {
                         ui.horizontal(|ui| {
-                            if ui
-                                .link("改为浏览器下载")
-                                .on_hover_text(&info.url)
-                                .clicked()
-                            {
+                            if ui.link("改为浏览器下载").on_hover_text(&info.url).clicked() {
                                 action = DialogActionResult::OpenBrowser(info.url.clone());
                             }
                         });

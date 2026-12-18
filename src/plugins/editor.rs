@@ -289,10 +289,7 @@ impl Editor {
                                 egui::RichText::new(format!("{:.0}%", self.zoom * 100.0)).weak(),
                             ),
                         );
-                        if ui
-                            .add(crate::ui::controls::secondary("适应画布"))
-                            .clicked()
-                        {
+                        if ui.add(crate::ui::controls::secondary("适应画布")).clicked() {
                             self.fit_pending = true;
                         }
                         if ui
@@ -415,7 +412,11 @@ impl Editor {
         match result {
             Ok(()) => {
                 self.baseline = serde_json::to_value(doc).ok();
-                self.set_info(if apply { "已应用" } else { "已保存草稿" });
+                self.set_info(if apply {
+                    "已应用"
+                } else {
+                    "已保存草稿"
+                });
                 self.saved = list().unwrap_or_default();
             }
             Err(e) => self.set_error(format!("{e:#}")),
@@ -549,8 +550,8 @@ impl Editor {
                                         ui.scope(|ui| {
                                             let base_fill = crate::ui::theme::SURFACE
                                                 .lerp_to_gamma(accent, 0.10);
-                                            let hover_fill = crate::ui::theme::HOVER
-                                                .lerp_to_gamma(accent, 0.16);
+                                            let hover_fill =
+                                                crate::ui::theme::HOVER.lerp_to_gamma(accent, 0.16);
                                             let active_fill = crate::ui::theme::ACTIVE
                                                 .lerp_to_gamma(accent, 0.22);
                                             let base_stroke = Stroke::new(
@@ -1067,7 +1068,10 @@ impl Editor {
             let title_galley = painter.layout_job(title_job);
             let title_elided = title_galley.elided;
             painter.with_clip_rect(header.intersect(rect)).galley(
-                Pos2::new(header.left() + 9.0, header.center().y - title_galley.size().y / 2.0),
+                Pos2::new(
+                    header.left() + 9.0,
+                    header.center().y - title_galley.size().y / 2.0,
+                ),
                 title_galley,
                 title_color,
             );
@@ -1480,8 +1484,9 @@ impl Editor {
             self.reroute_selection = None;
         }
         if let Some((start, output, dragged)) = self.wire.clone() {
-            if let Some((_, _, pos, kind)) =
-                ports.iter().find(|(p, o, _, _)| p == &start && o == &output)
+            if let Some((_, _, pos, kind)) = ports
+                .iter()
+                .find(|(p, o, _, _)| p == &start && o == &output)
                 && let Some(pointer) = pointer
             {
                 draw_wire(

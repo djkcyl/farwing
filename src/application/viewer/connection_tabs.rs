@@ -1,3 +1,7 @@
+// The tab bar, its commands and failure states belong to the shared device
+// window, which only Windows offers (`ViewerWindowMode::SHARED_AVAILABLE`);
+// Linux keeps one tab per window and uses only its bookkeeping.
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 

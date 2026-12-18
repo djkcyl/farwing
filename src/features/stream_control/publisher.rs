@@ -119,7 +119,12 @@ pub(crate) fn private_screen_request(bytes: &[u8]) -> Result<Option<PrivateScree
     }))
 }
 impl PrivateScreenRequest {
-    pub fn response(&self, error_code: i32, req_privacy_type: i32, cur_privacy_type: i32) -> Vec<u8> {
+    pub fn response(
+        &self,
+        error_code: i32,
+        req_privacy_type: i32,
+        cur_privacy_type: i32,
+    ) -> Vec<u8> {
         PbControlMessage {
             seq: self.sequence,
             timestamp: self.timestamp,
@@ -274,6 +279,23 @@ pub(crate) fn audio_device_event(action: i32) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// Official desktop ReportError(-9): the host's system session changed (a
+/// lock, a logon). Controllers show a short notice; ours also reconnect when
+/// the room ends right after it (`StreamControlHandle::session_changed_recently`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn session_changed() -> Vec<u8> {
+    PbControlMessage {
+        payload: Some(PbPayload::ReportError(super::wire::PbReportError {
+            action: 0,
+            error_code: -9,
+            error_msg: String::new(),
+            type_value: 0,
+        })),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 /// Official desktop ReportError(-6), Message oneof tag 12. This announces a
 /// locally confirmed installation; it is not a request to download software.
 pub(crate) fn update_started() -> Vec<u8> {
@@ -419,10 +441,10 @@ pub(crate) struct CaptureParams {
 
 fn flags() -> PbFeatureFlag {
     PbFeatureFlag {
-        capture_setting: 6,
+        capture_setting: capture_setting(),
         simple_action: 3,
         system_metrics: 3,
-        private_screen: 2,
+        private_screen: crate::platform::privacy_screen::advertised_level(),
         update_acquire: 1,
         clipboard: 3,
         file_transfer_ftp: 2,
@@ -437,6 +459,14 @@ fn flags() -> PbFeatureFlag {
 
 /// Official 4.51 `GeneralMetric.win_os_ver` integer mapping (`sub_14068DE70`):
 /// 5=Win11 (10.0.22000+), 4=Win10, 3=Win8.1, 2=Win8, 1=Win7, -1=unknown.
+#[cfg(not(windows))]
+pub(crate) fn windows_os_version_code() -> i32 {
+    -1
+}
+
+/// Official 4.51 `GeneralMetric.win_os_ver` integer mapping (`sub_14068DE70`):
+/// 5=Win11 (10.0.22000+), 4=Win10, 3=Win8.1, 2=Win8, 1=Win7, -1=unknown.
+#[cfg(windows)]
 pub(crate) fn windows_os_version_code() -> i32 {
     let mut info = windows::Win32::System::SystemInformation::OSVERSIONINFOW {
         dwOSVersionInfoSize: std::mem::size_of::<
@@ -461,6 +491,38 @@ pub(crate) fn windows_os_version_code() -> i32 {
         (6, 2) => 2,
         (6, 1) => 1,
         _ => -1,
+    }
+}
+
+/// The capability level this host can honour.
+///
+/// 5 那一档在协议里是一整包「分辨率转换 + DPI 设置 + 虚拟屏」，6 再加 HDR，主控是
+/// 按这一档整体开菜单的（见 `display_topology::support`），没法只开其中一项。Linux
+/// 上有把握的只有虚拟屏：root 辅助程序接一路 VKMS 连接器，niri 认下它就是一块新显
+/// 示器（见 `crates/vkms`）。物理屏的分辨率走 RandR，X11 会话里能用、Wayland 下不
+/// 行；DPI 和超级屏还没有可写的路径。所以报 5 意味着「虚拟屏真的能用，其余几项会带
+/// 着原因失败」，而不是像以前那样把它们全藏起来——藏起来的代价是连虚拟屏都点不了。
+#[cfg(windows)]
+fn capture_setting() -> i32 {
+    6
+}
+
+/// 见上。辅助程序装了、当前桌面接得住新输出、内核的 VKMS 有 configfs 接口，三件事
+/// 都成立才报 5（见 `virtual_display::ready`）。
+///
+/// 只看文件在不在是不够的——deb 包总会把辅助程序装上，于是 GNOME、KDE、sway 和所有
+/// Xorg 会话都会报 5，主控那边「添加虚拟屏」的按钮点亮，点下去必然失败（而且是先插
+/// 一块屏再拔掉，本机用户能看到布局跳一下）；6.19 以前的内核上 niri 也一样。中途装上
+/// 辅助程序要重开程序才会对外改口，这比在握手时去连一个 root 服务（那会顺手把它拉
+/// 起来）划算。
+#[cfg(not(windows))]
+fn capture_setting() -> i32 {
+    use std::sync::OnceLock;
+    static READY: OnceLock<bool> = OnceLock::new();
+    if *READY.get_or_init(crate::platform::virtual_display::ready) {
+        5
+    } else {
+        4
     }
 }
 
@@ -860,8 +922,14 @@ pub(crate) fn receive(
                             setting.max_scale_height as u32,
                         ));
                     next.fps = fps(setting.fps, setting.fps_count);
-                    next.requested_fps =
-                        fps(setting.fps, if setting.fps == 0 { setting.fps_count } else { 0 });
+                    next.requested_fps = fps(
+                        setting.fps,
+                        if setting.fps == 0 {
+                            setting.fps_count
+                        } else {
+                            0
+                        },
+                    );
                     next.fps_limit = if setting.fps_count > 0 {
                         setting.fps_count as u32
                     } else {

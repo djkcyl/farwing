@@ -30,7 +30,10 @@ impl DeferredCaptureSetting {
             negotiated,
         )?;
         if errors.iter().any(|e| matches!(e.error_code, -1 | -2)) {
-            tracing::debug!(?errors, "deferred capture setting rejected after video preparation");
+            tracing::debug!(
+                ?errors,
+                "deferred capture setting rejected after video preparation"
+            );
             return Ok(false);
         }
         *config = next;
@@ -465,8 +468,9 @@ pub(crate) async fn receive_session(
                                 header: request.request_header.clone(),
                                 message: message.clone(),
                             });
-                        } else if let Some(screen) =
-                            session.handshake_source().or_else(|| session.primary_screen())
+                        } else if let Some(screen) = session
+                            .handshake_source()
+                            .or_else(|| session.primary_screen())
                         {
                             let mut next = session.update_media_intent();
                             next.entitlement_quality_limit = session.entitlement_quality_limit();

@@ -1,8 +1,17 @@
 //! Host-side Remote Terminal protocol handler on `BINARY_DATA_CHANNEL`.
 
 pub(crate) mod agent;
+#[cfg(windows)]
 mod auth;
+#[cfg(not(windows))]
+#[path = "auth_unix.rs"]
+mod auth;
+#[cfg(windows)]
 mod conpty;
+#[cfg(not(windows))]
+#[path = "pty_unix.rs"]
+mod conpty;
+#[cfg(windows)]
 pub(crate) mod daemon;
 pub(crate) mod store;
 
@@ -200,9 +209,7 @@ fn allowed(lease: &Lease, connected: &AtomicBool) -> bool {
 
 async fn send_packet(channel: &Arc<Mutex<Weak<RTCDataChannel>>>, packet: &Packet) -> Result<()> {
     let encoded = packet.encode()?;
-    let ch = lock(channel)
-        .upgrade()
-        .context("远程终端数据通道未连接")?;
+    let ch = lock(channel).upgrade().context("远程终端数据通道未连接")?;
     tokio::time::timeout(SEND_TIMEOUT, async {
         loop {
             anyhow::ensure!(

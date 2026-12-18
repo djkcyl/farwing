@@ -1,8 +1,21 @@
-//! Device-scoped clipboard RPC with a process-wide Windows/OLE adapter.
+//! Device-scoped clipboard RPC with a process-wide platform adapter.
 pub(crate) mod drag;
 mod formats;
+#[cfg(not(windows))]
+#[path = "fuse_linux.rs"]
+mod fuse;
+#[cfg(windows)]
+mod native;
+#[cfg(not(windows))]
+#[path = "native_linux.rs"]
 mod native;
 mod protocol;
+#[cfg(not(windows))]
+#[path = "x11_offer_linux.rs"]
+mod x11_offer;
+#[cfg(not(windows))]
+#[path = "x11_read_linux.rs"]
+mod x11_read;
 use anyhow::{Result, anyhow, bail, ensure};
 pub(crate) use native::{FileOffer, FileSummary};
 use prost::Message;
@@ -179,16 +192,19 @@ pub(crate) fn is_message(bytes: &[u8]) -> Result<bool> {
 }
 
 pub(crate) fn reject_request(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
-    Ok(Envelope::decode(bytes)?.request.and_then(unavailable).map(|mut e| {
-        if e.timestamp == 0 {
-            e.timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .min(i64::MAX as u128) as i64;
-        }
-        e.encode_to_vec()
-    }))
+    Ok(Envelope::decode(bytes)?
+        .request
+        .and_then(unavailable)
+        .map(|mut e| {
+            if e.timestamp == 0 {
+                e.timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+            }
+            e.encode_to_vec()
+        }))
 }
 pub(crate) fn carries_file_bytes(bytes: &[u8]) -> Result<bool> {
     Ok(matches!(
@@ -210,7 +226,10 @@ impl Clipboard {
     pub(crate) fn host_role(&self) {
         self.0.host_role.store(true, Ordering::Release);
     }
-    pub(crate) fn set_outbound_blocked(&self, blocked: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
+    pub(crate) fn set_outbound_blocked(
+        &self,
+        blocked: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
         *lock(&self.0.outbound_blocked) = blocked;
     }
     pub fn new() -> Self {
@@ -303,9 +322,7 @@ impl Clipboard {
             return false;
         };
         if matches!(
-            e.request
-                .and_then(|r| r.clip)
-                .and_then(|c| c.which),
+            e.request.and_then(|r| r.clip).and_then(|c| c.which),
             Some(ClipboardRequestKind::CancelRequest(_))
         ) {
             return true;
@@ -815,9 +832,9 @@ impl Inner {
                 let entry = if pending.contains_key(&id) {
                     pending.get_mut(&id)
                 } else {
-                    pending.values_mut().find(|p| {
-                        matches!(&p.collect, Collect::Data { key, .. } if *key == v.block_key)
-                    })
+                    pending.values_mut().find(
+                        |p| matches!(&p.collect, Collect::Data { key, .. } if *key == v.block_key),
+                    )
                 };
                 if let Some(p) = entry {
                     if let Collect::Data { key, count, .. } = &mut p.collect {

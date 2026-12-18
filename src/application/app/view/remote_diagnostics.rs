@@ -52,7 +52,8 @@ pub(super) fn popup(
     snapshot: Option<&crate::diagnostics::remote::Snapshot>,
     can_start: bool,
 ) -> bool {
-    let was_open = egui::Popup::is_id_open(&response.ctx, egui::Popup::default_response_id(response));
+    let was_open =
+        egui::Popup::is_id_open(&response.ctx, egui::Popup::default_response_id(response));
     let mut start =
         response.clicked() && !was_open && can_start && snapshot.is_none_or(|s| s.cancelled);
     egui::Popup::from_toggle_button_response(response)
@@ -91,10 +92,7 @@ pub(super) fn popup(
                             ui.label(&p.stage);
                         });
                     }
-                    if ui
-                        .add(crate::ui::controls::secondary("取消获取"))
-                        .clicked()
-                    {
+                    if ui.add(crate::ui::controls::secondary("取消获取")).clicked() {
                         crate::diagnostics::remote::service::cancel(controller, target);
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(100));

@@ -127,11 +127,12 @@ impl PrivacyState {
     }
 
     pub fn apply_setting_metric(&mut self, private_screen: bool, private_screen_type: i32) {
-        let resolved = PrivacyScreenMode::from_wire(private_screen_type).unwrap_or(if private_screen {
-            PrivacyScreenMode::Normal
-        } else {
-            PrivacyScreenMode::Off
-        });
+        let resolved =
+            PrivacyScreenMode::from_wire(private_screen_type).unwrap_or(if private_screen {
+                PrivacyScreenMode::Normal
+            } else {
+                PrivacyScreenMode::Off
+            });
         self.mode = resolved;
     }
 
@@ -225,7 +226,10 @@ impl PrivacyState {
             self.error = None;
             self.notice = Some((Instant::now(), "隐私屏保已同步到被控端".into()));
         } else {
-            self.error = Some(format!("被控端更新隐私屏保失败（错误码 {}）", rsp.error_code));
+            self.error = Some(format!(
+                "被控端更新隐私屏保失败（错误码 {}）",
+                rsp.error_code
+            ));
         }
         true
     }

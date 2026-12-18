@@ -319,7 +319,14 @@ impl Store {
             };
 
             if let Some((sh, pty_gen)) = recreate_info {
-                let pty = match spawn_pty_for(&self.inner, requested_session_id, pty_gen, &sh, cols, rows) {
+                let pty = match spawn_pty_for(
+                    &self.inner,
+                    requested_session_id,
+                    pty_gen,
+                    &sh,
+                    cols,
+                    rows,
+                ) {
                     Ok(pty) => pty,
                     Err(error) => {
                         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -515,7 +522,12 @@ impl Store {
         pty.write(data).map_err(|e| (1004, format!("{e:#}")))
     }
 
-    pub(crate) fn resize(&self, session_id: u32, cols: u16, rows: u16) -> Result<(), (i32, String)> {
+    pub(crate) fn resize(
+        &self,
+        session_id: u32,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), (i32, String)> {
         let (cols, rows) = clamp_grid(cols, rows);
         let pty = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,7 +541,8 @@ impl Store {
             entry.pty.clone()
         };
         if let Some(pty) = pty {
-            pty.resize(cols, rows).map_err(|e| (1002, format!("{e:#}")))?;
+            pty.resize(cols, rows)
+                .map_err(|e| (1002, format!("{e:#}")))?;
         }
         Ok(())
     }
