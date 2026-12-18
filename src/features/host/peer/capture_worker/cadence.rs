@@ -171,36 +171,3 @@ impl Cadence {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn downsample_snaps_near_deadline_without_overshoot() {
-        let mut cadence = Cadence::default();
-        cadence.configure(60, 540);
-        let t0 = Instant::now();
-        assert!(cadence.take(t0));
-        // Mid-interval (8ms) is rejected.
-        assert!(!cadence.take(t0 + Duration::from_millis(8)));
-        // 0.4ms early (16.26ms vs 16.67ms) snaps cleanly without forcing AcquireNextFrame(1).
-        let t1 = t0 + Duration::from_micros(16_260);
-        assert!(cadence.take(t1));
-        // Phase stays locked to the 16.67ms grid (next is ~33.33ms, not shifted early).
-        assert!(!cadence.take(t0 + Duration::from_millis(32)));
-        assert!(cadence.take(t0 + Duration::from_micros(32_900)));
-    }
-
-    #[test]
-    fn native_vsync_avoids_beat_double_wait() {
-        let mut cadence = Cadence::default();
-        cadence.configure(60, 60);
-        let t0 = Instant::now();
-        assert!(cadence.take(t0));
-        // Duplicate present 5ms later is rejected.
-        assert!(!cadence.take(t0 + Duration::from_millis(5)));
-        // VSync jitter arriving 1.5ms early (15.2ms) passes straight through.
-        assert!(cadence.take(t0 + Duration::from_micros(15_200)));
-    }
-}

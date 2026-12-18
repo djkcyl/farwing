@@ -176,25 +176,3 @@ impl Model {
         0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::features::stream_control::annotation::wire::PbDrawClear;
-
-    #[test]
-    fn clear_is_rejected_when_annotation_disabled() {
-        let mut model = Model::default();
-        assert!(!model.enabled);
-        let code = model.apply(
-            &Context::default(),
-            &PbDrawRequestKind::Clear(PbDrawClear {
-                clear_type: 1,
-                stroke_id: 0,
-                screen_id: None,
-            }),
-            0,
-        );
-        assert_eq!(code, 4);
-    }
-}

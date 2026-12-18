@@ -23,8 +23,6 @@ mod port_mapping;
 mod power;
 mod remote_diagnostics;
 mod startup;
-mod terminal_control;
-mod terminal_sessions;
 #[cfg(target_os = "linux")]
 mod unattended_linux;
 mod update_dialog;
@@ -47,7 +45,6 @@ enum Page {
     Shortcuts,
     Logs,
     Plugins,
-    TerminalSessions,
     About,
 }
 impl Page {
@@ -63,7 +60,6 @@ impl Page {
             Self::Shortcuts => "快捷键设置",
             Self::Logs => "日志设置",
             Self::Plugins => "插件管理",
-            Self::TerminalSessions => "终端会话",
             Self::About => "关于",
         }
     }
@@ -89,15 +85,10 @@ pub(super) struct CenterUi {
     #[cfg(target_os = "linux")]
     login_screen: unattended_linux::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
+    host_assist_window_protection: Option<host_assist::WindowProtectionEditor>,
     host_assist_settings_open: bool,
     host_assist_show_code: bool,
     pub(super) guest_assist_open: bool,
-    /// 远端终端面板本次打开后是否已经自动新建过，避免空列表时反复开窗。
-    pub(super) terminal_auto_target: Option<String>,
-    /// 当前打开着终端面板的设备，用来告诉服务观察者还在。
-    pub(super) terminal_popup_target: Option<String>,
-    /// 上一次给终端服务续期的时刻；面板开着时每两秒一次。
-    pub(super) terminal_last_touch: Option<Instant>,
     pub(super) shortcuts: crate::application::viewer_shortcuts::Editor,
 
     plugins: crate::plugins::Manager,
@@ -117,6 +108,7 @@ enum EditAction {
 impl CenterUi {
     pub(super) fn clear_host_assist(&mut self) {
         self.host_assist_password = None;
+        self.host_assist_window_protection = None;
         self.host_assist_settings_open = false;
         self.host_assist_show_code = false;
     }
@@ -134,9 +126,6 @@ impl CenterUi {
         self.detail_id = None;
         self.edit = None;
         self.power = None;
-        self.terminal_auto_target = None;
-        self.terminal_popup_target = None;
-        self.terminal_last_touch = None;
     }
     pub(super) fn finish_device_operation(&mut self) {
         self.edit = None;
@@ -162,7 +151,6 @@ enum Icon {
     Plugins,
     Keyboard,
     Diagnostics,
-    Terminal,
 }
 
 pub(super) fn configure_visuals(ctx: &egui::Context) {
@@ -188,19 +176,6 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
             ));
         }
         Icon::Keyboard => crate::ui::controls::paint_keyboard(p, rect, color),
-        Icon::Terminal => {
-            p.rect_stroke(
-                egui::Rect::from_center_size(c, vec2(18.0, 14.0)),
-                2.0,
-                s,
-                egui::StrokeKind::Inside,
-            );
-            p.add(egui::Shape::line(
-                vec![q(-5.0, -3.0), q(-1.0, 0.0), q(-5.0, 3.0)],
-                s,
-            ));
-            p.line_segment([q(1.0, 3.0), q(5.0, 3.0)], s);
-        }
         Icon::Plugins => {
             crate::plugins::paint_plugin_icon(p, rect, color);
         }
@@ -704,8 +679,6 @@ impl DeviceCenterApp {
                     self.about_page(ui);
                 } else if self.center_ui.page == Page::Management {
                     self.management_page(ui);
-                } else if self.center_ui.page == Page::TerminalSessions {
-                    self.terminal_sessions_page(ui);
                 } else if matches!(self.center_ui.page, Page::Assist | Page::Favorites) {
                     self.assist_page(ui, self.center_ui.page == Page::Favorites);
                 } else {
@@ -790,18 +763,6 @@ impl DeviceCenterApp {
                             && self.center_ui.detail_parent == Page::Management),
                 ) {
                     self.center_ui.page = Page::Management;
-                }
-                let terminals = crate::features::host::terminal::running();
-                ui.add_space(14.0);
-                ui.label(RichText::new("本机被控").small().color(MUTED));
-                if nav_item(
-                    ui,
-                    Icon::Terminal,
-                    "终端会话",
-                    (terminals > 0).then_some(terminals),
-                    self.center_ui.page == Page::TerminalSessions,
-                ) {
-                    self.center_ui.page = Page::TerminalSessions;
                 }
                 ui.add_space(14.0);
                 ui.label(RichText::new("远程协助").small().color(MUTED));

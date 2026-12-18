@@ -5,30 +5,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
+#[derive(Clone)]
+pub(crate) struct Binding {
+    tx: mpsc::Sender<Packet>,
+    cancel: CancellationToken,
+}
+
+impl Binding {
+    pub(crate) fn receive(&self, data: &[u8]) {
+        if let Ok(packet) = decode(data) {
+            if self.tx.try_send(packet).is_err() {
+                self.cancel.cancel();
+            }
+        } else {
+            self.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
 pub(crate) fn bind(
     channel: Arc<RTCDataChannel>,
     lease: Lease,
     connected: Arc<AtomicBool>,
     stop: CancellationToken,
-) -> CancellationToken {
+) -> Binding {
     let cancel = stop.child_token();
     let (tx, mut rx) = mpsc::channel(8);
-    let input_cancel = cancel.clone();
-    channel.on_message(Box::new(move |message| {
-        if let Ok(packet) = decode(&message.data) {
-            if tx.try_send(packet).is_err() {
-                input_cancel.cancel();
-            }
-        } else {
-            input_cancel.cancel();
-        }
-        Box::pin(async {})
-    }));
-    let close = cancel.clone();
-    channel.on_close(Box::new(move || {
-        close.cancel();
-        Box::pin(async {})
-    }));
     let weak = Arc::downgrade(&channel);
     let worker_stop = cancel.clone();
     let activity = crate::platform::host_service::activity::Work::new();
@@ -93,7 +99,7 @@ pub(crate) fn bind(
             }
         }
     });
-    cancel
+    Binding { tx, cancel }
 }
 fn allowed(lease: &Lease, connected: &AtomicBool) -> bool {
     lease.file_access() && connected.load(Ordering::Acquire)

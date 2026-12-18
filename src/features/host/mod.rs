@@ -25,7 +25,6 @@ pub(crate) mod privacy_screen;
 mod protection;
 mod settings;
 pub(crate) mod system_controls;
-pub(crate) mod terminal;
 mod track;
 mod transport;
 pub(crate) mod update_resume;

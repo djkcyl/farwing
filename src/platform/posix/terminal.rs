@@ -284,6 +284,19 @@ impl Session {
         Ok(())
     }
 
+    /// Raw descriptor of the master end, for `poll(2)` loops.
+    pub(crate) fn master_raw_fd(&self) -> RawFd {
+        self.master.as_raw_fd()
+    }
+
+    /// Exit status code if the shell has exited.
+    pub(crate) fn try_wait_code(&mut self) -> Option<i32> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(1)),
+            _ => None,
+        }
+    }
+
     /// Whether the shell has exited.
     pub(crate) fn exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))

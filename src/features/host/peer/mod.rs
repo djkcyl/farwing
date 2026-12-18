@@ -137,6 +137,7 @@ impl Peer {
         display_geometry: bool,
         diagnostics_extension: bool,
         drag_extension: bool,
+        terminal_extension: bool,
         controlling_features: Option<crate::account::feature_ability::FeatureCatalog>,
         clipboard_platform: crate::protocol::peer_platform::PeerPlatform,
         clipboard_level: i32,
@@ -144,7 +145,7 @@ impl Peer {
         file_capabilities: crate::features::file_transfer::host::Capabilities,
         data_only: bool,
         // `CT_TERMINAL`: this session may open a shell on this machine.
-        terminal: bool,
+        _terminal: bool,
         update_resume: Option<super::update_resume::Context>,
         entitlements: Option<crate::protocol::entitlements::Snapshot>,
     ) -> Result<Self> {
@@ -593,6 +594,15 @@ impl Peer {
             ports_input,
             cancel.clone(),
         ));
+        let (terminal, terminal_input) = crate::features::terminal::host::Receiver::new(
+            handle.clone(),
+            connected.clone(),
+            terminal_extension,
+        );
+        let terminal_worker = tokio::spawn(crate::features::terminal::host::run(
+            terminal_input,
+            cancel.clone(),
+        ));
         let annotation_reports = reports.clone();
         let annotation_lease = handle.clone();
         let annotation_connected = connected.clone();
@@ -612,6 +622,7 @@ impl Peer {
         );
         let state_annotation = annotation.clone();
         let state_ports = ports.clone();
+        let state_terminal = terminal.clone();
         let state_rates = transfer_rates.clone();
         connection.on_peer_connection_state_change(Box::new(move |state| {
             state_rates.peer_state(state);
@@ -621,6 +632,7 @@ impl Peer {
                 ready.swap(state == RTCPeerConnectionState::Connected, Ordering::AcqRel);
             if was_ready && state != RTCPeerConnectionState::Connected {
                 state_ports.invalidate();
+                state_terminal.invalidate();
                 state_annotation.invalidate();
                 state_input.transport_lost();
                 state_audio.transport_lost();
@@ -810,37 +822,55 @@ impl Peer {
         let channel_audio = audio.clone();
         let channel_files = files.clone();
         let channel_ports = ports.clone();
+        let channel_terminal = terminal.clone();
         let channel_annotation = annotation.clone();
         let channel_system_controls = system_controls.clone();
         let channel_privacy_screen = privacy_screen.clone();
         let channel_clipboard = clipboard_receiver.clone();
         let channel_control = control_receiver.clone();
-        let diagnostics_binding: Arc<Mutex<Option<CancellationToken>>> = Default::default();
+        let diagnostics_binding: Arc<Mutex<Option<crate::diagnostics::remote::HostBinding>>> =
+            Default::default();
         let diagnostics_lease = handle.clone();
         let diagnostics_connected = connected.clone();
         connection.on_data_channel(Box::new(move |channel| {
-            if diagnostics_extension && channel.label() == crate::diagnostics::remote::CHANNEL {
+            if channel.label() == crate::diagnostics::remote::CHANNEL {
                 channel_kcp.bind_stream(channel.id(), false);
-                let token = crate::diagnostics::remote::bind_host(
-                    channel,
-                    diagnostics_lease.clone(),
-                    diagnostics_connected.clone(),
-                    channel_cancel.clone(),
-                );
-                if let Some(previous) = lock(&diagnostics_binding).replace(token) {
-                    previous.cancel();
-                }
-                return Box::pin(async {});
-            }
-            // The terminal rides the same low-priority BINARY channel the
-            // diagnostics transfer uses; when the controller did not ask for
-            // diagnostics, that channel carries the terminal requests.
-            if terminal && !diagnostics_extension && channel.label() == "BINARY_DATA_CHANNEL" {
-                crate::features::host::terminal::bind(
-                    &channel,
-                    channel_screens.clone(),
-                    channel_cancel.clone(),
-                );
+                let diag = if diagnostics_extension {
+                    let binding = crate::diagnostics::remote::bind_host(
+                        Arc::clone(&channel),
+                        diagnostics_lease.clone(),
+                        diagnostics_connected.clone(),
+                        channel_cancel.clone(),
+                    );
+                    if let Some(previous) = lock(&diagnostics_binding).replace(binding.clone()) {
+                        previous.cancel();
+                    }
+                    Some(binding)
+                } else {
+                    None
+                };
+                channel_terminal.bind(&channel);
+                let diag_msg = diag.clone();
+                let term_msg = channel_terminal.clone();
+                channel.on_message(Box::new(move |message| {
+                    if crate::diagnostics::remote::is_packet(&message.data) {
+                        if let Some(binding) = &diag_msg {
+                            binding.receive(&message.data);
+                        }
+                    } else {
+                        term_msg.receive(&message.data);
+                    }
+                    Box::pin(async {})
+                }));
+                let diag_close = diag;
+                let term_close = channel_terminal.clone();
+                channel.on_close(Box::new(move || {
+                    if let Some(binding) = &diag_close {
+                        binding.cancel();
+                    }
+                    term_close.close();
+                    Box::pin(async {})
+                }));
                 return Box::pin(async {});
             }
             let screens = channel_screens.clone();
@@ -1007,6 +1037,7 @@ impl Peer {
                     clipboard_worker,
                     file_worker,
                     ports_worker,
+                    terminal_worker,
                     annotation_worker,
                 ]);
                 stream_tasks

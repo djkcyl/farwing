@@ -22,21 +22,8 @@ pub fn launch_installed(
 ///
 /// 会话跑在 GUI 进程里，这里只是经 Unix socket 连过去；关闭这个终端不会
 /// 结束会话。
-pub fn terminal_attach(session: Option<&str>, list: bool, new: bool) -> anyhow::Result<()> {
-    crate::features::host::terminal::local::run_client(session, list, new)
-}
 
 /// 列出、新建或接入指定对端设备上的终端（命令行入口）。
-pub fn terminal_controller(
-    session: Option<&str>,
-    list: bool,
-    new: bool,
-    device: Option<String>,
-    device_id: Option<String>,
-    via_gui: bool,
-) -> anyhow::Result<()> {
-    crate::features::terminal::cli::run(session, list, new, device, device_id, via_gui)
-}
 
 /// Linux: after a resume the control center exits to drop a GPU device the
 /// sleep left slow (`ui::relaunch`); this replaces the finished process with
@@ -132,6 +119,10 @@ pub fn input_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
 #[cfg(windows)]
 pub fn capture_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
     crate::platform::windows::capture_service::agent(pipe, parent)
+}
+#[cfg(windows)]
+pub fn terminal_daemon() -> anyhow::Result<()> {
+    crate::features::terminal::host::daemon::run()
 }
 #[cfg(windows)]
 pub use crate::platform::windows::components::{

@@ -352,6 +352,7 @@ fn run(
     let mut prepare_at = std::time::Instant::now();
     let mut configuration = shared.configuration.subscribe();
     let mut skipped = None;
+    let mut last_protection: Option<crate::features::host::assist::WindowProtection> = None;
     while !shared.cancel.is_cancelled() && shared.lease.requested() {
         let (current, current_binding) = {
             let gate = lock(&shared.gate);
@@ -403,6 +404,9 @@ fn run(
                         require_service |= value.service();
                         let settings = (**configuration.borrow_and_update()).clone();
                         let configured = value.configure(settings);
+                        let protection = shared.lease.window_protection();
+                        let _ = value.set_window_protection(protection.clone());
+                        last_protection = protection;
                         if let Err(error) = configured {
                             shared
                                 .lease
@@ -462,6 +466,18 @@ fn run(
                 shared
                     .lease
                     .input_status(Some(engine.backend()), Some(error.to_string()));
+            }
+        }
+        if let Some(engine) = &mut engine {
+            let current_protection = shared.lease.window_protection();
+            if current_protection != last_protection {
+                if let Err(error) = engine.set_window_protection(current_protection.clone()) {
+                    shared
+                        .lease
+                        .input_status(Some(engine.backend()), Some(error.to_string()));
+                } else {
+                    last_protection = current_protection;
+                }
             }
         }
         if let Some(engine) = &mut engine

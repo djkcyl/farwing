@@ -317,6 +317,24 @@ pub(super) async fn gui_worker_loop(
                         }
                     }
                 }
+                GuiCommand::Terminal {
+                    generation,
+                    device,
+                    options,
+                } => {
+                    if generation == catalog_generation
+                        && logout_task.is_none()
+                        && let Some(client) = &client
+                    {
+                        if let Err(error) = crate::features::terminal::controller::ui::open(
+                            Arc::clone(client),
+                            device,
+                            options,
+                        ) {
+                            let _ = events.send(GuiEvent::Error(error.to_string()));
+                        }
+                    }
+                }
                 GuiCommand::Diagnostics {
                     generation,
                     device,
@@ -331,15 +349,6 @@ pub(super) async fn gui_worker_loop(
                             device,
                             options,
                         );
-                    }
-                }
-                GuiCommand::Terminal { generation, device } => {
-                    if generation == catalog_generation
-                        && logout_task.is_none()
-                        && let Some(client) = &client
-                    {
-                        crate::features::terminal::relay::ensure(Arc::clone(client));
-                        crate::features::terminal::service::start(Arc::clone(client), device);
                     }
                 }
                 GuiCommand::RefreshAssist => {
@@ -932,7 +941,6 @@ pub(super) async fn gui_worker_loop(
             if logout_task.is_some() {
                 continue;
             }
-            crate::features::terminal::relay::ensure(Arc::clone(active_client));
             if media_ready != Some(catalog_generation) {
                 if startup_media.is_none() {
                     let host = active_client.host.clone();

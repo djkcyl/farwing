@@ -28,6 +28,8 @@ enum Request {
         hdr: bool,
         maximum: (u32, u32),
         surface: Option<u64>,
+        #[serde(default)]
+        mask_policy: Option<crate::features::host::assist::WindowProtection>,
     },
     Close,
 }

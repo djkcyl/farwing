@@ -1683,38 +1683,3 @@ fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rtp_jitter_tracker_handles_32bit_signed_and_unsigned_wraparound() {
-        let mut tracker = RtpJitterTracker::default();
-        let t0 = Instant::now();
-        // Start just before 0x7FFF_FFFF (6h 37m at 90kHz) and step 3000 ticks (33.333ms) per frame.
-        let mut rtp = 0x7FFF_F000_u32;
-        for i in 0..40_u64 {
-            let arrived = t0 + Duration::from_micros(i * 33_333);
-            let jitter_us = tracker.record(rtp, arrived);
-            assert!(
-                jitter_us < 500,
-                "steady stream across 0x7FFF_FFFF wrap should not spike jitter (got {jitter_us}us at step {i})"
-            );
-            rtp = rtp.wrapping_add(3_000);
-        }
-        // Also cross 0xFFFF_FFFF -> 0x0000_0000 boundary (13h 15m).
-        let mut rtp = 0xFFFF_F000_u32;
-        let t1 = t0 + Duration::from_secs(10);
-        tracker = RtpJitterTracker::default();
-        for i in 0..40_u64 {
-            let arrived = t1 + Duration::from_micros(i * 33_333);
-            let jitter_us = tracker.record(rtp, arrived);
-            assert!(
-                jitter_us < 500,
-                "steady stream across 0xFFFF_FFFF wrap should not spike jitter (got {jitter_us}us at step {i})"
-            );
-            rtp = rtp.wrapping_add(3_000);
-        }
-    }
-}

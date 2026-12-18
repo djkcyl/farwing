@@ -24,6 +24,8 @@ struct Policy {
     settings: Settings,
     drag: HostPolicy,
     official_drop: bool,
+    #[serde(default)]
+    window_protection: Option<crate::features::host::assist::WindowProtection>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -36,6 +38,7 @@ impl Default for Policy {
                 enabled: false,
                 files: false,
             },
+            window_protection: None,
         }
     }
 }
@@ -94,8 +97,8 @@ impl Backend {
     pub async fn new(platform: PeerPlatform, stop: CancellationToken) -> Result<Self> {
         let policy = Arc::new(Mutex::new(Policy::default()));
         let status = Arc::new(Mutex::new(Status::default()));
-        let (input, incoming) = mpsc::sync_channel(32);
-        let (outgoing, output) = tokio::sync::mpsc::channel(32);
+        let (input, incoming) = mpsc::sync_channel(256);
+        let (outgoing, output) = tokio::sync::mpsc::channel(256);
         let settings = policy.clone();
         let wake = Arc::new(Wake::new()?);
         let worker_wake = wake.clone();
@@ -136,18 +139,21 @@ impl Backend {
         drag: HostPolicy,
         official_drop: bool,
         file_rate: crate::features::transfer_rate::Rate,
+        window_protection: Option<crate::features::host::assist::WindowProtection>,
     ) {
         let mut p = super::super::lock(&self.policy);
         let changed = p.drag != drag
             || p.settings != settings
             || p.official_drop != official_drop
-            || p.file_rate != file_rate;
+            || p.file_rate != file_rate
+            || p.window_protection != window_protection;
         p.file_rate = file_rate;
         p.drag = drag;
-        if p.settings != settings || p.official_drop != official_drop {
+        p.window_protection = window_protection;
+        p.official_drop = official_drop;
+        if p.settings != settings {
             p.revision = p.revision.wrapping_add(1);
             p.settings = settings;
-            p.official_drop = official_drop;
         }
         if changed {
             self.wake.notify();
@@ -208,17 +214,27 @@ struct Local {
     sender: tokio::task::JoinHandle<()>,
     checked: std::cell::Cell<Option<std::time::Instant>>,
 }
+fn clipboard_source_blocked(policy: &Arc<Mutex<Policy>>) -> bool {
+    let protection = super::super::lock(policy).window_protection.clone();
+    protection
+        .as_ref()
+        .is_some_and(|p| crate::platform::window_mask::is_clipboard_source_protected(p))
+}
+
 impl Local {
     fn new(platform: PeerPlatform, wake: Arc<Wake>) -> Result<Self> {
-        Self::with_clipboard(
-            platform,
-            wake,
-            Clipboard::guarded(Some(Arc::new(desktop_available))),
-        )
+        let policy = Arc::new(Mutex::new(Policy::default()));
+        let guard_policy = policy.clone();
+        let clipboard = Clipboard::guarded(Some(Arc::new(desktop_available)));
+        clipboard.set_outbound_blocked(Some(Arc::new(move || {
+            clipboard_source_blocked(&guard_policy)
+        })));
+        Self::with_clipboard(platform, wake, policy, clipboard)
     }
     fn with_clipboard(
         platform: PeerPlatform,
         wake: Arc<Wake>,
+        policy: Arc<Mutex<Policy>>,
         clipboard: Clipboard,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -232,13 +248,12 @@ impl Local {
             PeerPlatform::Linux => 0,
             other => other.account_code().unwrap_or(0),
         });
-        let policy = Arc::new(Mutex::new(Policy::default()));
         let state = policy.clone();
         let rates = policy.clone();
         clipboard.set_file_limiter(crate::features::transfer_rate::Limiter::new(move || {
             super::super::lock(&rates).file_rate
         }));
-        let (send, output) = tokio::sync::mpsc::channel(32);
+        let (send, output) = tokio::sync::mpsc::channel(256);
         let sent = wake.clone();
         let future = clipboard.sender(move |epoch, packet| {
             let revision = super::super::lock(&state).revision;
@@ -269,14 +284,13 @@ impl Local {
     }
     fn update(&self, policy: Policy) -> Result<()> {
         let old = super::super::lock(&self.policy).clone();
-        let changed = old.revision != policy.revision
-            || old.settings != policy.settings
-            || (old.official_drop && !policy.official_drop);
+        let changed = old.revision != policy.revision || old.settings != policy.settings;
         let drag_changed = old.drag != policy.drag;
         if !changed
             && !drag_changed
             && old.file_rate == policy.file_rate
             && old.official_drop == policy.official_drop
+            && old.window_protection == policy.window_protection
             && self
                 .checked
                 .get()
@@ -608,7 +622,7 @@ impl Remote {
     fn exchange(&mut self, request: Request, _stop: &CancellationToken) -> Result<Reply> {
         let permitted = || self.agent.alive();
         super::frame::send(&self.pipe, request, permitted)?;
-        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(2), permitted)?;
+        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(10), permitted)?;
         if self.wake.is_none()
             && let Some(name) = &reply.wake
         {

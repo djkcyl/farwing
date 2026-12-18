@@ -367,10 +367,8 @@ impl Session {
                         .as_slice(),
                 )?;
                 let file_only = options.kind == 5;
-                let ports_only = options.kind == 9;
-                // UU's `CT_TERMINAL`: a shell on this machine, with no video or
-                // audio of its own. The Android client opens it as kind 8.
                 let terminal_only = options.kind == 8;
+                let ports_only = options.kind == 9;
                 let data_only = file_only || ports_only || terminal_only;
                 let default_streamer = serde_json::json!({});
                 let streamer = value
@@ -404,6 +402,8 @@ impl Session {
                     == Some(1);
                 let drag_extension =
                     streamer.get("openuuyc_drag_drop").and_then(Value::as_u64) == Some(1);
+                let terminal_extension =
+                    streamer.get("openuuyc_terminal").and_then(Value::as_u64) == Some(1);
                 let audio_only = streamer
                     .get("openuuyc_audio_only")
                     .and_then(Value::as_bool)
@@ -411,18 +411,19 @@ impl Session {
                 tracing::info!(client_type=options.client_type,kind=options.kind,connect_type=options.connect_type,
                     decoders=?options.decoders,formats=?remote.video_codec_capability,
                     "host incoming media capabilities");
-                anyhow::ensure!(
-                    matches!(options.kind, 1 | 5 | 8 | 9)
-                        && matches!(options.connect_type, 1 | 2)
-                        && (!data_only || options.connect_type == 1),
-                    "不支持的被控连接类型"
-                );
-                anyhow::ensure!(
-                    data_only
-                        || (!remote.video_codec_capability.is_empty()
-                            && !options.decoders.is_empty()),
-                    "主控解码能力为空"
-                );
+                if !matches!(options.kind, 1 | 5 | 8 | 9)
+                    || !matches!(options.connect_type, 1 | 2)
+                    || (data_only && options.connect_type != 1)
+                {
+                    Self::notify_termination(signal).await;
+                    anyhow::bail!("不支持的被控连接类型");
+                }
+                if !data_only
+                    && (remote.video_codec_capability.is_empty() || options.decoders.is_empty())
+                {
+                    Self::notify_termination(signal).await;
+                    anyhow::bail!("主控解码能力为空");
+                }
                 let servers: Vec<ControlIceServer> = serde_json::from_value(
                     value
                         .get("iceServers")
@@ -447,21 +448,21 @@ impl Session {
                 } else {
                     authorization
                 };
-                // A host that cannot serve a terminal refuses with its own
-                // reason before the permission is considered.
                 let refusal = if file_only && !authorization.file_access() {
                     Some("本机未允许文件传输")
                 } else if ports_only && !authorization.port_policy().0 {
                     Some("本机未允许端口转发")
-                } else if terminal_only {
-                    crate::features::host::terminal::unavailable()
-                        .or_else(|| (!authorization.terminal_allowed()).then_some("本机未允许终端"))
                 } else {
                     None
                 };
                 if let Some(reason) = refusal {
                     return Self::refuse(signal, &client_id, &ice_id, reason).await;
                 }
+                // Note: for `terminal_only` (`kind == 8`), allow the lightweight `data_only`
+                // WebRTC channel to establish even when `remote_terminal` is disabled so
+                // `CheckEnvReq` immediately returns `code = 5` ("被控端未开启远程终端")
+                // instead of stalling the controller for the 12-second ICE timeout.
+                // Every terminal operation remains strictly gated by `lease.terminal_access()`.
                 self.cancel_preparation().await;
                 if let Some(peer) = self.peer.take() {
                     peer.close().await;
@@ -574,6 +575,7 @@ impl Session {
                             display_geometry,
                             diagnostics_extension,
                             drag_extension,
+                            terminal_extension,
                             configuration_client.controlling_features(),
                             crate::protocol::peer_platform::PeerPlatform::from_connect_client_type(
                                 options.client_type,

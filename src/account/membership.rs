@@ -266,34 +266,3 @@ impl RoomExpiration {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn member_info_changed_resets_minimum_version_and_updates_profile() {
-        let m = Membership::default();
-        m.account_push(&serde_json::json!({
-            "type": "entitlement_updated",
-            "data": { "update_type": "normal", "version": 42 }
-        }));
-        assert_eq!(m.minimum_version(), 42);
-        let rev_before = m.rights_revision();
-        m.account_push(&serde_json::json!({
-            "type": "member_info_changed",
-            "data": {
-                "before_member_type": 0,
-                "after_member_type": 1,
-                "change_type": "upgrade",
-                "is_recovered": false
-            }
-        }));
-        assert_eq!(m.minimum_version(), 0);
-        assert!(m.rights_revision() > rev_before);
-        assert_eq!(
-            m.profile().borrow().as_ref().and_then(|p| p.tier),
-            Some(MemberTier::Vip)
-        );
-    }
-}

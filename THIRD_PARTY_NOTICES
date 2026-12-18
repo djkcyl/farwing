@@ -127,6 +127,9 @@ the zstd Rust bindings (MIT) and linked zstd-sys/Zstandard library
 (BSD-3-Clause). Full notices are preserved in assets/licenses/zip-MIT.txt,
 assets/licenses/zstd-rs-MIT.txt and assets/licenses/zstd-BSD-3-Clause.txt.
 Sources: https://github.com/zip-rs/zip2 and https://github.com/facebook/zstd
+Remote terminal emulation uses alacritty_terminal 0.26.0 (Apache-2.0,
+https://github.com/alacritty/alacritty) and vt100 0.18.1 (MIT,
+https://github.com/doy/vt100-rust).
 
 Other Rust dependencies, system API bindings, and tools remain
 subject to their own package licenses and copyright notices. Cargo.lock

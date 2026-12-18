@@ -60,46 +60,22 @@ impl DeviceCenterApp {
         let guest = host.is_guest();
         let mut files = host.file_transfer_allowed();
         let mut ports = host.port_mapping_allowed();
+        let mut terminal = host.terminal_allowed();
         let mut power = host.power_allowed();
         let mut wol = host.wol_allowed();
-        // Only where this host can actually run a shell; elsewhere the switch
-        // stays visible, off, with the reason.
-        let terminal_refusal = crate::features::host::terminal::unavailable();
-        let terminal_supported = terminal_refusal.is_none();
-        let mut terminal = host.terminal_allowed();
-        let mut terminal_local = host.terminal_local_allowed();
         let mut clipboard = host.clipboard_settings();
-        let before = (
-            files,
-            ports,
-            power,
-            wol,
-            terminal,
-            clipboard,
-            terminal_local,
-        );
+        let before = (files, ports, terminal, power, wol, clipboard);
         let enabled = usize::from(clipboard.enabled)
             + usize::from(clipboard.enabled && clipboard.files)
             + if guest {
                 0
             } else {
-                [
-                    files,
-                    ports,
-                    power,
-                    wol,
-                    terminal && terminal_supported,
-                    terminal_local && terminal_supported,
-                ]
-                .into_iter()
-                .filter(|v| *v)
-                .count()
+                [files, ports, terminal, power, wol]
+                    .into_iter()
+                    .filter(|v| *v)
+                    .count()
             };
-        let total = if guest {
-            2
-        } else {
-            6 + 2 * usize::from(terminal_supported)
-        };
+        let total = if guest { 2 } else { 7 };
         let id = egui::Id::new(("host-access-settings", self.login_generation));
         let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
         form_row_content(
@@ -145,111 +121,20 @@ impl DeviceCenterApp {
                             ui.label(RichText::new("系统与网络").strong());
                             crate::ui::controls::switch_row(ui, "关机和重启", &mut power);
                             crate::ui::controls::switch_row(ui, "端口转发", &mut ports);
+                            crate::ui::controls::switch_row(ui, "远程终端", &mut terminal);
                             crate::ui::controls::switch_row(ui, "局域网唤醒协助", &mut wol);
-                            if let Some(reason) = terminal_refusal {
-                                ui.add_enabled_ui(false, |ui| {
-                                    let mut disabled = false;
-                                    crate::ui::controls::switch_row(ui, "终端", &mut disabled);
-                                });
-                                ui.label(RichText::new(reason).small().color(MUTED));
-                            } else {
-                                crate::ui::controls::switch_row(ui, "终端", &mut terminal);
-                                ui.label(
-                                    RichText::new("主控设备可以以当前用户身份在本机执行任意命令")
-                                        .small()
-                                        .color(MUTED),
-                                );
-                                // A second grant under the terminal: only
-                                // while the terminal itself is on, and off
-                                // again whenever the terminal is turned off.
-                                ui.indent("host-terminal-local", |ui| {
-                                    let mut shown = terminal_local && before.4;
-                                    ui.add_enabled_ui(before.4 && terminal, |ui| {
-                                        crate::ui::controls::switch_row(
-                                            ui,
-                                            "允许主控接入本机终端会话",
-                                            &mut shown,
-                                        );
-                                    });
-                                    if before.4 && terminal {
-                                        terminal_local = shown;
-                                    }
-                                    ui.label(
-                                        RichText::new(if before.4 {
-                                            "主控能看到并接管你在本机「终端会话」页或命令行里打开的 shell"
-                                        } else {
-                                            "先允许终端，才能打开这一项"
-                                        })
-                                        .small()
-                                        .color(MUTED),
-                                    );
-                                });
-                                let running = crate::features::host::terminal::running();
-                                if running > 0 {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("终端会话：{running} 个运行中"))
-                                                .small(),
-                                        );
-                                        if ui
-                                            .add(crate::ui::controls::secondary("结束全部"))
-                                            .clicked()
-                                        {
-                                            crate::features::host::terminal::end_all();
-                                        }
-                                    });
-                                }
-                            }
                         }
                     });
                 });
             ui.add_space(theme::MENU_GROUP_GAP);
         }
-        // A shell is the widest grant on this page: turning it on asks first,
-        // and only the confirmation applies it.
-        let confirm_id = egui::Id::new(("host-terminal-confirm", self.login_generation));
-        if terminal && !before.4 {
-            terminal = false;
-            ui.data_mut(|data| data.insert_temp(confirm_id, true));
-        }
-        if ui.data(|data| data.get_temp::<bool>(confirm_id).unwrap_or(false)) {
-            match terminal_confirmation(ui.ctx()) {
-                Some(true) => {
-                    terminal = true;
-                    ui.data_mut(|data| data.remove::<bool>(confirm_id));
-                }
-                Some(false) => ui.data_mut(|data| data.remove::<bool>(confirm_id)),
-                None => {}
-            }
-        }
-        // Letting the controller into the local user's own shells asks too.
-        let local_confirm_id =
-            egui::Id::new(("host-terminal-local-confirm", self.login_generation));
-        if terminal_local && !before.6 {
-            terminal_local = false;
-            ui.data_mut(|data| data.insert_temp(local_confirm_id, true));
-        }
-        if ui.data(|data| data.get_temp::<bool>(local_confirm_id).unwrap_or(false)) {
-            match terminal_local_confirmation(ui.ctx()) {
-                Some(true) => {
-                    terminal_local = true;
-                    ui.data_mut(|data| data.remove::<bool>(local_confirm_id));
-                }
-                Some(false) => ui.data_mut(|data| data.remove::<bool>(local_confirm_id)),
-                None => {}
-            }
-        }
-        if !terminal {
-            terminal_local = false;
-        }
         ui.separator();
         let results = [
             (files != before.0).then(|| host.set_file_transfer_allowed(files)),
             (ports != before.1).then(|| host.set_port_mapping_allowed(ports)),
-            (power != before.2).then(|| host.set_power_allowed(power)),
-            (wol != before.3).then(|| host.set_wol_allowed(wol)),
-            (terminal != before.4).then(|| host.set_terminal_allowed(terminal)),
-            (terminal_local != before.6).then(|| host.set_terminal_local_allowed(terminal_local)),
+            (terminal != before.2).then(|| host.set_terminal_allowed(terminal)),
+            (power != before.3).then(|| host.set_power_allowed(power)),
+            (wol != before.4).then(|| host.set_wol_allowed(wol)),
             (clipboard != before.5).then(|| host.set_clipboard_settings(clipboard)),
         ];
         let mut changed = false;
@@ -305,6 +190,47 @@ impl DeviceCenterApp {
                 host.audio_devices_failed();
             }
             self.host_access_settings(ui, host);
+            {
+                let wp = host.assistance.window_protection();
+                let saving = host.status().saving;
+                let scope = if wp.apply_to_all_sessions {
+                    "全部连接生效"
+                } else {
+                    "仅远程协助生效"
+                };
+                let subtitle = if wp.enabled && !wp.processes.is_empty() {
+                    format!(
+                        "{scope} · 已保护 {} 个进程 · {}",
+                        wp.processes.len(),
+                        wp.style.label()
+                    )
+                } else if wp.enabled {
+                    format!("已开启（{scope}），请添加需保护的进程")
+                } else if !wp.processes.is_empty() {
+                    format!("未启用 · 已选 {} 个进程（{scope}）", wp.processes.len())
+                } else {
+                    "遮罩所选敏感进程的远程画面，并拦截其远程键鼠与剪贴板传出".into()
+                };
+                if crate::platform::window_mask::SUPPORTED {
+                    form_row(ui, "敏感窗口保护", &subtitle, |ui| {
+                        if ui
+                            .add_enabled(!saving, crate::ui::controls::secondary("管理窗口"))
+                            .clicked()
+                        {
+                            self.open_window_protection();
+                        }
+                    });
+                } else {
+                    form_row(
+                        ui,
+                        "敏感窗口保护",
+                        "暂仅支持 Windows 被控端",
+                        |ui| {
+                            ui.add_enabled(false, crate::ui::controls::secondary("管理窗口"));
+                        },
+                    );
+                }
+            }
             if !host.is_guest() {
                 self.wol_setup_entry(ui);
             }
@@ -633,78 +559,4 @@ impl DeviceCenterApp {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
-}
-
-/// Asks before the controller may run a shell here: `Some(true)` to allow,
-/// `Some(false)` to leave it off, `None` while the dialog is still open.
-/// The confirmation for 「允许主控接入本机终端会话」, in the same form as
-/// [`terminal_confirmation`].
-fn terminal_local_confirmation(ctx: &egui::Context) -> Option<bool> {
-    let mut decision = None;
-    let response = egui::Modal::new(egui::Id::new("host-terminal-local-confirm"))
-        .frame(crate::ui::controls::dialog_frame())
-        .show(ctx, |ui| {
-            ui.set_width(410.0);
-            if crate::ui::controls::dialog_header(
-                ui,
-                "允许主控接入本机终端会话？",
-                crate::ui::controls::DialogIcon::Warning,
-                true,
-            ) {
-                decision = Some(false);
-            }
-            ui.label(
-                "主控设备能看到并接管你在本机打开的终端会话，包括屏幕内容和之后输入的一切，\
-                 也能在这些会话里输入命令、改名或结束它们。只在信任的设备上开启。",
-            );
-            let (accept, dismiss) = crate::ui::controls::dialog_actions(
-                ui,
-                Some(crate::ui::controls::DialogAction::new("允许接入").danger(true)),
-                Some("取消"),
-            );
-            if accept {
-                decision = Some(true);
-            } else if dismiss {
-                decision = Some(false);
-            }
-        });
-    if decision.is_none() && response.should_close() {
-        decision = Some(false);
-    }
-    decision
-}
-
-fn terminal_confirmation(ctx: &egui::Context) -> Option<bool> {
-    let mut decision = None;
-    let response = egui::Modal::new(egui::Id::new("host-terminal-confirm"))
-        .frame(crate::ui::controls::dialog_frame())
-        .show(ctx, |ui| {
-            ui.set_width(410.0);
-            if crate::ui::controls::dialog_header(
-                ui,
-                "允许终端？",
-                crate::ui::controls::DialogIcon::Warning,
-                true,
-            ) {
-                decision = Some(false);
-            }
-            ui.label(
-                "已授权的主控设备将可以以当前用户身份在本机打开命令行，执行任意命令，\
-                 读取和修改这个用户能访问的所有文件。只在信任的设备上开启。",
-            );
-            let (accept, dismiss) = crate::ui::controls::dialog_actions(
-                ui,
-                Some(crate::ui::controls::DialogAction::new("允许终端").danger(true)),
-                Some("取消"),
-            );
-            if accept {
-                decision = Some(true);
-            } else if dismiss {
-                decision = Some(false);
-            }
-        });
-    if decision.is_none() && response.should_close() {
-        decision = Some(false);
-    }
-    decision
 }

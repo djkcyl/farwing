@@ -87,10 +87,7 @@ async fn cancellable<T>(
 }
 
 fn retry_session_failure(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<SignalFailure>(),
-        Some(failure) if !matches!(failure, SignalFailure::Kicked | SignalFailure::Refused(_))
-    )
+    matches!(error.downcast_ref::<SignalFailure>(), Some(failure) if !matches!(failure, SignalFailure::Kicked))
 }
 
 fn room_released(error: &anyhow::Error) -> bool {
@@ -136,7 +133,6 @@ impl ControllerConnection {
             cancel,
             takeover,
             crate::session::negotiation::ControlPurpose::PortMapping,
-            false,
         )
         .await
     }
@@ -156,12 +152,9 @@ impl ControllerConnection {
             cancel,
             takeover,
             crate::session::negotiation::ControlPurpose::FileTransfer,
-            false,
         )
         .await
     }
-    /// 终端专用连接。被控端只在 `kind = 8` 的会话上绑定 TERM 帧，所以这条
-    /// 连接不能复用观看会话；它也不进 shared 池，关掉时不会动别人的观看。
     pub(crate) async fn connect_terminal(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -178,11 +171,9 @@ impl ControllerConnection {
             cancel,
             takeover,
             crate::session::negotiation::ControlPurpose::Terminal,
-            true,
         )
         .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn connect_business(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -191,7 +182,6 @@ impl ControllerConnection {
         cancel: &CancellationToken,
         takeover: Option<takeover::Approval>,
         purpose: crate::session::negotiation::ControlPurpose,
-        dedicated: bool,
     ) -> Result<Self> {
         let key = shared::key(&client.device_id(), &device.device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
@@ -204,7 +194,7 @@ impl ControllerConnection {
             profile.stream_fps = settings.frame_rate.value(display);
             profile.decoder_fps_cap = display.refresh_hz.max(profile.stream_fps);
         }
-        if !dedicated && let Some(session) = shared::get(&key) {
+        if let Some(session) = shared::get(&key) {
             return Self::from_shared(session, profile, false);
         }
         if device.participant_count() > 0 && takeover.is_none() {
@@ -260,9 +250,7 @@ impl ControllerConnection {
         connection
             .stream_control_handle()
             .set_custom_bitrate_limit(bitrate_limit);
-        if !dedicated {
-            shared::register(key, &connection.forwarder.session, client.ended());
-        }
+        shared::register(key, &connection.forwarder.session, client.ended());
         Ok(connection)
     }
     fn from_shared(
@@ -318,8 +306,11 @@ impl ControllerConnection {
     pub(crate) fn port_mapping_transport(&self) -> Arc<crate::features::port_mapping::Transport> {
         self.peer.port_mapping()
     }
-    pub(crate) fn terminal_transport(&self) -> Arc<crate::features::terminal::client::Transport> {
-        self.peer.terminal_transport()
+    pub(crate) fn terminal_transport(&self) -> Arc<crate::features::terminal::Transport> {
+        self.peer.terminal()
+    }
+    pub(crate) async fn wait_terminal_ready(&self) -> Result<()> {
+        self.terminal_transport().wait_ready().await
     }
     pub(crate) async fn wait_port_mapping_ready(&self) -> Result<()> {
         let control = self.stream_control_handle();
@@ -569,7 +560,6 @@ impl ControllerConnection {
                 .collect(),
             transport,
             profile,
-            purpose == crate::session::negotiation::ControlPurpose::Terminal,
         )
         .await
         {
@@ -691,13 +681,6 @@ impl ControllerConnection {
         {
             let _ = peer.close().await;
             let _ = signal.close().await;
-            // The host's own reason is the whole message the user sees.
-            if matches!(
-                error.downcast_ref::<SignalFailure>(),
-                Some(SignalFailure::Refused(_))
-            ) {
-                return Err(error);
-            }
             return Err(error).context("negotiate native WebRTC session");
         }
         let route = peer
@@ -969,17 +952,3 @@ fn flatten_signal_task(
 
 mod connection;
 mod viewing;
-
-#[cfg(test)]
-mod refusal_tests {
-    use super::*;
-
-    #[test]
-    fn a_refused_connection_is_not_retried() {
-        let refused = anyhow::Error::new(SignalFailure::Refused("本机未允许终端".into()));
-        assert!(!retry_session_failure(&refused));
-        assert_eq!(format!("{refused:#}"), "本机未允许终端");
-        let lost = anyhow::Error::new(SignalFailure::NamespaceClosed);
-        assert!(retry_session_failure(&lost));
-    }
-}

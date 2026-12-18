@@ -8,13 +8,13 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 
 - **下载**：Windows x64 从 [Releases](https://github.com/djkcyl/farwing/releases) 下载单文件客户端，Linux 从对应 `v*-linux.*` Release（deb / 压缩包）或本地 AUR 配方安装。支持扫码/短信登录并与官方端互通；无需登录也可在登录页开启“接受远程协助”。
 - **最新稳定版**：[v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)
-- **最新测试版**：[v1.0.2-beta.16](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.16) — 对齐官方 4.51 协议，新增签名自更新与后台静默下载（Windows）、多设备共享窗口、主被控隐私屏保与关闭显示屏、远端静音与断连锁屏、主控 PC 触摸透传、观看窗口全屏按钮与切屏快捷键等。
+- **最新测试版**：[v1.0.2-beta.20](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.20) — 对齐官方 4.51 协议，新增被控端敏感窗口保护（Windows 零注入 GPU 实时遮罩、键鼠/剪贴板拦截与悬停禁止提示）、内置多标签远程终端（512 KiB 历史回滚与多 Shell 自动发现，Windows 支持独立守护进程更新不断连）、签名自更新与后台静默下载（Windows）、多设备共享窗口与跨机剪贴板按需中继、主被控隐私屏保与关闭显示屏、远端静音与断连锁屏、主控 PC 触摸透传、观看窗口全屏按钮与切屏快捷键等。
 - **更新设置**：在「关于」中可开启“允许测试版”（默认关闭）以接收测试版更新；Windows 端“静默下载新版本”默认开启，下载并校验签名后提示重启更新（Linux 仅检查提醒并打开发布页）。
 - **兼容性提示**：协议基线已升级至 `4.51.0.7252` / SDK `V5.1.6`。旧构建连接官方端若提示“客户端版本太低”，请更新到新版并完全退出旧进程后重启。从 `alpha.6` 或更早版本升级需重新登录，并手动删除旧设备条目。
 
 ## Windows / Linux 功能矩阵
 
-对应本分支（[v1.0.2-beta.16](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.16) + Linux 移植）在各平台与角色下的能力。实际可用功能取决于双方能力、权限与当前账号权益（会员购买与续费仍通过 UU 远程官方客户端办理）。
+对应本分支（[v1.0.2-beta.20](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.20) + Linux 移植）在各平台与角色下的能力。实际可用功能取决于双方能力、权限与当前账号权益（会员购买与续费仍通过 UU 远程官方客户端办理）。
 
 图例：✅ 支持，⚠️ 部分支持或有前提，❌ 不支持，— 不涉及。Linux 的安装、权限与运行前提见 [构建 → Linux](#linux)。
 
@@ -38,6 +38,7 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 | 多屏与设备切换 | ✅ 切屏、标签拖出独立窗口、顶栏全屏按钮、播放中切设备 | ✅ 多屏采集 | ⚠️ 切屏、标签拖出独立窗口（仅硬解；Wayland 摆位由合成器定）、顶栏全屏按钮、播放中切设备（未实测） | ✅ | ✅ 门户需共享多屏 |
 | 分辨率 / DPI / 1:1 像素 | ✅ 远端调整、本地拉伸、1:1 像素 | ✅ | ⚠️ 远端调整、本地拉伸；无 1:1 像素（置灰） | ⚠️ 仅 RandR 分辨率，无 DPI | ⚠️ 物理屏不可改，虚拟屏经 niri；无 DPI |
 | 虚拟屏 / 超级屏 / 无屏兜底 | ✅ 操作远端 | ✅ 需显示驱动；企业版/专业工作站版支持原生显示器专用化接管物理屏 | ✅ 操作远端 | ❌ | ⚠️ 仅 niri（内核 ≥ 6.19 且启用 `openuuyc-vkms`） |
+| 敏感窗口保护 | ✅ 原生兼容（被控端生效） | ✅ 零注入 GPU 遮罩、输入/剪贴板拦截与悬停提示（默认仅远程协助，可选全连接） | ✅ 原生兼容（被控端生效） | ❌ 暂仅支持 Windows 被控 | ❌ 暂仅支持 Windows 被控 |
 | 隐私屏保与关闭显示屏 | ✅ 顶栏切换模式及管理云端屏保 | ✅ 隐私屏保（需后台服务 `TokenUIAccess` 及 Win10 2004+）；关闭显示屏（需虚拟显示驱动，屏蔽本机物理键鼠并保留 `Ctrl+Alt+Shift+P` 紧急退出锁屏） | ✅ 同左（自定义屏保选图需 `zenity` / `kdialog`） | ⚠️ 纯黑防窥（RandR CRTC 全零伽马 + XInput2 屏蔽本机物理键鼠 + `Ctrl+Alt+Shift+P` 退出锁屏 + 崩溃恢复看门狗）；无屏保图与关闭物理屏 | ❌ 无捕获排除遮罩与物理屏隔离 |
 | 远端静音与断连自动锁屏 | ✅ 顶栏隐私面板快捷开关 | ✅ WASAPI 会话静音恢复与断连自动锁屏 | ✅ 同左 | ⚠️ 静音需 `pactl` / `wpctl`；断连锁屏经 logind | ⚠️ 同左 |
 | 桌面声音与仅音频连接 | ✅ 播放、调音质、仅音频模式 | ✅ | ✅ Pulse / PipeWire / ALSA | ✅ 录监听源 | ✅ 录监听源 |
@@ -45,8 +46,7 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 | 剪贴板 | ✅ 文字/富文本/图片/文件；标题栏开关 | ✅ 同左 | ⚠️ 无富文本，文件经 FUSE；标题栏开关 | ⚠️ 无富文本，文件经 FUSE | ⚠️ 同左，图片可能无法到 XWayland |
 | 文件拖放与队列发文件 | ✅ 拖入/拖出/拖回 | ✅ 含队列浮窗发文件 | ⚠️ 拖入/拖出，无拖回 | ⚠️ 拖入/拖出，无拖回；含队列浮窗 | ⚠️ 仅拖出（需 layer-shell）；无队列浮窗 |
 | 独立文件传输 | ✅ | ✅ 需已登录桌面 | ✅ | ✅ 根为 `\`（对外反斜杠） | ✅ 同左 |
-| 主控终端 | ⚠️ 设备详情/命令行，经 `cmd start` 开窗（未实测） | — | ⚠️ 需终端模拟器与 `$XDG_RUNTIME_DIR`（未联调） | — | — |
-| 被控终端 | ❌ | ⚠️ 需开许可，经 ConPTY（无人值守不提供；暂不支持本机新建/接入；未实测） | ❌ | ✅ 需开许可，支持本机新建与接入（对主控可见需额外开启） | ✅ 同左 |
+| 远程终端 | ✅ 内置多标签页终端模拟器（512 KiB 回滚、多 Shell、鼠标透传） | ✅ 独立用户会话 ConPTY 守护进程（更新不断连、锁屏验证，默认开启可关闭） | ✅ 内置多标签页终端模拟器（同左） | ⚠️ 进程内 POSIX pty（支持多 Shell 自动发现与 512 KiB 回滚；不支持更新不断连与远程密码解锁，root 不可用） | ⚠️ 同左 |
 | 端口转发 | ✅ TCP / UDP（UDP 需双端 OpenUUYC） | ✅ 需开许可 | ✅ TCP / UDP | ✅ 需开许可 | ✅ 需开许可 |
 | 批注 / 白板 | ✅ 发送 | ✅ 接收 | ❌ | ❌ 拒绝请求 | ❌ 拒绝请求 |
 | 远程电源与 WoL | ✅ 关机/重启/开机 | ✅ 含网卡 WoL 配置 | ✅ 同左 | ⚠️ 关机/重启经 logind（受 polkit 约束）；WoL 需手动 `ethtool` | ⚠️ 同左 |
@@ -170,9 +170,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now openuuyc-vkms.socket
 - **运行环境**：登录态存系统密钥环（Secret Service，无明文回退）；托盘使用 StatusNotifierItem（GNOME 需 AppIndicator 扩展，无托盘时关窗即退出）；粘贴远端文件需 `fuse3`，拖出预览图需 `gio` 与 `rsvg-convert`；Wayland 被控需 XWayland（缩放桌面需 XWayland ≥ 23.1 且具备 `WAYLAND_DISPLAY`）。
 - **开机自启**：桌面接入 `graphical-session.target` 时使用 systemd 用户单元 `app-openuuyc.service`（日志见 `journalctl --user -u app-openuuyc`），否则写 `~/.config/autostart/openuuyc.desktop`；无管理的合成器请自行启动 `OpenUUYC gui --background`。
 - **登录界面被控**：在「设置 → 启动」经 pkexec 安装后台服务 `openuuyc-host.service`（仅支持 deb / AUR 包与 GDM 的 X11 登录界面；若为 Wayland 需在 `/etc/gdm3/custom.conf` 或 `/etc/gdm/custom.conf` 的 `[daemon]` 设 `WaylandEnable=false` 并重启）。服务以非 root 的 `openuuyc` 用户运行，登录界面仅开放画面与键鼠（没有桌面声音），日志见 `journalctl -u openuuyc-host`。登录后连接要交给桌面里的控制中心，原连接会断开：被控端先发出「系统会话变化」通知，OpenUUYC 主控会等设备重新上线（约 10 秒）后自动重连，官方主控需手动重连。
-- **终端（被控 / 主控）**：
-  - 被控终端默认关闭（root 不可用），shell 跑在 pty 上断线保留，可在侧边栏「终端会话」页或 `OpenUUYC terminal [--list | --new [名字] | 编号]` 本地管理；本机新建的会话默认不对主控可见，需额外开启「允许主控接入本机终端会话」。
-  - 主控终端经系统终端模拟器（优先 `$TERMINAL`）与 `$XDG_RUNTIME_DIR` 中转接入对端；该设备的观看窗口开启时不可用。
+- **远程终端（主控 / 被控）**：
+  - 主控端使用与 Windows 相同的内置多标签页终端模拟器（`alacritty_terminal`），可从设备详情页直接打开，支持 512 KiB 历史回滚、多 Shell 自动发现与 SGR/X10 鼠标透传。
+  - 被控端在桌面用户进程内经 POSIX pty 运行（默认开启、可在访问权限中关闭，root 与登录界面服务不可用），暂不支持 Windows 的独立守护进程（更新不断连）与锁屏密码远程解锁。
 - **休眠、电源与隐私控制**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`；被控端远端静音依赖 `pactl` 或 `wpctl`，断连自动锁屏经 `systemd-logind` 触发；Xorg 被控端「隐私屏保」通过 RandR CRTC 全零伽马实现纯黑防窥、经 XInput2 仅抓取物理键鼠（不影响 XTest 远控注入），并以独立看门狗进程 `OpenUUYC privacy-recovery` 保证崩溃后自动还原屏幕，按本机 `Ctrl+Alt+Shift+P` 可随时退出并锁屏；主控端隐私面板上传自定义屏保图片需系统安装 `zenity` 或 `kdialog`。
 - **邀请链接与更新**：安装包通过 `openuuyc.desktop` 注册 `uuremote://`（可用 `xdg-mime default` 更改）；「关于」页检查本 fork Release，仅提醒并打开发布页，不自动安装。
 - **Gamescope 与手柄**：SteamOS 游戏模式将原生程序添加为非 Steam 游戏即可，无需兼容层；Linux 主控通过系统 SDL2（`sdl2-compat` / `libsdl2-2.0-0`，≥ 2.0.6，震动 ≥ 2.0.9）转发标准手柄，焦点位于播放窗口并开启远控输入后生效。

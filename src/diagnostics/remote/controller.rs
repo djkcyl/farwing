@@ -29,6 +29,7 @@ struct State {
     generation: u64,
     view: Snapshot,
     commands: Option<mpsc::Sender<()>>,
+    incoming: Option<mpsc::Sender<Packet>>,
     stop: CancellationToken,
     job: CancellationToken,
 }
@@ -69,7 +70,29 @@ impl Controller {
         lock(&self.0).job.cancel();
     }
     pub fn close(&self) {
-        lock(&self.0).stop.cancel();
+        let mut s = lock(&self.0);
+        s.incoming = None;
+        s.stop.cancel();
+    }
+    pub fn receive(&self, data: &[u8]) {
+        if !is_packet(data) {
+            return;
+        }
+        let (tx, stop) = {
+            let s = lock(&self.0);
+            (s.incoming.clone(), s.stop.clone())
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+        match decode(data) {
+            Ok(packet) => {
+                if tx.try_send(packet).is_err() {
+                    stop.cancel();
+                }
+            }
+            Err(_) => stop.cancel(),
+        }
     }
     fn update(&self, generation: u64, f: impl FnOnce(&mut Snapshot)) {
         let mut s = lock(&self.0);
@@ -87,29 +110,10 @@ impl Controller {
             s.generation = s.generation.wrapping_add(1);
             s.view = Snapshot::default();
             s.commands = Some(commands);
+            s.incoming = Some(tx);
             s.stop = stop.clone();
             s.generation
         };
-        let input_stop = stop.clone();
-        channel.on_message(Box::new(move |message| {
-            // BINARY is otherwise unused; ignore unrelated/official packets.
-            if message.data.starts_with(MAGIC) {
-                match decode(&message.data) {
-                    Ok(packet) => {
-                        if tx.try_send(packet).is_err() {
-                            input_stop.cancel()
-                        }
-                    }
-                    Err(_) => input_stop.cancel(),
-                }
-            }
-            Box::pin(async {})
-        }));
-        let closing = stop.clone();
-        channel.on_close(Box::new(move || {
-            closing.cancel();
-            Box::pin(async {})
-        }));
         let weak = Arc::downgrade(channel);
         let owner = self.clone();
         tokio::spawn(async move {

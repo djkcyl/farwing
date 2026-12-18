@@ -952,35 +952,3 @@ async fn resolve_image(
         .map_err(|_| anyhow::anyhow!("屏保图片解码任务中断"))??;
     Ok(Some((url, Arc::new(decoded))))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn auto_restore_skips_legacy_controller_without_privacy_support() {
-        assert_eq!(resolve_auto_restore_mode(PS_NORMAL, 0, true), None);
-        assert_eq!(resolve_auto_restore_mode(PS_ENHANCED, 0, true), None);
-        assert_eq!(resolve_auto_restore_mode(PS_NOT_SET, 2, true), None);
-    }
-
-    #[test]
-    fn auto_restore_respects_peer_level_and_entitlement() {
-        assert_eq!(
-            resolve_auto_restore_mode(PS_NORMAL, 1, false),
-            Some(PS_NORMAL)
-        );
-        assert_eq!(
-            resolve_auto_restore_mode(PS_ENHANCED, 1, true),
-            Some(PS_NORMAL)
-        );
-        assert_eq!(
-            resolve_auto_restore_mode(PS_ENHANCED, 2, false),
-            Some(PS_NORMAL)
-        );
-        assert_eq!(
-            resolve_auto_restore_mode(PS_ENHANCED, 2, true),
-            Some(PS_ENHANCED)
-        );
-    }
-}

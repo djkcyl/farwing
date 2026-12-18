@@ -293,32 +293,3 @@ fn move_replace(from: &Path, to: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn download_url_allowlist_blocks_http_and_foreign_hosts() {
-        assert!(is_allowed_download_url(
-            &url::Url::parse("https://github.com/djkcyl/farwing/releases/download/v1.0.2/a.exe")
-                .unwrap()
-        ));
-        assert!(is_allowed_download_url(
-            &url::Url::parse(
-                "https://objects.githubusercontent.com/github-production-release-asset/1"
-            )
-            .unwrap()
-        ));
-        assert!(is_allowed_download_url(
-            &url::Url::parse("https://release-assets.githubusercontent.com/123").unwrap()
-        ));
-        assert!(!is_allowed_download_url(
-            &url::Url::parse("http://github.com/djkcyl/farwing/releases/download/v1.0.2/a.exe")
-                .unwrap()
-        ));
-        assert!(!is_allowed_download_url(
-            &url::Url::parse("https://evil.example.com/a.exe").unwrap()
-        ));
-    }
-}

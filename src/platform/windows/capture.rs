@@ -411,6 +411,7 @@ pub(crate) struct RawCapture {
     pub source_hdr: Option<crate::media::video_color::HdrMetadata>,
     pub request: super::preprocess::Request,
     pub lease: super::transfer::pipeline::FrameLease,
+    pub mask: Option<super::window_mask::MaskPayload>,
 }
 
 enum Backend {
@@ -431,6 +432,7 @@ pub(crate) struct Desktop {
     inventory: Option<inventory::Refresh>,
     sampler: super::cursor_shape::Sampler,
     pub cursor: Option<super::cursor_shape::Snapshot>,
+    mask_tracker: super::window_mask::Tracker,
     // The privileged capture agent owns this when using the remote backend.
     // Keep it until after the native capture resources have been destroyed.
     _power: Option<power::Request>,
@@ -452,6 +454,7 @@ impl Desktop {
                 inventory: None,
                 sampler: Default::default(),
                 cursor: None,
+                mask_tracker: Default::default(),
                 _power: None,
                 _gpu_scheduling: None,
             });
@@ -469,6 +472,7 @@ impl Desktop {
                 inventory: None,
                 sampler: Default::default(),
                 cursor: None,
+                mask_tracker: Default::default(),
                 _power: None,
                 _gpu_scheduling: Some(super::gpu_scheduling::Lease::new()),
             });
@@ -515,6 +519,7 @@ impl Desktop {
             inventory: None,
             sampler: Default::default(),
             cursor: None,
+            mask_tracker: Default::default(),
             _power: Some(power),
             _gpu_scheduling: Some(super::gpu_scheduling::Lease::new()),
         })
@@ -535,6 +540,45 @@ impl Desktop {
             Backend::Remote(r) => r.hdr,
         }
     }
+    fn compute_mask_and_cursor_feedback(
+        &mut self,
+        mask_policy: Option<&crate::features::host::assist::WindowProtection>,
+    ) -> Option<super::window_mask::MaskPayload> {
+        let cursor_pos = self
+            .cursor
+            .as_ref()
+            .filter(|p| p.showing)
+            .map(|p| (p.x, p.y));
+        let mask = mask_policy.and_then(|p| {
+            super::window_mask::compute_screen_mask(
+                self.screen.left,
+                self.screen.top,
+                self.screen.width,
+                self.screen.height,
+                p,
+                &mut self.mask_tracker,
+                cursor_pos,
+            )
+        });
+        if let Some(ptr) = self.cursor.as_mut()
+            && ptr.showing
+        {
+            let on_screen = ptr.x >= self.screen.left
+                && ptr.x < self.screen.left.saturating_add(self.screen.width as i32)
+                && ptr.y >= self.screen.top
+                && ptr.y < self.screen.top.saturating_add(self.screen.height as i32);
+            let forbidden = if on_screen {
+                mask.as_ref().is_some_and(|m| m.hovered_index.is_some())
+            } else {
+                mask_policy.is_some_and(|p| super::window_mask::is_point_protected(ptr.x, ptr.y, p))
+            };
+            if forbidden && let Ok(img) = self.sampler.forbidden_image() {
+                ptr.image = Some(img);
+            }
+        }
+        mask
+    }
+
     fn replace(&mut self, backend: Backend) {
         self.recovery_probe = None;
         self.device = match &backend {
@@ -553,9 +597,10 @@ impl Desktop {
         cursor: bool,
         hdr: bool,
         maximum: (u32, u32),
+        mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<Frame>> {
         if let Backend::Session(local) = &mut self.backend {
-            let frame = local.next(timeout, quality, cursor, hdr, maximum)?;
+            let frame = local.next(timeout, quality, cursor, hdr, maximum, mask_policy)?;
             self.device = local.device.clone();
             self.screen = local.screen.clone();
             self.available = local.available;
@@ -564,7 +609,7 @@ impl Desktop {
             return Ok(frame);
         }
         if let Backend::Remote(remote) = &mut self.backend {
-            let result = remote.next(timeout, quality, cursor, hdr, maximum);
+            let result = remote.next(timeout, quality, cursor, hdr, maximum, mask_policy);
             self.device = remote.device.clone();
             self.screen = remote.screen.clone();
             self.available = remote.available;
@@ -602,12 +647,16 @@ impl Desktop {
                 }));
             }
         }
+        let mask = self.compute_mask_and_cursor_feedback(mask_policy);
         if let Some(mut probe) = self.recovery_probe.take() {
             // Duplication's first successful acquisition can be pointer-only.
             // Keep the same candidate until a real image arrives; recreating it
             // on every probe can repeatedly discard that initial pointer frame.
             // Zero timeout keeps the GDI stream moving while the candidate waits.
-            match probe.capture.next(0, quality, cursor, hdr, maximum) {
+            match probe
+                .capture
+                .next(0, quality, cursor, hdr, maximum, mask.as_ref())
+            {
                 Ok(Some(frame)) => {
                     self.replace(Backend::Dxgi(probe.capture));
                     self.recovery.promoted(std::time::Instant::now());
@@ -627,8 +676,8 @@ impl Desktop {
             }
         }
         let frame = match &mut self.backend {
-            Backend::Dxgi(d) => d.next(timeout, quality, cursor, hdr, maximum),
-            Backend::Gdi(g) => g.next(request, cursor).map(Some),
+            Backend::Dxgi(d) => d.next(timeout, quality, cursor, hdr, maximum, mask.as_ref()),
+            Backend::Gdi(g) => g.next(request, cursor, mask.as_ref()).map(Some),
             Backend::Remote(_) | Backend::Session(_) => unreachable!(),
         };
         match frame {
@@ -731,6 +780,7 @@ impl Desktop {
         request: super::preprocess::Request,
         submitted: Option<u64>,
         sender: &mut super::transfer::pipeline::Sender,
+        mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<RawCapture>> {
         self.cursor = match self.sampler.sample() {
             Ok(pointer) => Some(pointer),
@@ -746,10 +796,11 @@ impl Desktop {
         if self.generation != generation {
             return Ok(None);
         }
+        let mask = self.compute_mask_and_cursor_feedback(mask_policy);
         let Backend::Dxgi(duplication) = &mut self.backend else {
             return Ok(None);
         };
-        let result = duplication.next_raw(timeout, request, submitted, sender);
+        let result = duplication.next_raw(timeout, request, submitted, sender, mask);
         match result {
             Ok(raw) => {
                 self.recovery.healthy(std::time::Instant::now());
@@ -834,6 +885,7 @@ struct Duplication {
     quality: Option<super::preprocess::Request>,
     cursor: super::cursor::Cursor,
     cursor_capture: bool,
+    last_mask: Option<super::window_mask::MaskPayload>,
 }
 
 impl Duplication {
@@ -894,6 +946,7 @@ impl Duplication {
                 quality: None,
                 cursor: Default::default(),
                 cursor_capture: false,
+                last_mask: None,
             })
         }
     }
@@ -942,6 +995,7 @@ impl Duplication {
         cursor_capture: bool,
         hdr: bool,
         maximum: (u32, u32),
+        mask: Option<&super::window_mask::MaskPayload>,
     ) -> Result<Option<Frame>> {
         let update = self.acquire(timeout_ms, None)?;
         let request = super::preprocess::Request {
@@ -949,7 +1003,10 @@ impl Duplication {
             maximum,
             hdr,
         };
-        let changed = update.presented_at.is_some() || (cursor_capture && update.pointer_changed);
+        let mask_changed = self.last_mask.as_ref() != mask;
+        let changed = update.presented_at.is_some()
+            || (cursor_capture && update.pointer_changed)
+            || mask_changed;
         if !changed && self.quality == Some(request) && self.cursor_capture == cursor_capture {
             return Ok(None);
         }
@@ -972,6 +1029,7 @@ impl Duplication {
             } else {
                 None
             },
+            mask,
         )?;
         let mut output = D3D11_TEXTURE2D_DESC::default();
         unsafe {
@@ -979,6 +1037,7 @@ impl Duplication {
         }
         self.quality = Some(request);
         self.cursor_capture = cursor_capture;
+        self.last_mask = mask.cloned();
         Ok(Some(Frame {
             width: output.Width,
             height: output.Height,
@@ -1039,17 +1098,23 @@ impl Duplication {
         request: super::preprocess::Request,
         submitted: Option<u64>,
         sender: &mut super::transfer::pipeline::Sender,
+        mask: Option<super::window_mask::MaskPayload>,
     ) -> Result<Option<RawCapture>> {
         let update = self.acquire(timeout_ms, Some(sender))?;
         // The next serial frame must compose the current snapshot and cursor.
         self.quality = None;
+        let mask_changed = self.last_mask != mask;
+        if mask_changed {
+            self.revision = self.revision.wrapping_add(1).max(1);
+        }
         let Some((texture, desc)) = &self.latest else {
             return Ok(None);
         };
         let lease = match update.lease {
             Some(lease) => lease,
-            None if update.presented_at.is_none()
-                && submitted.is_some_and(|id| id != self.revision) =>
+            None if mask_changed
+                || (update.presented_at.is_none()
+                    && submitted.is_some_and(|id| id != self.revision)) =>
             {
                 let Some(lease) = sender.send_texture(texture)? else {
                     return Ok(None);
@@ -1058,16 +1123,18 @@ impl Duplication {
             }
             _ => return Ok(None),
         };
+        self.last_mask = mask.clone();
         Ok(Some(RawCapture {
             revision: self.revision,
             captured: update.presented_at.unwrap_or_else(std::time::Instant::now),
-            is_new: update.presented_at.is_some(),
+            is_new: update.presented_at.is_some() || mask_changed,
             hdr_metadata: if request.hdr { self.source_hdr } else { None },
             rotation: self.image_rotation(*desc),
             white: self.sdr_white,
             source_hdr: self.source_hdr,
             request,
             lease,
+            mask,
         }))
     }
 

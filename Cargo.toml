@@ -1,6 +1,6 @@
 [package]
 name = "openuuyc"
-version = "1.0.2-beta.16"
+version = "1.0.2-beta.20"
 edition = "2024"
 description = "Third-party Rust client for UU Remote protocol interoperability"
 license-file = "LICENSE"
@@ -67,6 +67,7 @@ systemd-units = [
 ]
 
 [dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
 anyhow = "1.0"
 async-trait = "0.1"
 bytemuck = { version = "1.25.2", features = ["derive", "min_const_generics"] }
@@ -111,6 +112,7 @@ tracing-appender = "0.2.4"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4", "v5"] }
+vt100 = "0.18.1"
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
 yuv = "0.8.17"
@@ -126,8 +128,6 @@ regex = "1.13.1"
 # The host terminal keeps each session's screen as a terminal model rather
 # than a byte log, so a reattach replays what was on screen instead of
 # re-feeding raw output that may be cut mid-sequence. This is the upstream
-# crate the reference server's `vt100-psmux` fork is based on.
-vt100 = "0.16"
 
 [build-dependencies]
 cc = "1.2"

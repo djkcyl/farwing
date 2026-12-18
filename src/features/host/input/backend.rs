@@ -185,6 +185,20 @@ impl Backend {
             Self::Service(e) => e.configure(configuration),
         }
     }
+    pub fn set_window_protection(
+        &mut self,
+        protection: Option<crate::features::host::assist::WindowProtection>,
+    ) -> Result<()> {
+        match self {
+            Self::Local(e) => {
+                e.check()?;
+                e.engine.set_window_protection(protection);
+                Ok(())
+            }
+            #[cfg(windows)]
+            Self::Service(e) => e.set_window_protection(protection),
+        }
+    }
     pub fn mouse_policy(&self) -> super::config::MousePolicy {
         match self {
             Self::Local(e) => e.engine.mouse_policy(),

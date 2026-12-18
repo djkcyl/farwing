@@ -90,6 +90,7 @@ struct Inner {
     file_rate: Mutex<Option<Arc<crate::features::transfer_rate::Limiter>>>,
     id: u64,
     permitted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    outbound_blocked: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     enabled: AtomicBool,
     files: AtomicBool,
     active: AtomicBool,
@@ -131,9 +132,23 @@ enum Value {
 }
 struct Waiter {
     value: Mutex<Option<Result<Value, String>>>,
+    last_activity: Mutex<std::time::Instant>,
     changed: Condvar,
 }
 impl Waiter {
+    fn new() -> Self {
+        Self {
+            value: Mutex::new(None),
+            last_activity: Mutex::new(std::time::Instant::now()),
+            changed: Condvar::new(),
+        }
+    }
+    fn touch(&self) {
+        *lock(&self.last_activity) = std::time::Instant::now();
+    }
+    fn idle_elapsed(&self) -> Duration {
+        lock(&self.last_activity).elapsed()
+    }
     fn finish(&self, value: Result<Value, String>) {
         let mut slot = lock(&self.value);
         if slot.is_none() {
@@ -211,6 +226,12 @@ impl Clipboard {
     pub(crate) fn host_role(&self) {
         self.0.host_role.store(true, Ordering::Release);
     }
+    pub(crate) fn set_outbound_blocked(
+        &self,
+        blocked: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        *lock(&self.0.outbound_blocked) = blocked;
+    }
     pub fn new() -> Self {
         Self::guarded(None)
     }
@@ -233,6 +254,7 @@ impl Clipboard {
         Self(Arc::new(Inner {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             permitted,
+            outbound_blocked: Mutex::new(None),
             enabled: AtomicBool::new(false),
             files: AtomicBool::new(true),
             active: AtomicBool::new(false),
@@ -402,7 +424,7 @@ impl Clipboard {
         F: FnMut(u64, Vec<u8>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<()>> + Send,
     {
-        let (tx, mut rx) = mpsc::channel(32);
+        let (tx, mut rx) = mpsc::channel(256);
         *lock(&self.0.sender) = Some(tx);
         let owner = self.clone();
         async move {
@@ -596,6 +618,11 @@ impl Inner {
             && self.epoch.load(Ordering::Acquire) == epoch
             && self.permitted.as_ref().is_none_or(|p| p())
     }
+    fn outbound_blocked(&self) -> bool {
+        lock(&self.outbound_blocked)
+            .as_ref()
+            .is_some_and(|blocked| blocked())
+    }
     fn file_allowed(&self) -> bool {
         self.allowed_files.load(Ordering::Acquire)
     }
@@ -665,10 +692,7 @@ impl Inner {
         collect: Collect,
     ) -> Result<(i64, Arc<Waiter>)> {
         let id = self.next();
-        let waiter = Arc::new(Waiter {
-            value: Mutex::new(None),
-            changed: Condvar::new(),
-        });
+        let waiter = Arc::new(Waiter::new());
         {
             let mut p = lock(&self.pending);
             ensure!(p.len() < MAX_PENDING, "剪贴板请求过多");
@@ -686,7 +710,13 @@ impl Inner {
         }
         Ok((id, waiter))
     }
-    fn wait(&self, epoch: u64, id: i64, waiter: Arc<Waiter>) -> Result<Value> {
+    fn wait(
+        &self,
+        epoch: u64,
+        id: i64,
+        waiter: Arc<Waiter>,
+        idle_timeout: Duration,
+    ) -> Result<Value> {
         loop {
             let completed = { lock(&waiter.value).take() };
             if let Some(value) = completed {
@@ -696,6 +726,10 @@ impl Inner {
             if !self.valid(epoch) {
                 lock(&self.pending).remove(&id);
                 bail!("剪贴板操作已取消");
+            }
+            if waiter.idle_elapsed() >= idle_timeout {
+                lock(&self.pending).remove(&id);
+                bail!("等待远端剪贴板内容超时");
             }
             native::pump();
             let guard = lock(&waiter.value);
@@ -720,7 +754,7 @@ impl Inner {
                 bytes: Vec::new(),
             },
         )?;
-        match self.wait(epoch, id, w)? {
+        match self.wait(epoch, id, w, Duration::from_secs(6))? {
             Value::Data(v) => Ok(v),
             _ => bail!("剪贴板响应类型错误"),
         }
@@ -739,7 +773,7 @@ impl Inner {
                 items: Vec::new(),
             },
         )?;
-        match self.wait(epoch, id, w)? {
+        match self.wait(epoch, id, w, Duration::from_secs(15))? {
             Value::Files(v) => Ok(v),
             _ => bail!("文件列表响应类型错误"),
         }
@@ -786,7 +820,7 @@ impl Inner {
                 maximum: length,
             },
         )?;
-        match self.wait(epoch, id, w)? {
+        match self.wait(epoch, id, w, Duration::from_secs(15))? {
             Value::Data(v) => Ok(v),
             _ => bail!("文件内容响应类型错误"),
         }
@@ -795,7 +829,14 @@ impl Inner {
         let mut pending = lock(&self.pending);
         match r {
             ClipboardResponseKind::FormatDataConfirm(v) => {
-                if let Some(p) = pending.get_mut(&id) {
+                let entry = if pending.contains_key(&id) {
+                    pending.get_mut(&id)
+                } else {
+                    pending.values_mut().find(
+                        |p| matches!(&p.collect, Collect::Data { key, .. } if *key == v.block_key),
+                    )
+                };
+                if let Some(p) = entry {
                     if let Collect::Data { key, count, .. } = &mut p.collect {
                         if v.err != 1
                             || v.block_key != *key
@@ -805,6 +846,7 @@ impl Inner {
                             p.waiter.finish(Err("远端无法提供剪贴板内容".into()));
                         } else {
                             *count = Some(v.block_count as usize);
+                            p.waiter.touch();
                         }
                     }
                 }
@@ -820,6 +862,7 @@ impl Inner {
                                 p.waiter.finish(Err("远端无法提供文件列表".into()));
                             } else {
                                 *count = Some(v.segment_count as usize);
+                                p.waiter.touch();
                             }
                         }
                     }
@@ -877,6 +920,7 @@ impl Inner {
                         bytes.extend_from_slice(&b.data);
                         *next += 1;
                         ok = true;
+                        p.waiter.touch();
                         if (*next - 1) as usize == count.unwrap() {
                             p.waiter.finish(Ok(Value::Data(std::mem::take(bytes))));
                         }
@@ -927,6 +971,7 @@ impl Inner {
                         }));
                         *next += 1;
                         ok = true;
+                        p.waiter.touch();
                         if (*next - 1) as usize == count.unwrap() {
                             p.waiter.finish(Ok(Value::Files(std::mem::take(items))));
                         }

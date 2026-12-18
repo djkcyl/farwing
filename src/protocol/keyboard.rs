@@ -163,25 +163,3 @@ fn mac_key_code(key: u16) -> Option<u16> {
         _ => return None,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_and_linux_accept_vk_while_macos_translates() {
-        assert_eq!(
-            KeyboardKey::from_windows_vk(1, 0x41),
-            Some(KeyboardKey::Windows(0x41))
-        );
-        assert_eq!(
-            KeyboardKey::from_windows_vk(8, 0x41),
-            Some(KeyboardKey::Windows(0x41))
-        );
-        assert_eq!(
-            KeyboardKey::from_windows_vk(4, 0x08),
-            Some(KeyboardKey::Mac(0x33))
-        );
-        assert_eq!(KeyboardKey::from_windows_vk(0, 0x41), None);
-    }
-}

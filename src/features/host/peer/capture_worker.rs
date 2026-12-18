@@ -565,6 +565,7 @@ pub(super) fn capture_loop(
         // AcquireNextFrame already blocks until the next desktop present (or
         // this timeout). Sleeping to a separate deadline first makes the loop
         // wake just after that present and wait a whole extra refresh.
+        let mask_policy = handle.window_protection();
         if pipeline.is_some() {
             let stream = desktop.as_mut().context("缺少采集源")?;
             let generation_before = stream.generation;
@@ -575,6 +576,7 @@ pub(super) fn capture_loop(
                 wanted.quality,
                 wanted.color.is_hdr(),
                 wanted.maximum,
+                mask_policy.as_ref(),
             );
             metrics.capture.record(capture_started.elapsed());
             // 采集源被换掉（分辨率/后端/设备变了）时共享环作废：重建流水线，
@@ -750,6 +752,7 @@ pub(super) fn capture_loop(
             wanted.cursor_capture,
             wanted.color.is_hdr(),
             wanted.maximum,
+            mask_policy.as_ref(),
         );
         metrics.capture.record(capture_started.elapsed());
         let captured = captured?;

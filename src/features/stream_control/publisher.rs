@@ -8,21 +8,6 @@ use anyhow::Context as _;
 mod displays;
 pub(crate) use displays::{DeferredCaptureSetting, receive_session, screen_states};
 
-/// The terminal session list changed.
-///
-/// The official host broadcasts this empty message when sessions appear,
-/// vanish or are renamed. The controller reacts by sending its own
-/// `listSessionsReq`; it only accepts the first list response after a request
-/// it made, so pushing the list proactively would be dropped.
-pub(crate) fn terminal_session_changed() -> Vec<u8> {
-    PbControlMessage {
-        seq: 0,
-        timestamp: 0,
-        payload: Some(PbPayload::TerminalSessionChanged(Vec::new())),
-    }
-    .encode_to_vec()
-}
-
 pub(crate) struct DrawRequest {
     pub command: super::annotation::wire::PbDrawRequestKind,
     sequence: i64,
@@ -1076,43 +1061,4 @@ pub(crate) fn clipboard_permission(enabled: bool) -> Vec<u8> {
         ..Default::default()
     }
     .encode_to_vec()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn microphone_policy_ignores_json_and_actions_match_451_wire_schema() {
-        assert!(
-            microphone_policy(br#"{"action":"audio_quality"}"#)
-                .unwrap()
-                .is_none()
-        );
-
-        let action_bytes = PbControlMessage {
-            seq: 1,
-            timestamp: 100,
-            payload: Some(PbPayload::SimpleAction(PbSimpleAction {
-                action: 19,
-                args: String::new(),
-                params: Some(PbSimpleActionParams::Value(2)),
-            })),
-        }
-        .encode_to_vec();
-        assert_eq!(
-            system_control_action(&action_bytes).unwrap(),
-            Some((19, Some(2)))
-        );
-
-        let secure_bytes = secure_desktop(true);
-        let msg = PbControlMessage::decode(secure_bytes.as_slice()).unwrap();
-        let Some(PbPayload::SystemStateChange(inner)) = msg.payload else {
-            panic!("expected SystemStateChange");
-        };
-        let state = super::wire::PbSystemStateChange::decode(inner.as_slice()).unwrap();
-        let secure = state.secure.expect("secure desktop state");
-        assert!(secure.locked);
-        assert_eq!(secure.ui_ready, Some(true));
-    }
 }

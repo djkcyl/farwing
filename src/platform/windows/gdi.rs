@@ -99,7 +99,12 @@ impl Capture {
             Ok(result)
         }
     }
-    pub fn next(&mut self, request: Request, cursor: bool) -> Result<Frame> {
+    pub fn next(
+        &mut self,
+        request: Request,
+        cursor: bool,
+        mask: Option<&super::window_mask::MaskPayload>,
+    ) -> Result<Frame> {
         // The DC belongs to this monitor, rather than a rectangle of the global
         // desktop. A topology change cannot accidentally capture its old neighbor.
         // Desktop owns the full topology/adapter refresh. The hot path still
@@ -207,6 +212,7 @@ impl Capture {
                 None,
                 request,
                 None,
+                mask,
             )?;
             texture.GetDesc(&mut desc);
             Ok(Frame {

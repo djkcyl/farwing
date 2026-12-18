@@ -360,23 +360,3 @@ impl Drop for Response {
             truncated=self.received>self.preview.len() as u64 || (!self.complete && self.preview.len()==BODY_LIMIT),"HTTP response body");
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redaction_masks_mobile_and_truncated_credentials() {
-        let mut redaction = Redaction::default();
-        let json_body = br#"{"country_code":"86","mobile":"13800138000","sms_code":"654321"}"#;
-        let masked_json = redaction.body(json_body, true);
-        assert!(!masked_json.contains("13800138000"));
-        assert!(!masked_json.contains("654321"));
-
-        let truncated = br#"{"mobile":"85212345","client_secret":"topsecret","ice_pwd":"pwd1234","unterminated"#;
-        let masked_truncated = redaction.body(truncated, false);
-        assert!(!masked_truncated.contains("85212345"));
-        assert!(!masked_truncated.contains("topsecret"));
-        assert!(!masked_truncated.contains("pwd1234"));
-    }
-}

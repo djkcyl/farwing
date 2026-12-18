@@ -110,6 +110,10 @@ enum Commands {
         parent: u32,
     },
     #[cfg(windows)]
+    #[cfg(windows)]
+    #[command(hide = true)]
+    TerminalDaemon,
+    #[cfg(windows)]
     #[command(hide = true)]
     Component {
         #[arg(value_enum)]
@@ -139,26 +143,6 @@ enum Commands {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     PrivacyRecovery,
-    /// 列出或接上本机正在运行的被控终端会话，或指定远端设备上的终端
-    Terminal {
-        /// 本机会话名或编号；远端会话使用 `--list` 显示的编号
-        session: Option<String>,
-        /// 只列出会话，不接入
-        #[arg(long)]
-        list: bool,
-        /// 新建一个会话并直接接上；位置参数作为名字
-        #[arg(long)]
-        new: bool,
-        /// 对端设备名称（必须唯一且完全匹配）
-        #[arg(long, conflicts_with = "device_id")]
-        device: Option<String>,
-        /// 对端设备 ID，适合脚本和 GUI 调用
-        #[arg(long)]
-        device_id: Option<String>,
-        /// 只经正在运行的控制中心连接，不自己新建对端会话
-        #[arg(long, hide = true)]
-        via_gui: bool,
-    },
     #[command(hide = true)]
     ProbeEncoders {
         #[arg(long)]
@@ -527,6 +511,8 @@ fn main() -> Result<()> {
         Commands::CaptureAgent { pipe, parent } => {
             openuuyc::application::capture_agent(&pipe, parent)
         }
+        #[cfg(windows)]
+        Commands::TerminalDaemon => openuuyc::application::terminal_daemon(),
         #[cfg(target_os = "linux")]
         Commands::Service { .. } | Commands::GreeterGrant => {
             openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
@@ -534,27 +520,6 @@ fn main() -> Result<()> {
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
         #[cfg(target_os = "linux")]
         Commands::PrivacyRecovery => openuuyc::application::privacy_recovery(),
-        Commands::Terminal {
-            session,
-            list,
-            new,
-            device,
-            device_id,
-            via_gui,
-        } => {
-            if device.is_some() || device_id.is_some() {
-                openuuyc::application::terminal_controller(
-                    session.as_deref(),
-                    list,
-                    new,
-                    device,
-                    device_id,
-                    via_gui,
-                )
-            } else {
-                openuuyc::application::terminal_attach(session.as_deref(), list, new)
-            }
-        }
         Commands::ProbeEncoders { .. } => {
             unreachable!("encoder probe worker is handled before application startup")
         }
@@ -677,7 +642,8 @@ fn internal_role(command: &Commands) -> bool {
         | Commands::Service
         | Commands::HostResident { .. }
         | Commands::InputAgent { .. }
-        | Commands::CaptureAgent { .. } => true,
+        | Commands::CaptureAgent { .. }
+        | Commands::TerminalDaemon => true,
         _ => false,
     }
 }

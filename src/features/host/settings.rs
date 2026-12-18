@@ -28,19 +28,17 @@ struct Record {
     file_transfer: bool,
     #[serde(default)]
     port_mapping: bool,
-    #[serde(default)]
-    terminal: bool,
-    /// Whether a controller with the terminal grant may also see and attach
-    /// to the shells opened on this machine (the sessions page, the command
-    /// line). Off by default and meaningless while `terminal` is off.
-    #[serde(default)]
-    terminal_local: bool,
+    #[serde(default = "remote_terminal_default")]
+    remote_terminal: bool,
     #[serde(default)]
     remote_power: bool,
     #[serde(default)]
     wol: bool,
 }
 fn file_transfer_default() -> bool {
+    true
+}
+fn remote_terminal_default() -> bool {
     true
 }
 
@@ -73,8 +71,7 @@ pub(super) fn login_screen(bytes: &[u8]) -> Result<Vec<u8>> {
     };
     record.file_transfer = false;
     record.port_mapping = false;
-    record.terminal = false;
-    record.terminal_local = false;
+    record.remote_terminal = false;
     record.remote_power = false;
     record.wol = false;
     Ok(serde_json::to_vec(&record)?)
@@ -115,7 +112,6 @@ impl Store {
         bool,
         bool,
         bool,
-        bool,
     )> {
         let bytes = match self.0.get_secret() {
             Ok(bytes) => bytes,
@@ -130,8 +126,7 @@ impl Store {
                     Default::default(),
                     true,
                     false,
-                    false,
-                    false,
+                    true,
                     false,
                     false,
                 ));
@@ -156,10 +151,9 @@ impl Store {
             record.clipboard,
             record.file_transfer,
             record.port_mapping,
-            record.terminal,
+            record.remote_terminal,
             record.remote_power,
             record.wol,
-            record.terminal_local,
         ))
     }
     #[allow(clippy::too_many_arguments)]
@@ -174,10 +168,9 @@ impl Store {
         clipboard: super::clipboard::Settings,
         file_transfer: bool,
         port_mapping: bool,
-        terminal: bool,
+        remote_terminal: bool,
         remote_power: bool,
         wol: bool,
-        terminal_local: bool,
     ) -> Result<()> {
         encoding.validate()?;
         audio_quality.validate()?;
@@ -197,49 +190,10 @@ impl Store {
                 clipboard,
                 file_transfer,
                 port_mapping,
-                terminal,
-                terminal_local,
+                remote_terminal,
                 remote_power,
                 wol,
             })?)
             .map_err(|_| anyhow::anyhow!("无法保存被控设置"))
-    }
-}
-
-#[cfg(test)]
-mod login_screen_tests {
-    #[test]
-    fn the_login_screen_keeps_control_and_drops_user_features() {
-        let record = serde_json::json!({
-            "schema": 1,
-            "allow_control": true,
-            "assistance": {"enabled": true, "mode": "Password", "code": "abc"},
-            "clipboard": {"enabled": true, "files": true},
-            "file_transfer": true,
-            "port_mapping": true,
-            "terminal": true,
-            "terminal_local": true,
-            "remote_power": true,
-            "wol": true
-        });
-        let narrowed: serde_json::Value = serde_json::from_slice(
-            &super::login_screen(&serde_json::to_vec(&record).unwrap()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(narrowed["allow_control"], true);
-        for key in [
-            "file_transfer",
-            "port_mapping",
-            "terminal",
-            "terminal_local",
-            "remote_power",
-            "wol",
-        ] {
-            assert_eq!(narrowed[key], false, "{key}");
-        }
-        assert_eq!(narrowed["clipboard"]["enabled"], false);
-        assert_eq!(narrowed["clipboard"]["files"], false);
-        assert_eq!(narrowed["assistance"]["enabled"], false);
-        assert!(super::login_screen(b"{\"schema\":2,\"allow_control\":true}").is_err());
     }
 }

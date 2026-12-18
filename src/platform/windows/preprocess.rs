@@ -58,6 +58,7 @@ pub(crate) struct Converter {
     pixel: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     params: ID3D11Buffer,
+    mask_params: ID3D11Buffer,
     input: InputTexture,
     output: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     destination: (u32, u32, bool),
@@ -65,7 +66,8 @@ pub(crate) struct Converter {
 impl Converter {
     pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
         unsafe {
-            let (mut vertex, mut pixel, mut sampler, mut params) = (None, None, None, None);
+            let (mut vertex, mut pixel, mut sampler, mut params, mut mask_params) =
+                (None, None, None, None, None);
             device.CreateVertexShader(include_bytes!("capture_vs.cso"), None, Some(&mut vertex))?;
             device.CreatePixelShader(include_bytes!("capture_ps.cso"), None, Some(&mut pixel))?;
             device.CreateSamplerState(
@@ -89,12 +91,24 @@ impl Converter {
                 None,
                 Some(&mut params),
             )?;
+            // 2 float4 headers (mask_meta + mask_hover) + 32 float4 rects = 34 * 16 = 544 bytes.
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: (2 + super::window_mask::MAX_MASK_RECTS as u32) * 16,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut mask_params),
+            )?;
             Ok(Self {
                 timing: super::gpu_diagnostics::Timing::new(device, "capture preprocess"),
                 vertex: vertex.context("采集vertex shader")?,
                 pixel: pixel.context("采集pixel shader")?,
                 sampler: sampler.context("采集sampler")?,
                 params: params.context("采集参数buffer")?,
+                mask_params: mask_params.context("采集遮罩参数buffer")?,
                 input: InputTexture::default(),
                 output: None,
                 destination: (0, 0, false),
@@ -111,6 +125,7 @@ impl Converter {
         Ok(self.input.save(device, context, texture, desc)?.0.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn convert_borrowed(
         &mut self,
         device: &ID3D11Device,
@@ -121,6 +136,7 @@ impl Converter {
         white: f32,
         source_hdr: Option<crate::media::video_color::HdrMetadata>,
         request: Request,
+        mask: Option<&super::window_mask::MaskPayload>,
     ) -> Result<ID3D11Texture2D> {
         let rotated = if matches!(
             rotation,
@@ -132,8 +148,9 @@ impl Converter {
         };
         let size = super::output_size(rotated.0, rotated.1, request.quality);
         let size = super::fit_size(size.0, size.1, request.maximum);
+        let has_mask = mask.is_some_and(|m| !m.pixel_rects.is_empty());
         // Caller already owns an immutable leased ring slot; avoid an extra full-frame
-        // 4K CopyResource when no scaling, rotation, HDR, or cursor composition is needed.
+        // 4K CopyResource when no scaling, rotation, HDR, masking, or cursor composition is needed.
         if size == (desc.Width, desc.Height)
             && matches!(
                 rotation,
@@ -141,14 +158,16 @@ impl Converter {
             )
             && !request.hdr
             && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            && !has_mask
         {
             return Ok(texture.clone());
         }
         self.convert(
-            device, context, texture, desc, rotation, white, source_hdr, request, None,
+            device, context, texture, desc, rotation, white, source_hdr, request, None, mask,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn convert(
         &mut self,
         device: &ID3D11Device,
@@ -160,6 +179,7 @@ impl Converter {
         source_hdr: Option<crate::media::video_color::HdrMetadata>,
         request: Request,
         pointer: Option<(ID3D11ShaderResourceView, [f32; 8])>,
+        mask: Option<&super::window_mask::MaskPayload>,
     ) -> Result<ID3D11Texture2D> {
         let _span = self.timing.as_mut().and_then(|timer| timer.begin());
         unsafe {
@@ -175,6 +195,7 @@ impl Converter {
             let size = super::output_size(rotated.0, rotated.1, request.quality);
             let size = super::fit_size(size.0, size.1, request.maximum);
             let hdr = request.hdr;
+            let has_mask = mask.is_some_and(|m| !m.pixel_rects.is_empty());
             // Encode consumes RGB only (alpha is discarded by every backend).
             // Keep our owned snapshot, never return the duplication resource.
             if size == (desc.Width, desc.Height)
@@ -185,6 +206,7 @@ impl Converter {
                 && !hdr
                 && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
                 && pointer.is_none()
+                && !has_mask
             {
                 return Ok(input.0.clone());
             }
@@ -241,14 +263,35 @@ impl Converter {
                 values[4..].copy_from_slice(&metadata);
                 view
             });
+            let mut mask_buf = [[0.0f32; 4]; 2 + super::window_mask::MAX_MASK_RECTS];
+            if let Some(m) = mask {
+                let norm = m.normalized_rects();
+                mask_buf[0] = [
+                    norm.len() as f32,
+                    m.style as f32,
+                    m.desktop_size.0.max(1) as f32,
+                    m.desktop_size.1.max(1) as f32,
+                ];
+                mask_buf[1] = match m.hovered_index {
+                    Some(idx) if (idx as usize) < norm.len() => [idx as f32, 0.0, 0.0, 1.0],
+                    _ => [-1.0, 0.0, 0.0, 0.0],
+                };
+                for (slot, rect) in mask_buf[2..].iter_mut().zip(norm.into_iter()) {
+                    *slot = rect;
+                }
+            }
             context.UpdateSubresource(&self.params, 0, None, values.as_ptr().cast(), 0, 0);
+            context.UpdateSubresource(&self.mask_params, 0, None, mask_buf.as_ptr().cast(), 0, 0);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.IASetInputLayout(None);
             context.VSSetShader(&self.vertex, None);
             context.PSSetShader(&self.pixel, None);
             context.PSSetShaderResources(0, Some(&[Some(input.1.clone()), pointer_view]));
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            context.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            context.PSSetConstantBuffers(
+                0,
+                Some(&[Some(self.params.clone()), Some(self.mask_params.clone())]),
+            );
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: size.0 as f32,
                 Height: size.1 as f32,

@@ -95,7 +95,7 @@ impl Receiver {
         Ok(())
     }
     pub fn bind(&self, channel: u16) -> u64 {
-        let (sender, receiver) = mpsc::channel(32);
+        let (sender, receiver) = mpsc::channel(256);
         let mut state = super::lock(&self.0);
         state.generation = state.generation.wrapping_add(1);
         state.token = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
@@ -103,6 +103,17 @@ impl Receiver {
         state.sender = Some(sender);
         state.receiver = Some(receiver);
         state.generation
+    }
+    fn rebind_if_same(&self, channel: u16) -> bool {
+        let mut state = super::lock(&self.0);
+        if state.channel != Some(channel) {
+            return false;
+        }
+        let (sender, receiver) = mpsc::channel(256);
+        state.token = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
+        state.sender = Some(sender);
+        state.receiver = Some(receiver);
+        true
     }
     pub fn receive(&self, generation: u64, bytes: &[u8]) -> Result<bool> {
         ensure!(bytes.len() < 524288, "剪贴板消息过大");
@@ -138,6 +149,8 @@ pub(super) async fn run(
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut consecutive_failures = 0u32;
+    let mut last_channel_id = None;
     while !cancel.is_cancelled() && lease.requested() {
         let channel = routes
             .borrow()
@@ -145,6 +158,11 @@ pub(super) async fn run(
             .as_ref()
             .and_then(std::sync::Weak::upgrade);
         if let Some(channel) = channel {
+            if last_channel_id != Some(channel.id()) {
+                last_channel_id = Some(channel.id());
+                consecutive_failures = 0;
+            }
+            let started = std::time::Instant::now();
             if let Err(error) = binding(
                 &receiver,
                 &mut routes,
@@ -159,12 +177,41 @@ pub(super) async fn run(
             )
             .await
             {
-                tracing::warn!(%error, "host clipboard binding stopped");
+                if started.elapsed() >= Duration::from_secs(30) {
+                    consecutive_failures = 0;
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tracing::warn!(%error, attempt = consecutive_failures, "host clipboard binding stopped");
                 lease.clipboard_status(Status {
                     error: Some(error.to_string()),
                     ..Default::default()
                 });
-                // Do not replay an uncertain clipboard operation after a backend failure.
+                if consecutive_failures <= 3 {
+                    let retry_at = tokio::time::sleep(Duration::from_secs(1));
+                    tokio::pin!(retry_at);
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = routes.changed() => continue,
+                        _ = &mut retry_at => {},
+                    }
+                    let same = routes
+                        .borrow()
+                        .text
+                        .as_ref()
+                        .is_some_and(|c| c.ptr_eq(&Arc::downgrade(&channel)));
+                    if same
+                        && !cancel.is_cancelled()
+                        && lease.requested()
+                        && receiver.rebind_if_same(channel.id())
+                    {
+                        tracing::info!(
+                            attempt = consecutive_failures,
+                            "restarting host clipboard binding after transient error"
+                        );
+                        continue;
+                    }
+                }
+                // After repeated rapid failures on the same channel, wait for a new channel.
                 loop {
                     let same = routes
                         .borrow()
@@ -178,6 +225,8 @@ pub(super) async fn run(
                 }
             }
         } else {
+            last_channel_id = None;
+            consecutive_failures = 0;
             tokio::select! { _=cancel.cancelled()=>break, _=routes.changed()=>{}, _=tick.tick()=>{} }
         }
     }
@@ -284,7 +333,13 @@ async fn binding(
                     && send_routes.borrow().clipboard == level
                     && send_routes.borrow().text.as_ref().is_some_and(|c| c.ptr_eq(&Arc::downgrade(&channel)))
             };
-            backend.policy(policy, native, official_drop, rates.clipboard_rate());
+            backend.policy(
+                policy,
+                native,
+                official_drop,
+                rates.clipboard_rate(),
+                lease.window_protection(),
+            );
             if permission != Some(policy.files && policy.enabled) {
                 let files = policy.files && policy.enabled;
                 let data = bytes::Bytes::from(crate::features::stream_control::publisher::clipboard_permission(files));
