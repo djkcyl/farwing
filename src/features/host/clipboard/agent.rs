@@ -93,8 +93,8 @@ impl Backend {
     pub async fn new(platform: PeerPlatform, stop: CancellationToken) -> Result<Self> {
         let policy = Arc::new(Mutex::new(Policy::default()));
         let status = Arc::new(Mutex::new(Status::default()));
-        let (input, incoming) = mpsc::sync_channel(32);
-        let (outgoing, output) = tokio::sync::mpsc::channel(32);
+        let (input, incoming) = mpsc::sync_channel(256);
+        let (outgoing, output) = tokio::sync::mpsc::channel(256);
         let settings = policy.clone();
         let wake = Arc::new(Wake::new()?);
         let worker_wake = wake.clone();
@@ -144,10 +144,10 @@ impl Backend {
         p.file_rate = file_rate;
         p.drag = drag;
         p.window_protection = window_protection;
-        if p.settings != settings || p.official_drop != official_drop {
+        p.official_drop = official_drop;
+        if p.settings != settings {
             p.revision = p.revision.wrapping_add(1);
             p.settings = settings;
-            p.official_drop = official_drop;
         }
         if changed {
             self.wake.notify();
@@ -219,14 +219,11 @@ impl Local {
     fn new(platform: PeerPlatform, wake: Arc<Wake>) -> Result<Self> {
         let policy = Arc::new(Mutex::new(Policy::default()));
         let guard_policy = policy.clone();
-        Self::with_clipboard(
-            platform,
-            wake,
-            policy,
-            Clipboard::guarded(Some(Arc::new(move || {
-                desktop_available() && !clipboard_source_blocked(&guard_policy)
-            }))),
-        )
+        let clipboard = Clipboard::guarded(Some(Arc::new(desktop_available)));
+        clipboard.set_outbound_blocked(Some(Arc::new(move || {
+            clipboard_source_blocked(&guard_policy)
+        })));
+        Self::with_clipboard(platform, wake, policy, clipboard)
     }
     fn with_clipboard(
         platform: PeerPlatform,
@@ -250,18 +247,13 @@ impl Local {
         clipboard.set_file_limiter(crate::features::transfer_rate::Limiter::new(move || {
             super::super::lock(&rates).file_rate
         }));
-        let (send, output) = tokio::sync::mpsc::channel(32);
+        let (send, output) = tokio::sync::mpsc::channel(256);
         let sent = wake.clone();
         let future = clipboard.sender(move |epoch, packet| {
-            let blocked = clipboard_source_blocked(&state);
             let revision = super::super::lock(&state).revision;
             let send = send.clone();
             let sent = sent.clone();
             async move {
-                if blocked {
-                    tracing::debug!("skipping outbound clipboard update from protected process");
-                    return Ok(());
-                }
                 send.send((revision, epoch, packet))
                     .await
                     .map_err(|_| anyhow::anyhow!("剪贴板发送队列已关闭"))?;
@@ -286,9 +278,7 @@ impl Local {
     }
     fn update(&self, policy: Policy) -> Result<()> {
         let old = super::super::lock(&self.policy).clone();
-        let changed = old.revision != policy.revision
-            || old.settings != policy.settings
-            || (old.official_drop && !policy.official_drop);
+        let changed = old.revision != policy.revision || old.settings != policy.settings;
         let drag_changed = old.drag != policy.drag;
         if !changed
             && !drag_changed
@@ -600,7 +590,7 @@ impl Remote {
     fn exchange(&mut self, request: Request, _stop: &CancellationToken) -> Result<Reply> {
         let permitted = || self.agent.alive();
         super::frame::send(&self.pipe, request, permitted)?;
-        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(2), permitted)?;
+        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(10), permitted)?;
         if self.wake.is_none()
             && let Some(name) = &reply.wake
         {

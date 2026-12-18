@@ -14,8 +14,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         OnceLock,
+        atomic::AtomicUsize,
         mpsc::{Receiver, SyncSender, sync_channel},
     },
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -34,18 +36,192 @@ unsafe extern "system" {
 fn is_current(object: &IDataObject) -> bool {
     unsafe { ole_is_current(object.as_raw()) == S_OK }
 }
+const RETRY_BACKOFF_MS: &[u64] = &[10, 15, 20, 25, 35, 45, 60, 80, 100];
+const TIMER_DEBOUNCE: usize = 1;
+const TIMER_RETRY_OFFER: usize = 2;
+const DEBOUNCE_MS: u32 = 40;
+const RETRY_OFFER_MS: u32 = 200;
+const MAX_DEFERRED_OFFER_RETRIES: u8 = 3;
+const MAX_CONCURRENT_RELAYS: usize = 8;
+const INBOUND_ECHO_TTL: Duration = Duration::from_secs(4);
+const MAX_TEXT_FINGERPRINT_BYTES: usize = 1024 * 1024;
+const MAX_DIB_FINGERPRINT_PREFIX: usize = 64 * 1024;
+
+static RELAY_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static LAST_INBOUND_ECHO: OnceLock<Mutex<Option<ContentFingerprint>>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct ContentFingerprint {
+    format_id: u32,
+    len: usize,
+    hash: u64,
+    recorded: Instant,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fingerprint_bytes(format_id: u32, bytes: &[u8]) -> Option<ContentFingerprint> {
+    match format_id {
+        13 => {
+            if bytes.is_empty() || bytes.len() > MAX_TEXT_FINGERPRINT_BYTES {
+                return None;
+            }
+            let mut end = bytes.len() & !1;
+            while end >= 2 && bytes[end - 2] == 0 && bytes[end - 1] == 0 {
+                end -= 2;
+            }
+            if end == 0 {
+                return None;
+            }
+            Some(ContentFingerprint {
+                format_id,
+                len: end,
+                hash: fnv1a64(&bytes[..end]),
+                recorded: Instant::now(),
+            })
+        }
+        8 | 17 => {
+            if bytes.is_empty() {
+                return None;
+            }
+            let prefix = &bytes[..bytes.len().min(MAX_DIB_FINGERPRINT_PREFIX)];
+            Some(ContentFingerprint {
+                format_id,
+                len: bytes.len(),
+                hash: fnv1a64(prefix),
+                recorded: Instant::now(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn record_inbound_echo(format_id: u32, bytes: &[u8]) {
+    if let Some(fp) = fingerprint_bytes(format_id, bytes) {
+        *lock(LAST_INBOUND_ECHO.get_or_init(|| Mutex::new(None))) = Some(fp);
+    }
+}
+
+fn clear_inbound_echo() {
+    *lock(LAST_INBOUND_ECHO.get_or_init(|| Mutex::new(None))) = None;
+}
+
+fn current_inbound_echo() -> Option<ContentFingerprint> {
+    let mut slot = lock(LAST_INBOUND_ECHO.get_or_init(|| Mutex::new(None)));
+    if slot
+        .as_ref()
+        .is_some_and(|fp| fp.recorded.elapsed() <= INBOUND_ECHO_TTL)
+    {
+        *slot
+    } else {
+        *slot = None;
+        None
+    }
+}
+
+struct BurstGuard {
+    window_start: Instant,
+    count: u32,
+    cooldown_until: Option<Instant>,
+}
+impl BurstGuard {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+            cooldown_until: None,
+        }
+    }
+    fn allow(&mut self, limit: u32, window: Duration, cooldown: Duration) -> bool {
+        let now = Instant::now();
+        if self.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.cooldown_until = None;
+        if now.duration_since(self.window_start) > window {
+            self.window_start = now;
+            self.count = 0;
+        }
+        self.count += 1;
+        if self.count > limit {
+            self.cooldown_until = Some(now + cooldown);
+            self.count = 0;
+            return false;
+        }
+        true
+    }
+}
+
+fn is_transient_hresult(code: HRESULT) -> bool {
+    matches!(
+        code.0 as u32,
+        0x8004_01D0 // CLIPBRD_E_CANT_OPEN
+            | 0x8004_01D1 // CLIPBRD_E_CANT_EMPTY
+            | 0x8004_01D2 // CLIPBRD_E_CANT_SET
+            | 0x8007_000E // E_OUTOFMEMORY (frequent transient OLE/clipboard proxy error)
+            | 0x8001_0001 // RPC_E_CALL_REJECTED
+            | 0x8001_010A // RPC_E_SERVERCALL_RETRYLATER
+    )
+}
+
 fn clipboard_retry<T>(
     mut action: impl FnMut() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
-    for attempt in 0..10 {
+    for &delay_ms in RETRY_BACKOFF_MS {
         match action() {
-            Err(error) if error.code() == HRESULT(0x800401D0u32 as i32) && attempt < 9 => {
-                std::thread::sleep(Duration::from_millis(10))
+            Err(error) if is_transient_hresult(error.code()) => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
             result => return result,
         }
     }
-    unreachable!()
+    action()
+}
+
+struct ClipboardLock;
+impl Drop for ClipboardLock {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+fn open_clipboard_retry(hwnd: Option<HWND>) -> Result<ClipboardLock> {
+    for &delay_ms in RETRY_BACKOFF_MS {
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+            return Ok(ClipboardLock);
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    match unsafe { OpenClipboard(hwnd) } {
+        Ok(()) => Ok(ClipboardLock),
+        Err(error) => Err(anyhow!("剪贴板正在被其他程序占用：{error}")),
+    }
+}
+
+fn sta_hwnd() -> Option<HWND> {
+    WORKER
+        .get()
+        .and_then(|w| w.as_ref().ok())
+        .map(|w| HWND(w.hwnd as _))
+}
+
+fn arm_timer(hwnd: HWND, id: usize, ms: u32) {
+    unsafe {
+        let _ = SetTimer(Some(hwnd), id, ms, None);
+    }
+}
+
+fn disarm_timer(hwnd: HWND, id: usize) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), id);
+    }
 }
 
 const REMOTE_MARKER: &str = "OpenUUYC.Clipboard.Remote";
@@ -74,6 +250,14 @@ pub(super) enum Command {
         PreparedFiles,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ),
+    RelayFilesReady {
+        session: Weak<Inner>,
+        epoch: u64,
+        id: i64,
+        task_id: u32,
+        offer: Arc<RemoteOffer>,
+        result: Result<Vec<ClipboardFileDescriptor>, String>,
+    },
 }
 struct Worker {
     sender: SyncSender<Command>,
@@ -81,7 +265,15 @@ struct Worker {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 static WORKER: OnceLock<std::result::Result<Worker, String>> = OnceLock::new();
-thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};static WRITING:Cell<bool>=const{Cell::new(false)};}
+thread_local! {
+    static IS_STA: Cell<bool> = const { Cell::new(false) };
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static WRITING: Cell<bool> = const { Cell::new(false) };
+    static RENDER_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static DEFERRED_WAKE: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_CHANGE: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_RETRY_OFFER: Cell<bool> = const { Cell::new(false) };
+}
 struct Writing(bool);
 impl Writing {
     fn new() -> Self {
@@ -91,6 +283,41 @@ impl Writing {
 impl Drop for Writing {
     fn drop(&mut self) {
         WRITING.with(|w| w.set(self.0));
+    }
+}
+struct RenderGuard(bool);
+impl RenderGuard {
+    fn new() -> Self {
+        let active = IS_STA.with(Cell::get);
+        if active {
+            RENDER_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        }
+        Self(active)
+    }
+}
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let remaining = RENDER_DEPTH.with(|d| {
+            let next = d.get().saturating_sub(1);
+            d.set(next);
+            next
+        });
+        if remaining == 0
+            && let Some(hwnd) = sta_hwnd()
+        {
+            if DEFERRED_WAKE.with(|f| f.replace(false)) {
+                let _ = unsafe { PostMessageW(Some(hwnd), WAKE, WPARAM(0), LPARAM(0)) };
+            }
+            if DEFERRED_CHANGE.with(|f| f.replace(false)) {
+                arm_timer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS);
+            }
+            if DEFERRED_RETRY_OFFER.with(|f| f.replace(false)) {
+                arm_timer(hwnd, TIMER_RETRY_OFFER, 20);
+            }
+        }
     }
 }
 /// 这张表里那份清单是哪条路发出去的，决定本地剪贴板变了之后它还能不能用。
@@ -112,16 +339,20 @@ struct State {
     tasks: HashMap<(u64, u32), (Origin, Arc<LocalFiles>)>,
     drag_sources: HashMap<u64, (Arc<LocalFiles>, Arc<super::drag::Submission>)>,
     owner: Option<(IDataObject, Arc<RemoteOffer>)>,
+    pending_offer: Option<(IDataObject, Arc<RemoteOffer>, u8)>,
     sequence: u32,
+    relay_burst: BurstGuard,
+    local_burst: BurstGuard,
 }
 pub(super) fn start() -> Result<()> {
     WORKER
         .get_or_init(|| {
-            let (sender, receiver) = sync_channel(64);
+            let (sender, receiver) = sync_channel(256);
             let (ready, wait) = sync_channel(1);
             let thread = std::thread::Builder::new()
                 .name("UU clipboard STA".into())
                 .spawn(move || unsafe {
+                    IS_STA.with(|f| f.set(true));
                     let result = (|| -> windows::core::Result<HWND> {
                         OleInitialize(None)?;
                         let module = GetModuleHandleW(None)?;
@@ -143,7 +374,10 @@ pub(super) fn start() -> Result<()> {
                                 tasks: HashMap::new(),
                                 drag_sources: HashMap::new(),
                                 owner: None,
+                                pending_offer: None,
                                 sequence: 0,
+                                relay_burst: BurstGuard::new(),
+                                local_burst: BurstGuard::new(),
                             })
                         });
                         let hwnd = CreateWindowExW(
@@ -181,6 +415,7 @@ pub(super) fn start() -> Result<()> {
                     STATE.with(|s| {
                         s.borrow_mut().take();
                     });
+                    IS_STA.with(|f| f.set(false));
                     OleUninitialize();
                 })
                 .map_err(|e| e.to_string())?;
@@ -214,6 +449,9 @@ pub(super) fn post(command: Command) -> Result<()> {
     Ok(())
 }
 pub(super) fn pump() {
+    if !IS_STA.with(Cell::get) {
+        return;
+    }
     unsafe {
         let mut msg = MSG::default();
         for _ in 0..64 {
@@ -241,6 +479,13 @@ pub(super) fn shutdown() {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_CLOSE => {
+            disarm_timer(hwnd, TIMER_DEBOUNCE);
+            disarm_timer(hwnd, TIMER_RETRY_OFFER);
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.pending_offer = None;
+                }
+            });
             for s in sessions() {
                 s.active.store(false, Ordering::Release);
                 s.cancel_pending();
@@ -250,13 +495,50 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             true
         }
         WM_CLIPBOARDUPDATE => {
-            if let Err(e) = local_change() {
-                set_error_all(e.to_string());
+            if WRITING.with(Cell::get) {
+                return true;
+            }
+            if RENDER_DEPTH.with(Cell::get) > 0 {
+                DEFERRED_CHANGE.with(|f| f.set(true));
+            } else {
+                arm_timer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS);
             }
             true
         }
+        WM_TIMER => {
+            match w.0 {
+                TIMER_DEBOUNCE => {
+                    disarm_timer(hwnd, TIMER_DEBOUNCE);
+                    if RENDER_DEPTH.with(Cell::get) > 0 {
+                        DEFERRED_CHANGE.with(|f| f.set(true));
+                    } else if let Err(e) = local_change() {
+                        tracing::warn!(error = %e, "local clipboard change sync failed");
+                        set_error_all(e.to_string());
+                    }
+                    true
+                }
+                TIMER_RETRY_OFFER => {
+                    disarm_timer(hwnd, TIMER_RETRY_OFFER);
+                    if RENDER_DEPTH.with(Cell::get) > 0 {
+                        DEFERRED_RETRY_OFFER.with(|f| f.set(true));
+                    } else {
+                        retry_pending_offer();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
         WAKE => {
+            if RENDER_DEPTH.with(Cell::get) > 0 {
+                DEFERRED_WAKE.with(|f| f.set(true));
+                return true;
+            }
             for _ in 0..64 {
+                if RENDER_DEPTH.with(Cell::get) > 0 {
+                    DEFERRED_WAKE.with(|f| f.set(true));
+                    break;
+                }
                 let command =
                     STATE.with(|s| s.borrow().as_ref().and_then(|s| s.receiver.try_recv().ok()));
                 let Some(command) = command else {
@@ -301,73 +583,58 @@ fn retire_owner(clear: bool) {
         if clear && is_current(&object) {
             let _writing = Writing::new();
             if let Err(error) = retain_rendered(&offer) {
+                tracing::warn!(%error, "retaining rendered clipboard on disconnect failed");
                 offer.session.fail(error.to_string());
             }
         }
     }
 }
 fn retain_rendered(offer: &RemoteOffer) -> Result<()> {
-    let hwnd = WORKER
-        .get()
-        .and_then(|w| w.as_ref().ok())
-        .map(|w| HWND(w.hwnd as _))
-        .ok_or_else(|| anyhow!("剪贴板窗口已关闭"))?;
+    let hwnd = sta_hwnd().ok_or_else(|| anyhow!("剪贴板窗口已关闭"))?;
     let cache = lock(&offer.cached).clone();
-    let mut opened = false;
-    for _ in 0..10 {
-        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
-            opened = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let _clip = open_clipboard_retry(Some(hwnd))?;
+    unsafe {
+        EmptyClipboard()?;
     }
-    ensure!(opened, "剪贴板正在被其他程序占用");
-    let result = (|| -> Result<()> {
-        unsafe {
-            EmptyClipboard()?;
+    // Preserve both OpenUUYC and official 4.51 inbound origin markers while
+    // retaining rendered data so neither process rebroadcasts this cleanup.
+    for (marker_name, payload) in [
+        (REMOTE_MARKER, &[1u8][..]),
+        (OFFICIAL_INBOUND_MARKER, OFFICIAL_INBOUND_PAYLOAD),
+    ] {
+        let marker = memory_medium(payload)?;
+        if unsafe {
+            SetClipboardData(
+                formats::register(marker_name),
+                Some(HANDLE(marker.u.hGlobal.0)),
+            )
         }
-        // Preserve both OpenUUYC and official 4.51 inbound origin markers while
-        // retaining rendered data so neither process rebroadcasts this cleanup.
-        for (marker_name, payload) in [
-            (REMOTE_MARKER, &[1u8][..]),
-            (OFFICIAL_INBOUND_MARKER, OFFICIAL_INBOUND_PAYLOAD),
-        ] {
-            let marker = memory_medium(payload)?;
-            if unsafe {
-                SetClipboardData(
-                    formats::register(marker_name),
-                    Some(HANDLE(marker.u.hGlobal.0)),
-                )
+        .is_err()
+        {
+            let mut marker = marker;
+            unsafe {
+                ReleaseStgMedium(&mut marker);
             }
-            .is_err()
-            {
-                let mut marker = marker;
+        }
+    }
+    for (id, bytes) in cache {
+        if matches!(id, 14 | 0x8e) {
+            unsafe {
+                let h = SetEnhMetaFileBits(&bytes);
+                if !h.is_invalid() && SetClipboardData(id, Some(HANDLE(h.0))).is_err() {
+                    let _ = DeleteEnhMetaFile(Some(h));
+                }
+            }
+        } else {
+            let mut medium = memory_medium(&bytes)?;
+            if unsafe { SetClipboardData(id, Some(HANDLE(medium.u.hGlobal.0))) }.is_err() {
                 unsafe {
-                    ReleaseStgMedium(&mut marker);
+                    ReleaseStgMedium(&mut medium);
                 }
             }
         }
-        for (id, bytes) in cache {
-            if matches!(id, 14 | 0x8e) {
-                unsafe {
-                    let h = SetEnhMetaFileBits(&bytes);
-                    if !h.is_invalid() && SetClipboardData(id, Some(HANDLE(h.0))).is_err() {
-                        let _ = DeleteEnhMetaFile(Some(h));
-                    }
-                }
-            } else {
-                let mut medium = memory_medium(&bytes)?;
-                if unsafe { SetClipboardData(id, Some(HANDLE(medium.u.hGlobal.0))) }.is_err() {
-                    unsafe {
-                        ReleaseStgMedium(&mut medium);
-                    }
-                }
-            }
-        }
-        Ok(())
-    })();
-    let _ = unsafe { CloseClipboard() };
-    result
+    }
+    Ok(())
 }
 fn process(command: Command) {
     STATE.with(|v| {
@@ -380,6 +647,7 @@ fn process(command: Command) {
                     *files = Arc::new(LocalFiles {
                         items: Vec::new(),
                         object: None,
+                        relay: None,
                     });
                 }
             }
@@ -409,6 +677,7 @@ fn process(command: Command) {
                                 Arc::new(LocalFiles {
                                     items: files.items,
                                     object: None,
+                                    relay: None,
                                 }),
                                 ticket.clone(),
                             ),
@@ -452,14 +721,11 @@ fn process(command: Command) {
                     (formats::register("FileContents"), "FileContents".into()),
                 ];
                 let links = formats::outgoing(&ids, s.platform.load(Ordering::Acquire), true);
-                let source = Arc::new(LocalSource {
+                let source = Arc::new(LocalSource::Prepared(Arc::new(LocalFiles {
+                    items: files.items,
                     object: None,
-                    files: true,
-                    prepared: Some(Arc::new(LocalFiles {
-                        items: files.items,
-                        object: None,
-                    })),
-                });
+                    relay: None,
+                })));
                 STATE.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {
                         state.published.insert(s.id, (source, links.clone()));
@@ -496,8 +762,20 @@ fn process(command: Command) {
                 };
                 v.sessions.remove(&id);
                 v.published.remove(&id);
+                v.published.retain(|_, (src, _)| !src.relays_from(id));
                 v.drag_sources.remove(&id);
-                v.tasks.retain(|(s, _), _| *s != id);
+                v.tasks.retain(|(s, _), (_, f)| {
+                    *s != id && !f.relay.as_ref().is_some_and(|o| o.session.id == id)
+                });
+                if v.pending_offer
+                    .as_ref()
+                    .is_some_and(|(_, o, _)| o.session.id == id)
+                {
+                    v.pending_offer = None;
+                    if let Some(hwnd) = sta_hwnd() {
+                        disarm_timer(hwnd, TIMER_RETRY_OFFER);
+                    }
+                }
                 v.owner.as_ref().is_some_and(|(_, o)| o.session.id == id)
             });
             if clear {
@@ -507,8 +785,57 @@ fn process(command: Command) {
         Command::Offer(weak, epoch, formats, action) => {
             if let Some(s) = weak.upgrade().filter(|s| s.valid(epoch)) {
                 if let Err(e) = set_offer(s.clone(), epoch, formats, None, action) {
+                    tracing::warn!(session = s.id, error = %e, "applying remote clipboard offer failed");
                     s.fail(e.to_string());
                 }
+            }
+        }
+        Command::RelayFilesReady {
+            session,
+            epoch,
+            id,
+            task_id,
+            offer,
+            result,
+        } => {
+            let Some(s) = session.upgrade() else {
+                return;
+            };
+            if !s.valid(epoch) {
+                let _ = s.enqueue(Outbound::Cleanup(response(
+                    id,
+                    ClipboardResponseKind::FileDescListResponse(
+                        ClipboardFileDescriptorListResponse {
+                            task_id,
+                            segment_count: 0,
+                            err: 2,
+                        },
+                    ),
+                )));
+                return;
+            }
+            let files_result = result
+                .map(|list| {
+                    (
+                        Origin::Clipboard,
+                        Arc::new(LocalFiles {
+                            items: list
+                                .into_iter()
+                                .map(|desc| LocalFile {
+                                    desc,
+                                    path: None,
+                                    root: None,
+                                })
+                                .collect(),
+                            object: None,
+                            relay: Some(offer),
+                        }),
+                    )
+                })
+                .map_err(anyhow::Error::msg);
+            if let Err(e) = finish_file_desc_list(&s, epoch, id, task_id, files_result) {
+                tracing::warn!(session = s.id, error = %e, "sending relayed file descriptor list failed");
+                s.fail(e.to_string());
             }
         }
         Command::Text(weak, epoch, id, text) => {
@@ -609,8 +936,15 @@ fn set_offer(
     );
     if formats.is_empty() {
         retire_owner(false);
+        clear_pending_offer();
+        clear_inbound_echo();
         let _writing = Writing::new();
-        clipboard_retry(|| unsafe { OleSetClipboard(None::<&IDataObject>) })?;
+        if let Err(error) = clipboard_retry(|| unsafe { OleSetClipboard(None::<&IDataObject>) }) {
+            tracing::debug!(%error, "clearing clipboard on empty remote offer failed");
+            if !is_transient_hresult(error.code()) {
+                return Err(error.into());
+            }
+        }
         *lock(&s.error) = None;
         STATE.with(|v| {
             if let Some(v) = v.borrow_mut().as_mut() {
@@ -653,6 +987,7 @@ fn set_offer(
         );
     } else {
         retire_owner(false);
+        clear_pending_offer();
     }
     let offer = Arc::new(RemoteOffer {
         file_operation: s.file_offers.is_some() || action.is_some(),
@@ -666,6 +1001,7 @@ fn set_offer(
         reading: Mutex::new(()),
         read_owner: Mutex::new(None),
         cached: Mutex::new(HashMap::new()),
+        in_flight: Mutex::new(HashMap::new()),
         dragging: AtomicBool::new(false),
         objects: AtomicU32::new(0),
         streams: AtomicU32::new(0),
@@ -676,7 +1012,10 @@ fn set_offer(
         bytes_read: AtomicU64::new(0),
     });
     if let Some(text) = text {
+        record_inbound_echo(13, &text);
         lock(&offer.cached).insert(13, text);
+    } else {
+        clear_inbound_echo();
     }
     if let Some(action) = action {
         return super::drag::receive(FileOffer(offer), action);
@@ -688,26 +1027,260 @@ fn set_offer(
         return Ok(());
     }
     let object = data_object(offer.clone());
-    let _writing = Writing::new();
-    clipboard_retry(|| unsafe { OleSetClipboard(&object) })?;
-    *lock(&offer.session.error) = None;
-    STATE.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.owner = Some((object, offer));
-            s.sequence = unsafe { GetClipboardSequenceNumber() };
+    let set_result = {
+        let _writing = Writing::new();
+        clipboard_retry(|| unsafe { OleSetClipboard(&object) })
+    };
+    match set_result {
+        Ok(()) => {
+            *lock(&offer.session.error) = None;
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.owner = Some((object, offer.clone()));
+                    s.sequence = unsafe { GetClipboardSequenceNumber() };
+                }
+            });
         }
-    });
+        Err(error) if is_transient_hresult(error.code()) => {
+            tracing::warn!(
+                session = offer.session.id,
+                %error,
+                "OleSetClipboard hit transient contention; scheduling deferred retry"
+            );
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.pending_offer = Some((object, offer.clone(), 0));
+                }
+            });
+            if let Some(hwnd) = sta_hwnd() {
+                arm_timer(hwnd, TIMER_RETRY_OFFER, RETRY_OFFER_MS);
+            }
+        }
+        Err(error) => {
+            relay_offer_to_peers(&offer, is_files);
+            return Err(error.into());
+        }
+    }
+    // Relay the remote offer lazily to all other active ordinary sessions on
+    // this machine (e.g., A connected to B & C: copy on B -> paste on C).
+    relay_offer_to_peers(&offer, is_files);
     Ok(())
 }
+
+fn clear_pending_offer() {
+    STATE.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.pending_offer = None;
+        }
+    });
+    if let Some(hwnd) = sta_hwnd() {
+        disarm_timer(hwnd, TIMER_RETRY_OFFER);
+    }
+}
+
+fn retry_pending_offer() {
+    let pending = STATE.with(|s| s.borrow_mut().as_mut().and_then(|s| s.pending_offer.take()));
+    let Some((object, offer, attempt)) = pending else {
+        return;
+    };
+    if offer.valid().is_err() {
+        return;
+    }
+    let result = {
+        let _writing = Writing::new();
+        clipboard_retry(|| unsafe { OleSetClipboard(&object) })
+    };
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                session = offer.session.id,
+                attempt = attempt + 1,
+                "deferred OleSetClipboard succeeded"
+            );
+            *lock(&offer.session.error) = None;
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.owner = Some((object, offer));
+                    s.sequence = unsafe { GetClipboardSequenceNumber() };
+                }
+            });
+        }
+        Err(error)
+            if is_transient_hresult(error.code()) && attempt + 1 < MAX_DEFERRED_OFFER_RETRIES =>
+        {
+            tracing::warn!(
+                session = offer.session.id,
+                attempt = attempt + 1,
+                %error,
+                "deferred OleSetClipboard still contended; retrying"
+            );
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.pending_offer = Some((object, offer, attempt + 1));
+                }
+            });
+            if let Some(hwnd) = sta_hwnd() {
+                arm_timer(hwnd, TIMER_RETRY_OFFER, RETRY_OFFER_MS + 50);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                session = offer.session.id,
+                %error,
+                "deferred OleSetClipboard failed permanently"
+            );
+            offer.session.fail(error.to_string());
+        }
+    }
+}
+
+fn relay_offer_to_peers(offer: &Arc<RemoteOffer>, is_files: bool) {
+    let peers: Vec<Arc<Inner>> = sessions()
+        .into_iter()
+        .filter(|p| p.id != offer.session.id && p.file_offers.is_none())
+        .collect();
+    if peers.is_empty() {
+        return;
+    }
+    let allowed = STATE.with(|s| {
+        s.borrow_mut().as_mut().is_some_and(|s| {
+            s.relay_burst
+                .allow(8, Duration::from_secs(2), Duration::from_secs(2))
+        })
+    });
+    if !allowed {
+        tracing::warn!(
+            source_session = offer.session.id,
+            "clipboard multi-peer relay rate-limited to prevent echo storm"
+        );
+        return;
+    }
+    let relay_ids: Vec<(u32, String)> = if is_files {
+        vec![
+            (
+                formats::register("FileGroupDescriptorW"),
+                "FileGroupDescriptorW".into(),
+            ),
+            (formats::register("FileContents"), "FileContents".into()),
+        ]
+    } else {
+        let mut ids = Vec::new();
+        for f in &offer.formats {
+            if !ids.iter().any(|(id, _)| *id == f.local) {
+                let name = if f.local >= 0xc000 {
+                    formats::name(f.local)
+                } else {
+                    String::new()
+                };
+                ids.push((f.local, name));
+            }
+        }
+        ids
+    };
+    if relay_ids.is_empty() {
+        return;
+    }
+    let source = Arc::new(LocalSource::Relay {
+        offer: offer.clone(),
+        files: is_files,
+    });
+    for peer in peers {
+        if is_files && (!peer.file_allowed() || !offer.session.file_allowed()) {
+            continue;
+        }
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.tasks.retain(|(owner, task_id), (origin, files)| {
+                    *owner != peer.id
+                        || (*origin != Origin::Clipboard
+                            && *task_id != 0
+                            && !files.items.is_empty())
+                });
+            }
+        });
+        let links = formats::outgoing(
+            &relay_ids,
+            peer.platform.load(Ordering::Acquire),
+            peer.file_allowed() && offer.session.file_allowed(),
+        );
+        if links.is_empty() {
+            continue;
+        }
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.published
+                    .insert(peer.id, (source.clone(), links.clone()));
+            }
+        });
+        if let Err(error) = peer.emit(
+            peer.epoch.load(Ordering::Acquire),
+            request(
+                peer.next(),
+                ClipboardRequestKind::FormatList(ClipboardFormatListRequest {
+                    formats: links.into_iter().map(|f| f.wire).collect(),
+                    has_action: 0,
+                    drag_drop_action: None,
+                }),
+            ),
+        ) {
+            tracing::debug!(
+                source_session = offer.session.id,
+                target_session = peer.id,
+                %error,
+                "relaying clipboard format list to peer failed"
+            );
+        } else {
+            *lock(&peer.error) = None;
+        }
+    }
+}
+
+fn clipboard_matches_inbound_echo(fp: ContentFingerprint) -> bool {
+    unsafe {
+        if IsClipboardFormatAvailable(fp.format_id).is_err() {
+            return false;
+        }
+        let Ok(handle) = GetClipboardData(fp.format_id) else {
+            return false;
+        };
+        let h = HGLOBAL(handle.0);
+        let size = GlobalSize(h);
+        if size == 0 {
+            return false;
+        }
+        if fp.format_id == 13 && size > MAX_TEXT_FINGERPRINT_BYTES {
+            return false;
+        }
+        let ptr = GlobalLock(h);
+        if ptr.is_null() {
+            return false;
+        }
+        let matched = match fp.format_id {
+            13 => {
+                let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
+                fingerprint_bytes(13, slice)
+                    .is_some_and(|cur| cur.len == fp.len && cur.hash == fp.hash)
+            }
+            8 | 17 => {
+                let prefix_len = size.min(MAX_DIB_FINGERPRINT_PREFIX);
+                let prefix = std::slice::from_raw_parts(ptr.cast::<u8>(), prefix_len);
+                size == fp.len && fnv1a64(prefix) == fp.hash
+            }
+            _ => false,
+        };
+        let _ = GlobalUnlock(h);
+        matched
+    }
+}
+
 fn local_change() -> Result<()> {
     if WRITING.with(Cell::get) {
         return Ok(());
     }
-    if WORKER
-        .get()
-        .and_then(|w| w.as_ref().ok())
-        .is_some_and(|w| unsafe { GetClipboardOwner() }.is_ok_and(|h| h.0 as isize == w.hwnd))
-    {
+    let Some(hwnd) = sta_hwnd() else {
+        return Ok(());
+    };
+    if unsafe { GetClipboardOwner() }.is_ok_and(|h| h == hwnd) {
         return Ok(());
     }
     let sessions = sessions()
@@ -727,43 +1300,102 @@ fn local_change() -> Result<()> {
         return Ok(());
     }
     if owner.as_ref().is_some_and(is_current) {
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
         return Ok(());
     }
-    let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
-    let marker = format_etc(formats::register(REMOTE_MARKER), -1, TYMED_HGLOBAL.0 as u32);
-    let official_marker = format_etc(
-        formats::register(OFFICIAL_INBOUND_MARKER),
-        -1,
-        TYMED_HGLOBAL.0 as u32,
-    );
-    if unsafe {
-        object.QueryGetData(&marker) == S_OK || object.QueryGetData(&official_marker) == S_OK
-    } {
+    // Empty clipboard (e.g., transient EmptyClipboard() before SetClipboardData,
+    // or password manager auto-clear): avoid hitting empty-clipboard OLE bugs or
+    // wiping remote clipboards mid-copy.
+    if unsafe { CountClipboardFormats() } == 0 {
+        retire_owner(false);
+        clear_pending_offer();
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
         return Ok(());
     }
-    let enumeration = clipboard_retry(|| unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) })?;
+    let remote_marker = formats::register(REMOTE_MARKER);
+    let official_marker = formats::register(OFFICIAL_INBOUND_MARKER);
     let mut ids = Vec::new();
     let mut has_files = false;
-    for _ in 0..256 {
-        let mut f = [FORMATETC::default()];
-        let mut got = 0;
-        if unsafe { enumeration.Next(&mut f, Some(&mut got)) } != S_OK || got != 1 {
-            break;
+    let mut has_bitmap = false;
+    let mut has_dib = false;
+    let mut is_remote_or_echo = false;
+    {
+        let _clip = match open_clipboard_retry(Some(hwnd)) {
+            Ok(clip) => clip,
+            Err(error) => {
+                if unsafe { GetClipboardSequenceNumber() } != now {
+                    arm_timer(hwnd, TIMER_DEBOUNCE, 20);
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        if unsafe {
+            IsClipboardFormatAvailable(remote_marker).is_ok()
+                || IsClipboardFormatAvailable(official_marker).is_ok()
+        } {
+            is_remote_or_echo = true;
+        } else {
+            let mut id = 0u32;
+            for _ in 0..256 {
+                id = unsafe { EnumClipboardFormats(id) };
+                if id == 0 {
+                    break;
+                }
+                let name = if id >= 0xc000 {
+                    formats::name(id)
+                } else {
+                    String::new()
+                };
+                if id == 15 || name == "FileGroupDescriptorW" {
+                    has_files = true;
+                }
+                if id == 2 {
+                    has_bitmap = true;
+                }
+                if matches!(id, 8 | 17) {
+                    has_dib = true;
+                }
+                if formats::supported(id, &name, false) && !ids.iter().any(|(i, _)| *i == id) {
+                    ids.push((id, name));
+                }
+            }
+            if !has_files && has_bitmap && !has_dib {
+                // Windows synthesizes CF_DIB (8) on demand from CF_BITMAP (2).
+                ids.push((8, String::new()));
+            }
+            if !has_files
+                && let Some(fp) = current_inbound_echo()
+                && clipboard_matches_inbound_echo(fp)
+            {
+                tracing::debug!(
+                    format_id = fp.format_id,
+                    len = fp.len,
+                    "suppressing echoed inbound clipboard rewrite from third-party clipboard sync"
+                );
+                is_remote_or_echo = true;
+            }
         }
-        if !f[0].ptd.is_null() {
-            unsafe { CoTaskMemFree(Some(f[0].ptd.cast())) };
-        }
-        let id = f[0].cfFormat as u32;
-        let name = formats::name(id);
-        if id == 15 || name == "FileGroupDescriptorW" {
-            has_files = true;
-        }
-        if f[0].tymed & (TYMED_HGLOBAL.0 | TYMED_ENHMF.0) as u32 != 0
-            && formats::supported(id, &name, false)
-            && !ids.iter().any(|(i, _)| *i == id)
-        {
-            ids.push((id, name));
-        }
+    }
+    if is_remote_or_echo {
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
+        return Ok(());
+    }
+    if unsafe { GetClipboardSequenceNumber() } != now {
+        arm_timer(hwnd, TIMER_DEBOUNCE, 20);
+        return Ok(());
     }
     if has_files {
         ids = vec![
@@ -774,15 +1406,36 @@ fn local_change() -> Result<()> {
             (formats::register("FileContents"), "FileContents".into()),
         ];
     }
-    let source = Arc::new(LocalSource {
-        object: Some(object),
-        files: has_files,
-        prepared: None,
-    });
-    if unsafe { GetClipboardSequenceNumber() } != now {
+    if ids.is_empty() {
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
         return Ok(());
     }
+    let burst_ok = STATE.with(|v| {
+        v.borrow_mut().as_mut().is_some_and(|v| {
+            v.local_burst
+                .allow(10, Duration::from_secs(2), Duration::from_millis(1500))
+        })
+    });
+    if !burst_ok {
+        tracing::warn!("local clipboard broadcast rate-limited to prevent echo loop");
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
+        return Ok(());
+    }
+    clear_inbound_echo();
     retire_owner(false);
+    clear_pending_offer();
+    let source = Arc::new(LocalSource::Local {
+        sequence: now,
+        files: has_files,
+    });
     STATE.with(|v| {
         if let Some(v) = v.borrow_mut().as_mut() {
             v.sequence = now;
@@ -813,6 +1466,18 @@ fn local_change() -> Result<()> {
                 dropped,
                 "本地剪贴板已换，作废发出去的文件清单"
             );
+        }
+        if session.outbound_blocked() {
+            STATE.with(|v| {
+                if let Some(v) = v.borrow_mut().as_mut() {
+                    v.published.remove(&session.id);
+                }
+            });
+            tracing::debug!(
+                session = session.id,
+                "skipping outbound clipboard publish from protected process"
+            );
+            continue;
         }
         let links = formats::outgoing(
             &ids,
@@ -850,6 +1515,7 @@ fn local_change() -> Result<()> {
                 }),
             ),
         ) {
+            tracing::warn!(session = session.id, %error, "sending local clipboard format list failed");
             session.fail(format!("发送本机剪贴板失败：{error:#}"));
         } else {
             *lock(&session.error) = None;
@@ -908,125 +1574,176 @@ fn memory_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
         })
     }
 }
-struct LocalSource {
-    object: Option<IDataObject>,
-    files: bool,
-    prepared: Option<Arc<LocalFiles>>,
+enum LocalSource {
+    Local { sequence: u32, files: bool },
+    Prepared(Arc<LocalFiles>),
+    Relay { offer: Arc<RemoteOffer>, files: bool },
 }
 impl LocalSource {
+    fn relays_from(&self, session_id: u64) -> bool {
+        matches!(self, Self::Relay { offer, .. } if offer.session.id == session_id)
+    }
     fn data(&self, format: &Format, platform: i32) -> Result<Vec<u8>> {
-        ensure!(!self.files, "文件数据必须通过文件请求获取");
-        let kind = if matches!(format.local, 14 | 0x8e) {
-            TYMED_ENHMF
-        } else {
-            TYMED_HGLOBAL
-        };
-        let medium = get_medium(
-            self.object
-                .as_ref()
-                .ok_or_else(|| anyhow!("文件来源不含文本"))?,
-            format.local,
-            -1,
-            kind.0 as u32,
-        )?;
-        let data = if kind == TYMED_ENHMF {
-            unsafe {
-                let h = medium.0.u.hEnhMetaFile;
-                let n = GetEnhMetaFileBits(h, None);
-                ensure!(n as usize <= MAX_DATA, "图元文件过大");
-                let mut data = vec![0; n as usize];
-                ensure!(
-                    GetEnhMetaFileBits(h, Some(&mut data)) == n,
-                    "无法读取图元文件"
-                );
-                data
+        let (sequence, files) = match self {
+            Self::Local { sequence, files } => (*sequence, *files),
+            Self::Prepared(_) => bail!("文件来源不含文本"),
+            Self::Relay { offer, files } => {
+                ensure!(!files, "文件数据必须通过文件请求获取");
+                let data = offer.fetch_local(format.local)?;
+                return formats::convert(data, format, platform, true);
             }
-        } else {
-            global_bytes(unsafe { medium.0.u.hGlobal })?
+        };
+        ensure!(!files, "文件数据必须通过文件请求获取");
+        ensure!(
+            unsafe { GetClipboardSequenceNumber() } == sequence,
+            "原剪贴板已更新"
+        );
+        let hwnd = sta_hwnd();
+        let data = {
+            let _clip = open_clipboard_retry(hwnd)?;
+            ensure!(
+                unsafe { GetClipboardSequenceNumber() } == sequence,
+                "原剪贴板已更新"
+            );
+            let handle = unsafe { GetClipboardData(format.local) }?;
+            if matches!(format.local, 14 | 0x8e) {
+                unsafe {
+                    let h = HENHMETAFILE(handle.0);
+                    let n = GetEnhMetaFileBits(h, None);
+                    ensure!(n > 0 && n as usize <= MAX_DATA, "图元文件过大或无效");
+                    let mut data = vec![0; n as usize];
+                    ensure!(
+                        GetEnhMetaFileBits(h, Some(&mut data)) == n,
+                        "无法读取图元文件"
+                    );
+                    data
+                }
+            } else {
+                global_bytes(HGLOBAL(handle.0))?
+            }
         };
         formats::convert(data, format, platform, true)
     }
     fn files(&self) -> Result<Arc<LocalFiles>> {
-        ensure!(self.files, "本次剪贴板不含文件");
-        if let Some(prepared) = &self.prepared {
-            return Ok(prepared.clone());
-        }
-        let object = self
-            .object
-            .as_ref()
-            .ok_or_else(|| anyhow!("文件来源不可用"))?;
-        if let Ok(m) = get_medium(object, 15, -1, TYMED_HGLOBAL.0 as u32) {
-            let drop = HDROP(unsafe { m.0.u.hGlobal.0 });
-            let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
-            ensure!(count as usize <= MAX_FILES, "文件数量过多");
-            let mut items = Vec::new();
-            for i in 0..count {
-                let size = unsafe { DragQueryFileW(drop, i, None) };
-                ensure!(size > 0 && size < 32768, "无效的文件路径");
-                let mut buf = vec![0u16; size as usize + 1];
-                unsafe {
-                    DragQueryFileW(drop, i, Some(&mut buf));
-                }
-                let path = PathBuf::from(String::from_utf16(&buf[..size as usize])?);
+        match self {
+            Self::Prepared(prepared) => Ok(prepared.clone()),
+            Self::Relay { offer, files } => {
+                ensure!(*files, "本次剪贴板不含文件");
+                let list = offer.list()?;
+                Ok(Arc::new(LocalFiles {
+                    items: list
+                        .into_iter()
+                        .map(|desc| LocalFile {
+                            desc,
+                            path: None,
+                            root: None,
+                        })
+                        .collect(),
+                    object: None,
+                    relay: Some(offer.clone()),
+                }))
+            }
+            Self::Local { sequence, files } => {
+                ensure!(*files, "本次剪贴板不含文件");
                 ensure!(
-                    std::fs::symlink_metadata(&path)?.file_attributes() & 0x400 == 0,
-                    "不传输重解析点或链接"
+                    unsafe { GetClipboardSequenceNumber() } == *sequence,
+                    "原文件剪贴板已更新"
                 );
-                let root = dunce::canonicalize(&path)?;
-                let name = path
-                    .file_name()
-                    .ok_or_else(|| anyhow!("不能复制磁盘根目录"))?
-                    .to_string_lossy()
-                    .into_owned();
-                collect_file(&root, &root, &name, &mut items)?;
-            }
-            return Ok(Arc::new(LocalFiles {
-                items,
-                object: None,
-            }));
-        }
-        let medium = get_medium(
-            object,
-            formats::register("FileGroupDescriptorW"),
-            -1,
-            TYMED_HGLOBAL.0 as u32,
-        )?;
-        let data = global_bytes(unsafe { medium.0.u.hGlobal })?;
-        let mut desc = parse_descriptors(&data)?;
-        for (index, desc) in desc.iter_mut().enumerate() {
-            let start = 4 + index * 592;
-            let flags = u32::from_le_bytes(data[start..start + 4].try_into().unwrap());
-            if flags & 0x40 == 0 && desc.file_attributes & 0x10 == 0 {
-                let content = get_medium(
-                    object,
-                    formats::register("FileContents"),
-                    index as i32,
-                    (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32,
-                )?;
-                desc.file_size = if content.0.tymed == TYMED_HGLOBAL.0 as u32 {
-                    unsafe { GlobalSize(content.0.u.hGlobal) as u64 }
-                } else {
-                    let stream = unsafe { content.0.u.pstm.as_ref().cloned() }
-                        .ok_or_else(|| anyhow!("文件流不可用"))?;
-                    let mut stat = STATSTG::default();
-                    unsafe {
-                        stream.Stat(&mut stat, STATFLAG_NONAME)?;
+                let drop_paths = {
+                    let _clip = open_clipboard_retry(sta_hwnd())?;
+                    ensure!(
+                        unsafe { GetClipboardSequenceNumber() } == *sequence,
+                        "原文件剪贴板已更新"
+                    );
+                    if unsafe { IsClipboardFormatAvailable(15) }.is_ok() {
+                        let handle = unsafe { GetClipboardData(15) }?;
+                        let drop = HDROP(handle.0);
+                        let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+                        ensure!(count as usize <= MAX_FILES, "文件数量过多");
+                        let mut paths = Vec::with_capacity(count as usize);
+                        for i in 0..count {
+                            let size = unsafe { DragQueryFileW(drop, i, None) };
+                            ensure!(size > 0 && size < 32768, "无效的文件路径");
+                            let mut buf = vec![0u16; size as usize + 1];
+                            unsafe {
+                                DragQueryFileW(drop, i, Some(&mut buf));
+                            }
+                            paths.push(PathBuf::from(String::from_utf16(&buf[..size as usize])?));
+                        }
+                        Some(paths)
+                    } else {
+                        None
                     }
-                    stat.cbSize
                 };
+                if let Some(paths) = drop_paths {
+                    let mut items = Vec::new();
+                    for path in paths {
+                        ensure!(
+                            std::fs::symlink_metadata(&path)?.file_attributes() & 0x400 == 0,
+                            "不传输重解析点或链接"
+                        );
+                        let root = dunce::canonicalize(&path)?;
+                        let name = path
+                            .file_name()
+                            .ok_or_else(|| anyhow!("不能复制磁盘根目录"))?
+                            .to_string_lossy()
+                            .into_owned();
+                        collect_file(&root, &root, &name, &mut items)?;
+                    }
+                    return Ok(Arc::new(LocalFiles {
+                        items,
+                        object: None,
+                        relay: None,
+                    }));
+                }
+                // Virtual shell files (e.g., copied from inside a ZIP folder):
+                // acquire OLE IDataObject transiently only when needed.
+                let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
+                let medium = get_medium(
+                    &object,
+                    formats::register("FileGroupDescriptorW"),
+                    -1,
+                    TYMED_HGLOBAL.0 as u32,
+                )?;
+                let data = global_bytes(unsafe { medium.0.u.hGlobal })?;
+                let mut desc = parse_descriptors(&data)?;
+                for (index, desc) in desc.iter_mut().enumerate() {
+                    let start = 4 + index * 592;
+                    let flags = u32::from_le_bytes(data[start..start + 4].try_into().unwrap());
+                    if flags & 0x40 == 0 && desc.file_attributes & 0x10 == 0 {
+                        let content = get_medium(
+                            &object,
+                            formats::register("FileContents"),
+                            index as i32,
+                            (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32,
+                        )?;
+                        desc.file_size = if content.0.tymed == TYMED_HGLOBAL.0 as u32 {
+                            unsafe { GlobalSize(content.0.u.hGlobal) as u64 }
+                        } else {
+                            let stream = unsafe { content.0.u.pstm.as_ref().cloned() }
+                                .ok_or_else(|| anyhow!("文件流不可用"))?;
+                            let mut stat = STATSTG::default();
+                            unsafe {
+                                stream.Stat(&mut stat, STATFLAG_NONAME)?;
+                            }
+                            stat.cbSize
+                        };
+                    }
+                }
+                Ok(Arc::new(LocalFiles {
+                    items: desc
+                        .into_iter()
+                        .map(|desc| LocalFile {
+                            desc,
+                            path: None,
+                            root: None,
+                        })
+                        .collect(),
+                    object: Some(object),
+                    relay: None,
+                }))
             }
         }
-        Ok(Arc::new(LocalFiles {
-            items: desc
-                .into_iter()
-                .map(|desc| LocalFile {
-                    desc,
-                    path: None,
-                    root: None,
-                })
-                .collect(),
-            object: Some(object.clone()),
-        }))
     }
 }
 struct LocalFile {
@@ -1102,6 +1819,7 @@ fn file_summary<'a>(
 struct LocalFiles {
     items: Vec<LocalFile>,
     object: Option<IDataObject>,
+    relay: Option<Arc<RemoteOffer>>,
 }
 pub(super) fn safe_name(s: &str) -> bool {
     !s.is_empty()
@@ -1251,6 +1969,18 @@ impl LocalFiles {
             data.truncate(done);
             return Ok(data);
         }
+        if let Some(offer) = &self.relay {
+            let _busy = offer.enter_read()?;
+            return offer.session.read_file(
+                offer.epoch,
+                offer.task(),
+                r.list_index,
+                r.pos_offset,
+                n,
+                2,
+                || offer.valid().is_ok(),
+            );
+        }
         let source = self
             .object
             .as_ref()
@@ -1280,6 +2010,145 @@ impl LocalFiles {
         }
     }
 }
+fn spawn_relay_work(f: impl FnOnce() + Send + 'static) -> bool {
+    if RELAY_IN_FLIGHT
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONCURRENT_RELAYS).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return false;
+    }
+    struct RelaySlot;
+    impl Drop for RelaySlot {
+        fn drop(&mut self) {
+            RELAY_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("UU clipboard relay".into())
+        .spawn(move || {
+            let _slot = RelaySlot;
+            f();
+        });
+    if spawned.is_err() {
+        RELAY_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    true
+}
+
+fn finish_file_desc_list(
+    s: &Arc<Inner>,
+    epoch: u64,
+    id: i64,
+    task_id: u32,
+    result: Result<(Origin, Arc<LocalFiles>)>,
+) -> Result<()> {
+    match result {
+        Ok((origin, files)) => {
+            if files.items.is_empty() {
+                return s.emit(
+                    epoch,
+                    response(
+                        id,
+                        ClipboardResponseKind::FileDescListResponse(
+                            ClipboardFileDescriptorListResponse {
+                                task_id,
+                                segment_count: 0,
+                                err: 2,
+                            },
+                        ),
+                    ),
+                );
+            }
+            let inserted = STATE.with(|v| {
+                let mut v = v.borrow_mut();
+                let Some(v) = v.as_mut() else {
+                    return false;
+                };
+                if v.tasks.len() >= 32 {
+                    return false;
+                }
+                v.tasks.insert((s.id, task_id), (origin, files.clone()));
+                true
+            });
+            if !inserted {
+                return s.emit(
+                    epoch,
+                    response(
+                        id,
+                        ClipboardResponseKind::FileDescListResponse(
+                            ClipboardFileDescriptorListResponse {
+                                task_id,
+                                segment_count: 0,
+                                err: 2,
+                            },
+                        ),
+                    ),
+                );
+            }
+            // Stay below the SDK's 512 KiB message ceiling even with long UTF-8 names.
+            let mut segments = Vec::<Vec<ClipboardFileDescriptor>>::new();
+            let mut current = Vec::new();
+            let mut bytes = 0;
+            for item in &files.items {
+                let size = item.desc.encoded_len() + 8;
+                if current.len() == 1500 || bytes + size > 450000 {
+                    segments.push(std::mem::take(&mut current));
+                    bytes = 0;
+                }
+                // 线上发 Unix 秒（见 `wire_seconds`）：官方客户端按秒读，
+                // 而我们内部、以及给 Windows 的 FILEDESCRIPTORW 里都是 ticks。
+                let mut wire = item.desc.clone();
+                wire.last_write_time = wire_seconds(wire.last_write_time);
+                current.push(wire);
+                bytes += size;
+            }
+            if !current.is_empty() {
+                segments.push(current);
+            }
+            let mut messages = std::collections::VecDeque::new();
+            messages.push_back(response(
+                id,
+                ClipboardResponseKind::FileDescListResponse(ClipboardFileDescriptorListResponse {
+                    task_id,
+                    segment_count: segments.len() as u32,
+                    err: 1,
+                }),
+            ));
+            for (i, items) in segments.into_iter().enumerate() {
+                messages.push_back(request(
+                    s.next(),
+                    ClipboardRequestKind::DescSegment(ClipboardFileDescriptorSegment {
+                        task_id,
+                        segment_id: i as u32 + 1,
+                        file_descs: items,
+                    }),
+                ));
+            }
+            s.enqueue(Outbound::Packets(epoch, messages))?;
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(session = s.id, task_id, %error, "clipboard file desc list rejected");
+            s.emit(
+                epoch,
+                response(
+                    id,
+                    ClipboardResponseKind::FileDescListResponse(
+                        ClipboardFileDescriptorListResponse {
+                            task_id,
+                            segment_count: 0,
+                            err: 2,
+                        },
+                    ),
+                ),
+            )
+        }
+    }
+}
+
 fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Result<()> {
     match kind {
         ClipboardRequestKind::FormatDataAsk(ask) => {
@@ -1288,32 +2157,157 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Res
                     .as_ref()
                     .and_then(|v| v.published.get(&s.id).cloned())
             });
-            let result = (|| -> Result<Vec<u8>> {
+            let resolved = (|| -> Result<(Arc<LocalSource>, Format)> {
                 let (source, formats) = published.ok_or_else(|| anyhow!("原剪贴板已失效"))?;
+                if matches!(*source, LocalSource::Local { .. }) && s.outbound_blocked() {
+                    bail!("受保护窗口剪贴板已拦截");
+                }
                 let format = formats
                     .iter()
                     .find(|f| {
                         f.wire.id == ask.format_id
-                            && (ask.format_name.is_empty() || ask.format_name == f.wire.name)
+                            && (ask.format_name.is_empty()
+                                || f.wire.name.eq_ignore_ascii_case(&ask.format_name))
                     })
+                    .or_else(|| {
+                        (!ask.format_name.is_empty()).then(|| {
+                            formats
+                                .iter()
+                                .find(|f| f.wire.name.eq_ignore_ascii_case(&ask.format_name))
+                        })?
+                    })
+                    .cloned()
                     .ok_or_else(|| anyhow!("未发布该剪贴板格式"))?;
-                source.data(format, s.platform.load(Ordering::Acquire))
+                Ok((source, format))
             })();
-            match result {
-                Ok(data) if !data.is_empty() => {
-                    s.enqueue(Outbound::Blocks(epoch, id, ask.block_key, data))
+            match resolved {
+                Ok((source, format)) if matches!(*source, LocalSource::Relay { .. }) => {
+                    let LocalSource::Relay { offer, files } = source.as_ref() else {
+                        unreachable!();
+                    };
+                    let offer = offer.clone();
+                    let files = *files;
+                    let target = s.clone();
+                    let platform = s.platform.load(Ordering::Acquire);
+                    let block_key = ask.block_key.clone();
+                    let started = spawn_relay_work(move || {
+                        let result = (|| -> Result<Vec<u8>> {
+                            ensure!(!files, "文件数据必须通过文件请求获取");
+                            let data = offer.fetch_local(format.local)?;
+                            formats::convert(data, &format, platform, true)
+                        })();
+                        match result {
+                            Ok(data) if !data.is_empty() => {
+                                if let Err(error) = target.enqueue(Outbound::Blocks(
+                                    epoch,
+                                    id,
+                                    block_key.clone(),
+                                    data,
+                                )) {
+                                    tracing::debug!(
+                                        session = target.id,
+                                        %error,
+                                        "enqueueing relayed clipboard blocks failed"
+                                    );
+                                }
+                            }
+                            other => {
+                                if let Err(error) = other {
+                                    tracing::debug!(
+                                        session = target.id,
+                                        format_id = format.wire.id,
+                                        format_name = %format.wire.name,
+                                        %error,
+                                        "relayed clipboard format fetch failed"
+                                    );
+                                }
+                                let _ = target.emit(
+                                    epoch,
+                                    response(
+                                        id,
+                                        ClipboardResponseKind::FormatDataConfirm(
+                                            ClipboardFormatDataConfirm {
+                                                err: 2,
+                                                block_key,
+                                                block_count: 0,
+                                            },
+                                        ),
+                                    ),
+                                );
+                            }
+                        }
+                    });
+                    if started {
+                        Ok(())
+                    } else {
+                        tracing::warn!(session = s.id, "clipboard relay worker pool saturated");
+                        s.emit(
+                            epoch,
+                            response(
+                                id,
+                                ClipboardResponseKind::FormatDataConfirm(
+                                    ClipboardFormatDataConfirm {
+                                        err: 2,
+                                        block_key: ask.block_key,
+                                        block_count: 0,
+                                    },
+                                ),
+                            ),
+                        )
+                    }
                 }
-                _ => s.emit(
-                    epoch,
-                    response(
-                        id,
-                        ClipboardResponseKind::FormatDataConfirm(ClipboardFormatDataConfirm {
-                            err: 2,
-                            block_key: ask.block_key,
-                            block_count: 0,
-                        }),
-                    ),
-                ),
+                Ok((source, format)) => {
+                    let result = source.data(&format, s.platform.load(Ordering::Acquire));
+                    match result {
+                        Ok(data) if !data.is_empty() => {
+                            s.enqueue(Outbound::Blocks(epoch, id, ask.block_key, data))
+                        }
+                        other => {
+                            if let Err(error) = other {
+                                tracing::debug!(
+                                    session = s.id,
+                                    format_id = ask.format_id,
+                                    format_name = %ask.format_name,
+                                    %error,
+                                    "local clipboard format read failed"
+                                );
+                            }
+                            s.emit(
+                                epoch,
+                                response(
+                                    id,
+                                    ClipboardResponseKind::FormatDataConfirm(
+                                        ClipboardFormatDataConfirm {
+                                            err: 2,
+                                            block_key: ask.block_key,
+                                            block_count: 0,
+                                        },
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        session = s.id,
+                        format_id = ask.format_id,
+                        format_name = %ask.format_name,
+                        %error,
+                        "clipboard format ask rejected"
+                    );
+                    s.emit(
+                        epoch,
+                        response(
+                            id,
+                            ClipboardResponseKind::FormatDataConfirm(ClipboardFormatDataConfirm {
+                                err: 2,
+                                block_key: ask.block_key,
+                                block_count: 0,
+                            }),
+                        ),
+                    )
+                }
             }
         }
         ClipboardRequestKind::FileDescListRequest(r) => {
@@ -1322,145 +2316,176 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Res
                     .as_ref()
                     .and_then(|v| v.published.get(&s.id).map(|p| p.0.clone()))
             });
+            let explicit = STATE.with(|v| {
+                let mut v = v.borrow_mut();
+                let v = v.as_mut().unwrap();
+                if let Some((origin, files)) = v.tasks.get(&(s.id, r.task_id)) {
+                    return Some(Ok((*origin, files.clone())));
+                }
+                v.drag_sources.remove(&s.id).map(|(files, ticket)| {
+                    if !ticket.valid() {
+                        if r.task_id != 0 && v.tasks.len() < 32 {
+                            v.tasks.insert(
+                                (s.id, r.task_id),
+                                (
+                                    Origin::Drag,
+                                    Arc::new(LocalFiles {
+                                        items: Vec::new(),
+                                        object: None,
+                                        relay: None,
+                                    }),
+                                ),
+                            );
+                        } else if r.task_id != 0 {
+                            v.drag_sources.insert(s.id, (files, ticket));
+                        }
+                        bail!("拖放文件提议已失效");
+                    }
+                    ticket.handed_off();
+                    Ok((Origin::Drag, files))
+                })
+            });
+            if explicit.is_none()
+                && s.file_allowed()
+                && let Some(src) = &source
+                && let LocalSource::Relay { offer, files: true } = src.as_ref()
+            {
+                let offer = offer.clone();
+                let weak = Arc::downgrade(s);
+                let task_id = r.task_id;
+                let started = spawn_relay_work(move || {
+                    let result = offer.list().map_err(|e| e.to_string());
+                    let _ = post(Command::RelayFilesReady {
+                        session: weak,
+                        epoch,
+                        id,
+                        task_id,
+                        offer,
+                        result,
+                    });
+                });
+                if started {
+                    return Ok(());
+                }
+                return finish_file_desc_list(
+                    s,
+                    epoch,
+                    id,
+                    r.task_id,
+                    Err(anyhow!("剪贴板中继队列繁忙")),
+                );
+            }
             let result = (|| -> Result<(Origin, Arc<LocalFiles>)> {
                 ensure!(s.file_allowed(), "文件剪贴板已关闭");
-                let explicit = STATE.with(|v| {
-                    let mut v = v.borrow_mut();
-                    let v = v.as_mut().unwrap();
-                    if let Some((origin, files)) = v.tasks.get(&(s.id, r.task_id)) {
-                        return Some(Ok((*origin, files.clone())));
-                    }
-                    v.drag_sources.remove(&s.id).map(|(files, ticket)| {
-                        if !ticket.valid() {
-                            if r.task_id != 0 && v.tasks.len() < 32 {
-                                v.tasks.insert(
-                                    (s.id, r.task_id),
-                                    (
-                                        Origin::Drag,
-                                        Arc::new(LocalFiles {
-                                            items: Vec::new(),
-                                            object: None,
-                                        }),
-                                    ),
-                                );
-                            } else if r.task_id != 0 {
-                                v.drag_sources.insert(s.id, (files, ticket));
-                            }
-                            bail!("拖放文件提议已失效");
-                        }
-                        ticket.handed_off();
-                        Ok((Origin::Drag, files))
-                    })
-                });
                 let (origin, files) = match explicit {
                     Some(files) => files?,
-                    None => (
-                        Origin::Clipboard,
-                        source
-                            .ok_or_else(|| anyhow!("原文件剪贴板已失效"))?
-                            .files()?,
-                    ),
+                    None => {
+                        let src = source.ok_or_else(|| anyhow!("原文件剪贴板已失效"))?;
+                        if matches!(*src, LocalSource::Local { .. }) && s.outbound_blocked() {
+                            bail!("受保护窗口文件剪贴板已拦截");
+                        }
+                        (Origin::Clipboard, src.files()?)
+                    }
                 };
                 ensure!(!files.items.is_empty(), "文件列表为空");
                 Ok((origin, files))
             })();
-            match result {
-                Ok((origin, files)) => {
-                    let inserted = STATE.with(|v| {
-                        let mut v = v.borrow_mut();
-                        let v = v.as_mut().unwrap();
-                        if v.tasks.len() >= 32 {
-                            return false;
+            finish_file_desc_list(s, epoch, id, r.task_id, result)
+        }
+        ClipboardRequestKind::FileContentsRequest(r) => {
+            let entry = STATE.with(|v| {
+                v.borrow()
+                    .as_ref()
+                    .and_then(|v| v.tasks.get(&(s.id, r.task_id)).cloned())
+            });
+            if let Some((_, files)) = &entry
+                && let Some(offer) = &files.relay
+                && s.file_allowed()
+            {
+                let item = files.items.get(r.list_index as usize).map(|f| {
+                    (f.desc.file_size, f.desc.file_attributes)
+                });
+                let offer = offer.clone();
+                let target = s.clone();
+                let started = spawn_relay_work(move || {
+                    let result = (|| -> Result<Vec<u8>> {
+                        ensure!(target.file_allowed(), "文件剪贴板已关闭");
+                        let (file_size, file_attributes) =
+                            item.ok_or_else(|| anyhow!("无效的文件索引"))?;
+                        ensure!(r.requested_len as usize <= FILE_BLOCK, "文件读取请求过大");
+                        if r.flags == 1 {
+                            return Ok(file_size.to_le_bytes().to_vec());
                         }
-                        v.tasks.insert((s.id, r.task_id), (origin, files.clone()));
-                        true
-                    });
-                    if !inserted {
-                        return s.emit(
-                            epoch,
-                            response(
-                                id,
-                                ClipboardResponseKind::FileDescListResponse(
-                                    ClipboardFileDescriptorListResponse {
-                                        task_id: r.task_id,
-                                        segment_count: 0,
-                                        err: 2,
-                                    },
-                                ),
-                            ),
+                        ensure!(
+                            r.flags == 2 && file_attributes & 0x10 == 0,
+                            "无效的文件读取类型"
                         );
-                    }
-                    // Stay below the SDK's 512 KiB message ceiling even with long UTF-8 names.
-                    let mut segments = Vec::<Vec<ClipboardFileDescriptor>>::new();
-                    let mut current = Vec::new();
-                    let mut bytes = 0;
-                    for item in &files.items {
-                        let size = item.desc.encoded_len() + 8;
-                        if current.len() == 1500 || bytes + size > 450000 {
-                            segments.push(std::mem::take(&mut current));
-                            bytes = 0;
+                        let n = (r.requested_len as u64)
+                            .min(file_size.saturating_sub(r.pos_offset))
+                            as usize;
+                        let _busy = offer.enter_read()?;
+                        offer.session.read_file(
+                            offer.epoch,
+                            offer.task(),
+                            r.list_index,
+                            r.pos_offset,
+                            n,
+                            2,
+                            || offer.valid().is_ok(),
+                        )
+                    })();
+                    let (err, data) = match result {
+                        Ok(data) => (1, data),
+                        Err(error) => {
+                            tracing::debug!(%error, "relayed clipboard file read rejected");
+                            (2, Vec::new())
                         }
-                        // 线上发 Unix 秒（见 `wire_seconds`）：官方客户端按秒读，
-                        // 而我们内部、以及给 Windows 的 FILEDESCRIPTORW 里都是 ticks。
-                        let mut wire = item.desc.clone();
-                        wire.last_write_time = wire_seconds(wire.last_write_time);
-                        current.push(wire);
-                        bytes += size;
-                    }
-                    if !current.is_empty() {
-                        segments.push(current);
-                    }
-                    let mut messages = std::collections::VecDeque::new();
-                    messages.push_back(response(
-                        id,
-                        ClipboardResponseKind::FileDescListResponse(
-                            ClipboardFileDescriptorListResponse {
-                                task_id: r.task_id,
-                                segment_count: segments.len() as u32,
-                                err: 1,
-                            },
+                    };
+                    let _ = target.emit(
+                        epoch,
+                        response(
+                            id,
+                            ClipboardResponseKind::FileContentsResponse(
+                                ClipboardFileContentsResponse {
+                                    task_id: r.task_id,
+                                    err,
+                                    data,
+                                    pos_offset: r.pos_offset,
+                                    list_index: r.list_index,
+                                },
+                            ),
                         ),
-                    ));
-                    for (i, items) in segments.into_iter().enumerate() {
-                        messages.push_back(request(
-                            s.next(),
-                            ClipboardRequestKind::DescSegment(ClipboardFileDescriptorSegment {
-                                task_id: r.task_id,
-                                segment_id: i as u32 + 1,
-                                file_descs: items,
-                            }),
-                        ));
-                    }
-                    s.enqueue(Outbound::Packets(epoch, messages))?;
-                    Ok(())
+                    );
+                });
+                if started {
+                    return Ok(());
                 }
-                Err(_) => s.emit(
+                return s.emit(
                     epoch,
                     response(
                         id,
-                        ClipboardResponseKind::FileDescListResponse(
-                            ClipboardFileDescriptorListResponse {
+                        ClipboardResponseKind::FileContentsResponse(
+                            ClipboardFileContentsResponse {
                                 task_id: r.task_id,
-                                segment_count: 0,
                                 err: 2,
+                                data: Vec::new(),
+                                pos_offset: r.pos_offset,
+                                list_index: r.list_index,
                             },
                         ),
                     ),
-                ),
+                );
             }
-        }
-        ClipboardRequestKind::FileContentsRequest(r) => {
-            let files = STATE.with(|v| {
-                v.borrow()
-                    .as_ref()
-                    .and_then(|v| v.tasks.get(&(s.id, r.task_id)).map(|(_, f)| f.clone()))
-            });
-            let result = if s.file_allowed() {
-                files
-                    .ok_or_else(|| anyhow!("文件任务已失效"))
-                    .and_then(|f| f.read(&r))
-            } else {
+            let result = if !s.file_allowed() {
                 Err(anyhow!("文件剪贴板已关闭"))
+            } else if let Some((origin, files)) = entry {
+                if origin == Origin::Clipboard && s.outbound_blocked() {
+                    Err(anyhow!("受保护窗口文件剪贴板已拦截"))
+                } else {
+                    files.read(&r)
+                }
+            } else {
+                Err(anyhow!("文件任务已失效"))
             };
             let (err, data) = match result {
                 Ok(data) => (1, data),
@@ -1561,6 +2586,11 @@ fn descriptor_bytes(items: &[ClipboardFileDescriptor]) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+type InFlightSlot = (
+    std::thread::ThreadId,
+    Arc<(Mutex<Option<Result<Vec<u8>, String>>>, Condvar)>,
+);
+
 pub(super) struct RemoteOffer {
     file_operation: bool,
     failure: Mutex<Option<String>>,
@@ -1573,6 +2603,7 @@ pub(super) struct RemoteOffer {
     reading: Mutex<()>,
     read_owner: Mutex<Option<std::thread::ThreadId>>,
     cached: Mutex<HashMap<u32, Vec<u8>>>,
+    in_flight: Mutex<HashMap<u32, InFlightSlot>>,
     dragging: AtomicBool,
     objects: AtomicU32,
     streams: AtomicU32,
@@ -1662,6 +2693,13 @@ fn data_object(offer: Arc<RemoteOffer>) -> IDataObject {
 impl RemoteOffer {
     fn cancel(&self) {
         self.alive.store(false, Ordering::Release);
+        for (_, (_, slot)) in lock(&self.in_flight).drain() {
+            let mut val = lock(&slot.0);
+            if val.is_none() {
+                *val = Some(Err("剪贴板来源已失效".into()));
+            }
+            slot.1.notify_all();
+        }
         let task = self.task.swap(0, Ordering::AcqRel);
         if task != 0 {
             let _ = self.session.enqueue(Outbound::Cleanup(request(
@@ -1687,6 +2725,93 @@ impl RemoteOffer {
             .task
             .compare_exchange(0, task, Ordering::AcqRel, Ordering::Acquire);
         self.task.load(Ordering::Acquire)
+    }
+    fn fetch_local(&self, local_id: u32) -> Result<Vec<u8>> {
+        self.valid()?;
+        if let Some(v) = lock(&self.cached).get(&local_id).cloned() {
+            record_inbound_echo(local_id, &v);
+            return Ok(v);
+        }
+        let current_thread = std::thread::current().id();
+        let existing = {
+            let mut map = lock(&self.in_flight);
+            if let Some((owner, slot)) = map.get(&local_id) {
+                if *owner == current_thread {
+                    bail!("剪贴板格式正在当前线程读取中");
+                }
+                Some(slot.clone())
+            } else {
+                let slot = Arc::new((Mutex::new(None), Condvar::new()));
+                map.insert(local_id, (current_thread, slot));
+                None
+            }
+        };
+        if let Some(slot) = existing {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(result) = lock(&slot.0).clone() {
+                    return result.map_err(anyhow::Error::msg);
+                }
+                self.valid()?;
+                ensure!(Instant::now() < deadline, "等待远端剪贴板内容超时");
+                pump();
+                let guard = lock(&slot.0);
+                if guard.is_none() {
+                    drop(slot.1.wait_timeout(guard, Duration::from_millis(5)));
+                }
+            }
+        }
+        struct InFlightGuard<'a> {
+            offer: &'a RemoteOffer,
+            local_id: u32,
+            completed: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed
+                    && let Some((_, slot)) = lock(&self.offer.in_flight).remove(&self.local_id)
+                {
+                    let mut val = lock(&slot.0);
+                    if val.is_none() {
+                        *val = Some(Err("剪贴板获取中断".into()));
+                    }
+                    slot.1.notify_all();
+                }
+            }
+        }
+        let mut guard = InFlightGuard {
+            offer: self,
+            local_id,
+            completed: false,
+        };
+        let result = (|| -> Result<Vec<u8>> {
+            let f = self
+                .formats
+                .iter()
+                .find(|f| f.local == local_id)
+                .ok_or_else(|| anyhow!("远端未提供该剪贴板格式"))?;
+            let data = self
+                .session
+                .data(self.epoch, &f.wire)
+                .and_then(|d| {
+                    formats::convert(d, f, self.session.platform.load(Ordering::Acquire), false)
+                })?;
+            self.valid()?;
+            {
+                let mut cache = lock(&self.cached);
+                if cache.values().map(Vec::len).sum::<usize>() + data.len() <= MAX_DATA {
+                    cache.insert(local_id, data.clone());
+                }
+            }
+            record_inbound_echo(local_id, &data);
+            Ok(data)
+        })();
+        guard.completed = true;
+        if let Some((_, slot)) = lock(&self.in_flight).remove(&local_id) {
+            *lock(&slot.0) = Some(result.as_ref().cloned().map_err(|e| e.to_string()));
+            slot.1.notify_all();
+        }
+        result
     }
     fn list(&self) -> Result<Vec<ClipboardFileDescriptor>> {
         self.valid()?;
@@ -1804,6 +2929,7 @@ impl IDataObjectAsyncCapability_Impl for RemoteData_Impl {
 }
 impl IDataObject_Impl for RemoteData_Impl {
     fn GetData(&self, p: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        let _render = RenderGuard::new();
         self.QueryGetData(p).ok()?;
         let f = unsafe { &*p };
         self.offer.valid().map_err(com_error)?;
@@ -1867,42 +2993,30 @@ impl IDataObject_Impl for RemoteData_Impl {
                 pUnkForRelease: ManuallyDrop::new(None),
             });
         }
-        let data = if id == formats::register("FileGroupDescriptorW") {
+        let mut data = if id == formats::register("FileGroupDescriptorW") {
             descriptor_bytes(&self.offer.list().map_err(com_error)?).map_err(com_error)?
         } else {
-            let cache = lock(&self.offer.cached).get(&id).cloned();
-            if let Some(v) = cache {
-                v
-            } else {
-                let f = self
-                    .offer
-                    .formats
-                    .iter()
-                    .find(|f| f.local == id)
-                    .ok_or_else(|| windows::core::Error::from(DV_E_FORMATETC))?;
-                let data = self
-                    .offer
-                    .session
-                    .data(self.offer.epoch, &f.wire)
-                    .and_then(|d| {
-                        formats::convert(
-                            d,
-                            f,
-                            self.offer.session.platform.load(Ordering::Acquire),
-                            false,
-                        )
-                    })
-                    .map_err(com_error)?;
-                self.offer.valid().map_err(com_error)?;
-                {
-                    let mut cache = lock(&self.offer.cached);
-                    if cache.values().map(Vec::len).sum::<usize>() + data.len() <= MAX_DATA {
-                        cache.insert(id, data.clone());
-                    }
+            if !self.offer.formats.iter().any(|f| f.local == id) {
+                return Err(DV_E_FORMATETC.into());
+            }
+            match self.offer.fetch_local(id) {
+                Ok(v) => v,
+                Err(error) => {
+                    tracing::debug!(format_id = id, %error, "remote clipboard GetData failed");
+                    return Err(com_error(error));
                 }
-                data
             }
         };
+        if id == 13 {
+            if data.len() % 2 == 1 {
+                data.push(0);
+            }
+            if !data.ends_with(&[0, 0]) {
+                data.extend_from_slice(&[0, 0]);
+            }
+        } else if matches!(id, 1 | 7) && !data.ends_with(&[0]) {
+            data.push(0);
+        }
         if matches!(id, 14 | 0x8e) {
             let metafile = unsafe { SetEnhMetaFileBits(&data) };
             if metafile.is_invalid() {
@@ -2155,6 +3269,7 @@ impl Drop for RemoteStream {
 }
 impl ISequentialStream_Impl for RemoteStream_Impl {
     fn Read(&self, p: *mut std::ffi::c_void, length: u32, read: *mut u32) -> HRESULT {
+        let _render = RenderGuard::new();
         if !read.is_null() {
             unsafe {
                 *read = 0;
