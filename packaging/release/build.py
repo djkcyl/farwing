@@ -21,7 +21,7 @@ import time
 import zipfile
 from pathlib import Path
 
-VERSION = '0.2.4'
+VERSION = '0.2.5'
 root = Path(__file__).resolve().parents[2]
 here = root / 'packaging/release'
 
