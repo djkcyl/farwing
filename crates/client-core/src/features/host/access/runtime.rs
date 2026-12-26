@@ -82,7 +82,7 @@ impl<W> Ownership<W> {
             allow_control: self.access.allowed(),
             encoding: self.encoding,
             audio_device: selection.device.clone(),
-            excluded_audio_app: selection.excluded_app.clone(),
+            audio_apps: selection.apps.clone(),
             audio_defaults: self.audio_defaults,
             audio_quality: self.audio_quality,
             clipboard: self.clipboard,
@@ -103,7 +103,7 @@ impl<W> Ownership<W> {
         self.encoding = settings.encoding;
         self.audio_selection.send_replace(audio::Selection {
             device: settings.audio_device,
-            excluded_app: settings.excluded_audio_app,
+            apps: settings.audio_apps,
         });
         self.audio_defaults = settings.audio_defaults;
         self.audio_quality = settings.audio_quality;

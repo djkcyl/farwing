@@ -29,7 +29,7 @@ impl Backend for Memory {
     type Devices = ();
     type Endpoint = &'static str;
     type Capture = Samples;
-    type Exclusion = ();
+    type Route = ();
     const INCLUDE_ALL: () = ();
 
     fn sent(_: &()) -> u64 {
@@ -47,10 +47,10 @@ impl Backend for Memory {
     fn id(endpoint: &Self::Endpoint) -> &str {
         endpoint
     }
-    fn name(endpoint: &Self::Endpoint) -> String {
+    fn source_name(endpoint: &Self::Endpoint, _: &Self::Route) -> String {
         endpoint.to_string()
     }
-    fn exclusion(_: &Selection, _: bool) -> Result<()> {
+    fn route(_: &Selection, _: bool) -> Result<()> {
         Ok(())
     }
     fn subscribe(_: &Self::Endpoint, _: (), samples: Samples) -> Result<Samples> {
@@ -130,7 +130,7 @@ fn forwarding_and_reconnect_close_the_old_capture_generation() -> Result<()> {
     audio.follow_forwarding(flags.clone());
     let origin = Instant::now();
     let generation = audio.0.generation.load(Ordering::Acquire);
-    let capture = audio.open(&"test", (), generation, origin)?;
+    let capture = audio.open(&"test", &(), generation, origin)?;
     let block = [0.25; BLOCK * 2];
     capture(block, origin);
     capture(block, origin + Duration::from_millis(12));

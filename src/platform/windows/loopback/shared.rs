@@ -5,21 +5,24 @@ use super::{Capture, Endpoint, Samples};
 use anyhow::Result;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-/// What a desktop sound capture leaves out of what it records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Leave {
-    Nothing,
-    /// Windows excludes one tree. For a third-party app, Farwing calls
-    /// can still be removed using the call playback reference.
-    Process { pid: u32, cancel_calls: bool },
-    /// The call this device plays, taken out of the endpoint's recording
-    /// (where Windows cannot leave a process out, §9.3).
-    Calls,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Device,
+    /// Windows can leave out the device center's process tree directly.
+    WithoutControlCenter(u32),
+    /// Remove calls using the playback reference on this endpoint (§9.3).
+    SuppressCalls,
+    #[cfg(feature = "host")]
+    Applications {
+        mode: farwing_client_core::features::host::audio::AudioMode,
+        names: std::collections::BTreeSet<String>,
+        cancel_calls: bool,
+    },
 }
 
 struct Hub {
     endpoint: String,
-    leave: Leave,
+    route: Route,
     subscribers: Mutex<Vec<(u64, Samples)>>,
     capture: Mutex<Option<Source>>,
     calls: Mutex<Option<crate::platform::windows::call_sound::Reader>>,
@@ -28,7 +31,6 @@ struct Hub {
 /// What a hub captures.
 enum Source {
     Endpoint(Capture),
-    /// Everything the processes but one tree play.
     Processes(crate::platform::windows::process_loopback::Capture),
 }
 
@@ -69,16 +71,15 @@ pub(crate) struct Subscription {
     hub: Arc<Hub>,
 }
 
-/// Receive `samples` from `endpoint`'s capture, opening it if this is the
-/// first subscriber (or the shared one failed), without what `leave` names.
-pub(crate) fn subscribe(endpoint: &Endpoint, leave: Leave, samples: Samples) -> Result<Subscription> {
+/// Reuse the same mix for all viewers of this endpoint and route.
+pub(crate) fn subscribe(endpoint: &Endpoint, route: Route, samples: Samples) -> Result<Subscription> {
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut hubs = lock(&HUBS);
     hubs.retain(|hub| hub.strong_count() > 0);
     if let Some(hub) = hubs
         .iter()
         .filter_map(Weak::upgrade)
-        .find(|hub| hub.endpoint == endpoint.id && hub.leave == leave && hub.healthy())
+        .find(|hub| hub.endpoint == endpoint.id && hub.route == route && hub.healthy())
     {
         lock(&hub.subscribers).push((id, samples));
         tracing::debug!(subscribers = lock(&hub.subscribers).len(), "desktop audio capture shared");
@@ -86,11 +87,11 @@ pub(crate) fn subscribe(endpoint: &Endpoint, leave: Leave, samples: Samples) -> 
     }
     let hub = Arc::new(Hub {
         endpoint: endpoint.id.clone(),
-        leave,
+        route: route.clone(),
         subscribers: Mutex::new(vec![(id, samples)]),
         capture: Mutex::new(None),
         calls: Mutex::new(
-            (leave == Leave::Calls).then(|| crate::platform::windows::call_sound::Reader::new(&endpoint.id)),
+            (route == Route::SuppressCalls).then(|| crate::platform::windows::call_sound::Reader::new(&endpoint.id)),
         ),
     });
     let weak = Arc::downgrade(&hub);
@@ -107,16 +108,20 @@ pub(crate) fn subscribe(endpoint: &Endpoint, leave: Leave, samples: Samples) -> 
             subscriber(block, at);
         }
     });
-    let capture = match leave {
-        Leave::Process { pid, cancel_calls } => {
+    let capture = match route {
+        Route::WithoutControlCenter(pid) => {
             use crate::platform::windows::process_loopback::{Capture as Processes, Target};
-            tracing::info!(pid, cancel_calls, "desktop audio excludes a process tree");
-            Source::Processes(Processes::start(Target::AllBut(pid), cancel_calls, move |block| {
+            tracing::info!(pid, "desktop audio excludes a process tree");
+            Source::Processes(Processes::start(Target::AllBut(pid), move |block| {
                 deliver(*block, std::time::Instant::now())
             })?)
         }
-        Leave::Nothing | Leave::Calls => {
-            if leave == Leave::Calls {
+        #[cfg(feature = "host")]
+        Route::Applications { mode, names, cancel_calls } => {
+            Source::Processes(super::filtered::start(mode, names, cancel_calls, deliver)?)
+        }
+        Route::Device | Route::SuppressCalls => {
+            if route == Route::SuppressCalls {
                 tracing::info!("desktop audio takes out this device's calls");
             }
             Source::Endpoint(super::open(endpoint, deliver)?)

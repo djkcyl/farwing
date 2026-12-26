@@ -1,99 +1,245 @@
 use super::*;
+use crate::features::host::audio::{
+    Application, AudioApps, AudioMode, Inventory, Selection, mode_label,
+};
 use crate::i18n::t;
 
 /// The session limit and forwarding mode dropdowns share one width.
 const LIMIT_COMBO_WIDTH: f32 = 200.0;
 const AUDIO_APP_MENU_HEIGHT: f32 = 320.0;
+const AUDIO_APP_MENU_WIDTH: f32 = 354.0;
+
+#[derive(Default)]
+pub(super) struct AudioAppMenu {
+    search: String,
+    selected_only: bool,
+}
+
+fn audio_capture_settings(
+    ui: &mut egui::Ui,
+    selection: &mut Selection,
+    inventory: &Inventory,
+    menu: &mut AudioAppMenu,
+) {
+    let text = &t().settings;
+    let hint = if inventory.applications.is_some() {
+        text.audio_mode_hint
+    } else if let Some(error) = inventory.error.as_deref() {
+        error
+    } else if inventory.updated.is_none() {
+        text.reading_devices
+    } else {
+        t().system.audio_app_unavailable
+    };
+    let mode = &mut selection.apps.mode;
+    form_row(ui, text.audio_capture_mode, hint, |ui| {
+        egui::ComboBox::from_id_salt("host-audio-mode")
+            .width(238.0)
+            .selected_text(mode_label(*mode))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(mode, AudioMode::System, mode_label(AudioMode::System));
+                ui.add_enabled_ui(inventory.applications.is_some(), |ui| {
+                    for choice in [AudioMode::Exclude, AudioMode::Only] {
+                        ui.selectable_value(mode, choice, mode_label(choice));
+                    }
+                });
+            });
+    });
+    if *mode != AudioMode::System {
+        audio_app_picker(ui, &mut selection.apps, inventory, menu);
+        return;
+    }
+    let original_device = selection.device.clone();
+    let selected_device = &mut selection.device;
+    let selected_name = match original_device.as_ref() {
+        None => text.system_default_device.to_owned(),
+        Some(device) => inventory
+            .devices
+            .iter()
+            .find(|d| d.id == device.id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| {
+                if inventory.updated.is_some() && inventory.error.is_none() {
+                    (text.device_disconnected)(&device.name)
+                } else {
+                    device.name.clone()
+                }
+            }),
+    };
+    form_row(ui, text.audio_capture_device, "", |ui| {
+        egui::ComboBox::from_id_salt("host-audio-device")
+            .width(238.0)
+            .truncate()
+            .selected_text(&selected_name)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected_device, None, text.system_default_device);
+                for device in &inventory.devices {
+                    ui.push_id(&device.id, |ui| {
+                        let chosen = selected_device.as_ref().is_some_and(|d| d.id == device.id);
+                        if ui.selectable_label(chosen, &device.name).clicked() {
+                            *selected_device = Some(device.clone());
+                        }
+                    });
+                }
+                if let Some(device) = original_device.as_ref()
+                    && !inventory.devices.iter().any(|d| d.id == device.id)
+                {
+                    ui.add_enabled(false, egui::Label::new(&selected_name));
+                }
+                if let Some(error) = &inventory.error {
+                    ui.colored_label(RED, error);
+                } else if inventory.pending && inventory.updated.is_none() {
+                    ui.label(text.reading_devices);
+                } else if inventory.devices.is_empty() {
+                    ui.label(text.no_playback_devices);
+                }
+            });
+    });
+}
 
 fn audio_app_picker(
     ui: &mut egui::Ui,
-    selection: &mut crate::features::host::audio::Selection,
-    inventory: &crate::features::host::audio::Inventory,
-    search: &mut String,
+    apps: &mut AudioApps,
+    inventory: &Inventory,
+    menu: &mut AudioAppMenu,
 ) {
     let text = &t().settings;
-    let apps = inventory.applications.as_deref();
-    let selected = selection.excluded_app.as_deref();
-    let current =
-        selected.and_then(|name| apps?.iter().find(|app| app.name.eq_ignore_ascii_case(name)));
-    let hint = if selection.device.is_some() {
-        text.exclude_app_default
-    } else if inventory.updated.is_none() {
-        text.reading_devices
-    } else if apps.is_none() {
-        t().system.audio_app_unavailable
-    } else if current.is_some_and(|app| app.multiple) {
-        t().system.audio_app_multiple
-    } else if selected.is_some() && current.is_none() {
-        text.exclude_app_waiting
+    let running = inventory.applications.as_deref().unwrap_or_default();
+    let selected = apps.selected().unwrap();
+    let chosen = |name: &str| selected.iter().find(|s| s.eq_ignore_ascii_case(name));
+    let only = apps.mode == AudioMode::Only;
+    let label = if only {
+        text.audio_apps_only
     } else {
-        text.exclude_app_hint
+        text.audio_apps_exclude
     };
-    let available = selection.device.is_none() && apps.is_some();
-    let enabled = available || selected.is_some();
-    form_row(ui, text.exclude_app_audio, hint, |ui| {
-        ui.add_enabled_ui(enabled, |ui| {
-            let popup = egui::ComboBox::from_id_salt("host-excluded-audio-app")
-                .width(238.0)
-                .height(AUDIO_APP_MENU_HEIGHT)
-                .truncate()
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .selected_text(selection.excluded_app.as_deref().unwrap_or(t().common.none))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(selection.excluded_app.is_none(), t().common.none)
-                        .clicked()
-                    {
-                        selection.excluded_app = None;
-                        ui.close();
+    let hint = if selected.is_empty() {
+        if only {
+            text.audio_apps_silent
+        } else {
+            text.audio_apps_unfiltered
+        }
+    } else if only && !running.iter().any(|app| chosen(&app.name).is_some()) {
+        text.audio_apps_waiting
+    } else if !only
+        && (selected.len() > 1
+            || running
+                .iter()
+                .any(|app| app.multiple && chosen(&app.name).is_some()))
+    {
+        text.audio_apps_exclude_hint
+    } else {
+        text.audio_apps_hint
+    };
+    let summary = match selected.len() {
+        0 => t().common.none.to_owned(),
+        1 => selected.first().unwrap().clone(),
+        count => (text.audio_apps_selected)(count),
+    };
+    form_row(ui, label, hint, |ui| {
+        let popup = egui::ComboBox::from_id_salt("host-audio-apps")
+            .width(238.0)
+            .height(AUDIO_APP_MENU_HEIGHT)
+            .truncate()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .selected_text(summary)
+            .show_ui(ui, |ui| menu.show(ui, apps, running));
+        if popup.inner.is_none() {
+            *menu = AudioAppMenu::default();
+        }
+    });
+}
+
+impl AudioAppMenu {
+    fn show(&mut self, ui: &mut egui::Ui, apps: &mut AudioApps, running: &[Application]) {
+        let text = &t().settings;
+        let selected = apps.selected().unwrap().clone();
+        // Keep search and actions fixed even when only one result is visible.
+        ui.set_min_height(AUDIO_APP_MENU_HEIGHT);
+        ui.set_width(AUDIO_APP_MENU_WIDTH);
+        ui.add(
+            singleline_input(&mut self.search)
+                .hint_text(text.audio_apps_search)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal(|ui| {
+            if selected.is_empty() {
+                self.selected_only = false;
+            }
+            ui.add_enabled_ui(!selected.is_empty(), |ui| {
+                let count = (text.audio_apps_filter)(selected.len());
+                if ui.toggle_value(&mut self.selected_only, count).clicked() {
+                    self.search.clear();
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(t().common.done).clicked() {
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !selected.is_empty(),
+                        egui::Button::new(text.audio_apps_clear),
+                    )
+                    .clicked()
+                {
+                    for name in &selected {
+                        apps.select(name, false);
                     }
-                    if !available {
+                    self.selected_only = false;
+                }
+            });
+        });
+        let query = self.search.trim().to_ascii_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt(("host-audio-results", self.selected_only))
+            .max_height(AUDIO_APP_MENU_HEIGHT - 94.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                let mut found = false;
+                let mut row = |name: &str, state: &str| {
+                    let saved = selected.iter().find(|s| s.eq_ignore_ascii_case(name));
+                    if (self.selected_only && saved.is_none())
+                        || !name.to_ascii_lowercase().contains(&query)
+                    {
                         return;
                     }
-                    // The popup's previous height limits the next scroll area.
-                    // Keep a short search from permanently shrinking the list.
-                    ui.set_min_height(AUDIO_APP_MENU_HEIGHT);
-                    ui.add(
-                        singleline_input(search)
-                            .hint_text(text.exclude_app_search)
-                            .desired_width(222.0),
-                    );
-                    let query = search.trim().to_ascii_lowercase();
-                    let mut found = false;
-                    for app in apps.unwrap_or_default() {
-                        if !query.is_empty() && !app.name.to_ascii_lowercase().contains(&query) {
-                            continue;
-                        }
-                        found = true;
-                        let label = if app.multiple {
-                            format!("{} · {}", app.name, text.exclude_app_multiple)
-                        } else if app.playing {
-                            format!("{} · {}", app.name, text.exclude_app_playing)
-                        } else {
-                            app.name.clone()
-                        };
-                        let chosen = selection
-                            .excluded_app
-                            .as_ref()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(&app.name));
-                        if ui
-                            .add_enabled_ui(!app.multiple, |ui| ui.selectable_label(chosen, label))
-                            .inner
-                            .clicked()
-                        {
-                            selection.excluded_app = Some(app.name.clone());
-                            ui.close();
-                        }
+                    found = true;
+                    let mut checked = saved.is_some();
+                    let label = if state.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{name} · {state}")
+                    };
+                    let response = ui.push_id(name, |ui| ui.checkbox(&mut checked, label));
+                    if response.inner.on_hover_text(name).changed() {
+                        apps.select(saved.map_or(name, String::as_str), checked);
                     }
-                    if !found {
-                        ui.label(text.exclude_app_empty);
+                };
+                for name in &selected {
+                    if !running
+                        .iter()
+                        .any(|app| app.name.eq_ignore_ascii_case(name))
+                    {
+                        row(name, text.audio_apps_offline);
                     }
-                });
-            if popup.inner.is_none() {
-                search.clear();
-            }
-        });
-    });
+                }
+                for app in running {
+                    let state = if app.multiple {
+                        text.audio_apps_multiple
+                    } else if app.playing {
+                        text.audio_apps_playing
+                    } else {
+                        ""
+                    };
+                    row(&app.name, state);
+                }
+                if !found {
+                    ui.label(text.audio_apps_empty);
+                }
+            });
+    }
 }
 
 impl DeviceCenterApp {
@@ -390,59 +536,8 @@ impl DeviceCenterApp {
                 ui.colored_label(RED, error);
             }
             let original = host.audio_selection();
-            let original_device = &original.device;
             let mut selection = original.clone();
-            let selected_device = &mut selection.device;
-            let selected_name = match original_device.as_ref() {
-                None => text.system_default_device.to_owned(),
-                Some(device) => inventory
-                    .devices
-                    .iter()
-                    .find(|d| d.id == device.id)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| {
-                        if inventory.updated.is_some() && inventory.error.is_none() {
-                            (text.device_disconnected)(&device.name)
-                        } else {
-                            device.name.clone()
-                        }
-                    }),
-            };
-            let device_hint = if original.excluded_app.is_some() { text.exclude_app_clear } else { "" };
-            form_row(ui, text.audio_capture_device, device_hint, |ui| {
-                if original.excluded_app.is_some() && original.device.is_none() {
-                    ui.disable();
-                }
-                egui::ComboBox::from_id_salt("host-audio-device")
-                    .width(238.0)
-                    .truncate()
-                    .selected_text(&selected_name)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(selected_device, None, text.system_default_device);
-                        for device in &inventory.devices {
-                            ui.push_id(&device.id, |ui| {
-                                let chosen =
-                                    selected_device.as_ref().is_some_and(|d| d.id == device.id);
-                                if ui.selectable_label(chosen, &device.name).clicked() {
-                                    *selected_device = Some(device.clone());
-                                }
-                            });
-                        }
-                        if let Some(device) = original_device.as_ref()
-                            && !inventory.devices.iter().any(|d| d.id == device.id)
-                        {
-                            ui.add_enabled(false, egui::Label::new(&selected_name));
-                        }
-                        if let Some(error) = &inventory.error {
-                            ui.colored_label(RED, error);
-                        } else if inventory.pending && inventory.updated.is_none() {
-                            ui.label(text.reading_devices);
-                        } else if inventory.devices.is_empty() {
-                            ui.label(text.no_playback_devices);
-                        }
-                    });
-            });
-            audio_app_picker(ui, &mut selection, &inventory, &mut self.center_ui.audio_app_search);
+            audio_capture_settings(ui, &mut selection, &inventory, &mut self.center_ui.audio_app_menu);
             if selection != original {
                 match host.set_audio_selection(selection) {
                     Ok(()) => self.save_host_settings(),
@@ -671,7 +766,6 @@ impl DeviceCenterApp {
 mod tests {
     use super::*;
     use egui::{Event, Order, PointerButton, Pos2, RawInput, Rect};
-    use farwing_client_core::features::host::audio::{Application, Inventory, Selection};
 
     #[test]
     fn clearing_an_audio_app_search_keeps_the_full_popup_height() {
@@ -681,7 +775,11 @@ mod tests {
             applications: Some(
                 (0..24)
                     .map(|n| Application {
-                        name: format!("player{n}.exe"),
+                        name: if n == 0 {
+                            format!("{}.exe", "long-program-name".repeat(8))
+                        } else {
+                            format!("player{n}.exe")
+                        },
                         playing: false,
                         multiple: false,
                     })
@@ -690,9 +788,15 @@ mod tests {
             updated: Some(Instant::now()),
             ..Default::default()
         };
-        let mut selection = Selection::default();
+        let mut selection = AudioApps {
+            mode: AudioMode::Only,
+            ..Default::default()
+        };
         let mut frame = |events, query: &str| {
-            let mut search = query.to_owned();
+            let mut menu = AudioAppMenu {
+                search: query.to_owned(),
+                ..Default::default()
+            };
             let mut row = Rect::NOTHING;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
@@ -700,19 +804,19 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                audio_app_picker(ui, &mut selection, &inventory, &mut search);
+                audio_app_picker(ui, &mut selection, &inventory, &mut menu);
                 row = ui.min_rect();
             });
             output.textures_delta.clear();
             row
         };
-        let height = || {
+        let size = || {
             ctx.memory(|mem| {
                 let popup = mem
                     .areas()
                     .top_layer_id(Order::Foreground)
                     .expect("open picker");
-                mem.area_rect(popup.id).unwrap().height()
+                mem.area_rect(popup.id).unwrap().size()
             })
         };
         let pos = frame(vec![], "").right_center() - vec2(32.0, 0.0);
@@ -725,14 +829,15 @@ mod tests {
         frame(vec![Event::PointerMoved(pos), click(true)], "");
         frame(vec![click(false)], "");
         frame(vec![], "");
-        let initial = height();
-        assert!(initial >= AUDIO_APP_MENU_HEIGHT);
+        let initial = size();
+        assert!(initial.y >= AUDIO_APP_MENU_HEIGHT);
+        assert!(initial.x <= AUDIO_APP_MENU_WIDTH + 24.0, "{initial:?}");
         for query in ["player12.exe", "no-match"] {
             frame(vec![], query);
             frame(vec![], "");
             frame(vec![], "");
-            assert_eq!(height(), initial);
+            assert_eq!(size(), initial);
         }
-        assert_eq!(selection.excluded_app, None);
+        assert!(selection.included.is_empty());
     }
 }

@@ -7,6 +7,8 @@
 
 pub mod dsp;
 #[cfg(feature = "publish")]
+pub mod desktop_mix;
+#[cfg(feature = "publish")]
 pub mod echo;
 pub mod encoder;
 #[cfg(feature = "publish")]

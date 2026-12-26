@@ -26,7 +26,7 @@ impl DeviceHooks for WindowsDevices {
     }
 
     fn echo_reference(&self, output: Option<&str>) -> Result<Option<Box<dyn EchoReference>>> {
-        use crate::platform::windows::loopback::{Devices, Leave, subscribe};
+        use crate::platform::windows::loopback::{Devices, Route, subscribe};
         let endpoint = Devices::new()?
             .endpoint(output)?
             .ok_or_else(|| anyhow!("{}", crate::i18n::t().features.audio_no_default_device))?;
@@ -34,7 +34,7 @@ impl DeviceHooks for WindowsDevices {
         let sink = queue.clone();
         let subscription = subscribe(
             &endpoint,
-            Leave::Nothing,
+            Route::Device,
             Arc::new(move |block, _at| {
                 sink.force_push(block);
             }),

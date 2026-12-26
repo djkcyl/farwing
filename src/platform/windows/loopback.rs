@@ -20,10 +20,12 @@ pub(crate) type Samples = Arc<dyn Fn([f32; BLOCK * 2], Instant) + Send + Sync>;
 #[cfg(feature = "host")]
 pub(crate) mod applications;
 mod devices;
+#[cfg(feature = "host")]
+mod filtered;
 mod shared;
 mod stream;
 pub(crate) use devices::{Devices, Endpoint};
-pub(crate) use shared::{Leave, Subscription, subscribe};
+pub(crate) use shared::{Route, Subscription, subscribe};
 pub(crate) use stream::{Capture, open};
 struct Apartment(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Apartment {

@@ -1,11 +1,11 @@
 //! Match a saved executable name in the capture session. Electron programs
 //! frequently render in a child with the same name as their main process.
-use super::Endpoint;
-use crate::i18n::t;
+use super::{Devices, Endpoint};
+use crate::platform::windows::process_loopback::Target;
 use crate::platform::windows::{Handle, desktop_state, process_loopback};
-use anyhow::{Result, ensure};
-use farwing_client_core::features::host::audio::Application;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use anyhow::Result;
+use farwing_client_core::features::host::audio::{Application, AudioMode};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use windows::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Media::Audio::{AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2},
@@ -26,7 +26,7 @@ struct Processes {
 }
 
 impl Processes {
-    fn read(wanted: Option<&str>) -> Result<Self> {
+    fn read() -> Result<Self> {
         let session = desktop_state::session(std::process::id())?;
         let snapshot = Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? });
         let mut entry = PROCESSENTRY32W {
@@ -44,11 +44,7 @@ impl Processes {
                 .position(|c| *c == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if pid != 0
-                && !name.is_empty()
-                && wanted.is_none_or(|app| app.eq_ignore_ascii_case(&name))
-                && desktop_state::session(pid).ok() == Some(session)
-            {
+            if pid != 0 && !name.is_empty() && desktop_state::session(pid).ok() == Some(session) {
                 processes
                     .apps
                     .entry(name.to_ascii_lowercase())
@@ -67,53 +63,75 @@ impl Processes {
     }
 
     /// A helper with a different executable name can sit between two matches.
-    fn roots<'a>(&'a self, ids: &'a [u32]) -> impl Iterator<Item = u32> + 'a {
-        ids.iter().copied().filter(|id| {
-            let mut current = *id;
-            for _ in 0..self.parents.len() {
-                let Some(&parent) = self.parents.get(&current) else {
-                    break;
-                };
-                if parent == 0 {
-                    break;
-                }
-                if ids.contains(&parent) {
-                    return false;
-                }
-                current = parent;
-            }
-            true
+    fn ancestors(&self, pid: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::successors(Some(pid), |pid| {
+            self.parents.get(pid).copied().filter(|parent| *parent != 0)
         })
+        .skip(1)
+        .take(self.parents.len())
     }
 
-    fn target(&self, app: &str) -> Result<Option<u32>> {
-        let Some((_, ids)) = self.apps.get(&app.to_ascii_lowercase()) else {
-            return Ok(None);
-        };
-        let mut roots = self.roots(ids);
-        let pid = roots.next();
-        ensure!(
-            pid.is_some() && roots.next().is_none(),
-            "{}",
-            t().system.audio_app_multiple
-        );
-        Ok(pid)
+    fn roots(&self, ids: &[u32]) -> Vec<u32> {
+        let mut roots: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&id| !self.ancestors(id).any(|pid| ids.contains(&pid)))
+            .collect();
+        roots.sort_unstable();
+        roots
+    }
+
+    fn targets(
+        &self,
+        mode: AudioMode,
+        names: &BTreeSet<String>,
+        playing: impl FnOnce() -> Result<HashSet<u32>>,
+    ) -> Result<Vec<Target>> {
+        let selected: Vec<_> = names
+            .iter()
+            .filter_map(|name| self.apps.get(name))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        let roots = self.roots(&selected);
+        if mode == AudioMode::Only {
+            return Ok(roots.into_iter().map(Target::Only).collect());
+        }
+        if names.len() == 1
+            && let [pid] = roots.as_slice()
+        {
+            return Ok(vec![Target::AllBut(*pid)]);
+        }
+
+        // Adding two "all but" streams brings back both excluded apps.
+        // Include only disjoint playing trees in this desktop session. A
+        // parent of an excluded app would also pull in its excluded child.
+        let playing = playing()?;
+        let mut blocked: HashSet<_> = roots.iter().copied().collect();
+        for &pid in &roots {
+            blocked.extend(self.ancestors(pid));
+        }
+        let allowed: Vec<_> = self
+            .apps
+            .values()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .filter(|pid| playing.contains(pid) && !blocked.contains(pid))
+            .filter(|&pid| !self.ancestors(pid).any(|p| roots.contains(&p)))
+            .collect();
+        Ok(self.roots(&allowed).into_iter().map(Target::Only).collect())
     }
 }
 
-pub(crate) fn target(app: &str) -> Result<Option<u32>> {
-    Processes::read(Some(app))?.target(app)
+pub(super) fn targets(
+    mode: AudioMode,
+    names: &BTreeSet<String>,
+    devices: &Devices,
+) -> Result<Vec<Target>> {
+    Processes::read()?.targets(mode, names, || Ok(playing_pids(&devices.list()?)))
 }
 
-pub(crate) fn list(devices: &[Endpoint]) -> Result<Option<Vec<Application>>> {
-    if !process_loopback::supported() {
-        return Ok(None);
-    }
-    let processes = Processes::read(None)?;
+fn playing_pids(devices: &[Endpoint]) -> HashSet<u32> {
     let mut playing = HashSet::new();
     for endpoint in devices {
-        // Session state only influences the order in the picker. A disconnected
-        // endpoint must not remove an otherwise selectable program.
         unsafe {
             let Ok(manager) = endpoint
                 .device
@@ -135,13 +153,22 @@ pub(crate) fn list(devices: &[Endpoint]) -> Result<Option<Vec<Application>>> {
             }
         }
     }
+    playing
+}
+
+pub(crate) fn list(devices: &[Endpoint]) -> Result<Option<Vec<Application>>> {
+    if !process_loopback::supported() {
+        return Ok(None);
+    }
+    let processes = Processes::read()?;
+    let playing = playing_pids(devices);
     let mut apps: Vec<_> = processes
         .apps
         .values()
         .map(|(name, ids)| Application {
             name: name.clone(),
             playing: ids.iter().any(|id| playing.contains(id)),
-            multiple: processes.roots(ids).count() != 1,
+            multiple: processes.roots(ids).len() > 1,
         })
         .collect();
     apps.sort_by_key(|app| !app.playing);
@@ -152,21 +179,78 @@ pub(crate) fn list(devices: &[Endpoint]) -> Result<Option<Vec<Application>>> {
 mod tests {
     use super::*;
 
+    fn desktop() -> Processes {
+        Processes {
+            parents: HashMap::from([
+                (10, 1),
+                (100, 10),
+                (101, 100),
+                (102, 101),
+                (103, 100),
+                (200, 10),
+                (300, 10),
+                (301, 300),
+                (400, 1),
+            ]),
+            apps: [
+                ("launcher.exe", vec![10]),
+                ("voice.exe", vec![102, 100, 200]),
+                ("helper.exe", vec![101, 103]),
+                ("game.exe", vec![300]),
+                ("music.exe", vec![301]),
+                ("chat.exe", vec![400]),
+            ]
+            .into_iter()
+            .map(|(name, ids)| (name.into(), (name.into(), ids)))
+            .collect(),
+        }
+    }
+
     #[test]
-    fn follow_the_whole_tree_and_reject_ambiguous_instances() -> Result<()> {
-        let mut processes = Processes {
-            parents: HashMap::from([(100, 1), (101, 100), (102, 101), (103, 100), (200, 1)]),
-            apps: BTreeMap::from([(
-                "voice.exe".into(),
-                ("Voice.exe".into(), vec![102, 103, 100]),
-            )]),
+    fn only_deduplicates_selected_children_and_follows_independent_instances() -> Result<()> {
+        let apps = desktop();
+        let names = BTreeSet::from(["voice.exe".into(), "helper.exe".into(), "game.exe".into()]);
+        assert_eq!(
+            apps.targets(AudioMode::Only, &names, || unreachable!())?,
+            [Target::Only(100), Target::Only(200), Target::Only(300)]
+        );
+        for names in [BTreeSet::new(), BTreeSet::from(["offline.exe".into()])] {
+            assert!(
+                apps.targets(AudioMode::Only, &names, || unreachable!())?
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exclusion_skips_blocked_trees_and_their_parents_but_keeps_siblings() -> Result<()> {
+        let apps = desktop();
+        let playing = || {
+            Ok(HashSet::from([
+                10, 100, 101, 102, 103, 200, 300, 301, 400, 999,
+            ]))
         };
-        assert_eq!(processes.target("VOICE.exe")?, Some(100));
-        assert_eq!(processes.target("Other.exe")?, None);
-        processes.apps.get_mut("voice.exe").unwrap().1.push(200);
-        assert!(processes.target("Voice.exe").is_err());
-        processes.apps.get_mut("voice.exe").unwrap().1 = vec![200];
-        assert_eq!(processes.target("Voice.exe")?, Some(200));
+        let mut names = BTreeSet::from(["chat.exe".into()]);
+        assert_eq!(
+            apps.targets(AudioMode::Exclude, &names, || unreachable!())?,
+            [Target::AllBut(400)]
+        );
+        names.insert("voice.exe".into());
+        assert_eq!(
+            apps.targets(AudioMode::Exclude, &names, playing)?,
+            [Target::Only(300)]
+        );
+        names.remove("chat.exe");
+        assert_eq!(
+            apps.targets(AudioMode::Exclude, &names, playing)?,
+            [Target::Only(300), Target::Only(400)]
+        );
+        names.insert("music.exe".into());
+        assert_eq!(
+            apps.targets(AudioMode::Exclude, &names, playing)?,
+            [Target::Only(400)]
+        );
         Ok(())
     }
 }

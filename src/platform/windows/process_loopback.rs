@@ -1,14 +1,12 @@
-//! The sound some programs play (`docs/protocol/chat-design.md` §9): all of
-//! it but this program's (a screen share without the call in it), or one
-//! program's only (a window share). Windows 10 build 20348 and later
-//! capture that per process; older systems get everything the default
-//! output plays. Delivered as 48 kHz stereo float, 10 ms at a time.
+//! Process loopback for remote desktop audio and call sharing. Only the
+//! legacy call-sharing path falls back to endpoint capture on older Windows.
 
+use super::Handle;
 use anyhow::{Context, Result, bail};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
@@ -104,8 +102,15 @@ impl Capture {
     /// interleaved stereo.
     pub(crate) fn start(
         target: Target,
-        cancel_calls: bool,
         samples: impl FnMut(&[f32; BLOCK * 2]) + Send + 'static,
+    ) -> Result<Self> {
+        Self::spawn(move |stop, ready| run(target, samples, stop, ready))
+    }
+
+    pub(super) fn spawn(
+        worker: impl FnOnce(&AtomicBool, &mpsc::Sender<std::result::Result<(), String>>) -> Result<()>
+        + Send
+        + 'static,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready) = mpsc::channel();
@@ -117,9 +122,9 @@ impl Capture {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                let result = run(target, cancel_calls, samples, &flag, &ready_tx);
+                let result = worker(&flag, &ready_tx);
                 if let Err(e) = &result {
-                    tracing::warn!(error = %format!("{e:#}"), ?target, "share sound capture stopped");
+                    tracing::warn!(error = %format!("{e:#}"), "share sound capture stopped");
                     let _ = ready_tx.send(Err(format!("{e:#}")));
                 }
                 // SAFETY: as above.
@@ -207,98 +212,125 @@ fn endpoint_client() -> Result<(IAudioClient, String)> {
     }
 }
 
+/// Owned by the COM thread that opens the stream.
+pub(super) struct Stream {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+}
+
+impl Stream {
+    pub(super) fn process(target: Target, event: &Handle) -> Result<Self> {
+        Self::open(process_client(target)?, event)
+    }
+
+    fn open(client: IAudioClient, event: &Handle) -> Result<Self> {
+        let format = WAVEFORMATEX {
+            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+            nChannels: 2,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * 8,
+            nBlockAlign: 8,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        // SAFETY: callers keep the event alive until all streams stop.
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                200_000,
+                0,
+                &format,
+                None,
+            )?;
+            client.SetEventHandle(event.0)?;
+            let capture = client.GetService()?;
+            client.Start()?;
+            Ok(Self { client, capture })
+        }
+    }
+
+    /// QPC start (100 ns), stereo frame count and data, absent for silence.
+    pub(super) fn drain(&self, mut receive: impl FnMut(u64, usize, Option<&[f32]>)) -> Result<()> {
+        // SAFETY: the slice is borrowed only between GetBuffer and ReleaseBuffer.
+        unsafe {
+            while self.capture.GetNextPacketSize()? != 0 {
+                let mut data = std::ptr::null_mut();
+                let (mut frames, mut flags, mut qpc) = (0u32, 0u32, 0u64);
+                self.capture
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+                if qpc == 0 || flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+                    qpc = super::call_sound::now()
+                        .saturating_sub(u64::from(frames) * 10_000_000 / u64::from(RATE));
+                }
+                let pcm = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !data.is_null())
+                    .then(|| std::slice::from_raw_parts(data.cast::<f32>(), frames as usize * 2));
+                receive(qpc, frames as usize, pcm);
+                self.capture.ReleaseBuffer(frames)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
 fn run(
     target: Target,
-    cancel_calls: bool,
     mut samples: impl FnMut(&[f32; BLOCK * 2]),
     stop: &AtomicBool,
     ready: &mpsc::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
-    // Where only the whole output can be recorded, the call this device
-    // plays is taken out of it (§9.3).
-    let (client, mut calls) = if supported() {
-        (process_client(target)?, cancel_calls.then(super::call_sound::Reader::all_outputs))
+    let event = Handle(unsafe { CreateEventW(None, false, false, None)? });
+    let (stream, mut calls) = if supported() {
+        (Stream::process(target, &event)?, None)
     } else {
         let (client, endpoint) = endpoint_client()?;
-        (client, Some(super::call_sound::Reader::new(&endpoint)))
+        (
+            Stream::open(client, &event)?,
+            Some(super::call_sound::Reader::new(&endpoint)),
+        )
     };
-    let format = WAVEFORMATEX {
-        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-        nChannels: 2,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 8,
-        nBlockAlign: 8,
-        wBitsPerSample: 32,
-        cbSize: 0,
-    };
-    // SAFETY: COM calls on this thread; the event is closed below.
-    unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            200_000,
-            0,
-            &format,
-            None,
-        )?;
-        let event: HANDLE = CreateEventW(None, false, false, None)?;
-        let result = (|| -> Result<()> {
-            client.SetEventHandle(event)?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            client.Start()?;
-            let _ = ready.send(Ok(()));
-            let mut pending: Vec<f32> = Vec::with_capacity(BLOCK * 4);
-            // When the first pending frame was recorded (QPC, 100 ns).
-            let mut pending_time: Option<u64> = None;
-            while !stop.load(Ordering::Acquire) {
-                // Process loopback signals only while something plays: the
-                // wait's 100 ms are silence.
-                if WaitForSingleObject(event, 100) != WAIT_OBJECT_0 {
-                    if pending.is_empty() {
-                        pending_time = Some(super::call_sound::now().saturating_sub(1_000_000));
-                    }
-                    pending.extend(std::iter::repeat_n(0.0, BLOCK * 2 * 10));
-                } else {
-                    loop {
-                        let size = capture.GetNextPacketSize()?;
-                        if size == 0 {
-                            break;
-                        }
-                        let mut data = std::ptr::null_mut();
-                        let (mut frames, mut flags, mut qpc) = (0u32, 0u32, 0u64);
-                        capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                        if pending.is_empty() {
-                            pending_time = Some(if qpc > 0 { qpc } else { super::call_sound::now() });
-                        }
-                        let count = frames as usize * 2;
-                        if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
-                            pending.extend(std::iter::repeat_n(0.0, count));
-                        } else {
-                            pending.extend_from_slice(std::slice::from_raw_parts(data.cast::<f32>(), count));
-                        }
-                        capture.ReleaseBuffer(frames)?;
-                    }
-                }
-                while pending.len() >= BLOCK * 2 {
-                    let mut block = [0f32; BLOCK * 2];
-                    block.copy_from_slice(&pending[..BLOCK * 2]);
-                    pending.drain(..BLOCK * 2);
-                    let time = pending_time.unwrap_or_else(super::call_sound::now);
-                    // 10 ms later for the next block.
-                    pending_time = Some(time + 100_000);
-                    if let Some(calls) = calls.as_mut() {
-                        calls.cancel(&mut block, time);
-                    }
-                    samples(&block);
-                }
+    let _ = ready.send(Ok(()));
+    let mut pending: Vec<f32> = Vec::with_capacity(BLOCK * 4);
+    let mut pending_time = 0;
+    while !stop.load(Ordering::Acquire) {
+        // Process loopback signals only while something plays.
+        if unsafe { WaitForSingleObject(event.0, 100) } != WAIT_OBJECT_0 {
+            if pending.is_empty() {
+                pending_time = super::call_sound::now().saturating_sub(1_000_000);
             }
-            let _ = client.Stop();
-            Ok(())
-        })();
-        let _ = CloseHandle(event);
-        result
+            pending.extend(std::iter::repeat_n(0.0, BLOCK * 2 * 10));
+        } else {
+            stream.drain(|qpc, frames, pcm| {
+                if pending.is_empty() {
+                    pending_time = qpc;
+                }
+                match pcm {
+                    Some(pcm) => pending.extend_from_slice(pcm),
+                    None => pending.extend(std::iter::repeat_n(0.0, frames * 2)),
+                }
+            })?;
+        }
+        while pending.len() >= BLOCK * 2 {
+            let mut block = [0f32; BLOCK * 2];
+            block.copy_from_slice(&pending[..BLOCK * 2]);
+            pending.drain(..BLOCK * 2);
+            if let Some(calls) = calls.as_mut() {
+                calls.cancel(&mut block, pending_time);
+            }
+            pending_time += 100_000;
+            samples(&block);
+        }
     }
+    Ok(())
 }

@@ -33,7 +33,11 @@ fn all_audio_owners_follow_the_saved_application_across_restarts() -> anyhow::Re
     let mut uplink = host.audio_selection_changes();
     let selected = audio::Selection {
         device: None,
-        excluded_app: Some("voice.exe".to_owned()),
+        apps: audio::AudioApps {
+            mode: audio::AudioMode::Only,
+            included: ["game.exe".into(), "music.exe".into()].into(),
+            excluded: ["voice.exe".into()].into(),
+        },
     };
     host.set_audio_selection(selected.clone())?;
     for receiver in [&mut participant, &mut uplink] {
@@ -51,8 +55,8 @@ fn all_audio_owners_follow_the_saved_application_across_restarts() -> anyhow::Re
     host.set_audio_selection(selected)?;
     assert!(!participant.has_changed()?);
     host.set_audio_selection(audio::Selection::default())?;
-    assert!(participant.borrow().excluded_app.is_none());
-    assert!(uplink.borrow().excluded_app.is_none());
+    assert_eq!(participant.borrow().apps.mode, audio::AudioMode::System);
+    assert_eq!(uplink.borrow().apps.mode, audio::AudioMode::System);
     Ok(())
 }
 

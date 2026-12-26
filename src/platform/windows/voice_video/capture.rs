@@ -31,7 +31,7 @@ impl Shown {
             Self::Screen(_) => Target::AllBut(std::process::id()),
             Self::Window(id) => Target::Only(id.pid),
         };
-        SoundCapture::start(target, false, move |block| samples(block))
+        SoundCapture::start(target, move |block| samples(block))
     }
 }
 

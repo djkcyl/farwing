@@ -1722,7 +1722,7 @@ pub async fn dev_input(
 /// how much of the call is left (dB, against the recording as it is).
 pub async fn dev_call_sound(device: &str, seconds: u64, other: f32) -> Result<()> {
     use crate::media::audio::{AudioPlayback, encoder};
-    use crate::platform::windows::loopback::{Devices, Leave, subscribe};
+    use crate::platform::windows::loopback::{Devices, Route, subscribe};
     use cpal::traits::{DeviceTrait, HostTrait};
     use std::sync::{Arc, Mutex};
     let host = cpal::default_host();
@@ -1841,8 +1841,8 @@ pub async fn dev_call_sound(device: &str, seconds: u64, other: f32) -> Result<()
             }
         })
     };
-    let raw = subscribe(&endpoint, Leave::Nothing, tap(0))?;
-    let clean = subscribe(&endpoint, Leave::Calls, tap(1))?;
+    let raw = subscribe(&endpoint, Route::Device, tap(0))?;
+    let clean = subscribe(&endpoint, Route::SuppressCalls, tap(1))?;
     // The other sound alone first, for its own level in the call's band.
     let quiet = if other > 0.0 { seconds / 3 } else { 0 };
     let background = if other > 0.0 { Some(background(music)?) } else { None };

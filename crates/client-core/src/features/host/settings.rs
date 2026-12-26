@@ -2,6 +2,67 @@
 use crate::i18n::t;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioMode {
+    #[default]
+    System,
+    Exclude,
+    Only,
+}
+
+/// The two lists are independent: switching to Only must never start
+/// sharing the very applications the owner excluded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioApps {
+    pub mode: AudioMode,
+    pub excluded: BTreeSet<String>,
+    pub included: BTreeSet<String>,
+}
+
+impl AudioApps {
+    pub fn selected(&self) -> Option<&BTreeSet<String>> {
+        match self.mode {
+            AudioMode::System => None,
+            AudioMode::Exclude => Some(&self.excluded),
+            AudioMode::Only => Some(&self.included),
+        }
+    }
+
+    pub fn select(&mut self, name: &str, checked: bool) {
+        let list = match self.mode {
+            AudioMode::System => return,
+            AudioMode::Exclude => &mut self.excluded,
+            AudioMode::Only => &mut self.included,
+        };
+        if checked {
+            list.insert(name.to_owned());
+        } else {
+            list.remove(name);
+        }
+    }
+}
+
+fn read_audio_apps<'de, D: serde::Deserializer<'de>>(input: D) -> Result<AudioApps, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Current(AudioApps),
+        Legacy(Option<String>),
+    }
+    Ok(match Stored::deserialize(input)? {
+        Stored::Current(apps) => apps,
+        Stored::Legacy(Some(name)) => AudioApps {
+            mode: AudioMode::Exclude,
+            excluded: BTreeSet::from([name]),
+            ..Default::default()
+        },
+        Stored::Legacy(None) => AudioApps::default(),
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,8 +119,8 @@ pub struct HostSettings {
     pub allow_control: bool,
     pub encoding: crate::media::publish::EncodingSettings,
     pub audio_device: Option<AudioDevice>,
-    /// Local application identifier, never a process ID or a peer preference.
-    pub excluded_audio_app: Option<String>,
+    #[serde(alias = "excluded_audio_app", deserialize_with = "read_audio_apps")]
+    pub audio_apps: AudioApps,
     pub audio_defaults: DefaultDevices,
     pub audio_quality: crate::media::audio::encoder::Quality,
     pub clipboard: super::access::ClipboardSettings,
@@ -98,7 +159,7 @@ impl Default for HostSettings {
             allow_control: false,
             encoding: Default::default(),
             audio_device: None,
-            excluded_audio_app: None,
+            audio_apps: AudioApps::default(),
             audio_defaults: Default::default(),
             audio_quality: Default::default(),
             clipboard: Default::default(),
@@ -160,10 +221,43 @@ mod tests {
         );
         assert_eq!(settings.max_participants, 1);
         assert!(settings.allow_control);
-        assert_eq!(settings.excluded_audio_app, None);
+        assert_eq!(settings.audio_apps, AudioApps::default());
         assert!(!settings.camera.allowed && !settings.camera.listen);
         assert!(HostSettings::initial(false).allow_control);
         assert!(!HostSettings::initial(true).allow_control);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_audio_exclusion_and_both_lists_survive_saving() -> Result<()> {
+        let empty: HostSettings = serde_json::from_str(r#"{"excluded_audio_app":null}"#)?;
+        assert_eq!(empty.audio_apps.mode, AudioMode::System);
+        let mut settings: HostSettings =
+            serde_json::from_str(r#"{"excluded_audio_app":"voice.exe"}"#)?;
+        let apps = &mut settings.audio_apps;
+        assert_eq!(apps.mode, AudioMode::Exclude);
+        assert!(apps.selected().unwrap().contains("voice.exe"));
+        apps.select("chat.exe", true);
+        apps.mode = AudioMode::Only;
+        assert!(apps.selected().unwrap().is_empty());
+        apps.select("game.exe", true);
+        apps.select("music.exe", true);
+        apps.select("game.exe", false);
+        apps.mode = AudioMode::System;
+        assert!(apps.selected().is_none());
+        let saved = serde_json::to_value(&settings)?;
+        assert!(saved.get("excluded_audio_app").is_none());
+        let mut restored = serde_json::from_value::<HostSettings>(saved)?
+            .restored()?
+            .audio_apps;
+        assert_eq!(restored, settings.audio_apps);
+        restored.mode = AudioMode::Only;
+        assert_eq!(
+            restored.selected(),
+            Some(&BTreeSet::from(["music.exe".to_string()]))
+        );
+        restored.mode = AudioMode::Exclude;
+        assert_eq!(restored.selected().unwrap().len(), 2);
         Ok(())
     }
 }

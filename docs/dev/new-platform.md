@@ -316,7 +316,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 | 功能 | 共享入口 | 应用提供 |
 | --- | --- | --- |
-| 桌面声音 | [`host::audio::Audio<B>`](../../crates/client-core/src/features/host/audio.rs) 跟踪授权、设备与应用选择、声音质量和转发状态，同一参与者的多个屏幕共用声音 | 实现 `AudioOwner::audio_selection_changes` 和 `Backend::exclusion`。设备与应用选择来自同一个订阅。后端把本机应用标识解析成当前可比较的采集目标，目标变化时由共享层重开采集。没有按应用过滤能力时，应用列表返回 `None` |
+| 桌面声音 | [`host::audio::Audio<B>`](../../crates/client-core/src/features/host/audio.rs) 跟踪授权、设备与应用选择、声音质量和转发状态，同一参与者的多个屏幕共用声音 | 实现 `AudioOwner::audio_selection_changes` 和 `Backend::route`。按 `Selection::endpoint` 和 `Selection::app_filter` 选择设备或应用。可比较的 `Route` 包含生效的模式、名单和通话策略，进程启停在共享采集后端跟踪。`Backend::source_name` 为诊断页提供实际音源，跨设备采集时显示模式。多路采集可以复用 [desktop_mix](../../crates/audio/src/desktop_mix.rs) 对齐和限幅。无按应用采集能力时，应用列表返回 `None`，已保存的过滤策略应报告不可用，禁止回退整机声音 |
 | 麦克风 | [`host::microphone::Session`](../../crates/client-core/src/features/host/microphone.rs) 通过同一 `Registry` 混合获准的主控音频。主控收听被控端麦克风可用 [`farwing_audio::listen::Listen`](../../crates/audio/src/listen.rs)，开启音频库的 `publish` 特性 | 向 `Session::new` 提供 `Access` 与 `Backend`，用 `Bridge` 写入本机音频设备，`Routing` 管理默认设备 |
 | 键鼠、触摸与笔 | [`host::input::Registry`](../../crates/client-core/src/features/host/input.rs) 统一控制令牌、通道绑定和撤权清理。[`engine::State`](../../crates/client-core/src/features/host/input/engine.rs) 维护按键、锁定键、超时和触点状态 | 为同一桌面共享一个注册表。用 `Backend` 选择本地或服务执行，接入 `input::engine::Injector` 和 `input::pointers::Inject`。每次物理输入前检查许可，桌面切换前释放按住的键和按钮 |
 | 批注 | [`host::annotation::Receiver`](../../crates/client-core/src/features/host/annotation.rs) 按会话处理绘制、撤销恢复和失效重置 | 实现 `Overlay`，在绘制线程检查用户与桌面可用性并绘制模型。会话关闭时销毁本地覆盖窗口 |

@@ -442,7 +442,7 @@ impl<W: Clone + Default> Handle<W> {
         self.set_encoding_settings(settings.encoding)?;
         self.set_audio_selection(audio::Selection {
             device: settings.audio_device,
-            excluded_app: settings.excluded_audio_app,
+            apps: settings.audio_apps,
         })?;
         self.set_audio_defaults(settings.audio_defaults)?;
         self.set_audio_quality(settings.audio_quality)?;

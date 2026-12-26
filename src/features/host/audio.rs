@@ -6,12 +6,21 @@ use super::Lease;
 use crate::media::audio::sender::Transmitter;
 use crate::platform::windows::{loopback, process_loopback};
 use anyhow::{Result, ensure};
-pub(crate) use audio::{DefaultDevices, Device, Status};
 #[cfg(feature = "desktop")]
-pub(crate) use audio::{Inventory, Selection};
+pub(crate) use audio::{Application, AudioApps, AudioMode, Inventory, Selection};
+pub(crate) use audio::{DefaultDevices, Device, Status};
 use farwing_client_core::features::host::audio::{self, AudioOwner};
 
 pub(crate) type Audio = audio::Audio<Windows>;
+
+pub(crate) fn mode_label(mode: audio::AudioMode) -> &'static str {
+    let text = &crate::i18n::t().settings;
+    match mode {
+        audio::AudioMode::System => text.audio_mode_system,
+        audio::AudioMode::Exclude => text.audio_mode_exclude,
+        audio::AudioMode::Only => text.audio_mode_only,
+    }
+}
 
 pub(crate) struct Windows;
 
@@ -20,8 +29,8 @@ impl audio::Backend for Windows {
     type Devices = loopback::Devices;
     type Endpoint = loopback::Endpoint;
     type Capture = loopback::Subscription;
-    type Exclusion = loopback::Leave;
-    const INCLUDE_ALL: Self::Exclusion = loopback::Leave::Nothing;
+    type Route = loopback::Route;
+    const INCLUDE_ALL: Self::Route = loopback::Route::Device;
 
     fn sent(transmitter: &Self::Transmitter) -> u64 {
         transmitter
@@ -45,43 +54,45 @@ impl audio::Backend for Windows {
     fn id(endpoint: &Self::Endpoint) -> &str {
         &endpoint.id
     }
-    fn name(endpoint: &Self::Endpoint) -> String {
-        endpoint.name()
+    fn source_name(endpoint: &Self::Endpoint, route: &Self::Route) -> String {
+        use loopback::Route;
+        match route {
+            Route::Applications { mode, .. } => mode_label(*mode).into(),
+            Route::WithoutControlCenter(_) => mode_label(audio::AudioMode::System).into(),
+            Route::Device | Route::SuppressCalls => endpoint.name(),
+        }
     }
-    fn exclusion(selection: &audio::Selection, exclude_calls: bool) -> Result<Self::Exclusion> {
-        if let Some(name) = selection.excluded_app.as_deref() {
+    fn route(selection: &audio::Selection, exclude_calls: bool) -> Result<Self::Route> {
+        use loopback::Route;
+        if let Some((mode, names)) = selection.app_filter() {
             ensure!(
-                selection.device.is_none() && process_loopback::supported(),
+                process_loopback::supported(),
                 "{}",
                 crate::i18n::t().system.audio_app_unavailable
             );
-            if let Some(pid) = loopback::applications::target(name)? {
-                return Ok(loopback::Leave::Process {
-                    pid,
-                    cancel_calls: exclude_calls,
-                });
-            }
+            return Ok(Route::Applications {
+                mode,
+                names: names.iter().map(|name| name.to_ascii_lowercase()).collect(),
+                cancel_calls: exclude_calls,
+            });
         }
         if !exclude_calls {
-            return Ok(loopback::Leave::Nothing);
+            return Ok(Route::Device);
         }
-        if selection.device.is_none()
+        if selection.endpoint().is_none()
             && process_loopback::supported()
             && let Some(pid) = process_loopback::control_center()
         {
-            return Ok(loopback::Leave::Process {
-                pid,
-                cancel_calls: false,
-            });
+            return Ok(Route::WithoutControlCenter(pid));
         }
-        Ok(loopback::Leave::Calls)
+        Ok(Route::SuppressCalls)
     }
     fn subscribe(
         endpoint: &Self::Endpoint,
-        leave: Self::Exclusion,
+        route: Self::Route,
         samples: audio::Samples,
     ) -> Result<Self::Capture> {
-        loopback::subscribe(endpoint, leave, samples)
+        loopback::subscribe(endpoint, route, samples)
     }
     fn poll(capture: &mut Self::Capture) -> Result<bool> {
         capture.poll()?;

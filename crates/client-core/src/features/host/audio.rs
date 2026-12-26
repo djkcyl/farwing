@@ -22,12 +22,27 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-pub use super::settings::{AudioDevice as Device, DefaultDevices};
+pub use super::settings::{AudioApps, AudioDevice as Device, AudioMode, DefaultDevices};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     pub device: Option<Device>,
-    pub excluded_app: Option<String>,
+    pub apps: AudioApps,
+}
+
+impl Selection {
+    /// Application capture spans outputs. Remember the owner's chosen device
+    /// so it is restored when switching back to system audio.
+    pub fn endpoint(&self) -> Option<&Device> {
+        self.device.as_ref().filter(|_| self.app_filter().is_none())
+    }
+
+    /// Empty exclusion keeps the normal device. Empty inclusion stays on
+    /// the application route and must deliver silence.
+    pub fn app_filter(&self) -> Option<(AudioMode, &std::collections::BTreeSet<String>)> {
+        let names = self.apps.selected()?;
+        (self.apps.mode == AudioMode::Only || !names.is_empty()).then_some((self.apps.mode, names))
+    }
 }
 
 pub struct Application {
@@ -75,19 +90,19 @@ pub trait Backend: 'static {
     type Devices;
     type Endpoint;
     type Capture;
-    type Exclusion: Copy + Eq;
-    const INCLUDE_ALL: Self::Exclusion;
+    type Route: Clone + Eq;
+    const INCLUDE_ALL: Self::Route;
 
     fn sent(transmitter: &Self::Transmitter) -> u64;
     fn devices() -> Result<Self::Devices>;
     fn changes(devices: &Self::Devices, selected: Option<&str>) -> Changes;
     fn endpoint(devices: &Self::Devices, selected: Option<&str>) -> Result<Option<Self::Endpoint>>;
     fn id(endpoint: &Self::Endpoint) -> &str;
-    fn name(endpoint: &Self::Endpoint) -> String;
-    fn exclusion(selection: &Selection, exclude_calls: bool) -> Result<Self::Exclusion>;
+    fn source_name(endpoint: &Self::Endpoint, route: &Self::Route) -> String;
+    fn route(selection: &Selection, exclude_calls: bool) -> Result<Self::Route>;
     fn subscribe(
         endpoint: &Self::Endpoint,
-        leave: Self::Exclusion,
+        route: Self::Route,
         samples: Samples,
     ) -> Result<Self::Capture>;
     /// True while the device is producing audio.
@@ -291,7 +306,7 @@ impl<B: Backend> Audio<B> {
     fn open(
         &self,
         endpoint: &B::Endpoint,
-        leave: B::Exclusion,
+        route: &B::Route,
         generation: u64,
         origin: Instant,
     ) -> Result<B::Capture> {
@@ -301,7 +316,7 @@ impl<B: Backend> Audio<B> {
         // One capture per endpoint serves every participant.
         let capture = B::subscribe(
             endpoint,
-            leave,
+            route.clone(),
             Arc::new(move |samples, at| {
                 if !source.current(generation) {
                     return;
@@ -332,7 +347,7 @@ impl<B: Backend> Audio<B> {
         )?;
 
         let mut status = lock(&self.0.status);
-        status.device = B::name(endpoint);
+        status.device = B::source_name(endpoint, route);
         status.capturing = false;
         status.error = None;
         Ok(capture)
@@ -342,14 +357,12 @@ impl<B: Backend> Audio<B> {
         let mut choice = self.0.lease.audio_selection_changes();
         let mut selection = choice.borrow_and_update().clone();
         let mut stream: Option<B::Capture> = None;
-        // What the open stream leaves out.
-        let mut leave = B::INCLUDE_ALL;
+        let mut route = B::INCLUDE_ALL;
         let mut devices: Option<B::Devices> = None;
         let mut endpoint: Option<B::Endpoint> = None;
         let mut generation = self.0.generation.load(Ordering::Acquire);
         let mut retry = Retry::new(origin);
         let mut next_device_check = origin;
-        let mut next_filter_check = origin;
         let mut next_status = origin;
         let mut started = None;
         while !self.0.cancel.is_cancelled() && self.0.lease.requested() {
@@ -362,7 +375,6 @@ impl<B: Backend> Audio<B> {
                     // changes the selection policy; keep its live stream intact.
                     retry.reset(now);
                     next_device_check = now;
-                    next_filter_check = now;
                 }
                 selection = selected;
             }
@@ -400,10 +412,11 @@ impl<B: Backend> Audio<B> {
                     let changed = B::changes(monitor, endpoint.as_ref().map(B::id));
                     if changed.refresh || now >= next_device_check {
                         let selected =
-                            B::endpoint(monitor, selection.device.as_ref().map(|d| d.id.as_str()))?;
+                            B::endpoint(monitor, selection.endpoint().map(|d| d.id.as_str()))?;
+                        let next_route = B::route(&selection, self.0.lease.exclude_calls())?;
                         let different =
                             endpoint.as_ref().map(B::id) != selected.as_ref().map(B::id);
-                        if different || changed.rebuild {
+                        if different || changed.rebuild || next_route != route {
                             self.invalidate();
                             stream = None;
                             started = None;
@@ -416,31 +429,13 @@ impl<B: Backend> Audio<B> {
                             retry.wake(now);
                         }
                         endpoint = selected;
+                        route = next_route;
                         next_device_check = now + Duration::from_secs(2);
                     }
                 }
-                // A relaunched app needs a fresh native target even if the
-                // playback device and saved application name did not change.
-                if endpoint.is_some() && (stream.is_none() || now >= next_filter_check) {
-                    let next = B::exclusion(&selection, self.0.lease.exclude_calls())?;
-                    if stream.is_some() && next != leave {
-                        self.invalidate();
-                        stream = None;
-                        started = None;
-                        generation = self.0.generation.load(Ordering::Acquire);
-                        retry.wake(now);
-                    }
-                    leave = next;
-                    next_filter_check = now
-                        + if selection.excluded_app.is_some() {
-                            Duration::from_millis(500)
-                        } else {
-                            Duration::from_secs(2)
-                        };
-                }
                 if stream.is_none() && retry.ready(now) {
                     if let Some(endpoint) = &endpoint {
-                        let capture = self.open(endpoint, leave, generation, origin)?;
+                        let capture = self.open(endpoint, &route, generation, origin)?;
                         if !self.current(generation) {
                             return Ok(());
                         }
@@ -453,7 +448,7 @@ impl<B: Backend> Audio<B> {
                         let mut status = lock(&self.0.status);
                         status.device.clear();
                         status.capturing = false;
-                        status.error = Some(selection.device.as_ref().map_or_else(
+                        status.error = Some(selection.endpoint().map_or_else(
                             || t().features.audio_no_default_device.into(),
                             |device| (t().features.audio_device_disconnected)(&device.name),
                         ));
