@@ -29,6 +29,8 @@ const ARROW_TRIANGLES: [u32; 15] = [0, 1, 2, 0, 2, 5, 0, 5, 6, 2, 3, 4, 2, 4, 5]
 const LABEL_OFFSET: Vec2 = vec2(10.0, 18.0);
 const LABEL_PADDING: Vec2 = vec2(6.0, 2.0);
 const LABEL_MAX_WIDTH: f32 = 160.0;
+/// The native cursor moves independently of the composited viewer overlay.
+const LOCAL_TAG_REST: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// This participant's pointer over one playback window, and the repaint
 /// wake-up for the others' pointers.
@@ -152,9 +154,10 @@ pub(super) fn paint_pointers(
             );
         }
     }
+    let mode = control.mouse().mode();
     for pointer in participants.pointers() {
         if pointer.screen_id == screen {
-            paint_pointer(&painter, picture, &pointer);
+            paint_pointer(&painter, picture, &pointer, mode);
         }
     }
 }
@@ -339,7 +342,18 @@ fn participant_row(ui: &mut egui::Ui, member: &Member) {
     }
 }
 
-fn paint_pointer(painter: &egui::Painter, picture: Rect, pointer: &PointerView) {
+fn paint_pointer(painter: &egui::Painter, picture: Rect, pointer: &PointerView, mode: MouseMode) {
+    if pointer.you && mode == MouseMode::Local {
+        // A tag chasing the OS cursor on a separate swap chain looks like a
+        // trailing pointer. Only defer our label, never the shared position.
+        let ctx = painter.ctx();
+        let idle = ctx.input(|input| input.pointer.time_since_last_movement());
+        let remaining = LOCAL_TAG_REST.as_secs_f32() - idle;
+        if remaining > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(remaining));
+            return;
+        }
+    }
     let opacity = pointer.opacity.clamp(0.0, 1.0);
     let tip = on_picture(picture, [pointer.x, pointer.y]);
     let color = participant_color(pointer.color).gamma_multiply(opacity);
@@ -481,6 +495,55 @@ fn participant_color(rgb: u32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_label_waits_for_the_local_cursor_to_stop_and_hides_on_the_next_move() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let picture = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let own = PointerView {
+            id: 1,
+            nickname: "me".into(),
+            color: 0x22c55e,
+            screen_id: 0,
+            x: 0.5,
+            y: 0.5,
+            opacity: 1.0,
+            controlling: true,
+            you: true,
+        };
+        let draw = |time, moved: Option<Pos2>, mode, pointer: &PointerView| {
+            let input = egui::RawInput {
+                time: Some(time),
+                events: moved.into_iter().map(egui::Event::PointerMoved).collect(),
+                screen_rect: Some(picture),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                paint_pointer(ui.painter(), picture, pointer, mode);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(s.shape, egui::Shape::Text(_)))
+        };
+        let first = Some(pos2(100.0, 120.0));
+        let next = Some(pos2(160.0, 150.0));
+        assert!(!draw(0.0, first, MouseMode::Local, &own));
+        assert!(!draw(0.12, next, MouseMode::Local, &own));
+        assert!(!draw(0.20, None, MouseMode::Local, &own));
+        assert!(draw(0.40, None, MouseMode::Local, &own));
+        assert!(!draw(0.41, first, MouseMode::Local, &own));
+        assert!(draw(0.42, next, MouseMode::View, &own));
+        assert!(draw(0.43, first, MouseMode::Smart, &own));
+        let other = PointerView {
+            you: false,
+            controlling: false,
+            ..own
+        };
+        assert!(draw(0.44, next, MouseMode::Local, &other));
+    }
 
     #[test]
     fn picture_points_round_trip_and_reject_outside() {
