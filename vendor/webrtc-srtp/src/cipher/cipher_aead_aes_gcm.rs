@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use aead::consts::{U12, U16};
 use aes::cipher::{BlockEncrypt, BlockSizeUser, Unsigned};
 use aes_gcm::aead::generic_array::GenericArray;
-use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, Payload};
 use aes_gcm::{AesGcm, KeyInit, Nonce};
 use byteorder::{BigEndian, ByteOrder};
 use bytes::{Bytes, BytesMut};
@@ -35,7 +35,7 @@ impl<AES, NS> Cipher for CipherAeadAesGcm<AES, NS>
 where
     NS: Unsigned,
     AES: BlockEncrypt + KeyInit + BlockSizeUser<BlockSize = U16> + 'static,
-    AesGcm<AES, NS>: Aead,
+    AesGcm<AES, NS>: Aead + AeadInPlace,
 {
     fn rtp_auth_tag_len(&self) -> usize {
         self.profile.rtp_auth_tag_len()
@@ -57,24 +57,19 @@ where
         header: &rtp::header::Header,
         roc: u32,
     ) -> Result<Bytes> {
-        // Grow the given buffer to fit the output.
         let header_len = header.marshal_size();
-        let mut writer = BytesMut::with_capacity(payload.len() + self.aead_auth_tag_len());
-
-        // Copy header unencrypted.
-        writer.extend_from_slice(&payload[..header_len]);
+        let tag_len = self.aead_auth_tag_len();
+        let mut writer = BytesMut::with_capacity(payload.len() + tag_len);
+        writer.extend_from_slice(payload);
 
         let nonce = self.rtp_initialization_vector(header, roc);
-
-        let encrypted = self.srtp_cipher.encrypt(
+        let (aad, plaintext) = writer.split_at_mut(header_len);
+        let tag = self.srtp_cipher.encrypt_in_place_detached(
             Nonce::from_slice(&nonce),
-            Payload {
-                msg: &payload[header_len..],
-                aad: &writer,
-            },
+            aad,
+            plaintext,
         )?;
-
-        writer.extend(encrypted);
+        writer.extend_from_slice(tag.as_slice());
         Ok(writer.freeze())
     }
 
@@ -84,24 +79,25 @@ where
         header: &rtp::header::Header,
         roc: u32,
     ) -> Result<Bytes> {
-        if ciphertext.len() < self.aead_auth_tag_len() {
+        let tag_len = self.aead_auth_tag_len();
+        let payload_offset = header.marshal_size();
+        if ciphertext.len() < payload_offset + tag_len {
             return Err(Error::ErrFailedToVerifyAuthTag);
         }
 
         let nonce = self.rtp_initialization_vector(header, roc);
-        let payload_offset = header.marshal_size();
-        let decrypted_msg: Vec<u8> = self.srtp_cipher.decrypt(
+        let msg_end = ciphertext.len() - tag_len;
+        let tag = aes_gcm::Tag::from_slice(&ciphertext[msg_end..]);
+        let mut writer = BytesMut::with_capacity(msg_end);
+        writer.extend_from_slice(&ciphertext[..msg_end]);
+
+        let (aad, body) = writer.split_at_mut(payload_offset);
+        self.srtp_cipher.decrypt_in_place_detached(
             Nonce::from_slice(&nonce),
-            Payload {
-                msg: &ciphertext[payload_offset..],
-                aad: &ciphertext[..payload_offset],
-            },
+            aad,
+            body,
+            tag,
         )?;
-
-        let mut writer = BytesMut::with_capacity(payload_offset + decrypted_msg.len());
-        writer.extend_from_slice(&ciphertext[..payload_offset]);
-        writer.extend(decrypted_msg);
-
         Ok(writer.freeze())
     }
 

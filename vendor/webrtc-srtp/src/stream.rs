@@ -7,8 +7,8 @@ use util::Buffer;
 
 use crate::error::{Error, Result};
 
-/// Limit the buffer size to 1MB
-pub const SRTP_BUFFER_SIZE: usize = 1000 * 1000;
+/// Limit the buffer size to 8MB (prevents tail drops during high-bitrate LAN/keyframe bursts)
+pub const SRTP_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 
 /// Limit the buffer size to 100KB
 pub const SRTCP_BUFFER_SIZE: usize = 100 * 1000;

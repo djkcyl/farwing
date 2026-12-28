@@ -298,6 +298,7 @@ struct Network {
     controller: Mutex<super::congestion::Controller>,
     queued: AtomicU64,
     network: AtomicBool,
+    lan_route: AtomicBool,
     egress: tokio::sync::Mutex<()>,
     waiting: Mutex<BTreeMap<(u8, u64), (Instant, u64)>>,
     next_ticket: AtomicU64,
@@ -388,6 +389,7 @@ impl Transport {
             controller: Mutex::new(super::congestion::Controller::new(bounds)),
             queued: AtomicU64::new(0),
             network: AtomicBool::new(false),
+            lan_route: AtomicBool::new(false),
             egress: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeMap::new()),
             next_ticket: AtomicU64::new(0),
@@ -598,6 +600,10 @@ impl Transport {
         &self,
         pair: &webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair,
     ) {
+        self.0.lan_route.store(
+            crate::transport::rtc::is_lan_candidate_pair(pair),
+            Ordering::Release,
+        );
         lock(&self.0.automatic).route(pair);
     }
     pub(crate) fn remote_report(&self, loss: u8, rtt: Duration) {
@@ -890,10 +896,15 @@ impl Transport {
             }
             let (base_rate, burst) = {
                 let c = lock(&self.0.controller);
-                (
-                    f64::from(c.pacing.max(300_000)) / 8.0,
-                    c.burst_bytes() as f64,
-                )
+                let base = f64::from(c.pacing.max(300_000)) / 8.0;
+                let b = c.burst_bytes() as f64;
+                // On verified zero-loss LAN links, lift the startup/I-frame pacer floor
+                // for standard H.264/HEVC/AV1 streams without altering WAN/lossy GoogCC.
+                if self.0.lan_route.load(Ordering::Acquire) && c.loss == 0.0 {
+                    (base.max(40_000_000.0_f64), b.max(64_000.0_f64))
+                } else {
+                    (base, b)
+                }
             };
             let mut pacer = self.0.pacer.lock().await;
             let now = Instant::now();
@@ -1035,9 +1046,14 @@ impl Transport {
         let [absolute, timing, _, offset] =
             self.0.timing_ids.load(Ordering::Relaxed).to_le_bytes();
         let now = Instant::now();
-        let capture = {
+        let (capture, primary, fec) = {
             let h = lock(&self.0.history);
-            if h.primary == Some(packet.header.ssrc) {
+            let primary = h.primary == Some(packet.header.ssrc);
+            let fec = h
+                .fec
+                .as_ref()
+                .is_some_and(|f| f.info.ssrc == packet.header.ssrc);
+            let capture = if primary {
                 h.frame
                     .as_ref()
                     .filter(|f| f.timestamp == packet.header.timestamp)
@@ -1052,7 +1068,8 @@ impl Transport {
                 h.packets.get(&seq).and_then(|p| p.captured)
             } else {
                 None
-            }
+            };
+            (capture, primary, fec)
         };
         if absolute != 0 && packet.header.get_extension(absolute).is_some() {
             let ntp = webrtc::rtp::extension::abs_send_time_extension::unix2ntp(
@@ -1112,16 +1129,6 @@ impl Transport {
             if let Some(sequence) = sequence {
                 lock(&self.0.controller).sent(sequence, wire, pacing, burst, false);
             }
-            let (primary, fec) = {
-                let history = lock(&self.0.history);
-                (
-                    history.primary == Some(packet.header.ssrc),
-                    history
-                        .fec
-                        .as_ref()
-                        .is_some_and(|f| f.info.ssrc == packet.header.ssrc),
-                )
-            };
             let kind = if pacing.probe_cluster_id != PacedPacketInfo::NOT_APROBE {
                 Kind::Probe
             } else if primary {
