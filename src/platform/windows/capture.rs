@@ -742,10 +742,11 @@ impl Desktop {
         Ok(())
     }
 
-    /// 当前 DXGI 输出的原始纹理规格；只有这条后端能走采集→编码共享环。
+    /// 当前 DXGI 输出的原始纹理规格；直连 DXGI 与常驻会话执行器下的 DXGI 可走采集→编码共享环。
     pub fn raw_desc(&self) -> Option<(u32, u32, u32)> {
         match &self.backend {
             Backend::Dxgi(d) => d.raw_desc().ok(),
+            Backend::Session(s) => s.raw_desc(),
             _ => None,
         }
     }
@@ -758,6 +759,15 @@ impl Desktop {
         sender: &mut super::transfer::pipeline::Sender,
         mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<RawCapture>> {
+        if let Backend::Session(local) = &mut self.backend {
+            let raw = local.next_raw(timeout, request, submitted, sender, mask_policy)?;
+            self.device = local.device.clone();
+            self.screen = local.screen.clone();
+            self.available = local.available;
+            self.cursor = local.cursor.clone();
+            self.generation = local.generation();
+            return Ok(raw);
+        }
         self.cursor = match self.sampler.sample() {
             Ok(pointer) => Some(pointer),
             Err(error) => {

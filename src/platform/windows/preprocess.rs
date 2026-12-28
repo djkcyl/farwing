@@ -60,6 +60,7 @@ pub(crate) struct Converter {
     params: ID3D11Buffer,
     mask_params: ID3D11Buffer,
     input: InputTexture,
+    borrowed_views: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     output: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     destination: (u32, u32, bool),
 }
@@ -110,6 +111,7 @@ impl Converter {
                 params: params.context("采集参数buffer")?,
                 mask_params: mask_params.context("采集遮罩参数buffer")?,
                 input: InputTexture::default(),
+                borrowed_views: Vec::with_capacity(4),
                 output: None,
                 destination: (0, 0, false),
             })
@@ -162,9 +164,35 @@ impl Converter {
         {
             return Ok(texture.clone());
         }
+        if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
+            let view = self.borrowed_view(device, texture)?;
+            return self.draw_with_view(
+                device, context, &view, desc, rotation, white, source_hdr, request, None, mask,
+            );
+        }
         self.convert(
             device, context, texture, desc, rotation, white, source_hdr, request, None, mask,
         )
+    }
+
+    fn borrowed_view(
+        &mut self,
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+    ) -> Result<ID3D11ShaderResourceView> {
+        if let Some((_, view)) = self.borrowed_views.iter().find(|(t, _)| t == texture) {
+            return Ok(view.clone());
+        }
+        let mut view = None;
+        unsafe {
+            device.CreateShaderResourceView(texture, None, Some(&mut view))?;
+        }
+        let view = view.context("采集借用shader视图")?;
+        if self.borrowed_views.len() >= 4 {
+            self.borrowed_views.remove(0);
+        }
+        self.borrowed_views.push((texture.clone(), view.clone()));
+        Ok(view)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -181,9 +209,56 @@ impl Converter {
         pointer: Option<(ID3D11ShaderResourceView, [f32; 8])>,
         mask: Option<&super::window_mask::MaskPayload>,
     ) -> Result<ID3D11Texture2D> {
+        let input = {
+            let saved = self.input.save(device, context, texture, desc)?;
+            (saved.0.clone(), saved.1.clone())
+        };
+        let rotated = if matches!(
+            rotation,
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
+        ) {
+            (desc.Height, desc.Width)
+        } else {
+            (desc.Width, desc.Height)
+        };
+        let size = super::output_size(rotated.0, rotated.1, request.quality);
+        let size = super::fit_size(size.0, size.1, request.maximum);
+        let has_mask = mask.is_some_and(|m| !m.pixel_rects.is_empty());
+        // Encode consumes RGB only (alpha is discarded by every backend).
+        // Keep our owned snapshot, never return the duplication resource.
+        if size == (desc.Width, desc.Height)
+            && matches!(
+                rotation,
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+            )
+            && !request.hdr
+            && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            && pointer.is_none()
+            && !has_mask
+        {
+            return Ok(input.0);
+        }
+        self.draw_with_view(
+            device, context, &input.1, desc, rotation, white, source_hdr, request, pointer, mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_view(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        input_view: &ID3D11ShaderResourceView,
+        desc: D3D11_TEXTURE2D_DESC,
+        rotation: DXGI_MODE_ROTATION,
+        white: f32,
+        source_hdr: Option<crate::media::video_color::HdrMetadata>,
+        request: Request,
+        pointer: Option<(ID3D11ShaderResourceView, [f32; 8])>,
+        mask: Option<&super::window_mask::MaskPayload>,
+    ) -> Result<ID3D11Texture2D> {
         let _span = self.timing.as_mut().and_then(|timer| timer.begin());
         unsafe {
-            let input = self.input.save(device, context, texture, desc)?;
             let rotated = if matches!(
                 rotation,
                 DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
@@ -195,21 +270,6 @@ impl Converter {
             let size = super::output_size(rotated.0, rotated.1, request.quality);
             let size = super::fit_size(size.0, size.1, request.maximum);
             let hdr = request.hdr;
-            let has_mask = mask.is_some_and(|m| !m.pixel_rects.is_empty());
-            // Encode consumes RGB only (alpha is discarded by every backend).
-            // Keep our owned snapshot, never return the duplication resource.
-            if size == (desc.Width, desc.Height)
-                && matches!(
-                    rotation,
-                    DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
-                )
-                && !hdr
-                && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
-                && pointer.is_none()
-                && !has_mask
-            {
-                return Ok(input.0.clone());
-            }
             if self.destination != (size.0, size.1, hdr) {
                 let mut output = None;
                 let mut target = None;
@@ -293,7 +353,7 @@ impl Converter {
             context.IASetInputLayout(None);
             context.VSSetShader(&self.vertex, None);
             context.PSSetShader(&self.pixel, None);
-            context.PSSetShaderResources(0, Some(&[Some(input.1.clone()), pointer_view]));
+            context.PSSetShaderResources(0, Some(&[Some(input_view.clone()), pointer_view]));
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             context.PSSetConstantBuffers(
                 0,

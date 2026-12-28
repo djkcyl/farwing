@@ -11,7 +11,7 @@ use crate::platform::graphics::{create_backbuffer, nonzero_size};
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -32,6 +32,7 @@ pub(super) struct D3D11Presenter {
     pub(super) output_monitor: isize,
     pub(super) output_monitor_hdr: bool,
     pub(super) output_hdr_checked: Option<Instant>,
+    pub(super) hdr_probe: HdrMonitorProbe,
     pub(super) captures: plugin_video::Captures,
     pub(super) plugin_state: Option<Arc<crate::plugins::ChainShared>>,
     pub(super) effects: Option<plugin_video::Engine>,
@@ -127,6 +128,94 @@ impl DisplayAudit {
             )?;
         }
         output.flush()
+    }
+}
+
+/// Lazily-started background worker that runs periodic `display_hdr::monitor_is_hdr`
+/// DXGI factory enumerations off the video render thread so 1 Hz HDR polling
+/// never stalls frame presentation.
+#[derive(Default)]
+pub(super) struct HdrMonitorProbe {
+    state: Option<Arc<(Mutex<HdrProbeState>, Condvar)>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct HdrProbeState {
+    pending: Option<isize>,
+    latest: Option<(isize, bool)>,
+    stop: bool,
+}
+
+impl HdrMonitorProbe {
+    pub(super) fn poll_latest(&self, monitor: isize) -> Option<bool> {
+        let state = self.state.as_ref()?;
+        let mut guard = mutex_lock(&state.0);
+        if let Some((m, enabled)) = guard.latest
+            && m == monitor
+        {
+            guard.latest = None;
+            return Some(enabled);
+        }
+        None
+    }
+
+    pub(super) fn request(&mut self, monitor: isize) {
+        if self.state.is_none() {
+            let shared = Arc::new((Mutex::new(HdrProbeState::default()), Condvar::new()));
+            let worker_state = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name("HDR Monitor Probe".into())
+                .spawn(move || {
+                    loop {
+                        let target = {
+                            let mut guard = mutex_lock(&worker_state.0);
+                            while guard.pending.is_none() && !guard.stop {
+                                guard = worker_state
+                                    .1
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            if guard.stop {
+                                break;
+                            }
+                            guard.pending.take()
+                        };
+                        if let Some(m) = target {
+                            let enabled = crate::platform::display_hdr::monitor_is_hdr(m);
+                            let mut guard = mutex_lock(&worker_state.0);
+                            guard.latest = Some((m, enabled));
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    self.state = Some(shared);
+                    self.worker = Some(handle);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "failed to spawn background HDR monitor probe");
+                    return;
+                }
+            }
+        }
+        if let Some(state) = &self.state {
+            let mut guard = mutex_lock(&state.0);
+            guard.pending = Some(monitor);
+            state.1.notify_one();
+        }
+    }
+}
+
+impl Drop for HdrMonitorProbe {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            let mut guard = mutex_lock(&state.0);
+            guard.stop = true;
+            state.1.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -243,6 +332,7 @@ impl D3D11Presenter {
             output_monitor: 0,
             output_monitor_hdr: false,
             output_hdr_checked: None,
+            hdr_probe: HdrMonitorProbe::default(),
             device,
             adapter,
             context,
@@ -831,13 +921,9 @@ impl D3D11Presenter {
         if hdr_source {
             let monitor =
                 unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
-            if monitor != self.output_monitor
-                || self
-                    .output_hdr_checked
-                    .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1))
-            {
-                // Capability polling is independent of decoding; also refresh
-                // immediately when the window moves to a different monitor.
+            if monitor != self.output_monitor || self.output_hdr_checked.is_none() {
+                // First HDR check or monitor switch queries synchronously so the
+                // very first frame on that display selects the right color space.
                 let enabled = crate::platform::display_hdr::monitor_is_hdr(monitor);
                 if monitor != self.output_monitor || enabled != self.output_monitor_hdr {
                     self.hdr_output_unavailable = false;
@@ -845,6 +931,22 @@ impl D3D11Presenter {
                 self.output_monitor = monitor;
                 self.output_monitor_hdr = enabled;
                 self.output_hdr_checked = Some(Instant::now());
+            } else {
+                if let Some(enabled) = self.hdr_probe.poll_latest(monitor) {
+                    if enabled != self.output_monitor_hdr {
+                        self.hdr_output_unavailable = false;
+                        self.output_monitor_hdr = enabled;
+                    }
+                }
+                if self
+                    .output_hdr_checked
+                    .is_some_and(|checked| checked.elapsed() >= Duration::from_secs(1))
+                {
+                    // Refresh off the render thread so 1 Hz DXGI factory enumeration
+                    // never stalls frame presentation.
+                    self.hdr_probe.request(monitor);
+                    self.output_hdr_checked = Some(Instant::now());
+                }
             }
         }
         let requested = hdr_source && self.output_monitor_hdr && !self.hdr_output_unavailable;

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use windows::{
     Win32::{
@@ -209,6 +209,8 @@ pub struct Pool {
     fence: Option<DecodeFence>,
     decode: Vec<Texture>,
     display: Vec<Texture>,
+    next_decode: AtomicUsize,
+    next_display: AtomicUsize,
     single: bool,
     shared: bool,
     pub width: u32,
@@ -500,6 +502,8 @@ impl Pool {
             fence,
             decode,
             display,
+            next_decode: AtomicUsize::new(0),
+            next_display: AtomicUsize::new(0),
             single,
             shared,
             width,
@@ -510,17 +514,28 @@ impl Pool {
         }))
     }
     pub fn lease(self: &Arc<Self>, output: bool) -> Result<Lease> {
-        let list = if output { &self.display } else { &self.decode };
-        for (i, t) in list.iter().enumerate() {
-            if t.busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Ok(Lease {
-                    pool: Arc::clone(self),
-                    index: i,
-                    output,
-                });
+        let (list, cursor) = if output {
+            (&self.display, &self.next_display)
+        } else {
+            (&self.decode, &self.next_decode)
+        };
+        let len = list.len();
+        if len > 0 {
+            let start = cursor.fetch_add(1, Ordering::Relaxed) % len;
+            for step in 0..len {
+                let i = (start + step) % len;
+                if list[i]
+                    .busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    cursor.store((i + 1) % len, Ordering::Relaxed);
+                    return Ok(Lease {
+                        pool: Arc::clone(self),
+                        index: i,
+                        output,
+                    });
+                }
             }
         }
         if output {
