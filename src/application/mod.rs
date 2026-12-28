@@ -67,8 +67,8 @@ pub fn input_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
 pub fn capture_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
     crate::platform::windows::capture_service::agent(pipe, parent)
 }
-pub fn terminal_daemon() -> anyhow::Result<()> {
-    crate::features::terminal::host::daemon::run()
+pub fn terminal_daemon(elevated: bool) -> anyhow::Result<()> {
+    crate::features::terminal::host::daemon::run(elevated)
 }
 pub use crate::platform::windows::components::{
     Kind as ComponentKind, Operation as ComponentOperation, RemovalOptions,

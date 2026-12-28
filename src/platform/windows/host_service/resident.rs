@@ -83,6 +83,8 @@ pub(crate) enum Request {
         port_mapping: bool,
         #[serde(default)]
         remote_terminal: bool,
+        #[serde(default)]
+        remote_terminal_admin: bool,
         remote_power: bool,
         wol: bool,
     },
@@ -130,6 +132,8 @@ pub(crate) struct Snapshot {
     pub port_mapping: bool,
     #[serde(default)]
     pub remote_terminal: bool,
+    #[serde(default)]
+    pub remote_terminal_admin: bool,
     #[serde(default)]
     pub remote_power: bool,
     #[serde(default)]
@@ -1031,6 +1035,7 @@ async fn run_authorized_account(
                                     file_transfer: current.host.file_transfer_allowed(),
                                     port_mapping: current.host.port_mapping_allowed(),
                                     remote_terminal: current.host.terminal_allowed(),
+                                    remote_terminal_admin: current.host.terminal_admin_allowed(),
                                     remote_power: current.host.power_allowed(),
                                     wol: current.host.wol_allowed(),
                                     status: current.host.status(),
@@ -1060,6 +1065,7 @@ async fn run_authorized_account(
                                     file_transfer,
                                     port_mapping,
                                     remote_terminal,
+                                    remote_terminal_admin,
                                     remote_power,
                                     wol,
                                 } => {
@@ -1075,6 +1081,7 @@ async fn run_authorized_account(
                                     current.host.set_file_transfer_allowed(file_transfer)?;
                                     current.host.set_port_mapping_allowed(port_mapping)?;
                                     current.host.set_terminal_allowed(remote_terminal)?;
+                                    current.host.set_terminal_admin_allowed(remote_terminal_admin)?;
                                     current.host.set_power_allowed(remote_power)?;
                                     current.host.set_wol_allowed(wol)?;
                                     current.host.set_allowed(allowed);

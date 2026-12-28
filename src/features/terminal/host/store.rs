@@ -80,6 +80,7 @@ struct SessionEntry {
     shell: String,
     shell_display: String,
     title: Option<String>,
+    elevated: bool,
     created_at_ms: i64,
     last_active_ms: i64,
     state: SessionState,
@@ -118,6 +119,7 @@ impl SessionEntry {
                 SessionState::Running => None,
                 SessionState::Exited(code) => Some(code),
             },
+            elevated: self.elevated,
         }
     }
 
@@ -164,6 +166,7 @@ impl SessionEntry {
 struct Inner {
     sessions: BTreeMap<u32, SessionEntry>,
     clients: HashMap<u64, mpsc::UnboundedSender<StoreEvent>>,
+    elevated: bool,
     next_id: u32,
     next_pty_gen: u64,
 }
@@ -180,17 +183,24 @@ impl Drop for Store {
 }
 
 impl Store {
-    pub(crate) fn global() -> &'static Self {
-        static STORE: OnceLock<Store> = OnceLock::new();
-        STORE.get_or_init(Store::new)
+    pub(crate) fn global_for(elevated: bool) -> &'static Self {
+        static NORMAL_STORE: OnceLock<Store> = OnceLock::new();
+        static ELEVATED_STORE: OnceLock<Store> = OnceLock::new();
+        if elevated {
+            ELEVATED_STORE.get_or_init(|| Store::new_with_mode(true))
+        } else {
+            NORMAL_STORE.get_or_init(|| Store::new_with_mode(false))
+        }
     }
 
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new_with_mode(elevated: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 sessions: BTreeMap::new(),
                 clients: HashMap::new(),
-                next_id: 1,
+                elevated,
+                // Odd IDs (1, 3, 5, ...) for normal sessions; even IDs (2, 4, 6, ...) for elevated.
+                next_id: if elevated { 2 } else { 1 },
                 next_pty_gen: 1,
             })),
             next_client: AtomicU64::new(1),
@@ -434,6 +444,7 @@ impl Store {
                 None => unique_default_name(&inner.sessions, id),
             };
             // Reserve slot immediately so concurrent opens cannot collide on id or name.
+            let elevated = inner.elevated;
             inner.sessions.insert(
                 id,
                 SessionEntry {
@@ -442,6 +453,7 @@ impl Store {
                     shell: shell.to_owned(),
                     shell_display: String::new(),
                     title: None,
+                    elevated,
                     created_at_ms: now_ms,
                     last_active_ms: now_ms,
                     state: SessionState::Running,
@@ -794,9 +806,10 @@ fn extract_latest_osc_title(chunk: &[u8]) -> Option<String> {
 }
 
 fn allocate_id(inner: &mut Inner) -> Option<u32> {
+    let base = if inner.elevated { 2 } else { 1 };
     for _ in 0..=MAX_SESSIONS {
         let id = inner.next_id;
-        inner.next_id = if id >= u32::MAX - 1 { 1 } else { id + 1 };
+        inner.next_id = if id >= u32::MAX - 2 { base } else { id + 2 };
         if id > 0 && !inner.sessions.contains_key(&id) {
             return Some(id);
         }

@@ -58,6 +58,7 @@ pub(crate) fn open(
                 alias: device.alias,
                 handle,
                 sidebar_open: true,
+                default_elevated: false,
                 font_size: DEFAULT_FONT_SIZE,
                 password: String::new(),
                 password_focus: true,
@@ -94,6 +95,7 @@ struct TerminalWindow {
     alias: String,
     handle: Handle,
     sidebar_open: bool,
+    default_elevated: bool,
     font_size: f32,
     password: String,
     password_focus: bool,
@@ -279,6 +281,41 @@ impl TerminalWindow {
         (font_id, cell_w, cell_h, cols, rows)
     }
 
+    fn can_elevate(&self, snapshot: &Snapshot) -> bool {
+        snapshot.native_enhanced && snapshot.elevation_allowed && snapshot.elevation_available
+    }
+
+    fn effective_default_elevated(&self, snapshot: &Snapshot) -> bool {
+        self.default_elevated && self.can_elevate(snapshot)
+    }
+
+    fn draw_elevation_toggle(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        if !snapshot.native_enhanced {
+            return;
+        }
+        let can_elevate = self.can_elevate(snapshot);
+        let reason = snapshot
+            .elevation_reason
+            .as_deref()
+            .unwrap_or("当前无法启用管理员权限终端");
+        ui.add_enabled_ui(can_elevate, |ui| {
+            let mut checked = self.default_elevated && can_elevate;
+            let text_color = if checked { theme::AMBER } else { theme::MUTED };
+            let resp = ui
+                .checkbox(
+                    &mut checked,
+                    RichText::new("默认以管理员身份")
+                        .size(11.5)
+                        .color(text_color),
+                )
+                .on_hover_text("开启后，新建终端与 Ctrl+Shift+T 将默认以管理员权限启动")
+                .on_disabled_hover_text(reason);
+            if can_elevate && resp.changed() {
+                self.default_elevated = checked;
+            }
+        });
+    }
+
     fn shell_choices(&self, snapshot: &Snapshot) -> Vec<ShellOption> {
         if !snapshot.available_shells.is_empty() {
             return snapshot.available_shells.clone();
@@ -420,14 +457,21 @@ impl TerminalWindow {
                                             4.5,
                                             theme::TEXT,
                                         );
-                                        let plus_resp = plus_resp
-                                            .on_hover_text("新建默认终端 (Ctrl+Shift+T)");
+                                        let default_elevated =
+                                            self.effective_default_elevated(snapshot);
+                                        let can_elevate = self.can_elevate(snapshot);
+                                        let plus_resp = plus_resp.on_hover_text(if default_elevated {
+                                            "新建默认管理员终端 (Ctrl+Shift+T)"
+                                        } else {
+                                            "新建默认终端 (Ctrl+Shift+T)"
+                                        });
                                         if plus_resp.clicked() {
                                             let _ = self.handle.send(Command::OpenNew {
                                                 shell: String::new(),
                                                 name: String::new(),
                                                 cols,
                                                 rows,
+                                                elevated: default_elevated,
                                             });
                                         }
 
@@ -460,38 +504,106 @@ impl TerminalWindow {
                                                 egui::PopupCloseBehavior::CloseOnClickOutside,
                                             )
                                             .show(|ui| {
-                                                ui.set_min_width(188.0);
+                                                ui.set_min_width(228.0);
                                                 ui.spacing_mut().item_spacing.y = 4.0;
                                                 ui.label(
                                                     RichText::new("新建终端配置文件")
                                                         .size(11.5)
                                                         .color(theme::MUTED),
                                                 );
+                                                if snapshot.native_enhanced {
+                                                    self.draw_elevation_toggle(ui, snapshot);
+                                                }
                                                 ui.separator();
+                                                let cur_default =
+                                                    self.effective_default_elevated(snapshot);
                                                 for (idx, opt) in shells.iter().enumerate() {
                                                     let title = if idx == 0 {
                                                         format!("{}（默认）", opt.label)
                                                     } else {
                                                         opt.label.clone()
                                                     };
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new(title).size(12.5),
+                                                    ui.horizontal(|ui| {
+                                                        let main_w = if can_elevate {
+                                                            162.0
+                                                        } else {
+                                                            216.0
+                                                        };
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(title).size(12.5),
+                                                                )
+                                                                .frame(false)
+                                                                .min_size(vec2(main_w, 24.0)),
                                                             )
-                                                            .frame(false)
-                                                            .min_size(vec2(178.0, 24.0)),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        let _ = self.handle.send(Command::OpenNew {
-                                                            shell: opt.id.clone(),
-                                                            name: String::new(),
-                                                            cols,
-                                                            rows,
-                                                        });
-                                                        ui.close();
-                                                    }
+                                                            .clicked()
+                                                        {
+                                                            let _ =
+                                                                self.handle.send(Command::OpenNew {
+                                                                    shell: opt.id.clone(),
+                                                                    name: String::new(),
+                                                                    cols,
+                                                                    rows,
+                                                                    elevated: cur_default,
+                                                                });
+                                                            ui.close();
+                                                        }
+                                                        if can_elevate {
+                                                            let alt_elevated = !cur_default;
+                                                            let alt_label = if alt_elevated {
+                                                                "管理员"
+                                                            } else {
+                                                                "普通"
+                                                            };
+                                                            let alt_color = if alt_elevated {
+                                                                theme::AMBER
+                                                            } else {
+                                                                theme::MUTED
+                                                            };
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(
+                                                                        RichText::new(alt_label)
+                                                                            .size(11.0)
+                                                                            .color(alt_color),
+                                                                    )
+                                                                    .fill(Color32::from_rgb(
+                                                                        31, 38, 49,
+                                                                    ))
+                                                                    .stroke(Stroke::new(
+                                                                        1.0,
+                                                                        theme::LINE,
+                                                                    ))
+                                                                    .corner_radius(4.0)
+                                                                    .min_size(vec2(46.0, 22.0)),
+                                                                )
+                                                                .on_hover_text(if alt_elevated {
+                                                                    format!(
+                                                                        "以管理员权限新建 {}",
+                                                                        opt.label
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "以普通权限新建 {}",
+                                                                        opt.label
+                                                                    )
+                                                                })
+                                                                .clicked()
+                                                            {
+                                                                let _ = self.handle.send(
+                                                                    Command::OpenNew {
+                                                                        shell: opt.id.clone(),
+                                                                        name: String::new(),
+                                                                        cols,
+                                                                        rows,
+                                                                        elevated: alt_elevated,
+                                                                    },
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                        }
+                                                    });
                                                 }
                                             });
                                     }
@@ -648,14 +760,19 @@ impl TerminalWindow {
     fn draw_tab_pill(&mut self, ui: &mut egui::Ui, tab: &TabInfo, active: bool) {
         let font_id = FontId::proportional(12.5);
         let text_color = if active { theme::TEXT } else { theme::MUTED };
+        let display_name = if tab.elevated {
+            format!("[管] {}", tab.name)
+        } else {
+            tab.name.clone()
+        };
         let measured_w = ui
             .painter()
-            .layout_no_wrap(tab.name.clone(), font_id.clone(), text_color)
+            .layout_no_wrap(display_name.clone(), font_id.clone(), text_color)
             .size()
             .x;
-        let label_w = measured_w.clamp(38.0, 124.0);
+        let label_w = measured_w.clamp(38.0, 140.0);
         // Left pad(10) + dot(6) + gap(6) + label + gap(6) + close(18) + right pad(6)
-        let tab_w = (label_w + 52.0).clamp(92.0, 182.0);
+        let tab_w = (label_w + 52.0).clamp(92.0, 198.0);
         let (tab_rect, _) = ui.allocate_exact_size(vec2(tab_w, 28.0), Sense::hover());
 
         let close_rect = Rect::from_center_size(
@@ -692,7 +809,7 @@ impl TerminalWindow {
         };
         let dot_color = if tab.exited.is_some() {
             theme::MUTED
-        } else if tab.unread {
+        } else if tab.unread || tab.elevated {
             theme::AMBER
         } else {
             theme::GREEN
@@ -704,7 +821,7 @@ impl TerminalWindow {
             painter.hline(
                 (tab_rect.left() + 5.0)..=(tab_rect.right() - 5.0),
                 tab_rect.top() + 1.0,
-                Stroke::new(2.0, theme::ACCENT),
+                Stroke::new(2.0, if tab.elevated { theme::AMBER } else { theme::ACCENT }),
             );
         }
         // Vertically centered crisp vector dot.
@@ -721,7 +838,7 @@ impl TerminalWindow {
         ui.painter_at(text_clip).text(
             Pos2::new(text_clip.left(), tab_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            &tab.name,
+            &display_name,
             font_id,
             text_color,
         );
@@ -741,15 +858,16 @@ impl TerminalWindow {
             },
         );
 
+        let perm_tag = if tab.elevated { " · 管理员" } else { "" };
         let tip = match (&tab.shell_label, tab.title.as_deref().filter(|t| !is_redundant_shell_path_title(t))) {
             (Some(sh), Some(t)) if !t.is_empty() && t != tab.name.as_str() => {
-                format!("{} ({sh})\n{t}\n双击可重命名", tab.name)
+                format!("{} ({sh}{perm_tag})\n{t}\n双击可重命名", tab.name)
             }
-            (Some(sh), _) => format!("{} ({sh})\n双击可重命名", tab.name),
+            (Some(sh), _) => format!("{} ({sh}{perm_tag})\n双击可重命名", tab.name),
             (None, Some(t)) if !t.is_empty() && t != tab.name.as_str() => {
-                format!("{}\n{t}\n双击可重命名", tab.name)
+                format!("{}{perm_tag}\n{t}\n双击可重命名", tab.name)
             }
-            _ => format!("{}\n双击可重命名", tab.name),
+            _ => format!("{}{perm_tag}\n双击可重命名", tab.name),
         };
         let body_resp = body_resp.on_hover_text(tip);
         if body_resp.clicked() {
@@ -828,21 +946,39 @@ impl TerminalWindow {
         // Quick-create shell bar.
         if ready {
             let full_w = ui.available_width();
+            let default_elevated = self.effective_default_elevated(snapshot);
+            let can_elevate = self.can_elevate(snapshot);
             if shells.len() == 2 {
                 let half = ((full_w - 6.0) / 2.0).max(80.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for opt in &shells {
                         let short = short_shell_button_label(opt);
+                        let label = if default_elevated {
+                            format!("+ {short} (管)")
+                        } else {
+                            format!("+ {short}")
+                        };
                         if ui
                             .add(
-                                egui::Button::new(RichText::new(format!("+ {short}")).size(12.0))
+                                egui::Button::new(RichText::new(label).size(12.0))
                                     .fill(Color32::from_rgb(26, 33, 44))
-                                    .stroke(Stroke::new(1.0, theme::LINE))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if default_elevated {
+                                            theme::AMBER
+                                        } else {
+                                            theme::LINE
+                                        },
+                                    ))
                                     .corner_radius(5.0)
                                     .min_size(vec2(half, 28.0)),
                             )
-                            .on_hover_text(format!("新建 {}", opt.label))
+                            .on_hover_text(if default_elevated {
+                                format!("以管理员身份新建 {}", opt.label)
+                            } else {
+                                format!("新建 {}", opt.label)
+                            })
                             .clicked()
                         {
                             let _ = self.handle.send(Command::OpenNew {
@@ -850,6 +986,7 @@ impl TerminalWindow {
                                 name: String::new(),
                                 cols,
                                 rows,
+                                elevated: default_elevated,
                             });
                         }
                     }
@@ -860,18 +997,31 @@ impl TerminalWindow {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let def = &shells[0];
+                    let def_label = if default_elevated {
+                        format!("+ {} (管理员)", short_shell_button_label(def))
+                    } else {
+                        format!("+ {}", short_shell_button_label(def))
+                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(format!("+ {}", short_shell_button_label(def)))
-                                    .size(12.0),
-                            )
-                            .fill(Color32::from_rgb(28, 38, 52))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 86, 126)))
-                            .corner_radius(5.0)
-                            .min_size(vec2(main_w, 28.0)),
+                            egui::Button::new(RichText::new(def_label).size(12.0))
+                                .fill(Color32::from_rgb(28, 38, 52))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if default_elevated {
+                                        theme::AMBER
+                                    } else {
+                                        Color32::from_rgb(56, 86, 126)
+                                    },
+                                ))
+                                .corner_radius(5.0)
+                                .min_size(vec2(main_w, 28.0)),
                         )
-                        .on_hover_text(format!("新建默认 {}", def.label))
+                        .on_hover_text(if default_elevated {
+                            format!("以管理员身份新建默认 {}", def.label)
+                        } else {
+                            format!("新建默认 {}", def.label)
+                        })
                         .clicked()
                     {
                         let _ = self.handle.send(Command::OpenNew {
@@ -879,6 +1029,7 @@ impl TerminalWindow {
                             name: String::new(),
                             cols,
                             rows,
+                            elevated: default_elevated,
                         });
                     }
                     let (more_rect, more_btn) =
@@ -900,36 +1051,92 @@ impl TerminalWindow {
                     egui::Popup::from_toggle_button_response(&more_btn)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
-                            ui.set_min_width(185.0);
+                            ui.set_min_width(220.0);
                             ui.spacing_mut().item_spacing.y = 3.0;
                             for opt in &shells {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(&opt.label).size(12.5))
+                                ui.horizontal(|ui| {
+                                    let main_w = if can_elevate { 154.0 } else { 208.0 };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&opt.label).size(12.5),
+                                            )
                                             .frame(false)
-                                            .min_size(vec2(175.0, 24.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    let _ = self.handle.send(Command::OpenNew {
-                                        shell: opt.id.clone(),
-                                        name: String::new(),
-                                        cols,
-                                        rows,
-                                    });
-                                    ui.close();
-                                }
+                                            .min_size(vec2(main_w, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.handle.send(Command::OpenNew {
+                                            shell: opt.id.clone(),
+                                            name: String::new(),
+                                            cols,
+                                            rows,
+                                            elevated: default_elevated,
+                                        });
+                                        ui.close();
+                                    }
+                                    if can_elevate {
+                                        let alt_elevated = !default_elevated;
+                                        let alt_label = if alt_elevated {
+                                            "管理员"
+                                        } else {
+                                            "普通"
+                                        };
+                                        let alt_color = if alt_elevated {
+                                            theme::AMBER
+                                        } else {
+                                            theme::MUTED
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(alt_label)
+                                                        .size(11.0)
+                                                        .color(alt_color),
+                                                )
+                                                .fill(Color32::from_rgb(31, 38, 49))
+                                                .stroke(Stroke::new(1.0, theme::LINE))
+                                                .corner_radius(4.0)
+                                                .min_size(vec2(46.0, 22.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = self.handle.send(Command::OpenNew {
+                                                shell: opt.id.clone(),
+                                                name: String::new(),
+                                                cols,
+                                                rows,
+                                                elevated: alt_elevated,
+                                            });
+                                            ui.close();
+                                        }
+                                    }
+                                });
                             }
                         });
                 });
             } else if let Some(opt) = shells.first() {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("+ 新建会话").size(12.0))
-                            .fill(Color32::from_rgb(26, 33, 44))
-                            .stroke(Stroke::new(1.0, theme::LINE))
-                            .corner_radius(5.0)
-                            .min_size(vec2(full_w, 26.0)),
+                        egui::Button::new(
+                            RichText::new(if default_elevated {
+                                "+ 新建管理员会话"
+                            } else {
+                                "+ 新建会话"
+                            })
+                            .size(12.0),
+                        )
+                        .fill(Color32::from_rgb(26, 33, 44))
+                        .stroke(Stroke::new(
+                            1.0,
+                            if default_elevated {
+                                theme::AMBER
+                            } else {
+                                theme::LINE
+                            },
+                        ))
+                        .corner_radius(5.0)
+                        .min_size(vec2(full_w, 26.0)),
                     )
                     .clicked()
                 {
@@ -938,8 +1145,13 @@ impl TerminalWindow {
                         name: String::new(),
                         cols,
                         rows,
+                        elevated: default_elevated,
                     });
                 }
+            }
+            if snapshot.native_enhanced {
+                ui.add_space(4.0);
+                self.draw_elevation_toggle(ui, snapshot);
             }
             ui.add_space(6.0);
         }
@@ -973,6 +1185,7 @@ impl TerminalWindow {
                     let is_active = snapshot.active_tab == Some(session.session_id);
                     let is_open_tab = snapshot.tabs.iter().any(|t| t.session_id == session.session_id);
                     let native_meta = snapshot.native_meta.get(&session.session_id);
+                    let session_elevated = native_meta.is_some_and(|m| m.elevated);
                     let shell_text = native_meta
                         .and_then(|m| m.shell_label.as_deref())
                         .filter(|s| !s.is_empty())
@@ -1027,7 +1240,13 @@ impl TerminalWindow {
                                             ui.painter().circle_filled(
                                                 dot_rect.center(),
                                                 3.2,
-                                                if running { theme::GREEN } else { theme::MUTED },
+                                                if !running {
+                                                    theme::MUTED
+                                                } else if session_elevated {
+                                                    theme::AMBER
+                                                } else {
+                                                    theme::GREEN
+                                                },
                                             );
                                             let title_btn = ui
                                                 .add(
@@ -1141,11 +1360,18 @@ impl TerminalWindow {
                             } else {
                                 "已退出"
                             };
+                            let meta_text = if session_elevated {
+                                format!("管理员 · {shell_text} · {state_label}")
+                            } else {
+                                format!("{shell_text} · {state_label}")
+                            };
                             let meta_resp = ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("{shell_text} · {state_label}"))
-                                        .size(11.0)
-                                        .color(theme::MUTED),
+                                    RichText::new(meta_text).size(11.0).color(if session_elevated {
+                                        theme::AMBER
+                                    } else {
+                                        theme::MUTED
+                                    }),
                                 )
                                 .truncate()
                                 .sense(Sense::click()),
@@ -1262,12 +1488,19 @@ impl TerminalWindow {
                             .color(theme::MUTED),
                     );
                     ui.add_space(14.0);
-                    if ui.add(controls::primary("新建终端")).clicked() {
+                    let default_elevated = self.effective_default_elevated(snapshot);
+                    let btn_label = if default_elevated {
+                        "新建管理员终端"
+                    } else {
+                        "新建终端"
+                    };
+                    if ui.add(controls::primary(btn_label)).clicked() {
                         let _ = self.handle.send(Command::OpenNew {
                             shell: String::new(),
                             name: String::new(),
                             cols,
                             rows,
+                            elevated: default_elevated,
                         });
                     }
                 });
@@ -1942,6 +2175,7 @@ impl TerminalWindow {
                                 name: String::new(),
                                 cols,
                                 rows,
+                                elevated: self.effective_default_elevated(snapshot),
                             });
                             continue;
                         }

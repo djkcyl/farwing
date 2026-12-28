@@ -333,6 +333,244 @@ impl Agent {
     }
 }
 
+fn token_is_elevated(token: HANDLE) -> Result<bool> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of_val(&elevation) as u32,
+            &mut needed,
+        )?;
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+pub(crate) fn is_current_elevated() -> Result<bool> {
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+    }
+    let token = Handle(token);
+    token_is_elevated(token.0)
+}
+
+pub(crate) fn is_process_elevated(pid: u32) -> Result<bool> {
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? });
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut token)?;
+    }
+    let token = Handle(token);
+    token_is_elevated(token.0)
+}
+
+pub(crate) fn session_user_sid(session: u32) -> Result<String> {
+    ensure!(session != u32::MAX, "当前没有可用的Windows会话");
+    let mut token = HANDLE::default();
+    unsafe {
+        WTSQueryUserToken(session, &mut token)?;
+    }
+    let token = Handle(token);
+    super::vault::token_sid(token.0)
+}
+
+fn query_elevated_primary_token(session: u32) -> Result<Handle> {
+    ensure!(session != u32::MAX, "当前没有可用的Windows会话");
+    let mut raw_user = HANDLE::default();
+    unsafe {
+        WTSQueryUserToken(session, &mut raw_user)?;
+    }
+    let user_token = Handle(raw_user);
+    let user_sid = super::vault::token_sid(user_token.0)?;
+    ensure!(user_sid != "S-1-5-18", "不能使用 SYSTEM 令牌启动终端");
+
+    let mut elevation_type = TOKEN_ELEVATION_TYPE::default();
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(
+            user_token.0,
+            TokenElevationType,
+            Some((&mut elevation_type as *mut TOKEN_ELEVATION_TYPE).cast()),
+            std::mem::size_of_val(&elevation_type) as u32,
+            &mut needed,
+        )?;
+    }
+
+    let source = if elevation_type == TokenElevationTypeFull {
+        user_token
+    } else if elevation_type == TokenElevationTypeLimited {
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut linked_needed = 0u32;
+        unsafe {
+            GetTokenInformation(
+                user_token.0,
+                TokenLinkedToken,
+                Some((&mut linked as *mut TOKEN_LINKED_TOKEN).cast()),
+                std::mem::size_of_val(&linked) as u32,
+                &mut linked_needed,
+            )?;
+        }
+        let linked_token = Handle(linked.LinkedToken);
+        ensure!(
+            super::vault::token_sid(linked_token.0)? == user_sid,
+            "关联提权令牌与当前用户不匹配"
+        );
+        ensure!(
+            token_is_elevated(linked_token.0)?,
+            "关联令牌未具备管理员权限"
+        );
+        linked_token
+    } else if token_is_elevated(user_token.0)? {
+        user_token
+    } else {
+        anyhow::bail!("当前登录的 Windows 账户没有管理员权限");
+    };
+
+    let mut primary = HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            source.0,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        )?;
+    }
+    let primary = Handle(primary);
+    unsafe {
+        SetTokenInformation(
+            primary.0,
+            TokenSessionId,
+            (&session as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )?;
+    }
+    Ok(primary)
+}
+
+pub(crate) fn can_elevate_session_user(session: u32) -> Result<bool> {
+    if session == u32::MAX {
+        return Ok(false);
+    }
+    let mut raw_user = HANDLE::default();
+    if unsafe { WTSQueryUserToken(session, &mut raw_user) }.is_err() {
+        return Ok(false);
+    }
+    let user_token = Handle(raw_user);
+    let mut elevation_type = TOKEN_ELEVATION_TYPE::default();
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(
+            user_token.0,
+            TokenElevationType,
+            Some((&mut elevation_type as *mut TOKEN_ELEVATION_TYPE).cast()),
+            std::mem::size_of_val(&elevation_type) as u32,
+            &mut needed,
+        )?;
+    }
+    if elevation_type == TokenElevationTypeFull {
+        return Ok(true);
+    }
+    if elevation_type == TokenElevationTypeLimited {
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut linked_needed = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                user_token.0,
+                TokenLinkedToken,
+                Some((&mut linked as *mut TOKEN_LINKED_TOKEN).cast()),
+                std::mem::size_of_val(&linked) as u32,
+                &mut linked_needed,
+            )
+        }
+        .is_ok()
+        {
+            let linked_token = Handle(linked.LinkedToken);
+            return token_is_elevated(linked_token.0);
+        }
+        return Ok(false);
+    }
+    token_is_elevated(user_token.0)
+}
+
+/// Spawns a detached `OpenUUYC.exe terminal-daemon --elevated` in `session`
+/// using the active logged-in user's elevated administrator token (never SYSTEM).
+pub(crate) fn spawn_elevated_terminal_daemon(session: u32) -> Result<()> {
+    privilege(w!("SeTcbPrivilege"))?;
+    privilege(w!("SeAssignPrimaryTokenPrivilege"))?;
+    privilege(w!("SeIncreaseQuotaPrivilege"))?;
+    let primary = query_elevated_primary_token(session)?;
+    let exe = std::env::current_exe()?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("无法定位程序路径以启动管理员终端守护进程"))?;
+    ensure!(!exe.contains('"'), "程序路径包含非法引号");
+    let path: Vec<u16> = exe.encode_utf16().chain(Some(0)).collect();
+    let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    struct Environment(*mut std::ffi::c_void);
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = windows::Win32::System::Environment::DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+    let mut environment = Environment(std::ptr::null_mut());
+    unsafe {
+        windows::Win32::System::Environment::CreateEnvironmentBlock(
+            &mut environment.0,
+            Some(primary.0),
+            false,
+        )?;
+    }
+    let base_flags =
+        CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+    let try_spawn = |flags: PROCESS_CREATION_FLAGS| -> windows::core::Result<()> {
+        let mut command: Vec<u16> = format!("\"{exe}\" terminal-daemon --elevated")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut info = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessAsUserW(
+                Some(primary.0),
+                PCWSTR(path.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                (!environment.0.is_null()).then_some(environment.0.cast_const()),
+                None,
+                &startup,
+                &mut info,
+            )?;
+        }
+        let _proc = Handle(info.hProcess);
+        let _thread = Handle(info.hThread);
+        Ok(())
+    };
+    match try_spawn(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            try_spawn(base_flags)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Resolves the `LOCALAPPDATA` folder for `pid` directly from its Windows token
 /// rather than trusting any path string supplied over IPC.
 pub(crate) fn caller_local_appdata(pid: u32) -> Result<std::path::PathBuf> {

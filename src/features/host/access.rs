@@ -140,6 +140,7 @@ struct Ownership {
     file_transfer: bool,
     port_mapping: bool,
     remote_terminal: bool,
+    remote_terminal_admin: bool,
     remote_power: bool,
     wol: bool,
     power_executing: bool,
@@ -200,6 +201,7 @@ impl Default for Handle {
                 file_transfer: true,
                 port_mapping: false,
                 remote_terminal: true,
+                remote_terminal_admin: false,
                 remote_power: false,
                 wol: false,
                 power_executing: false,
@@ -369,6 +371,7 @@ impl Handle {
         state.file_transfer = snapshot.file_transfer;
         state.port_mapping = snapshot.port_mapping;
         state.remote_terminal = snapshot.remote_terminal;
+        state.remote_terminal_admin = snapshot.remote_terminal_admin;
         state.remote_power = snapshot.remote_power;
         state.wol = snapshot.wol;
         state.status = snapshot.status;
@@ -452,6 +455,7 @@ impl Handle {
                 file_transfer,
                 port_mapping,
                 remote_terminal,
+                remote_terminal_admin,
                 remote_power,
                 wol,
             )) => {
@@ -470,6 +474,7 @@ impl Handle {
                 state.file_transfer = file_transfer;
                 state.port_mapping = port_mapping;
                 state.remote_terminal = remote_terminal;
+                state.remote_terminal_admin = remote_terminal_admin;
                 state.remote_power = remote_power;
                 state.wol = wol;
                 state.dirty = false;
@@ -631,6 +636,26 @@ impl Handle {
         );
         if state.remote_terminal != allowed {
             state.remote_terminal = allowed;
+            state.terminal_revision = state.terminal_revision.wrapping_add(1);
+            self.terminal_changed.send_replace(state.terminal_revision);
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn terminal_admin_allowed(&self) -> bool {
+        lock(&self.ownership).remote_terminal_admin
+    }
+    pub(crate) fn set_terminal_admin_allowed(&self, allowed: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(
+            state.active && (!allowed || !self.guest),
+            "当前账号不可启用管理员权限终端"
+        );
+        if state.remote_terminal_admin != allowed {
+            state.remote_terminal_admin = allowed;
             state.terminal_revision = state.terminal_revision.wrapping_add(1);
             self.terminal_changed.send_replace(state.terminal_revision);
             state.settings_revision = state.settings_revision.wrapping_add(1);
@@ -844,6 +869,7 @@ impl Handle {
                 file_transfer,
                 port_mapping,
                 remote_terminal,
+                remote_terminal_admin,
                 remote_power,
                 wol,
             ) = {
@@ -863,6 +889,7 @@ impl Handle {
                     state.file_transfer,
                     state.port_mapping,
                     state.remote_terminal,
+                    state.remote_terminal_admin,
                     state.remote_power,
                     state.wol,
                 )
@@ -881,6 +908,7 @@ impl Handle {
                         file_transfer,
                         port_mapping,
                         remote_terminal,
+                        remote_terminal_admin,
                         remote_power,
                         wol,
                     },
@@ -900,6 +928,7 @@ impl Handle {
                         file_transfer,
                         port_mapping,
                         remote_terminal,
+                        remote_terminal_admin,
                         remote_power,
                         wol,
                     )
@@ -1292,6 +1321,14 @@ impl Lease {
             && self.assistance.is_none()
             && !self.handle.guest
             && state.remote_terminal
+    }
+    pub(crate) fn terminal_admin_access(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state)
+            && self.assistance.is_none()
+            && !self.handle.guest
+            && state.remote_terminal
+            && state.remote_terminal_admin
     }
     pub(crate) fn port_policy(&self) -> (bool, u64) {
         let state = lock(&self.handle.ownership);

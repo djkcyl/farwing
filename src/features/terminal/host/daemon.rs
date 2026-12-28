@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const PIPE_PREFIX: &str = r"\\.\pipe\OpenUUYC.Terminal.Daemon.v1.";
+const ELEVATED_PIPE_PREFIX: &str = r"\\.\pipe\OpenUUYC.Terminal.Daemon.Elevated.v1.";
 const MAX_CLIENTS: u32 = 16;
 const IDLE_GRACE: Duration = Duration::from_secs(30);
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,30 +31,65 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
-fn current_user_pipe_identity() -> Result<(String, u32, String)> {
+fn pipe_name_for(sid: &str, session: u32, elevated: bool) -> String {
+    let prefix = if elevated {
+        ELEVATED_PIPE_PREFIX
+    } else {
+        PIPE_PREFIX
+    };
+    format!("{prefix}{sid}.{session}")
+}
+
+fn current_user_pipe_identity(elevated: bool) -> Result<(String, u32, String)> {
     let pid = std::process::id();
     let sid = vault::sid(pid).context("无法读取当前用户安全标识")?;
     ensure!(sid != "S-1-5-18", "终端守护进程不能以 SYSTEM 身份运行");
+    if elevated {
+        ensure!(
+            process::is_current_elevated().context("无法检查当前管理员权限状态")?,
+            "管理员终端守护进程必须以管理员权限运行"
+        );
+    }
     let session = process::session(pid).context("无法读取当前 Windows 会话")?;
-    let name = format!("{PIPE_PREFIX}{sid}.{session}");
+    let name = pipe_name_for(&sid, session, elevated);
     Ok((sid, session, name))
 }
 
-/// Entrypoint for `OpenUUYC.exe terminal-daemon`.
-pub(crate) fn run() -> Result<()> {
-    let (sid, session, pipe_name) = current_user_pipe_identity()?;
-    tracing::info!(session, "starting detached remote terminal daemon");
-    let result = serve_pipe(&pipe_name, &sid, session, Store::global());
+/// Entrypoint for `OpenUUYC.exe terminal-daemon [--elevated]`.
+pub(crate) fn run(elevated: bool) -> Result<()> {
+    let (sid, session, pipe_name) = current_user_pipe_identity(elevated)?;
+    tracing::info!(session, elevated, "starting detached remote terminal daemon");
+    let result = serve_pipe(&pipe_name, &sid, session, elevated, Store::global_for(elevated));
     tracing::info!(
         session,
+        elevated,
         ok = result.is_ok(),
         "detached remote terminal daemon exited"
     );
     result
 }
 
-fn serve_pipe(pipe_name: &str, owner_sid: &str, owner_session: u32, store: &Store) -> Result<()> {
-    let first_listener = match Pipe::user_listener(pipe_name, owner_sid, MAX_CLIENTS, true) {
+fn create_daemon_listener(
+    pipe_name: &str,
+    owner_sid: &str,
+    elevated: bool,
+    first: bool,
+) -> Result<Pipe> {
+    if elevated {
+        Pipe::elevated_user_listener(pipe_name, owner_sid, MAX_CLIENTS, first)
+    } else {
+        Pipe::user_listener(pipe_name, owner_sid, MAX_CLIENTS, first)
+    }
+}
+
+fn serve_pipe(
+    pipe_name: &str,
+    owner_sid: &str,
+    owner_session: u32,
+    elevated: bool,
+    store: &Store,
+) -> Result<()> {
+    let first_listener = match create_daemon_listener(pipe_name, owner_sid, elevated, true) {
         Ok(pipe) => pipe,
         Err(error) => {
             // Another daemon instance already holds `FILE_FLAG_FIRST_PIPE_INSTANCE`
@@ -99,7 +135,7 @@ fn serve_pipe(pipe_name: &str, owner_sid: &str, owner_session: u32, store: &Stor
                 continue;
             }
 
-            let next = match Pipe::user_listener(pipe_name, owner_sid, MAX_CLIENTS, false) {
+            let next = match create_daemon_listener(pipe_name, owner_sid, elevated, false) {
                 Ok(pipe) => pipe,
                 Err(error) => {
                     tracing::warn!(%error, "failed creating next terminal daemon pipe instance");
@@ -109,13 +145,28 @@ fn serve_pipe(pipe_name: &str, owner_sid: &str, owner_session: u32, store: &Stor
             };
             let client_pipe = std::mem::replace(&mut listener, next);
 
-            // Verify peer belongs to the exact same Windows user and logon session.
+            // Verify peer identity. Elevated daemons accept SYSTEM service or
+            // elevated same-user clients in the same session; normal daemons accept
+            // only same-user, same-session clients.
             let peer_ok = (|| -> Result<()> {
                 let peer_pid = client_pipe.peer_pid(true)?;
                 let peer_session = client_pipe.peer_session(true)?;
-                ensure!(peer_session == owner_session, "终端守护连接跨会话");
                 let peer_sid = vault::sid(peer_pid)?;
+                if elevated && peer_sid == "S-1-5-18" {
+                    ensure!(
+                        peer_session == owner_session || peer_session == 0,
+                        "管理员终端守护连接会话不匹配"
+                    );
+                    return Ok(());
+                }
+                ensure!(peer_session == owner_session, "终端守护连接跨会话");
                 ensure!(peer_sid == owner_sid, "终端守护连接用户身份不匹配");
+                if elevated {
+                    ensure!(
+                        process::is_process_elevated(peer_pid)?,
+                        "拒绝非管理员进程连接管理员终端守护进程"
+                    );
+                }
                 Ok(())
             })();
             if let Err(error) = peer_ok {
@@ -180,6 +231,7 @@ impl DaemonClient {
         pipe_name: &str,
         expected_sid: &str,
         expected_session: u32,
+        require_elevated: bool,
     ) -> Result<Option<Self>> {
         let Some(pipe) = Pipe::client_retry_busy(pipe_name, Duration::from_millis(300))? else {
             return Ok(None);
@@ -189,24 +241,90 @@ impl DaemonClient {
         ensure!(server_session == expected_session, "终端守护进程会话不符");
         let server_sid = vault::sid(server_pid)?;
         ensure!(server_sid == expected_sid, "终端守护进程用户身份不符");
+        if require_elevated {
+            ensure!(
+                process::is_process_elevated(server_pid)?,
+                "管理员终端守护进程未处于管理员权限"
+            );
+        }
         Ok(Some(Self { pipe }))
     }
 
-    /// Connects to the detached daemon, spawning `OpenUUYC.exe terminal-daemon` if none is active.
+    /// Connects to the detached normal daemon, spawning `OpenUUYC.exe terminal-daemon` if none is active.
     pub(super) fn connect_or_spawn(stop: &CancellationToken) -> Result<Self> {
-        let (sid, session, pipe_name) = current_user_pipe_identity()?;
-        if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session)? {
+        let (sid, session, pipe_name) = current_user_pipe_identity(false)?;
+        if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session, false)? {
             return Ok(client);
         }
-        spawn_daemon()?;
+        spawn_daemon(false)?;
         let deadline = Instant::now() + CLIENT_CONNECT_TIMEOUT;
         while !stop.is_cancelled() && Instant::now() < deadline {
-            if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session)? {
+            if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session, false)? {
                 return Ok(client);
             }
             std::thread::sleep(Duration::from_millis(25));
         }
         bail!("连接独立远程终端守护进程超时")
+    }
+
+    /// Attempts to connect to an already-running elevated daemon in portable mode without spawning.
+    pub(super) fn try_connect_elevated_local() -> Result<Option<Self>> {
+        if !process::is_current_elevated().unwrap_or(false) {
+            return Ok(None);
+        }
+        let (sid, session, pipe_name) = current_user_pipe_identity(true)?;
+        Self::connect_pipe(&pipe_name, &sid, session, true)
+    }
+
+    /// Connects to or spawns the elevated daemon in portable mode (requires current process to be elevated).
+    pub(super) fn connect_or_spawn_elevated_local(stop: &CancellationToken) -> Result<Self> {
+        ensure!(
+            process::is_current_elevated().unwrap_or(false),
+            "当前未安装系统服务且程序未以管理员身份运行，无法启动管理员终端"
+        );
+        let (sid, session, pipe_name) = current_user_pipe_identity(true)?;
+        if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session, true)? {
+            return Ok(client);
+        }
+        spawn_daemon(true)?;
+        let deadline = Instant::now() + CLIENT_CONNECT_TIMEOUT;
+        while !stop.is_cancelled() && Instant::now() < deadline {
+            if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session, true)? {
+                return Ok(client);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        bail!("连接管理员远程终端守护进程超时")
+    }
+
+    /// Attempts to connect to an already-running elevated daemon from SYSTEM service without spawning.
+    pub(super) fn try_connect_elevated_from_system(session: u32) -> Result<Option<Self>> {
+        let Ok(sid) = process::session_user_sid(session) else {
+            return Ok(None);
+        };
+        let pipe_name = pipe_name_for(&sid, session, true);
+        Self::connect_pipe(&pipe_name, &sid, session, true)
+    }
+
+    /// Connects to or spawns the elevated daemon in `session` from the SYSTEM service using the user's linked admin token.
+    pub(super) fn connect_or_spawn_elevated_from_system(
+        session: u32,
+        stop: &CancellationToken,
+    ) -> Result<Self> {
+        let sid = process::session_user_sid(session).context("无法获取当前登录用户身份")?;
+        let pipe_name = pipe_name_for(&sid, session, true);
+        if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session, true)? {
+            return Ok(client);
+        }
+        process::spawn_elevated_terminal_daemon(session)?;
+        let deadline = Instant::now() + CLIENT_CONNECT_TIMEOUT;
+        while !stop.is_cancelled() && Instant::now() < deadline {
+            if let Some(client) = Self::connect_pipe(&pipe_name, &sid, session, true)? {
+                return Ok(client);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        bail!("连接管理员远程终端守护进程超时")
     }
 
     pub(super) fn exchange(
@@ -224,13 +342,16 @@ impl DaemonClient {
     }
 }
 
-fn spawn_daemon() -> Result<()> {
+fn spawn_daemon(elevated: bool) -> Result<()> {
     let exe = std::env::current_exe().context("无法定位当前程序路径以启动终端守护进程")?;
     let base_flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     let try_spawn = |flags: u32| {
         let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("terminal-daemon")
-            .stdin(Stdio::null())
+        cmd.arg("terminal-daemon");
+        if elevated {
+            cmd.arg("--elevated");
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(flags);

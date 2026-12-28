@@ -64,21 +64,22 @@ impl DeviceCenterApp {
         let mut files = host.file_transfer_allowed();
         let mut ports = host.port_mapping_allowed();
         let mut terminal = host.terminal_allowed();
+        let mut terminal_admin = host.terminal_admin_allowed();
         let mut power = host.power_allowed();
         let mut wol = host.wol_allowed();
         let mut clipboard = host.clipboard_settings();
-        let before = (files, ports, terminal, power, wol, clipboard);
+        let before = (files, ports, terminal, terminal_admin, power, wol, clipboard);
         let enabled = usize::from(clipboard.enabled)
             + usize::from(clipboard.enabled && clipboard.files)
             + if guest {
                 0
             } else {
-                [files, ports, terminal, power, wol]
+                [files, ports, terminal, terminal && terminal_admin, power, wol]
                     .into_iter()
                     .filter(|v| *v)
                     .count()
             };
-        let total = if guest { 2 } else { 7 };
+        let total = if guest { 2 } else { 8 };
         let id = egui::Id::new(("host-access-settings", self.login_generation));
         let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
         form_row_content(
@@ -125,6 +126,17 @@ impl DeviceCenterApp {
                             crate::ui::controls::switch_row(ui, "关机和重启", &mut power);
                             crate::ui::controls::switch_row(ui, "端口转发", &mut ports);
                             crate::ui::controls::switch_row(ui, "远程终端", &mut terminal);
+                            ui.add_enabled_ui(terminal, |ui| {
+                                crate::ui::controls::switch_row(
+                                    ui,
+                                    "允许管理员权限终端",
+                                    &mut terminal_admin,
+                                )
+                                .on_hover_text(
+                                    "允许主控端在远程终端中按需开启管理员权限会话（需安装系统服务或以管理员身份运行本程序）",
+                                )
+                                .on_disabled_hover_text("请先开启远程终端");
+                            });
                             crate::ui::controls::switch_row(ui, "局域网唤醒协助", &mut wol);
                         }
                     });
@@ -136,9 +148,10 @@ impl DeviceCenterApp {
             (files != before.0).then(|| host.set_file_transfer_allowed(files)),
             (ports != before.1).then(|| host.set_port_mapping_allowed(ports)),
             (terminal != before.2).then(|| host.set_terminal_allowed(terminal)),
-            (power != before.3).then(|| host.set_power_allowed(power)),
-            (wol != before.4).then(|| host.set_wol_allowed(wol)),
-            (clipboard != before.5).then(|| host.set_clipboard_settings(clipboard)),
+            (terminal_admin != before.3).then(|| host.set_terminal_admin_allowed(terminal_admin)),
+            (power != before.4).then(|| host.set_power_allowed(power)),
+            (wol != before.5).then(|| host.set_wol_allowed(wol)),
+            (clipboard != before.6).then(|| host.set_clipboard_settings(clipboard)),
         ];
         let mut changed = false;
         for result in results.into_iter().flatten() {

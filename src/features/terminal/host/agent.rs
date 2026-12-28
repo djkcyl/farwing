@@ -5,6 +5,7 @@ use crate::features::terminal::protocol::{NativeSessionMeta, SessionSummary, She
 use crate::platform::windows::host_service::{pipe::Pipe, process, user_backend, vault};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -21,6 +22,8 @@ pub(crate) enum AgentCommand {
         name: String,
         #[serde(default)]
         native_replay: bool,
+        #[serde(default)]
+        elevated: bool,
     },
     Stdin {
         session_id: u32,
@@ -54,6 +57,7 @@ pub(crate) enum AgentCommand {
         name: String,
     },
     Poll,
+    SetAdminAllowed(bool),
     Shutdown,
 }
 
@@ -164,6 +168,7 @@ pub(super) fn execute_local(store: &Store, client_id: u64, cmd: AgentCommand) ->
             shell,
             name,
             native_replay,
+            elevated: _,
         } => CommandResult::Opened(store.open(
             client_id,
             session_id,
@@ -229,7 +234,9 @@ pub(super) fn execute_local(store: &Store, client_id: u64, cmd: AgentCommand) ->
             session_id,
             result: store.rename_session(session_id, &name),
         },
-        AgentCommand::Poll | AgentCommand::Shutdown => CommandResult::None,
+        AgentCommand::Poll | AgentCommand::SetAdminAllowed(_) | AgentCommand::Shutdown => {
+            CommandResult::None
+        }
     }
 }
 
@@ -246,8 +253,37 @@ pub(crate) struct Backend {
     stop: CancellationToken,
 }
 
+/// Evaluates whether this host currently allows and supports elevated admin terminals.
+pub(crate) fn elevation_status(admin_allowed: bool) -> (bool, bool, Option<String>) {
+    let is_system = crate::platform::windows::host_service::resident::is_owner()
+        || vault::sid(std::process::id()).ok().as_deref() == Some("S-1-5-18");
+    let (available, env_reason) = if is_system {
+        let session = process::active_session();
+        match process::can_elevate_session_user(session) {
+            Ok(true) => (true, None),
+            Ok(false) => (false, Some("当前登录的 Windows 账户没有管理员权限".to_owned())),
+            Err(_) => (false, Some("无法检测当前 Windows 账户管理员权限".to_owned())),
+        }
+    } else if process::is_current_elevated().unwrap_or(false) {
+        (true, None)
+    } else {
+        (
+            false,
+            Some("需安装系统服务或以管理员身份运行 OpenUUYC".to_owned()),
+        )
+    };
+    let reason = if !available {
+        env_reason
+    } else if !admin_allowed {
+        Some("被控端未开启「允许管理员权限终端」".to_owned())
+    } else {
+        None
+    };
+    (admin_allowed, available, reason)
+}
+
 impl Backend {
-    pub(crate) fn start() -> Result<(Self, mpsc::UnboundedReceiver<StoreEvent>)> {
+    pub(crate) fn start(admin_allowed: bool) -> Result<(Self, mpsc::UnboundedReceiver<StoreEvent>)> {
         // Fail closed: if SID lookup fails or process is resident SYSTEM owner,
         // never spawn interactive shells in-process.
         let is_system = crate::platform::windows::host_service::resident::is_owner()
@@ -265,11 +301,7 @@ impl Backend {
         std::thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
-                if is_system {
-                    remote_bridge_loop(call_rx, events_tx, worker_stop);
-                } else {
-                    daemon_bridge_loop(call_rx, events_tx, worker_stop);
-                }
+                bridge_loop(is_system, admin_allowed, call_rx, events_tx, worker_stop);
             })
             .context("启动终端桥接线程失败")?;
 
@@ -356,101 +388,294 @@ fn shutdown_remote(remote: RemotePipe) {
     let _ = remote.agent.finish();
 }
 
-fn remote_bridge_loop(
-    calls: std::sync::mpsc::Receiver<PendingCall>,
-    events: mpsc::UnboundedSender<StoreEvent>,
-    stop: CancellationToken,
-) {
-    let mut remote: Option<RemotePipe> = None;
-    loop {
-        let next = if stop.is_cancelled() {
-            match calls.try_recv() {
-                Ok(c) => Ok(c),
-                Err(_) => break,
-            }
-        } else if remote.is_some() {
-            calls.recv_timeout(Duration::from_millis(8))
-        } else {
-            calls.recv_timeout(Duration::from_millis(50))
-        };
-        let call = match next {
-            Ok(call) => Some(call),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        };
+enum NormalBridge {
+    System(Option<RemotePipe>),
+    Portable(Option<super::daemon::DaemonClient>),
+}
 
-        if let Some(r) = &remote {
-            if r.session != process::active_session() || !r.agent.alive() {
-                remote = None;
+impl NormalBridge {
+    fn new(is_system: bool) -> Self {
+        if is_system {
+            Self::System(None)
+        } else {
+            Self::Portable(None)
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        match self {
+            Self::System(r) => r.is_some(),
+            Self::Portable(d) => d.is_some(),
+        }
+    }
+
+    fn check_alive(&mut self) {
+        if let Self::System(slot) = self {
+            if let Some(r) = slot.as_ref()
+                && (r.session != process::active_session() || !r.agent.alive())
+            {
+                *slot = None;
             }
         }
+    }
 
-        if let Some(call) = call {
-            if matches!(call.cmd, AgentCommand::Shutdown) {
-                if let Some(r) = remote.take() {
-                    shutdown_remote(r);
+    fn exchange(&mut self, cmd: &AgentCommand, stop: &CancellationToken) -> Result<PipeReply> {
+        match self {
+            Self::System(slot) => {
+                if slot.is_none() {
+                    *slot = Some(RemotePipe::connect(stop)?);
                 }
-                let _ = call.reply.send(Ok(CommandResult::None));
-                break;
-            }
-            if stop.is_cancelled() {
-                let _ = call.reply.send(Err(anyhow::anyhow!("终端连接已取消")));
-                break;
-            }
-            if remote.is_none() {
-                match RemotePipe::connect(&stop) {
-                    Ok(r) => remote = Some(r),
+                match slot.as_ref().unwrap().exchange(cmd, stop) {
+                    Ok(reply) => Ok(reply),
                     Err(error) => {
-                        let _ = call.reply.send(Err(error));
-                        continue;
+                        *slot = None;
+                        Err(error)
                     }
                 }
             }
-            let r = remote.as_ref().unwrap();
-            match r.exchange(&call.cmd, &stop) {
-                Ok(reply) => {
-                    for ev in reply.events {
-                        let _ = events.send(ev);
+            Self::Portable(slot) => {
+                if slot.is_none() {
+                    *slot = Some(super::daemon::DaemonClient::connect_or_spawn(stop)?);
+                }
+                match slot
+                    .as_ref()
+                    .unwrap()
+                    .exchange(cmd, Duration::from_secs(10), || !stop.is_cancelled())
+                {
+                    Ok(reply) => Ok(reply),
+                    Err(error) => {
+                        *slot = None;
+                        Err(error)
                     }
-                    let _ = call.reply.send(Ok(reply.result));
-                }
-                Err(error) => {
-                    remote = None;
-                    let _ = call.reply.send(Err(error));
-                }
-            }
-        } else if let Some(r) = &remote {
-            match r.exchange(&AgentCommand::Poll, &stop) {
-                Ok(reply) => {
-                    for ev in reply.events {
-                        let _ = events.send(ev);
-                    }
-                }
-                Err(_) => {
-                    remote = None;
                 }
             }
         }
     }
 
-    if let Some(r) = remote.take() {
-        shutdown_remote(r);
+    fn poll(&mut self, stop: &CancellationToken) -> Option<Vec<StoreEvent>> {
+        if !self.is_connected() {
+            return None;
+        }
+        match self.exchange(&AgentCommand::Poll, stop) {
+            Ok(reply) => Some(reply.events),
+            Err(_) => None,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::System(slot) => {
+                if let Some(r) = slot.take() {
+                    shutdown_remote(r);
+                }
+            }
+            Self::Portable(slot) => {
+                if let Some(d) = slot.take() {
+                    d.shutdown();
+                }
+            }
+        }
     }
 }
 
-fn daemon_bridge_loop(
+struct ElevatedBridge {
+    is_system: bool,
+    conn: Option<(u32, super::daemon::DaemonClient)>,
+}
+
+impl ElevatedBridge {
+    fn new(is_system: bool) -> Self {
+        Self {
+            is_system,
+            conn: None,
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    fn check_alive(&mut self) {
+        if self.is_system
+            && let Some((session, _)) = self.conn.as_ref()
+            && *session != process::active_session()
+        {
+            self.disconnect();
+        }
+    }
+
+    fn disconnect(&mut self) {
+        if let Some((_, client)) = self.conn.take() {
+            client.shutdown();
+        }
+    }
+
+    fn exchange_if_running(
+        &mut self,
+        cmd: &AgentCommand,
+        stop: &CancellationToken,
+    ) -> Option<PipeReply> {
+        if self.conn.is_none() {
+            if self.is_system {
+                let session = process::active_session();
+                if let Ok(Some(client)) =
+                    super::daemon::DaemonClient::try_connect_elevated_from_system(session)
+                {
+                    self.conn = Some((session, client));
+                }
+            } else if let Ok(Some(client)) =
+                super::daemon::DaemonClient::try_connect_elevated_local()
+            {
+                self.conn = Some((0, client));
+            }
+        }
+        let (session, client) = self.conn.as_ref()?;
+        let expected_session = *session;
+        let is_system = self.is_system;
+        match client.exchange(cmd, Duration::from_secs(10), || {
+            !stop.is_cancelled() && (!is_system || process::active_session() == expected_session)
+        }) {
+            Ok(reply) => Some(reply),
+            Err(_) => {
+                self.conn = None;
+                None
+            }
+        }
+    }
+
+    fn exchange(&mut self, cmd: &AgentCommand, stop: &CancellationToken) -> Result<PipeReply> {
+        if self.conn.is_none() {
+            if self.is_system {
+                let session = process::active_session();
+                let client = super::daemon::DaemonClient::connect_or_spawn_elevated_from_system(
+                    session, stop,
+                )?;
+                self.conn = Some((session, client));
+            } else {
+                let client = super::daemon::DaemonClient::connect_or_spawn_elevated_local(stop)?;
+                self.conn = Some((0, client));
+            }
+        }
+        let (session, client) = self.conn.as_ref().unwrap();
+        let expected_session = *session;
+        let is_system = self.is_system;
+        match client.exchange(cmd, Duration::from_secs(10), || {
+            !stop.is_cancelled() && (!is_system || process::active_session() == expected_session)
+        }) {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                self.conn = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn poll(&mut self, stop: &CancellationToken) -> Option<Vec<StoreEvent>> {
+        if !self.is_connected() {
+            return None;
+        }
+        let (session, client) = self.conn.as_ref()?;
+        let expected_session = *session;
+        let is_system = self.is_system;
+        match client.exchange(&AgentCommand::Poll, Duration::from_secs(10), || {
+            !stop.is_cancelled() && (!is_system || process::active_session() == expected_session)
+        }) {
+            Ok(reply) => Some(reply.events),
+            Err(_) => {
+                self.conn = None;
+                None
+            }
+        }
+    }
+}
+
+fn admin_denied_result(cmd: &AgentCommand) -> CommandResult {
+    match cmd {
+        AgentCommand::Open { session_id, .. } => CommandResult::Opened(OpenResult {
+            session_id: *session_id,
+            code: 403,
+            message: "被控端未开启「允许管理员权限终端」".to_owned(),
+            replay: Vec::new(),
+        }),
+        AgentCommand::KillSession { session_id } => CommandResult::Killed {
+            session_id: *session_id,
+            result: CodeResult {
+                code: 403,
+                message: "被控端未开启「允许管理员权限终端」".to_owned(),
+            },
+        },
+        AgentCommand::RenameSession {
+            request_id,
+            session_id,
+            ..
+        } => CommandResult::Renamed {
+            request_id: *request_id,
+            session_id: *session_id,
+            result: CodeResult {
+                code: 5,
+                message: "被控端未开启「允许管理员权限终端」".to_owned(),
+            },
+        },
+        AgentCommand::Stdin { session_id, .. }
+        | AgentCommand::Resize { session_id, .. }
+        | AgentCommand::Signal { session_id, .. }
+        | AgentCommand::CloseSession { session_id } => CommandResult::FrameError {
+            session_id: *session_id,
+            code: 1004,
+            message: "admin_terminal_disabled".to_owned(),
+        },
+        _ => CommandResult::None,
+    }
+}
+
+fn target_session_id(cmd: &AgentCommand) -> Option<u32> {
+    match cmd {
+        AgentCommand::Open { session_id, .. } if *session_id > 0 => Some(*session_id),
+        AgentCommand::Stdin { session_id, .. }
+        | AgentCommand::Resize { session_id, .. }
+        | AgentCommand::Signal { session_id, .. }
+        | AgentCommand::CloseSession { session_id }
+        | AgentCommand::KillSession { session_id }
+        | AgentCommand::RenameSession { session_id, .. } => Some(*session_id),
+        AgentCommand::Detach { session_id } if *session_id > 0 => Some(*session_id),
+        _ => None,
+    }
+}
+
+fn is_elevated_session(
+    session_id: u32,
+    elevated_ids: &HashSet<u32>,
+    normal_ids: &HashSet<u32>,
+) -> bool {
+    if elevated_ids.contains(&session_id) {
+        return true;
+    }
+    if normal_ids.contains(&session_id) {
+        return false;
+    }
+    session_id % 2 == 0
+}
+
+fn bridge_loop(
+    is_system: bool,
+    mut admin_allowed: bool,
     calls: std::sync::mpsc::Receiver<PendingCall>,
     events: mpsc::UnboundedSender<StoreEvent>,
     stop: CancellationToken,
 ) {
-    let mut daemon: Option<super::daemon::DaemonClient> = None;
+    let mut normal = NormalBridge::new(is_system);
+    let mut elevated = ElevatedBridge::new(is_system);
+    let mut normal_ids: HashSet<u32> = HashSet::new();
+    let mut elevated_ids: HashSet<u32> = HashSet::new();
+
     loop {
+        let active_conn = normal.is_connected() || elevated.is_connected();
         let next = if stop.is_cancelled() {
             match calls.try_recv() {
                 Ok(c) => Ok(c),
                 Err(_) => break,
             }
-        } else if daemon.is_some() {
+        } else if active_conn {
             calls.recv_timeout(Duration::from_millis(8))
         } else {
             calls.recv_timeout(Duration::from_millis(50))
@@ -461,57 +686,218 @@ fn daemon_bridge_loop(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
+        normal.check_alive();
+        elevated.check_alive();
+
         if let Some(call) = call {
-            if matches!(call.cmd, AgentCommand::Shutdown) {
-                if let Some(d) = daemon.take() {
-                    d.shutdown();
+            match &call.cmd {
+                AgentCommand::Shutdown => {
+                    elevated.disconnect();
+                    normal.shutdown();
+                    let _ = call.reply.send(Ok(CommandResult::None));
+                    break;
                 }
-                let _ = call.reply.send(Ok(CommandResult::None));
-                break;
+                AgentCommand::SetAdminAllowed(allowed) => {
+                    admin_allowed = *allowed;
+                    if !admin_allowed {
+                        elevated.disconnect();
+                    }
+                    let _ = call.reply.send(Ok(CommandResult::None));
+                    continue;
+                }
+                _ => {}
             }
             if stop.is_cancelled() {
                 let _ = call.reply.send(Err(anyhow::anyhow!("终端连接已取消")));
                 break;
             }
-            if daemon.is_none() {
-                match super::daemon::DaemonClient::connect_or_spawn(&stop) {
-                    Ok(d) => daemon = Some(d),
-                    Err(error) => {
-                        let _ = call.reply.send(Err(error));
-                        continue;
+
+            let outcome: Result<CommandResult> = match &call.cmd {
+                AgentCommand::ListSessions => {
+                    let mut list = match normal.exchange(&AgentCommand::ListSessions, &stop) {
+                        Ok(reply) => {
+                            for ev in reply.events {
+                                let _ = events.send(ev);
+                            }
+                            match reply.result {
+                                CommandResult::Sessions(s) => s,
+                                _ => Vec::new(),
+                            }
+                        }
+                        Err(error) => {
+                            let _ = call.reply.send(Err(error));
+                            continue;
+                        }
+                    };
+                    normal_ids.clear();
+                    for item in &list {
+                        normal_ids.insert(item.session_id);
                     }
+                    elevated_ids.clear();
+                    if admin_allowed
+                        && let Some(reply) =
+                            elevated.exchange_if_running(&AgentCommand::ListSessions, &stop)
+                    {
+                        for ev in reply.events {
+                            let _ = events.send(ev);
+                        }
+                        if let CommandResult::Sessions(elev_list) = reply.result {
+                            for item in elev_list {
+                                elevated_ids.insert(item.session_id);
+                                list.push(item);
+                            }
+                        }
+                    }
+                    list.sort_by_key(|s| s.session_id);
+                    Ok(CommandResult::Sessions(list))
+                }
+                AgentCommand::ListNativeMeta => {
+                    let mut items = match normal.exchange(&AgentCommand::ListNativeMeta, &stop) {
+                        Ok(reply) => {
+                            for ev in reply.events {
+                                let _ = events.send(ev);
+                            }
+                            match reply.result {
+                                CommandResult::NativeMeta(m) => m,
+                                _ => Vec::new(),
+                            }
+                        }
+                        Err(error) => {
+                            let _ = call.reply.send(Err(error));
+                            continue;
+                        }
+                    };
+                    if admin_allowed
+                        && let Some(reply) =
+                            elevated.exchange_if_running(&AgentCommand::ListNativeMeta, &stop)
+                    {
+                        for ev in reply.events {
+                            let _ = events.send(ev);
+                        }
+                        if let CommandResult::NativeMeta(elev_meta) = reply.result {
+                            items.extend(elev_meta);
+                        }
+                    }
+                    items.sort_by_key(|m| m.session_id);
+                    Ok(CommandResult::NativeMeta(items))
+                }
+                AgentCommand::Detach { session_id: 0 } => {
+                    if normal.is_connected()
+                        && let Ok(reply) = normal.exchange(&call.cmd, &stop)
+                    {
+                        for ev in reply.events {
+                            let _ = events.send(ev);
+                        }
+                    }
+                    if elevated.is_connected()
+                        && let Ok(reply) = elevated.exchange(&call.cmd, &stop)
+                    {
+                        for ev in reply.events {
+                            let _ = events.send(ev);
+                        }
+                    }
+                    Ok(CommandResult::None)
+                }
+                AgentCommand::Open {
+                    session_id: 0,
+                    elevated: true,
+                    ..
+                } => {
+                    if !admin_allowed {
+                        Ok(admin_denied_result(&call.cmd))
+                    } else {
+                        match elevated.exchange(&call.cmd, &stop) {
+                            Ok(reply) => {
+                                for ev in reply.events {
+                                    let _ = events.send(ev);
+                                }
+                                if let CommandResult::Opened(ref opened) = reply.result
+                                    && opened.code == 0
+                                    && opened.session_id > 0
+                                {
+                                    elevated_ids.insert(opened.session_id);
+                                }
+                                Ok(reply.result)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                AgentCommand::Open {
+                    session_id: 0,
+                    elevated: false,
+                    ..
+                } => match normal.exchange(&call.cmd, &stop) {
+                    Ok(reply) => {
+                        for ev in reply.events {
+                            let _ = events.send(ev);
+                        }
+                        if let CommandResult::Opened(ref opened) = reply.result
+                            && opened.code == 0
+                            && opened.session_id > 0
+                        {
+                            normal_ids.insert(opened.session_id);
+                        }
+                        Ok(reply.result)
+                    }
+                    Err(error) => Err(error),
+                },
+                cmd => {
+                    let route_elevated = target_session_id(cmd)
+                        .is_some_and(|sid| is_elevated_session(sid, &elevated_ids, &normal_ids));
+                    if route_elevated {
+                        if matches!(cmd, AgentCommand::Detach { .. }) {
+                            if elevated.is_connected()
+                                && let Ok(reply) = elevated.exchange(cmd, &stop)
+                            {
+                                for ev in reply.events {
+                                    let _ = events.send(ev);
+                                }
+                            }
+                            Ok(CommandResult::None)
+                        } else if !admin_allowed {
+                            Ok(admin_denied_result(cmd))
+                        } else {
+                            match elevated.exchange(cmd, &stop) {
+                                Ok(reply) => {
+                                    for ev in reply.events {
+                                        let _ = events.send(ev);
+                                    }
+                                    Ok(reply.result)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                    } else {
+                        match normal.exchange(cmd, &stop) {
+                            Ok(reply) => {
+                                for ev in reply.events {
+                                    let _ = events.send(ev);
+                                }
+                                Ok(reply.result)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+            };
+            let _ = call.reply.send(outcome);
+        } else {
+            if let Some(evs) = normal.poll(&stop) {
+                for ev in evs {
+                    let _ = events.send(ev);
                 }
             }
-            let d = daemon.as_ref().unwrap();
-            match d.exchange(&call.cmd, Duration::from_secs(10), || !stop.is_cancelled()) {
-                Ok(reply) => {
-                    for ev in reply.events {
-                        let _ = events.send(ev);
-                    }
-                    let _ = call.reply.send(Ok(reply.result));
-                }
-                Err(error) => {
-                    daemon = None;
-                    let _ = call.reply.send(Err(error));
-                }
-            }
-        } else if let Some(d) = &daemon {
-            match d.exchange(&AgentCommand::Poll, Duration::from_secs(10), || {
-                !stop.is_cancelled()
-            }) {
-                Ok(reply) => {
-                    for ev in reply.events {
-                        let _ = events.send(ev);
-                    }
-                }
-                Err(_) => {
-                    daemon = None;
+            if admin_allowed
+                && let Some(evs) = elevated.poll(&stop)
+            {
+                for ev in evs {
+                    let _ = events.send(ev);
                 }
             }
         }
     }
 
-    if let Some(d) = daemon.take() {
-        d.shutdown();
-    }
+    elevated.disconnect();
+    normal.shutdown();
 }

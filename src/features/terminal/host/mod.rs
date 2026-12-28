@@ -125,6 +125,21 @@ pub(crate) async fn run(mut input: WorkerInput, stop: CancellationToken) {
                     hello_sent = false;
                     backend = None;
                     events_rx = None;
+                } else {
+                    let admin_allowed = input.lease.terminal_admin_access();
+                    if let Some(b) = backend.as_ref() {
+                        let _ = b.call(AgentCommand::SetAdminAllowed(admin_allowed)).await;
+                        if input.native_extension && hello_sent {
+                            let _ = send_native_hello(&input.channel, b, admin_allowed).await;
+                        }
+                        if !admin_allowed {
+                            let _ = send_packet(
+                                &input.channel,
+                                &Packet::Pb(TerminalPb::SessionChanged),
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             event = async {
@@ -279,9 +294,10 @@ fn check_gate(lease: &Lease, connected: &AtomicBool, unlocked: bool) -> Result<(
 fn ensure_backend<'a>(
     backend: &'a mut Option<Backend>,
     events_rx: &mut Option<mpsc::UnboundedReceiver<StoreEvent>>,
+    admin_allowed: bool,
 ) -> Result<&'a Backend> {
     if backend.is_none() {
-        let (b, rx) = Backend::start()?;
+        let (b, rx) = Backend::start(admin_allowed)?;
         *backend = Some(b);
         *events_rx = Some(rx);
     }
@@ -291,14 +307,23 @@ fn ensure_backend<'a>(
 async fn send_native_hello(
     channel: &Arc<Mutex<Weak<RTCDataChannel>>>,
     backend: &Backend,
+    admin_allowed: bool,
 ) -> Result<()> {
     let shells = match backend.call(AgentCommand::DiscoverShells).await {
         Ok(CommandResult::Shells(shells)) => shells,
         _ => Vec::new(),
     };
+    let (elevation_allowed, elevation_available, elevation_reason) =
+        agent::elevation_status(admin_allowed);
     send_packet(
         channel,
-        &Packet::Native(NativeMessage::Hello { version: 1, shells }),
+        &Packet::Native(NativeMessage::Hello {
+            version: 1,
+            shells,
+            elevation_allowed,
+            elevation_available,
+            elevation_reason,
+        }),
     )
     .await?;
     send_native_meta(channel, backend).await
@@ -357,9 +382,10 @@ async fn handle_packet(
             )
             .await?;
             if code == 0 && native_extension && !*hello_sent {
-                if let Ok(b) = ensure_backend(backend, events_rx) {
+                let admin_allowed = lease.terminal_admin_access();
+                if let Ok(b) = ensure_backend(backend, events_rx, admin_allowed) {
                     *hello_sent = true;
-                    let _ = send_native_hello(channel, b).await;
+                    let _ = send_native_hello(channel, b, admin_allowed).await;
                 }
             }
             Ok(())
@@ -381,7 +407,7 @@ async fn handle_packet(
                 )
                 .await;
             }
-            let b = ensure_backend(backend, events_rx)?;
+            let b = ensure_backend(backend, events_rx, lease.terminal_admin_access())?;
             match b
                 .call(AgentCommand::RenameSession {
                     request_id,
@@ -464,9 +490,10 @@ async fn handle_packet(
                 )?;
                 send_packet(channel, &Packet::Frame(resp)).await?;
                 if code == 0 && native_extension && !*hello_sent {
-                    if let Ok(b) = ensure_backend(backend, events_rx) {
+                    let admin_allowed = lease.terminal_admin_access();
+                    if let Ok(b) = ensure_backend(backend, events_rx, admin_allowed) {
                         *hello_sent = true;
-                        let _ = send_native_hello(channel, b).await;
+                        let _ = send_native_hello(channel, b, admin_allowed).await;
                     }
                 }
                 Ok(())
@@ -487,6 +514,7 @@ async fn handle_packet(
                         option: String::new(),
                         shell: None,
                         name: None,
+                        elevated: false,
                     }
                 } else {
                     match serde_json::from_slice(&frame.payload) {
@@ -510,7 +538,7 @@ async fn handle_packet(
                     )?;
                     return send_packet(channel, &Packet::Frame(err)).await;
                 }
-                let b = match ensure_backend(backend, events_rx) {
+                let b = match ensure_backend(backend, events_rx, lease.terminal_admin_access()) {
                     Ok(b) => b,
                     Err(error) => {
                         let resp = Frame::json(
@@ -531,6 +559,7 @@ async fn handle_packet(
                         shell: payload.shell.unwrap_or_default(),
                         name: payload.name.unwrap_or_default(),
                         native_replay: native_extension,
+                        elevated: payload.elevated,
                     })
                     .await
                 {
@@ -566,7 +595,7 @@ async fn handle_packet(
                     )?;
                     return send_packet(channel, &Packet::Frame(err)).await;
                 }
-                let b = ensure_backend(backend, events_rx)?;
+                let b = ensure_backend(backend, events_rx, lease.terminal_admin_access())?;
                 if let Ok(CommandResult::FrameError {
                     session_id,
                     code,
@@ -604,7 +633,7 @@ async fn handle_packet(
                     )?;
                     return send_packet(channel, &Packet::Frame(err)).await;
                 };
-                let b = ensure_backend(backend, events_rx)?;
+                let b = ensure_backend(backend, events_rx, lease.terminal_admin_access())?;
                 let cols = payload.cols.min(u32::from(u16::MAX)) as u16;
                 let rows = payload.rows.min(u32::from(u16::MAX)) as u16;
                 if let Ok(CommandResult::FrameError {
@@ -645,7 +674,7 @@ async fn handle_packet(
                     )?;
                     return send_packet(channel, &Packet::Frame(err)).await;
                 };
-                let b = ensure_backend(backend, events_rx)?;
+                let b = ensure_backend(backend, events_rx, lease.terminal_admin_access())?;
                 if let Ok(CommandResult::FrameError {
                     session_id,
                     code,
@@ -685,7 +714,7 @@ async fn handle_packet(
                     )?;
                     return send_packet(channel, &Packet::Frame(err)).await;
                 }
-                let b = ensure_backend(backend, events_rx)?;
+                let b = ensure_backend(backend, events_rx, lease.terminal_admin_access())?;
                 if let Ok(CommandResult::FrameError {
                     session_id,
                     code,
@@ -710,7 +739,7 @@ async fn handle_packet(
                     let resp = Frame::new(FrameType::ListSessionsResp, 0, b"[]".to_vec());
                     return send_packet(channel, &Packet::Frame(resp)).await;
                 }
-                let b = match ensure_backend(backend, events_rx) {
+                let b = match ensure_backend(backend, events_rx, lease.terminal_admin_access()) {
                     Ok(b) => b,
                     Err(_) => {
                         let resp = Frame::new(FrameType::ListSessionsResp, 0, b"[]".to_vec());
@@ -760,7 +789,7 @@ async fn handle_packet(
                     )?;
                     return send_packet(channel, &Packet::Frame(resp)).await;
                 }
-                let b = ensure_backend(backend, events_rx)?;
+                let b = ensure_backend(backend, events_rx, lease.terminal_admin_access())?;
                 match b
                     .call(AgentCommand::KillSession {
                         session_id: target_id,
