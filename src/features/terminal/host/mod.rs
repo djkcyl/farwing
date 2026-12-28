@@ -1,7 +1,7 @@
 //! Host-side Remote Terminal protocol handler on `BINARY_DATA_CHANNEL`.
 
 pub(crate) mod agent;
-mod auth;
+pub(crate) mod auth;
 mod conpty;
 pub(crate) mod daemon;
 pub(crate) mod store;

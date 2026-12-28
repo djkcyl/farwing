@@ -33,6 +33,8 @@ struct Record {
     #[serde(default)]
     remote_terminal_admin: bool,
     #[serde(default)]
+    block_remote_self_control: bool,
+    #[serde(default)]
     remote_power: bool,
     #[serde(default)]
     wol: bool,
@@ -82,6 +84,7 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
     )> {
         let bytes = match self.0.get_secret() {
             Ok(bytes) => bytes,
@@ -97,6 +100,7 @@ impl Store {
                     true,
                     false,
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -124,6 +128,7 @@ impl Store {
             record.port_mapping,
             record.remote_terminal,
             record.remote_terminal_admin,
+            record.block_remote_self_control,
             record.remote_power,
             record.wol,
         ))
@@ -142,6 +147,7 @@ impl Store {
         port_mapping: bool,
         remote_terminal: bool,
         remote_terminal_admin: bool,
+        block_remote_self_control: bool,
         remote_power: bool,
         wol: bool,
     ) -> Result<()> {
@@ -165,6 +171,7 @@ impl Store {
                 port_mapping,
                 remote_terminal,
                 remote_terminal_admin,
+                block_remote_self_control,
                 remote_power,
                 wol,
             })?)

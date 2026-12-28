@@ -79,6 +79,7 @@ pub(super) struct CenterUi {
     startup: startup::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
     host_assist_window_protection: Option<host_assist::WindowProtectionEditor>,
+    admin_terminal_auth: Option<host_settings::AdminTerminalAuthDialog>,
     host_assist_settings_open: bool,
     host_assist_show_code: bool,
     pub(super) guest_assist_open: bool,
@@ -102,6 +103,7 @@ impl CenterUi {
     pub(super) fn clear_host_assist(&mut self) {
         self.host_assist_password = None;
         self.host_assist_window_protection = None;
+        self.admin_terminal_auth = None;
         self.host_assist_settings_open = false;
         self.host_assist_show_code = false;
     }
@@ -1475,6 +1477,8 @@ impl DeviceCenterApp {
             self.device_edit_dialog(ctx);
         } else if self.logout_confirmation {
             self.logout_dialog(ctx);
+        } else if self.center_ui.admin_terminal_auth.is_some() {
+            self.admin_terminal_auth_dialog(ctx);
         } else if self.center_ui.wol_setup.open {
             self.wol_setup_dialog(ctx);
         } else if self.center_ui.page != Page::DeviceDetails {
