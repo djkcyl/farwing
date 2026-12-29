@@ -255,6 +255,10 @@ pub(super) async fn run_viewer_connection_owner(
             target.send_replace(Some(windows::ViewerTarget {
                 device_id: resolved.target_device_id.clone(), alias: resolved.summary.alias.clone(),
             }));
+            let _mcp_viewer_close_guard = crate::mcp::input_guard::register_gui_viewer_cancel(
+                &resolved.target_device_id,
+                cancel.clone(),
+            );
             let update_attempt = resolved.refresh_after_upgrade;
             // Seamlessly hand off any MCP headless video lease before claiming
             // the viewing slot on the shared session (zero reconnect, zero kick).

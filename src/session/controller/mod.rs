@@ -896,6 +896,33 @@ impl ControllerConnection {
         self.close().await
     }
 
+    /// Force-terminates the underlying shared session (even if another viewer lease
+    /// was still unwinding) and waits boundedly for peer teardown so remote assistance
+    /// and explicit `session_close(close_gui=true)` always disconnect cleanly.
+    pub(crate) async fn force_close_shared_session(mut self) -> Result<()> {
+        let handle = self.stream_control_handle();
+        handle.mouse().disable();
+        handle.audio().suspend();
+        handle.set_viewing_enabled(false);
+        self.forwarder.force_close();
+        let result = match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.forwarder.session.ended(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Ok(()),
+        };
+        if let Some(writer) = &mut self.preference_writer {
+            writer.finish().await;
+        }
+        if let Some(writer) = &mut self.local_preference_writer {
+            writer.finish().await;
+        }
+        result
+    }
+
     pub(crate) async fn start_native_viewer_with_progress(
         &mut self,
         alias: &str,

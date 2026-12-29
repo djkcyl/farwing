@@ -1088,6 +1088,9 @@ impl DeviceCenterApp {
     }
 
     fn tick_mcp_requests(&mut self) {
+        for device_id in crate::mcp::input_guard::take_gui_close_viewer_requests() {
+            self.stop_device_viewers(&device_id);
+        }
         for device_id in crate::mcp::input_guard::take_gui_show_viewer_requests() {
             self.open_or_focus_mcp_viewer(&device_id);
         }

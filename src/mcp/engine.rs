@@ -117,6 +117,15 @@ impl McpDeviceSession {
 
     /// Cleanly tears down inputs, annotations, headless video, and data lease.
     pub async fn shutdown(self: Arc<Self>) {
+        let force_disconnect = self.is_assistance;
+        self.shutdown_with_options(force_disconnect).await;
+    }
+
+    /// Tears down the MCP session. When `close_gui_and_disconnect` is true (default for
+    /// Remote Assistance sessions), also closes any open Control Center GUI viewer window
+    /// for this device and force-closes the underlying shared WebRTC session so the remote
+    /// peer is guaranteed to disconnect cleanly.
+    pub async fn shutdown_with_options(self: Arc<Self>, close_gui_and_disconnect: bool) {
         self.cancel.cancel();
         let control = self.stream_control();
         self.input_ledger.release_all(&control);
@@ -143,10 +152,32 @@ impl McpDeviceSession {
             ports.set_enabled(false);
         }
         unregister_mcp_device_activity(&self.device_id);
+
+        if close_gui_and_disconnect {
+            crate::mcp::input_guard::request_gui_close_viewer(&self.device_id);
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while is_gui_viewer_registered(&self.device_id) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
         if let Some(conn) = self.data_conn.lock().await.take() {
-            let _ = conn.close_shared_lease().await;
+            if close_gui_and_disconnect {
+                let _ = conn.force_close_shared_session().await;
+            } else {
+                let _ = conn.close_shared_lease().await;
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CloseSessionOutcome {
+    pub closed: bool,
+    pub is_assistance: bool,
+    pub gui_viewer_closed: bool,
+    pub gui_viewer_still_open: bool,
+    pub remote_disconnected: bool,
 }
 
 /// Abstract dispatcher implemented by both `McpEngine` (in-process) and
@@ -594,7 +625,7 @@ impl McpEngine {
                 if let Some(eng) = weak_engine.upgrade() {
                     let id = did.clone();
                     rt_handle.spawn(async move {
-                        let _ = eng.close_session(&id).await;
+                        let _ = eng.close_session(&id, None).await;
                     });
                 }
             }),
@@ -701,7 +732,7 @@ impl McpEngine {
                 if let Some(eng) = weak_engine.upgrade() {
                     let id = did.clone();
                     rt_handle.spawn(async move {
-                        let _ = eng.close_session(&id).await;
+                        let _ = eng.close_session(&id, None).await;
                     });
                 }
             }),
@@ -798,14 +829,48 @@ impl McpEngine {
         lease.tap.capture_frame(min_timestamp, timeout, cancel).await
     }
 
-    pub async fn close_session(&self, device_id: &str) -> Result<bool> {
+    pub async fn close_session(
+        &self,
+        device_id: &str,
+        close_gui: Option<bool>,
+    ) -> Result<CloseSessionOutcome> {
+        let had_gui_viewer = is_gui_viewer_registered(device_id);
         let removed = self.sessions.lock().await.remove(device_id);
         if let Some(sess) = removed {
-            sess.shutdown().await;
+            let is_assistance = sess.is_assistance;
+            let should_close_gui = close_gui.unwrap_or(is_assistance);
+            sess.shutdown_with_options(should_close_gui).await;
             self.notify_resource_updated("uuyc://sessions");
-            Ok(true)
+            let still_open = is_gui_viewer_registered(device_id);
+            Ok(CloseSessionOutcome {
+                closed: true,
+                is_assistance,
+                gui_viewer_closed: had_gui_viewer && !still_open,
+                gui_viewer_still_open: still_open,
+                remote_disconnected: should_close_gui || !still_open,
+            })
+        } else if close_gui == Some(true) && had_gui_viewer {
+            crate::mcp::input_guard::request_gui_close_viewer(device_id);
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while is_gui_viewer_registered(device_id) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let still_open = is_gui_viewer_registered(device_id);
+            Ok(CloseSessionOutcome {
+                closed: !still_open,
+                is_assistance: false,
+                gui_viewer_closed: !still_open,
+                gui_viewer_still_open: still_open,
+                remote_disconnected: !still_open,
+            })
         } else {
-            Ok(false)
+            Ok(CloseSessionOutcome {
+                closed: false,
+                is_assistance: false,
+                gui_viewer_closed: false,
+                gui_viewer_still_open: had_gui_viewer,
+                remote_disconnected: !had_gui_viewer,
+            })
         }
     }
 

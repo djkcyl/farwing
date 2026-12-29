@@ -81,12 +81,16 @@ pub fn definitions() -> Vec<RegisteredTool> {
         RegisteredTool {
             definition: ToolDefinition {
                 name: "session_close".into(),
-                description: "Close an active MCP session, automatically releasing any held remote inputs, annotations, and video leases.".into(),
+                description: "Close an active MCP session, automatically releasing held remote inputs, annotations, and video leases. For Remote Assistance sessions, close_gui defaults to true (also closes any open GUI viewer window and disconnects the remote peer). For owned devices, close_gui defaults to false (keeps any user-opened GUI viewer open unless close_gui=true is passed).".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["device_id"],
                     "properties": {
-                        "device_id": { "type": "string" }
+                        "device_id": { "type": "string" },
+                        "close_gui": {
+                            "type": "boolean",
+                            "description": "Whether to also close the Control Center GUI viewer window and force-disconnect the underlying remote session (default: true for Remote Assistance, false for owned devices)"
+                        }
                     },
                     "additionalProperties": false
                 }),
@@ -236,11 +240,22 @@ pub async fn dispatch(
         }
         "session_close" => {
             let device_id = req_str(args, "device_id")?;
-            let closed = ctx.engine.close_session(device_id).await?;
-            Ok(Some(CallToolResult::json(json!({
+            let close_gui = opt_bool(args, "close_gui");
+            let outcome = ctx.engine.close_session(device_id, close_gui).await?;
+            let mut body = json!({
                 "device_id": device_id,
-                "closed": closed,
-            }))))
+                "closed": outcome.closed,
+                "is_assistance": outcome.is_assistance,
+                "gui_viewer_closed": outcome.gui_viewer_closed,
+                "gui_viewer_still_open": outcome.gui_viewer_still_open,
+                "remote_disconnected": outcome.remote_disconnected,
+            });
+            if outcome.gui_viewer_still_open {
+                body["note"] = json!(
+                    "MCP 会话租约已释放，但控制中心观看窗口仍处于打开状态，底层远控连接保持活跃；如需连同观看窗口一起彻底断开，请调用 session_close(..., close_gui=true)"
+                );
+            }
+            Ok(Some(CallToolResult::json(body)))
         }
         "ui_show_viewer" => {
             let device_id = req_str(args, "device_id")?;

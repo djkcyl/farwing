@@ -34,6 +34,9 @@ struct SupervisionRegistry {
     devices: HashMap<String, SupervisionStatus>,
     abort_callbacks: HashMap<String, Vec<Arc<dyn Fn() + Send + Sync>>>,
     show_viewer_requests: Vec<String>,
+    close_viewer_requests: Vec<String>,
+    viewer_cancels: HashMap<String, Vec<(u64, tokio_util::sync::CancellationToken)>>,
+    next_viewer_cancel_id: u64,
 }
 
 fn supervision() -> &'static Mutex<SupervisionRegistry> {
@@ -140,6 +143,7 @@ pub fn abort_mcp_control(device_id: Option<&str>) {
 /// Queue a request for the Control Center GUI to open/focus the viewer window for `device_id`.
 pub fn request_gui_show_viewer(device_id: &str) {
     let mut reg = supervision().lock().unwrap_or_else(|e| e.into_inner());
+    reg.close_viewer_requests.retain(|id| id != device_id);
     if !reg.show_viewer_requests.iter().any(|id| id == device_id) {
         reg.show_viewer_requests.push(device_id.to_owned());
     }
@@ -148,6 +152,66 @@ pub fn request_gui_show_viewer(device_id: &str) {
 pub fn take_gui_show_viewer_requests() -> Vec<String> {
     let mut reg = supervision().lock().unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut reg.show_viewer_requests)
+}
+
+/// RAII guard unregistering a GUI viewer's cancellation token when the viewer closes or switches devices.
+pub struct GuiViewerCancelGuard {
+    device_id: String,
+    token_id: u64,
+}
+
+impl Drop for GuiViewerCancelGuard {
+    fn drop(&mut self) {
+        let mut reg = supervision().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = reg.viewer_cancels.get_mut(&self.device_id) {
+            list.retain(|(id, _)| *id != self.token_id);
+            if list.is_empty() {
+                reg.viewer_cancels.remove(&self.device_id);
+            }
+        }
+    }
+}
+
+/// Register the active GUI viewer window's cancellation token for `device_id` so MCP
+/// `session_close(close_gui=true)` can close it cleanly even when Control Center is hidden in tray.
+pub fn register_gui_viewer_cancel(
+    device_id: &str,
+    cancel: tokio_util::sync::CancellationToken,
+) -> GuiViewerCancelGuard {
+    let mut reg = supervision().lock().unwrap_or_else(|e| e.into_inner());
+    reg.next_viewer_cancel_id = reg.next_viewer_cancel_id.wrapping_add(1);
+    let token_id = reg.next_viewer_cancel_id;
+    reg.viewer_cancels
+        .entry(device_id.to_owned())
+        .or_default()
+        .push((token_id, cancel));
+    GuiViewerCancelGuard {
+        device_id: device_id.to_owned(),
+        token_id,
+    }
+}
+
+/// Request closing any open or opening Control Center GUI viewer window for `device_id`.
+pub fn request_gui_close_viewer(device_id: &str) {
+    let tokens: Vec<tokio_util::sync::CancellationToken> = {
+        let mut reg = supervision().lock().unwrap_or_else(|e| e.into_inner());
+        reg.show_viewer_requests.retain(|id| id != device_id);
+        if !reg.close_viewer_requests.iter().any(|id| id == device_id) {
+            reg.close_viewer_requests.push(device_id.to_owned());
+        }
+        reg.viewer_cancels
+            .get(device_id)
+            .map(|list| list.iter().map(|(_, t)| t.clone()).collect())
+            .unwrap_or_default()
+    };
+    for token in tokens {
+        token.cancel();
+    }
+}
+
+pub fn take_gui_close_viewer_requests() -> Vec<String> {
+    let mut reg = supervision().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut reg.close_viewer_requests)
 }
 
 /// Per-session held-input ledger so MCP never leaks stuck keys or buttons.
