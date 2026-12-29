@@ -182,7 +182,10 @@ pub(super) async fn run(command: Command) -> Result<Option<Launch>> {
             username,
             password_stdin,
         } => {
-            let outcome = interactive_login(server, username, password_stdin).await?;
+            use std::io::IsTerminal as _;
+            let terminal = std::io::stdin().is_terminal();
+            anyhow::ensure!(terminal || password_stdin, "Use --password-stdin with redirected input");
+            let outcome = interactive_login(server, username, !terminal).await?;
             println!(
                 "{}",
                 match outcome {

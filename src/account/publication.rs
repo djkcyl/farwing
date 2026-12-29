@@ -1,11 +1,25 @@
 //! Native sampling, owner credentials and the device centre's diagnostic view.
-use super::*;
+use super::{
+    api::ServerApi,
+    auth::{CredentialStores, LoginSession, NativeIdentity, SessionStore},
+    client::ProfileDevice,
+};
+use anyhow::{Context, Result};
+use tokio_util::sync::CancellationToken;
 use crate::{account::reporting, platform::device_profile};
 use farwing_client_core::account::DeviceProfile;
 pub(super) use farwing_client_core::account::client::publication::Publisher as Sync;
 use farwing_client_core::account::client::publication::{Backend, Report};
 
 impl ProfileDevice {
+    pub(super) async fn stop_publication(&self) {
+        let task = self.publication.lock().unwrap_or_else(|e| e.into_inner()).take_task();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     pub(super) fn schedule_publication(
         &self,
         session: &LoginSession,

@@ -1,26 +1,37 @@
-//! The profile runtime owns registration and local caches.
+//! The profile runtime owns registration, publication and local caches.
 //! Account state, requests and cancellation live in the shared session.
+
+#[cfg(windows)]
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use farwing_client_core::account::client::{AccountClient, AccountDevice, AccountSession};
 use tokio_util::sync::CancellationToken;
 
 use crate::account::api::{DeviceList, DevicePolicy, ServerApi};
-use crate::account::auth::{CredentialStores, KeyringSessionStore, LoginSession, NativeIdentity};
+use crate::account::auth::{
+    CredentialStores, KeyringSessionStore, LoginSession, NativeIdentity,
+};
 use crate::account::server::{ProfileServer, ServerConfig};
 use crate::account::session_restore::RestoreTrigger;
 use crate::i18n::t;
 use crate::session::device_session::{DeviceHandle, DeviceRuntime};
 
-pub use farwing_client_core::account::client::{LogoutOutcome, NoSavedSession};
+pub use farwing_client_core::account::client::{LogoutOutcome, NoSavedSession, RestorationStage};
 
 pub struct ProfileDevice {
-    device: DeviceHandle,
+    pub(super) device: DeviceHandle,
+    #[cfg(windows)]
+    pub(super) publication: Mutex<super::publication::Sync>,
 }
 
 impl ProfileDevice {
     pub(super) fn new(device: DeviceHandle) -> Self {
-        Self { device }
+        Self {
+            device,
+            #[cfg(windows)]
+            publication: Mutex::default(),
+        }
     }
 }
 
@@ -55,7 +66,13 @@ impl AccountDevice for ProfileDevice {
         crate::transport::direct::store::save_device_list(user_id, list);
     }
 
-    // Linux registers its device facts but does not publish a desktop wallpaper.
+    #[cfg(windows)]
+    fn publish(&self, session: &LoginSession, api: ServerApi, ended: CancellationToken) {
+        self.schedule_publication(session, api, ended);
+    }
+
+    // Linux registers device facts at login and has no background wallpaper publisher.
+    #[cfg(target_os = "linux")]
     fn publish(&self, _: &LoginSession, _: ServerApi, _: CancellationToken) {}
 
     #[cfg(feature = "controller")]
@@ -129,16 +146,53 @@ impl AuthenticatedClient {
         Ok(client)
     }
 
-    /// Finish process-owned initialization work without logging out the account.
-    pub async fn close(&self) {
+    pub(crate) async fn close_device_owner(&self) {
         if let Some(runtime) = self.owned_device.lock().await.take() {
             runtime.close().await;
         }
     }
 
+    /// Finish process-owned initialization work without logging out the account.
+    pub async fn close(&self) {
+        #[cfg(windows)]
+        self.device().stop_publication().await;
+        self.close_device_owner().await;
+    }
+
     pub(crate) async fn logout_account(&self) -> LogoutOutcome {
         let outcome = self.account.logout_account().await;
-        self.close().await;
+        self.close_device_owner().await;
         outcome
+    }
+
+    /// Cache the friends' devices that may control this one, for admitting
+    /// them on direct connections (`docs/access-model.md` §2.2).
+    #[cfg(windows)]
+    #[cfg(feature = "host")]
+    pub(crate) async fn refresh_friend_access(&self) -> Result<()> {
+        if self.is_guest() {
+            anyhow::bail!("{}", t().common.signed_out);
+        }
+        let list = self
+            .request_waiting(|api| async move { api.friend_access().await })
+            .await?;
+        let devices = list
+            .devices
+            .into_iter()
+            .map(|d| crate::transport::direct::store::FriendDevice {
+                device_id: d.device_id,
+                public_key: d.public_key,
+                alias: d.alias,
+                user_id: d.user_id,
+                nickname: d.nickname,
+                grants: d.grants,
+            })
+            .collect();
+        crate::transport::direct::store::save_friend_devices(
+            self.user_id(),
+            &crate::transport::direct::local_device()?.identity.device_id,
+            devices,
+        );
+        Ok(())
     }
 }
