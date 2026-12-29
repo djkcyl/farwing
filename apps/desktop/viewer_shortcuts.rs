@@ -1,16 +1,16 @@
 //! Desktop shortcut profile, notification and settings watcher.
-use super::{Action, bound, shortcuts};
+use farwing_client_core::features::viewer_shortcuts::{self as shortcuts, Action, Runtime};
 use crate::i18n::t;
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
-pub(super) fn path() -> Result<std::path::PathBuf> {
+pub(crate) fn path() -> Result<std::path::PathBuf> {
     let base = crate::product::local_data_dir().context(t().viewer.no_local_settings_dir)?;
     Ok(base.join(shortcuts::FILE_NAME))
 }
 
-pub(crate) fn fullscreen_hint() -> String {
+pub(crate) fn fullscreen_hint(bound: fn(Action) -> Option<String>) -> String {
     let text = &t().viewer;
     let mut hint = String::from(text.fullscreen_entered);
     if let Some(key) = bound(Action::Fullscreen) {
@@ -32,7 +32,8 @@ struct Owner {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Watcher {
-    pub fn new() -> Result<Self> {
+    /// All windows of this process share the active profile's runtime.
+    pub fn new(runtime: &'static Runtime) -> Result<Self> {
         static LIVE: OnceLock<Mutex<Weak<Owner>>> = OnceLock::new();
         let mut live = LIVE
             .get_or_init(Mutex::default)
@@ -42,7 +43,7 @@ impl Watcher {
             return Ok(Self { _owner: owner });
         }
         // First load happens during window construction, before input is enabled.
-        super::RUNTIME.refresh(path);
+        runtime.refresh(path);
         let (stop, stopped) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("shortcut-settings".into())
@@ -51,7 +52,7 @@ impl Watcher {
                     stopped.recv_timeout(Duration::from_millis(500)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    super::RUNTIME.refresh(path);
+                    runtime.refresh(path);
                 }
             })
             .context(crate::i18n::t().viewer.shortcut_reader_failed)?;

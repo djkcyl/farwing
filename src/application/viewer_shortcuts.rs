@@ -1,7 +1,6 @@
 //! Windows keyboard and file ownership for the shared shortcut profile.
 use crate::i18n::t;
-#[path = "../../apps/desktop/viewer_shortcuts.rs"]
-mod profile;
+use crate::desktop::viewer_shortcuts as profile;
 #[cfg(feature = "desktop")]
 use anyhow::bail;
 use anyhow::{Result, ensure};

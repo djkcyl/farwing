@@ -76,7 +76,7 @@ pub fn run() -> Result<()> {
             .with_app_id("farwing"),
         ..Default::default()
     };
-    let _shortcuts = viewer_shortcuts::Watcher::new()
+    let _shortcuts = viewer_shortcuts::Watcher::new(&viewer_shortcuts::RUNTIME)
         .inspect_err(|error| tracing::warn!(%error, "shortcut settings watcher unavailable"))
         .ok();
     let entered = runtime.enter();

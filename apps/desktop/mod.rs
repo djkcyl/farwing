@@ -34,4 +34,6 @@ pub(crate) mod updates;
 #[cfg(feature = "controller")]
 pub(crate) mod viewer;
 #[cfg(feature = "controller")]
+pub(crate) mod viewer_shortcuts;
+#[cfg(feature = "controller")]
 pub(crate) mod wallpaper;

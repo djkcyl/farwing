@@ -827,7 +827,7 @@ impl Pane {
         };
         let close = if fullscreen {
             self.fullscreen
-                .show(&ctx, toolbar, viewer_shortcuts::fullscreen_hint, |ui| {
+                .show(&ctx, toolbar, || viewer_shortcuts::fullscreen_hint(viewer_shortcuts::bound), |ui| {
                     caption_contents(ui, title, actions)
                 })
         } else {

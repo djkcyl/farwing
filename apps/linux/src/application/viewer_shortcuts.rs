@@ -11,8 +11,7 @@ use std::{path::PathBuf, sync::LazyLock};
 mod linux;
 pub(crate) use linux::WindowShortcuts;
 use linux::{Capture, label as binding_label};
-#[path = "../../../desktop/viewer_shortcuts.rs"]
-mod profile;
+use crate::desktop::viewer_shortcuts as profile;
 use profile::path;
 pub(crate) use profile::{Watcher, fullscreen_hint};
 
@@ -24,7 +23,7 @@ fn check_platform(binding: Binding) -> Result<()> {
     Ok(())
 }
 
-static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+pub(crate) static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
     let runtime = Runtime::new(check_platform);
     runtime.refresh(path);
     if let Some(bytes) = runtime.snapshot().bytes

@@ -154,7 +154,7 @@ impl ThreadedWindowsApp {
                 window,
                 &stream_control,
             )?),
-            _shortcuts: crate::application::viewer_shortcuts::Watcher::new()?,
+            _shortcuts: crate::application::viewer_shortcuts::Watcher::new(&viewer_shortcuts::RUNTIME)?,
             annotation: crate::application::viewer::annotation::AnnotationUi::new(
                 stream_control.clone(),
                 window_hwnd(window)?.0 as u64,
