@@ -42,7 +42,7 @@ impl Watcher {
             return Ok(Self { _owner: owner });
         }
         // First load happens during window construction, before input is enabled.
-        super::refresh();
+        super::RUNTIME.refresh(path);
         let (stop, stopped) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("shortcut-settings".into())
@@ -51,7 +51,7 @@ impl Watcher {
                     stopped.recv_timeout(Duration::from_millis(500)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    super::refresh();
+                    super::RUNTIME.refresh(path);
                 }
             })
             .context(crate::i18n::t().viewer.shortcut_reader_failed)?;

@@ -489,7 +489,7 @@ impl Pane {
             annotating: false,
             presence: participants::Presence::new(control, ctx),
             modifiers: [false; 3],
-            shortcuts: WindowShortcuts::new(),
+            shortcuts: WindowShortcuts::default(),
             mini: None,
             cursor: None,
             _repaint: control

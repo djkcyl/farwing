@@ -1,4 +1,4 @@
-use super::{Action, Binding, Editor, RUNTIME, Watcher, shortcuts};
+use super::{Action, Binding, Editor, RUNTIME, shortcuts};
 use anyhow::{Context, Result};
 use egui::{Context as EguiContext, Event, Key, Modifiers};
 use std::{fs::File, path::Path};
@@ -82,23 +82,13 @@ fn modifiers(mods: Modifiers, super_held: u8) -> u8 {
     shortcuts::modifiers(mods.ctrl, mods.shift, mods.alt, super_held != 0 || mods.mac_cmd)
 }
 
+#[derive(Default)]
 pub(crate) struct WindowShortcuts {
-    _watcher: Option<Watcher>,
     consumed: Vec<Key>,
     super_held: u8,
 }
 
 impl WindowShortcuts {
-    pub(crate) fn new() -> Self {
-        Self {
-            _watcher: Watcher::new()
-                .inspect_err(|error| tracing::warn!(%error, "shortcut settings watcher unavailable"))
-                .ok(),
-            consumed: Vec::new(),
-            super_held: 0,
-        }
-    }
-
     pub(crate) fn take(&mut self, ctx: &EguiContext) -> Vec<Action> {
         let mut actions = Vec::new();
         let text_editing = ctx.text_edit_focused();
@@ -136,7 +126,7 @@ impl WindowShortcuts {
 }
 
 impl Editor {
-    pub(super) fn record_linux(&mut self, ui: &egui::Ui) {
+    pub(super) fn record(&mut self, ui: &egui::Ui) {
         let (events, released) = ui.input_mut(|input| {
             let mut events = Vec::new();
             input.events.retain(|event| match event {

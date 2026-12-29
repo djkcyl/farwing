@@ -235,7 +235,7 @@ impl ThreadedWindowsApp {
             _ => return Dispatch::Pass,
         };
         self.input
-            .event(input, viewer_shortcuts::runtime(), || match event {
+            .event(input, &viewer_shortcuts::RUNTIME, || match event {
                 WindowEvent::KeyboardInput { event, .. } => {
                     viewer_shortcuts::physical_key(event.physical_key)
                 }

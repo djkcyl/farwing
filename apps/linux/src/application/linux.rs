@@ -79,6 +79,9 @@ pub fn run() -> Result<()> {
             .with_app_id("farwing"),
         ..Default::default()
     };
+    let _shortcuts = viewer_shortcuts::Watcher::new()
+        .inspect_err(|error| tracing::warn!(%error, "shortcut settings watcher unavailable"))
+        .ok();
     let entered = runtime.enter();
     eframe::run_native(
         &crate::product::display_name(),
