@@ -24,7 +24,7 @@ mod assist;
 mod direct;
 pub(crate) mod friends;
 mod notices;
-mod recents;
+use farwing_client_core::account::recents;
 mod records;
 mod controlled_caption;
 mod device_status;

@@ -21,7 +21,7 @@ pub(crate) mod viewer_shortcuts;
 pub(crate) mod viewer;
 #[path = "linux/viewers.rs"]
 mod viewers;
-#[path = "wallpaper/mod.rs"]
+#[path = "../../../desktop/wallpaper/mod.rs"]
 pub(crate) mod wallpaper;
 
 use crate::account::api::{DeviceInfo, DeviceList};

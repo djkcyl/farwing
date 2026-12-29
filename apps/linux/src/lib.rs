@@ -30,6 +30,7 @@ pub mod account;
 pub mod application;
 pub mod diagnostics;
 pub mod features;
+#[path = "../../desktop/i18n/mod.rs"]
 pub mod i18n;
 pub mod media;
 pub use farwing_client_core::protocol;

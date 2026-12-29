@@ -1,6 +1,5 @@
 //! Recent connections and the account's server-synced favorites.
-#[path = "../app/recents.rs"]
-mod recents;
+use farwing_client_core::account::recents;
 
 use super::{DeviceCenter, Update, actions, modal, time};
 use crate::account::{

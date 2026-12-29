@@ -19,6 +19,7 @@ pub mod viewer;
 #[cfg(feature = "controller")]
 pub(crate) mod viewer_shortcuts;
 #[cfg(feature = "controller")]
+#[path = "../../apps/desktop/wallpaper/mod.rs"]
 pub(crate) mod wallpaper;
 
 #[cfg(feature = "desktop")]
