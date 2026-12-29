@@ -31,21 +31,6 @@ pub(super) struct FrameTiming {
     pub(super) timer: farwing_net::rtc::DecodeTimer,
     pub(super) keyframe: bool,
     pub(super) sender_timing: FrameSenderTiming,
-    pub(super) frame_meta: Option<crate::media::frame_meta::FrameMeta>,
-    pub(super) bytes: usize,
-}
-
-/// One decoded frame, for `dev video`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DecodedObservation {
-    pub rtp_timestamp: u32,
-    pub decoded_at: Instant,
-    pub keyframe: bool,
-    pub frame_meta: Option<crate::media::frame_meta::FrameMeta>,
-    pub bytes: usize,
-    /// Hash of the decoded picture (software decoding only), to compare two
-    /// viewers of one stream.
-    pub picture: Option<u64>,
 }
 
 pub(super) struct DecodedForwardContext<'a> {
@@ -53,7 +38,6 @@ pub(super) struct DecodedForwardContext<'a> {
     pub(super) frame_wake: &'a FrameWake,
     pub(super) performance: &'a PerformanceMonitor,
     pub(super) inflight: &'a mut HashMap<i64, u32>,
-    pub(super) observer: Option<&'a std::sync::mpsc::Sender<DecodedObservation>>,
 }
 
 pub(super) struct DecodeActivity {
@@ -76,7 +60,6 @@ pub(super) struct DecoderConfig {
     pub(super) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
 
     pub(super) target: PlaybackTarget,
-    pub(super) observer: Option<std::sync::mpsc::Sender<DecodedObservation>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,7 +67,7 @@ pub(super) fn decoder_manager(
     config: DecoderConfig,
     mut video_source: mpsc::UnboundedReceiver<EncodedVideoFrame>,
     frame_queue: FrameQueue,
-    frame_wake: FrameWake,
+    frame_wake: Arc<FrameWake>,
     performance: PerformanceMonitor,
     shutdown: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
@@ -144,7 +127,6 @@ pub(super) fn decoder_manager(
                     frame_wake: &frame_wake,
                     performance: &performance,
                     inflight: &mut inflight,
-                    observer: config.observer.as_ref(),
                 },
             );
         }
@@ -252,8 +234,6 @@ pub(super) fn decoder_manager(
             timer,
             keyframe,
             sender_timing: frame.sender_timing,
-            frame_meta: frame.frame_meta,
-            bytes: frame.data.len(),
         });
 
         let parameters = if keyframe {
@@ -265,10 +245,6 @@ pub(super) fn decoder_manager(
         config
             .software_decode
             .store(pool.is_software(), Ordering::Release);
-        if let Some(reason) = pool.blocked_reason() {
-            *mutex_lock(&fatal_error) = Some(reason.to_owned());
-            break 'decode;
-        }
         if prepared.replaced {
             cutover_state.replace_instance();
             inflight.clear();
@@ -286,10 +262,6 @@ pub(super) fn decoder_manager(
             config
                 .software_decode
                 .store(pool.is_software(), Ordering::Release);
-            if let Some(reason) = pool.blocked_reason() {
-                *mutex_lock(&fatal_error) = Some(reason.to_owned());
-                break 'decode;
-            }
             if transition.replaced {
                 cutover_state.replace_instance();
                 inflight.clear();
@@ -372,7 +344,6 @@ pub(super) fn decoder_manager(
                     frame_wake: &frame_wake,
                     performance: &performance,
                     inflight: &mut inflight,
-                    observer: config.observer.as_ref(),
                 },
             );
             if let Some(error) = input_error {
@@ -396,10 +367,6 @@ pub(super) fn decoder_manager(
         config
             .software_decode
             .store(pool.is_software(), Ordering::Release);
-        if let Some(reason) = pool.blocked_reason() {
-            *mutex_lock(&fatal_error) = Some(reason.to_owned());
-            break 'decode;
-        }
         if transition.replaced {
             cutover_state.replace_instance();
             inflight.clear();
@@ -505,22 +472,6 @@ pub(super) fn forward_decoded_frames(
             timing.keyframe,
             decoded_at.saturating_duration_since(timing.received_at),
         );
-        if let Some(observer) = context.observer {
-            let picture = image.picture.luma_hash(image.width, image.height);
-            let _ = observer.send(DecodedObservation {
-                picture,
-                rtp_timestamp: timing.rtp_timestamp,
-                decoded_at,
-                keyframe: timing.keyframe,
-                frame_meta: timing.frame_meta,
-                bytes: timing.bytes,
-            });
-        }
-        // Hidden tabs have no presentation queue. Keep decoder feedback alive
-        // during the short capture grace period, releasing surfaces.
-        if !context.frame_wake.visible.load(Ordering::Acquire) {
-            continue;
-        }
         let Picture::Surface(surface) = image.picture else {
             continue;
         };

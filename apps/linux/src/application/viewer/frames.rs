@@ -2,10 +2,7 @@ use crate::diagnostics::performance::PerformanceMonitor;
 use crate::media::decoder::RenderSurface;
 use crate::media::video_color::RenderColor;
 use crate::transport::rtc::FrameSenderTiming;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -24,8 +21,6 @@ pub(super) struct DecodedVideoFrame {
     pub(super) rtp_timestamp: u32,
 }
 
-pub(super) const DECODER_INFLIGHT_LIMIT: usize = 100;
-
 use super::PresentQueue;
 
 // Presentation owns the pending decoded pictures (normally one; see
@@ -43,36 +38,16 @@ pub(super) fn take_next_frame(
     frame
 }
 
-#[derive(Clone, Default)]
 pub(super) struct FrameWake {
-    pub(super) visible: Arc<AtomicBool>,
-    pub(super) render_thread: Arc<Mutex<Option<std::thread::Thread>>>,
-    #[cfg(target_os = "linux")]
-    repaint: Option<(egui::Context, egui::ViewportId)>,
+    pub(super) context: egui::Context,
+    pub(super) viewport: Mutex<Option<egui::ViewportId>>,
 }
 
 impl FrameWake {
-    #[cfg(target_os = "linux")]
-    pub(super) fn for_egui(context: egui::Context, viewport: egui::ViewportId) -> Self {
-        Self {
-            visible: Arc::new(AtomicBool::new(true)),
-            repaint: Some((context, viewport)),
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn install_render_thread(&self, thread: std::thread::Thread) {
-        *mutex_lock(&self.render_thread) = Some(thread);
-        self.visible.store(true, Ordering::Release);
-    }
-
     pub(super) fn notify(&self) {
-        #[cfg(target_os = "linux")]
-        if let Some((context, viewport)) = &self.repaint {
-            context.request_repaint_of(*viewport);
-        }
-        if let Some(thread) = mutex_lock(&self.render_thread).as_ref() {
-            thread.unpark();
+        let viewport = *mutex_lock(&self.viewport);
+        if let Some(viewport) = viewport {
+            self.context.request_repaint_of(viewport);
         }
     }
 }

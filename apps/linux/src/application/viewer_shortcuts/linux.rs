@@ -1,10 +1,6 @@
-use super::{Action, Binding, Watcher, match_key};
-#[cfg(feature = "desktop")]
-use super::Editor;
-#[cfg(feature = "desktop")]
+use super::{Action, Binding, Editor, RUNTIME, Watcher, shortcuts};
 use anyhow::{Context, Result};
 use egui::{Context as EguiContext, Event, Key, Modifiers};
-#[cfg(feature = "desktop")]
 use std::{fs::File, path::Path};
 
 // Use the same persisted codes as the shared shortcut model. Egui does not
@@ -39,18 +35,8 @@ const SPECIAL_KEYS: &[(Key, u16)] = &[
 ];
 
 fn key_code(key: Key) -> Option<u16> {
-    let name = key.name();
-    if let [c] = name.as_bytes()
-        && c.is_ascii_alphanumeric()
-    {
-        return Some(u16::from(c.to_ascii_uppercase()));
-    }
-    if let Some(f) = name.strip_prefix('F').and_then(|n| n.parse::<u16>().ok())
-        && (1..=24).contains(&f)
-    {
-        return Some(111 + f);
-    }
-    SPECIAL_KEYS.iter().find_map(|&(k, code)| (k == key).then_some(code))
+    shortcuts::key_code(key.name())
+        .or_else(|| SPECIAL_KEYS.iter().find_map(|&(k, code)| (k == key).then_some(code)))
 }
 
 pub(super) fn supports(code: u16) -> bool {
@@ -59,24 +45,11 @@ pub(super) fn supports(code: u16) -> bool {
 }
 
 pub(super) fn label(binding: Binding) -> String {
-    let mut names = Vec::new();
-    for (bit, name) in [(1, "Ctrl"), (2, "Shift"), (4, "Alt"), (8, "Super")] {
-        if binding.modifiers & bit != 0 {
-            names.push(name.to_owned());
-        }
-    }
-    names.push(match binding.key {
-        48..=57 | 65..=90 => char::from(binding.key as u8).to_string(),
-        112..=135 => format!("F{}", binding.key - 111),
-        code => SPECIAL_KEYS.iter().find(|&&(_, n)| n == code).map_or_else(
-            || format!("Key {code}"),
-            |(key, _)| key.symbol_or_name().to_owned(),
-        ),
-    });
-    names.join(" + ")
+    let local = SPECIAL_KEYS.iter().find(|&&(_, code)| code == binding.key)
+        .map(|(key, _)| key.symbol_or_name().to_owned());
+    binding.label("Super", local)
 }
 
-#[cfg(feature = "desktop")]
 pub(super) fn lock_settings(path: &Path) -> Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -106,10 +79,7 @@ fn track_super(held: &mut u8, key: Key, pressed: bool) {
 }
 
 fn modifiers(mods: Modifiers, super_held: u8) -> u8 {
-    u8::from(mods.ctrl)
-        | (u8::from(mods.shift) << 1)
-        | (u8::from(mods.alt) << 2)
-        | (u8::from(super_held != 0 || mods.mac_cmd) << 3)
+    shortcuts::modifiers(mods.ctrl, mods.shift, mods.alt, super_held != 0 || mods.mac_cmd)
 }
 
 pub(crate) struct WindowShortcuts {
@@ -152,7 +122,7 @@ impl WindowShortcuts {
                 }
                 if !text_editing && pressed && !repeat
                     && let Some(action) = key_code(key)
-                        .and_then(|code| match_key(code, modifiers(mods, self.super_held)))
+                        .and_then(|code| RUNTIME.match_key(code, modifiers(mods, self.super_held)))
                 {
                     self.consumed.push(key);
                     actions.push(action);
@@ -165,7 +135,6 @@ impl WindowShortcuts {
     }
 }
 
-#[cfg(feature = "desktop")]
 impl Editor {
     pub(super) fn record_linux(&mut self, ui: &egui::Ui) {
         let (events, released) = ui.input_mut(|input| {
@@ -207,10 +176,8 @@ impl Editor {
 
 #[test]
 fn saved_linux_shortcuts_keep_the_four_action_layout() {
-    use super::Settings;
-
-    let saved: Settings = serde_json::from_str(
-        r#"{"schema":1,"bindings":[
+    let saved = super::legacy_settings(
+        br#"{"schema":1,"bindings":[
             {"key":90,"modifiers":7},
             {"key":122,"modifiers":0},
             {"key":81,"modifiers":7},
@@ -218,9 +185,8 @@ fn saved_linux_shortcuts_keep_the_four_action_layout() {
         ]}"#,
     )
     .unwrap();
-    saved.validate().unwrap();
-    assert_eq!(Settings::default(), saved);
-    let active = Settings::unpack(saved.packed());
-    assert_eq!(active.bindings[Action::Fullscreen.index()].unwrap().label(), "F11");
-    assert_eq!(active.bindings[Action::Performance.index()].unwrap().key, 83);
+    shortcuts::Runtime::new(super::check_platform).validate(&saved).unwrap();
+    assert_eq!(label(saved.bindings[Action::Fullscreen.index()].unwrap()), "F11");
+    assert_eq!(saved.bindings[Action::Performance.index()].unwrap().key, 83);
+    assert_eq!(saved.bindings[Action::MiniWindow.index()], None);
 }

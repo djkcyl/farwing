@@ -1,5 +1,5 @@
 use super::{
-    ScreenStreams, VideoPicture, annotation::AnnotationUi, audio_view::AudioView,
+    Decoder, LinuxDecoder, ScreenStreams, VideoPicture, annotation::AnnotationUi, audio_view::AudioView,
     frames::mutex_lock, hud, key_usage, participants, stream_menu, waiting,
 };
 use crate::application::viewer_shortcuts::{self, Action, WindowShortcuts};
@@ -29,26 +29,24 @@ pub(crate) enum Playback {
 }
 
 impl Playback {
-    pub(crate) fn video(
-        streams: ScreenStreams,
-        ctx: &egui::Context,
-        id: ViewportId,
-        screen: i32,
-        picture: VideoPicture,
-    ) -> Self {
-        let mut main = Pane::new(streams.control(), ctx, id, screen);
+    pub(super) fn video(streams: ScreenStreams, picture: VideoPicture) -> Self {
+        let mut main = Pane::new(
+            streams.control(),
+            &picture.decoder.wake.context,
+            picture.viewport,
+            picture.decoder.screen_id(),
+        );
         main.picture = Some(picture);
         Self::Video(Box::new(Screens {
             streams,
             main,
             extras: BTreeMap::new(),
             topology_sequence: None,
-            runtime: tokio::runtime::Handle::current(),
         }))
     }
 
-    pub(crate) fn audio(control: StreamControlHandle) -> Self {
-        Self::Audio(AudioView::new(control, None))
+    pub(crate) fn audio(control: StreamControlHandle, error: Option<String>) -> Self {
+        Self::Audio(AudioView::new(control, error))
     }
 }
 
@@ -159,7 +157,6 @@ pub(crate) struct Screens {
     main: Pane,
     extras: BTreeMap<i32, Arc<Mutex<Pane>>>,
     topology_sequence: Option<i64>,
-    runtime: tokio::runtime::Handle,
 }
 
 impl Screens {
@@ -197,7 +194,7 @@ impl Screens {
         }
 
         // A pane can start loading on a worker as soon as it is shown.
-        self.streams.set_visible(
+        self.streams.playback.set_visible(
             std::iter::once(self.main.screen)
                 .chain(self.extras.keys().copied())
                 .collect(),
@@ -206,7 +203,7 @@ impl Screens {
         let mut action = None;
         let close = self
             .main
-            .show(root, alias, &self.streams, &self.runtime, |ui, pane| {
+            .show(root, alias, &self.streams, |ui, pane| {
                 switcher(ui);
                 if displays.len() <= 1 && !snapshot.topology_support.create_visible {
                     return;
@@ -270,7 +267,6 @@ impl Screens {
             let pane = Arc::clone(pane);
             let viewport = mutex_lock(&pane).viewport;
             let streams = self.streams.clone();
-            let runtime = self.runtime.clone();
             let title = displays
                 .iter()
                 .find(|screen| screen.id == *id)
@@ -283,7 +279,7 @@ impl Screens {
                     let mut pane = mutex_lock(&pane);
                     if !pane.closed
                         && (root.input(|i| i.viewport().close_requested())
-                            || pane.show(root, &title, &streams, &runtime, |_, _| {}))
+                            || pane.show(root, &title, &streams, |_, _| {}))
                     {
                         pane.closed = true;
                         streams.control().mouse().pause_owner(pane.owner());
@@ -424,13 +420,35 @@ fn caption(root: &mut egui::Ui, title: &str, toolbar: impl FnOnce(&mut egui::Ui)
     close
 }
 
+struct NormalWindow {
+    ctx: egui::Context,
+    viewport: ViewportId,
+    size: egui::Vec2,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+impl Drop for NormalWindow {
+    fn drop(&mut self) {
+        for command in [
+            WindowCommand::WindowLevel(egui::WindowLevel::Normal),
+            WindowCommand::MinInnerSize(vec2(520.0, 320.0)),
+            WindowCommand::InnerSize(self.size),
+            WindowCommand::Maximized(self.maximized),
+            WindowCommand::Fullscreen(self.fullscreen),
+        ] {
+            self.ctx.send_viewport_cmd_to(self.viewport, command);
+        }
+    }
+}
+
 struct Pane {
     viewport: ViewportId,
     screen: i32,
     picture: Option<VideoPicture>,
     opening: Option<(
         tokio::task::JoinHandle<()>,
-        oneshot::Receiver<Result<VideoPicture>>,
+        oneshot::Receiver<Result<Arc<LinuxDecoder>>>,
     )>,
     error: Option<String>,
     closed: bool,
@@ -442,6 +460,7 @@ struct Pane {
     presence: participants::Presence,
     modifiers: [bool; 3],
     shortcuts: WindowShortcuts,
+    mini: Option<NormalWindow>,
     cursor: Option<(Arc<CursorImage>, Option<egui::TextureHandle>)>,
     _repaint: Arc<dyn Fn() + Send + Sync>,
 }
@@ -470,11 +489,83 @@ impl Pane {
             presence: participants::Presence::new(control, ctx),
             modifiers: [false; 3],
             shortcuts: WindowShortcuts::new(),
+            mini: None,
             cursor: None,
             _repaint: control
                 .mouse()
                 .subscribe(move || context.request_repaint_of(viewport)),
         }
+    }
+
+    fn toggle_mini(&mut self, ctx: &egui::Context) {
+        if self.mini.take().is_some() {
+            return;
+        }
+        self.menu.open = false;
+        self.annotation.finish();
+        self.annotating = false;
+        self.control.mouse().pause_owner(self.owner());
+        self.modifiers = [false; 3];
+        *mutex_lock(&self.remote_input_region) = None;
+        let (normal, width) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let normal = NormalWindow {
+                ctx: ctx.clone(),
+                viewport: self.viewport,
+                size: input.content_rect().size(),
+                maximized: viewport.maximized == Some(true),
+                fullscreen: viewport.fullscreen == Some(true),
+            };
+            (normal, viewport.monitor_size.map_or(400.0, |s| s.x / 4.0).max(240.0))
+        });
+        self.mini = Some(normal);
+        let (w, h) = self.picture.as_ref()
+            .and_then(|picture| picture.native_size(&self.control))
+            .unwrap_or((16, 9));
+        ctx.send_viewport_cmd(WindowCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(WindowCommand::Maximized(false));
+        ctx.send_viewport_cmd(WindowCommand::MinInnerSize(vec2(240.0, 135.0)));
+        ctx.send_viewport_cmd(WindowCommand::InnerSize(vec2(width, width * h as f32 / w as f32)));
+        ctx.send_viewport_cmd(WindowCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+    }
+
+    fn show_mini(&mut self, root: &mut egui::Ui) -> bool {
+        let ctx = root.ctx().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+            .show(root, |ui| {
+                if let Some(picture) = &mut self.picture
+                    && let Err(error) = picture.paint(ui, &self.control, self.screen)
+                {
+                    self.error = Some(format!("{error:#}"));
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(theme::RED, error);
+                }
+                let drag = ui.interact(ui.max_rect(), ui.id().with("mini-drag"), Sense::click_and_drag());
+                if drag.double_clicked() {
+                    self.mini = None;
+                } else if drag.drag_started() {
+                    ctx.send_viewport_cmd(WindowCommand::StartDrag);
+                }
+            });
+        let mut close = false;
+        if ctx.input(|i| i.pointer.hover_pos().is_some()) {
+            egui::Area::new(egui::Id::new(("mini-controls", self.viewport)))
+                .anchor(egui::Align2::RIGHT_TOP, vec2(-8.0, 8.0))
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if button(ui, Icon::Restore, false, t().viewer.exit_mini_window).clicked() {
+                                self.mini = None;
+                            }
+                            close = button(ui, Icon::Close, false, t().common.disconnect).clicked();
+                        });
+                    });
+                });
+        }
+        close
     }
 
     fn owner(&self) -> u64 {
@@ -503,13 +594,12 @@ impl Pane {
         &mut self,
         ctx: &egui::Context,
         streams: &ScreenStreams,
-        runtime: &tokio::runtime::Handle,
         screen: Option<&RemoteScreen>,
     ) {
         if let Some((_, result)) = self.opening.as_mut() {
             match result.try_recv() {
-                Ok(Ok(picture)) => {
-                    self.picture = Some(picture);
+                Ok(Ok(decoder)) => {
+                    self.picture = Some(VideoPicture::new(decoder, self.viewport));
                     self.opening = None;
                 }
                 Ok(Err(error)) => {
@@ -524,7 +614,7 @@ impl Pane {
             }
         }
         if self.picture.as_ref().is_some_and(|p| {
-            screen.is_none_or(|s| p.track != s.video_track_index || p.binding != s.binding())
+            screen.is_none_or(|s| p.decoder.track != s.video_track_index || p.binding != s.binding())
         }) {
             self.reset_picture();
         }
@@ -533,17 +623,7 @@ impl Pane {
             && self.error.is_none()
             && screen.is_some()
         {
-            let streams = streams.clone();
-            let ctx = ctx.clone();
-            let viewport = self.viewport;
-            let screen = self.screen;
-            let (sender, receiver) = oneshot::channel();
-            let task = runtime.spawn(async move {
-                let result = streams.open(ctx.clone(), viewport, screen).await;
-                let _ = sender.send(result);
-                ctx.request_repaint_of(viewport);
-            });
-            self.opening = Some((task, receiver));
+            self.opening = Some(streams.open(ctx.clone(), self.viewport, self.screen));
         }
     }
 
@@ -552,7 +632,6 @@ impl Pane {
         root: &mut egui::Ui,
         title: &str,
         streams: &ScreenStreams,
-        runtime: &tokio::runtime::Handle,
         selectors: impl FnOnce(&mut egui::Ui, &Self),
     ) -> bool {
         let ctx = root.ctx().clone();
@@ -573,7 +652,9 @@ impl Pane {
                         .err()
                         .map(|e| format!("{e:#}"));
                 }
+                Action::MiniWindow => self.toggle_mini(&ctx),
                 Action::Fullscreen => {
+                    self.mini = None;
                     self.menu.open = false;
                     ctx.send_viewport_cmd(WindowCommand::Fullscreen(!fullscreen));
                 }
@@ -592,15 +673,18 @@ impl Pane {
         let camera = screen
             .as_ref()
             .is_some_and(|screen| screen.display.is_camera());
-        self.load(&ctx, streams, runtime, screen.as_ref());
-        if let Some(picture) = self.picture.as_ref().filter(|_| focused) {
-            streams.focus(picture.track);
+        self.load(&ctx, streams, screen.as_ref());
+        if self.mini.is_some() {
+            return self.show_mini(root);
+        }
+        if focused && self.picture.is_some() {
+            streams.playback.focus(self.screen);
         }
         let state = control.snapshot();
         let preferences = control.device_preferences();
         let mut show_caption = !fullscreen || self.menu.open;
         if fullscreen && !show_caption {
-            let (handle, _) = controls::viewer_fullscreen_handle(root);
+            let (handle, _) = controls::viewer_fullscreen_handle(root, text.controls.show_fullscreen_toolbar);
             show_caption = handle.hovered()
                 || ctx.input(|i| {
                     i.pointer
@@ -623,6 +707,9 @@ impl Pane {
                 .clicked()
                 {
                     self.menu.open = !self.menu.open;
+                }
+                if button(ui, Icon::MiniWindow, false, text.viewer.mini_window).clicked() {
+                    self.toggle_mini(&ctx);
                 }
                 if let Some(size) = size
                     && button(ui, Icon::OneToOne, false, text.viewer.one_to_one).clicked()
@@ -657,8 +744,8 @@ impl Pane {
                     let active = state.mouse_mode != MouseMode::View;
                     let hint = if active {
                         viewer_shortcuts::bound(Action::ReleaseMouse).map_or_else(
-                            || text.viewer.shortcut_release_control.to_owned(),
-                            |key| format!("{} ({key})", text.viewer.shortcut_release_control),
+                            || Action::ReleaseMouse.label().to_owned(),
+                            |key| format!("{} ({key})", Action::ReleaseMouse.label()),
                         )
                     } else if control.mouse().keyboard_supported() {
                         text.viewer.control_keyboard_mouse.to_owned()
@@ -682,7 +769,7 @@ impl Pane {
                             .map(|e| format!("{e:#}"));
                     } else if !active
                         && state.remote_notice.as_ref().is_some_and(|(_, _, ask)| *ask)
-                        && button(ui, Icon::AskControl, false, text.viewer.ask_control).clicked()
+                        && ui.small_button(text.viewer.ask_control).clicked()
                     {
                         self.menu.local_error =
                             control.ask_control().err().map(|e| format!("{e:#}"));
@@ -690,20 +777,20 @@ impl Pane {
                 }
                 let audio = control.audio();
                 let mut settings = audio.settings();
-                if button(
+                let mute = farwing_ui::controls::audio_output_button(
                     ui,
-                    Icon::Audio {
-                        muted: settings.muted,
-                    },
-                    settings.muted,
-                    if settings.muted {
-                        text.viewer.unmute
-                    } else {
-                        text.viewer.mute
-                    },
-                )
-                .clicked()
-                {
+                    if settings.muted { text.viewer.unmute } else { text.viewer.mute },
+                    farwing_ui::theme::VIEWER_CAPTION_BUTTON,
+                );
+                if settings.muted {
+                    let center = mute.rect.center();
+                    let slash = vec2(8.0, 8.0);
+                    ui.painter().line_segment(
+                        [center - slash, center + slash],
+                        egui::Stroke::new(theme::ICON_STROKE, theme::ACCENT),
+                    );
+                }
+                if mute.clicked() {
                     settings.muted = !settings.muted;
                     audio.set_settings(settings);
                 }
@@ -718,6 +805,9 @@ impl Pane {
                 }
                 selectors(ui, self);
             });
+        if self.mini.is_some() {
+            return close;
+        }
         let mut options = stream_menu::LocalViewSettings {
             performance_mode: preferences.performance_mode,
             performance_always_visible: preferences.performance_always_visible ^ toggle_performance,
@@ -759,7 +849,7 @@ impl Pane {
             .show(root, |ui| {
                 let mut blocked = true;
                 let rect = if let Some(picture) = &mut self.picture {
-                    blocked = control.display_input_blocked(picture.track, picture.binding);
+                    blocked = control.display_input_blocked(picture.decoder.track, picture.binding);
                     let rect = picture
                         .paint(ui, control, self.screen)
                         .unwrap_or_else(|error| {
@@ -771,7 +861,7 @@ impl Pane {
                     {
                         hud::show_performance_overlay(
                             &ctx,
-                            picture.performance(),
+                            &picture.decoder.performance,
                             &control.audio(),
                             options.performance_mode,
                             options.performance_always_visible,
@@ -1013,6 +1103,7 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        *mutex_lock(&self.remote_input_region) = None;
         self.control.mouse().pause_owner(self.owner());
         self.reset_picture();
     }
@@ -1103,7 +1194,7 @@ fn remote_typing_does_not_activate_caption() {
 async fn focused_picture_resumes_input_after_transport_recovery() {
     use crate::diagnostics::performance::PerformanceMonitor;
     use crate::features::remote_input::InputWork;
-    use crate::features::stream_control::ControlEndpoints;
+    use crate::features::stream_control::NativeEndpoints;
     use crate::features::stream_control::wire::{self, Display, Displays, SessionBody};
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
     use crate::protocol::{host_event, peer};
@@ -1114,7 +1205,7 @@ async fn focused_picture_resumes_input_after_transport_recovery() {
     let (control, _outgoing, _echo) = StreamControlHandle::new(
         profile,
         PerformanceMonitor::new(""),
-        ControlEndpoints::native(),
+        NativeEndpoints::native(),
         peer::hello(&[]),
     );
     control.set_data_channel_open(peer::channel::CONTROL, true);

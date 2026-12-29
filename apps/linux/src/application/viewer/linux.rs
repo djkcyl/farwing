@@ -10,10 +10,11 @@ use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
 use crate::features::stream_control::{RemoteScreen, StreamControlHandle};
 use crate::i18n::t;
 use crate::media::{ConnectionMediaProfile, VideoCodec};
-use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink, VideoTrackSource};
+use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use crate::ui::{branding, theme};
-use anyhow::Result;
-use decode_pipeline::{DecoderConfig, decoder_manager};
+use anyhow::{Context, Result, anyhow, ensure};
+use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
+use farwing_client_core::session::controller::{screens::Decoder, viewing::VideoPlayer};
 use egui::{ColorImage, Key, Rect, TextureHandle};
 use frames::*;
 use present_queue::PresentQueue;
@@ -22,14 +23,15 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[path = "linux_view.rs"]
 mod linux_view;
 pub(crate) use linux_view::{Playback, ViewerWindow, viewport_builder};
 #[path = "linux_screens.rs"]
 mod linux_screens;
-pub(crate) use linux_screens::ScreenStreams;
+pub(crate) use linux_screens::LinuxVideo;
+use linux_screens::ScreenStreams;
 #[path = "annotation.rs"]
 mod annotation;
 #[path = "audio_view.rs"]
@@ -45,112 +47,204 @@ mod performance_panel;
 #[path = "stream_menu.rs"]
 mod stream_menu;
 
-const COMPACT_HUD_WIDTH: f32 = 140.0;
-const COMPACT_METER_WIDTH: f32 = 37.0;
-const COMPACT_COLUMN_GAP: f32 = 8.0;
-
-pub(crate) struct VideoPicture {
-    pub(super) track: i32,
-    pub(super) binding: u64,
+struct LinuxDecoder {
+    track: i32,
+    binding: AtomicU64,
     frames: FrameQueue,
+    wake: Arc<FrameWake>,
     performance: PerformanceMonitor,
     error: Arc<Mutex<Option<String>>>,
     sender: mpsc::UnboundedSender<EncodedVideoFrame>,
     shutdown: Arc<AtomicBool>,
     decoder: Option<std::thread::JoinHandle<()>>,
-    texture: Option<TextureHandle>,
-    pending: Option<(std::time::Instant, RenderedFrameTiming)>,
+    startup: Option<oneshot::Receiver<Result<(), String>>>,
+    activity: DecodeActivity,
 }
 
-impl VideoPicture {
-    pub(crate) fn start(
+impl LinuxDecoder {
+    fn start(
         ctx: egui::Context,
-        viewport: egui::ViewportId,
         profile: ConnectionMediaProfile,
-        track: &VideoTrackSource,
-        screen: &RemoteScreen,
+        track: i32,
+        codec: VideoCodec,
+        performance: PerformanceMonitor,
+        (width, height): (u32, u32),
     ) -> Result<Self> {
-        let codec = match track.metadata.codec.to_ascii_lowercase().as_str() {
-            "video/h264" => VideoCodec::H264,
-            "video/av1" => VideoCodec::Av1,
-            value => anyhow::bail!((t().viewer.unsupported_video_codec)(value)),
-        };
-        let performance = track.performance.clone();
         let (sender, receiver) = mpsc::unbounded_channel();
-        let frames = Arc::new(Mutex::new(PresentQueue::default()));
+        let (startup_sender, startup) = oneshot::channel();
+        let frames = Arc::new(Mutex::new(present_queue::new()));
+        let wake = Arc::new(FrameWake {
+            context: ctx,
+            viewport: Mutex::new(None),
+        });
+        let (decode_idle, idle) = tokio::sync::watch::channel(0);
+        let activity = DecodeActivity {
+            software: Arc::new(AtomicBool::new(true)),
+            enabled: Arc::new(AtomicBool::new(true)),
+            pause_epoch: Arc::new(AtomicU64::new(0)),
+            idle,
+        };
         let shutdown = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let config = DecoderConfig {
             codec,
-            width: screen.width,
-            height: screen.height,
+            width,
+            height,
             frame_rate: profile.stream_fps,
             decoder: profile.decoder,
-            software_decode: Arc::new(AtomicBool::new(true)),
-            decode_enabled: Arc::new(AtomicBool::new(true)),
-            decode_idle: tokio::sync::watch::channel(0).0,
-            pause_epoch: Arc::new(AtomicU64::new(0)),
+            software_decode: activity.software.clone(),
+            decode_enabled: activity.enabled.clone(),
+            decode_idle,
+            pause_epoch: activity.pause_epoch.clone(),
             target: Default::default(),
-            observer: None,
         };
         let decoder = {
             let frames = frames.clone();
             let error = error.clone();
             let shutdown = shutdown.clone();
             let performance = performance.clone();
+            let wake = wake.clone();
             std::thread::Builder::new()
                 .name("farwing-video-decoder".into())
                 .spawn(move || {
-                    let wake = FrameWake::for_egui(ctx.clone(), viewport);
                     decoder_manager(
                         config,
                         receiver,
                         frames,
-                        wake,
+                        wake.clone(),
                         performance,
                         shutdown,
                         error,
-                        None,
+                        Some(startup_sender),
                     );
-                    ctx.request_repaint_of(viewport);
+                    wake.notify();
                 })?
         };
         Ok(Self {
-            track: track.index,
-            binding: screen.binding(),
+            track,
+            binding: AtomicU64::new(0),
+            wake,
+            startup: Some(startup),
+            activity,
             frames,
             performance,
             error,
             sender,
             shutdown,
             decoder: Some(decoder),
-            texture: None,
-            pending: None,
         })
     }
 
-    pub(crate) fn sink(&self) -> VideoFrameSink {
+    fn worker(&self) -> &std::thread::JoinHandle<()> {
+        self.decoder.as_ref().expect("active decoder")
+    }
+}
+
+impl VideoPlayer for LinuxDecoder {
+    fn video_sink(&self) -> VideoFrameSink {
         VideoFrameSink::Unbounded {
             sender: self.sender.clone(),
-            wake: self
-                .decoder
-                .as_ref()
-                .expect("active decoder")
-                .thread()
-                .clone(),
+            wake: self.worker().thread().clone(),
         }
     }
 
-    pub(super) fn paint(
+    fn ensure_running(&self) -> Result<()> {
+        if let Some(error) = mutex_lock(&self.error).as_ref() {
+            anyhow::bail!("{error}");
+        }
+        ensure!(!self.worker().is_finished(), "Linux decoder stopped unexpectedly");
+        Ok(())
+    }
+
+    async fn startup(&mut self) -> Result<()> {
+        self.startup.take().context("decoder startup already awaited")?
+            .await.context("decoder startup ended")?
+            .map_err(|error| anyhow!(error))
+    }
+}
+
+impl Decoder for LinuxDecoder {
+    fn track_index(&self) -> i32 {
+        self.track
+    }
+
+    fn screen_id(&self) -> i32 {
+        self.binding.load(Ordering::Acquire) as i32
+    }
+
+    fn bind_screen(&self, screen: &RemoteScreen) -> bool {
+        let binding = screen.binding();
+        let changed = self.binding.swap(binding, Ordering::AcqRel) != binding;
+        if changed {
+            mutex_lock(&self.frames).clear();
+            self.worker().thread().unpark();
+        }
+        changed
+    }
+
+    fn is_software(&self) -> bool {
+        self.activity.software.load(Ordering::Acquire)
+    }
+
+    fn decode_paused(&self) -> bool {
+        !self.activity.enabled.load(Ordering::Acquire)
+    }
+
+    async fn pause_software(&self) -> Result<()> {
+        if self.is_software() {
+            let mut idle = self.activity.idle.clone();
+            let epoch = self.activity.pause_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.activity.enabled.store(false, Ordering::Release);
+            self.worker().thread().unpark();
+            idle.wait_for(|idle| *idle >= epoch)
+                .await
+                .context(t().viewer.software_decoder_not_stopped)?;
+        }
+        Ok(())
+    }
+
+    fn resume_decode(&self) -> bool {
+        let paused = !self.activity.enabled.swap(true, Ordering::AcqRel);
+        if paused {
+            self.worker().thread().unpark();
+        }
+        paused
+    }
+
+    fn close(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.worker().thread().unpark();
+    }
+}
+
+struct VideoPicture {
+    decoder: Arc<LinuxDecoder>,
+    binding: u64,
+    viewport: egui::ViewportId,
+    texture: Option<TextureHandle>,
+    pending: Option<(std::time::Instant, RenderedFrameTiming)>,
+}
+
+impl VideoPicture {
+    fn new(decoder: Arc<LinuxDecoder>, viewport: egui::ViewportId) -> Self {
+        *mutex_lock(&decoder.wake.viewport) = Some(viewport);
+        Self {
+            binding: decoder.binding.load(Ordering::Acquire),
+            decoder,
+            viewport,
+            texture: None,
+            pending: None,
+        }
+    }
+
+    fn paint(
         &mut self,
         ui: &mut egui::Ui,
         control: &StreamControlHandle,
         screen: i32,
     ) -> Result<Option<Rect>> {
-        if let Some(error) = mutex_lock(&self.error).take() {
-            anyhow::bail!(error);
-        }
-        let frame = take_next_frame(&mut mutex_lock(&self.frames), &self.performance);
+        self.decoder.ensure_running()?;
+        let frame = take_next_frame(&mut mutex_lock(&self.decoder.frames), &self.decoder.performance);
         if let Some(frame) = frame {
             let image = image(&frame)?;
             self.pending = Some((
@@ -194,10 +288,10 @@ impl VideoPicture {
         if !available.is_positive() {
             return Ok(None);
         }
-        let orientation = control.orientation(self.track);
+        let orientation = control.orientation(self.decoder.track);
         let [width, height] = texture.size().map(|size| size as u32);
         let (width, height) =
-            control.presentation_size(self.track, orientation.turned((width, height)));
+            control.presentation_size(self.decoder.track, orientation.turned((width, height)));
         let size = egui::vec2(width as f32, height as f32);
         let fitted = size * (available.width() / size.x).min(available.height() / size.y);
         let rect = Rect::from_center_size(available.center(), fitted);
@@ -224,7 +318,7 @@ impl VideoPicture {
         mesh.indices.extend([0, 1, 2, 0, 2, 3]);
         ui.painter().add(egui::Shape::mesh(mesh));
         if let Some((received_at, timing)) = self.pending.take() {
-            let performance = self.performance.clone();
+            let performance = self.decoder.performance.clone();
             let control = control.clone();
             ui.painter().add(egui::PaintCallback {
                 rect,
@@ -243,11 +337,7 @@ impl VideoPicture {
 
     pub(super) fn native_size(&self, control: &StreamControlHandle) -> Option<(u32, u32)> {
         let [w, h] = self.texture.as_ref()?.size().map(|s| s as u32);
-        Some(control.orientation(self.track).turned((w, h)))
-    }
-
-    pub(super) fn performance(&self) -> &PerformanceMonitor {
-        &self.performance
+        Some(control.orientation(self.decoder.track).turned((w, h)))
     }
 }
 
@@ -282,6 +372,15 @@ pub(super) fn waiting(ui: &mut egui::Ui, stage: &str) {
 }
 
 impl Drop for VideoPicture {
+    fn drop(&mut self) {
+        let mut viewport = mutex_lock(&self.decoder.wake.viewport);
+        if *viewport == Some(self.viewport) {
+            *viewport = None;
+        }
+    }
+}
+
+impl Drop for LinuxDecoder {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(decoder) = self.decoder.take() {

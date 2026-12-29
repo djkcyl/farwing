@@ -40,8 +40,6 @@ enum Page {
     Advanced,
     Audio,
     Microphone,
-    #[cfg(windows)]
-    Mouse,
     DisplayAspect,
     Display,
     /// A camera tab's parameters and adjustments.
@@ -59,8 +57,6 @@ impl Page {
             Self::Advanced => t.advanced_settings,
             Self::Audio => t.audio,
             Self::Microphone => t.microphone,
-            #[cfg(windows)]
-            Self::Mouse => t.mouse_mode,
             Self::DisplayAspect => t.local_aspect,
             Self::Display => t.display_settings,
             Self::Camera(page) => page.title(),
@@ -77,18 +73,9 @@ pub(super) struct StreamControlUi {
     display: display_menu::DisplayMenu,
     pub(super) local_error: Option<String>,
     format_confirm: Option<(i32, StreamControlSettings)>,
-    #[cfg(target_os = "linux")]
     remote_notice_shown: Option<u64>,
     /// A running "Get remote clipboard": the number of formats or the error.
     clipboard_pull: Option<std::sync::Arc<std::sync::Mutex<Option<Result<usize, String>>>>>,
-}
-
-fn viewport_key(viewport: egui::ViewportId, name: &'static str) -> egui::Id {
-    if cfg!(target_os = "linux") {
-        egui::Id::new((viewport, name))
-    } else {
-        egui::Id::new(name)
-    }
 }
 
 pub(super) struct LocalViewSettings {
@@ -698,22 +685,8 @@ pub(super) fn show_stream_control_window(
     // refused control request). A refusal for lack of the grant offers to
     // ask the host's user for control in this connection.
     if let Some((number, notice, ask)) = &snapshot.remote_notice {
-        #[cfg(windows)]
-        let show = {
-            let shown = egui::Id::new("remote-session-notice-shown");
-            let show = ctx.data(|data| data.get_temp::<u64>(shown)) != Some(*number);
-            if show {
-                ctx.data_mut(|data| data.insert_temp(shown, *number));
-            }
-            show
-        };
-        #[cfg(target_os = "linux")]
-        let show = state.remote_notice_shown != Some(*number);
-        if show {
-            #[cfg(target_os = "linux")]
-            {
-                state.remote_notice_shown = Some(*number);
-            }
+        if state.remote_notice_shown != Some(*number) {
+            state.remote_notice_shown = Some(*number);
             if *ask {
                 crate::ui::controls::notice_with_action(
                     ctx,
@@ -775,7 +748,7 @@ pub(super) fn show_stream_control_window(
     };
     let viewport = ctx.viewport_id();
     egui::Window::new(t().viewer.stream_quality)
-        .id(viewport_key(viewport, "runtime-stream-settings-window"))
+        .id(egui::Id::new((viewport, "runtime-stream-settings-window")))
         .open(&mut open)
         .collapsible(false)
         .auto_sized()
@@ -1127,9 +1100,6 @@ pub(super) fn show_stream_control_window(
                     }
                     Page::Codec => {
                         let codec = handle.device_preferences().codec;
-                        #[cfg(windows)]
-                        let choices = crate::media::CodecPreference::PREFERRED.into_iter();
-                        #[cfg(target_os = "linux")]
                         let choices = crate::media::decoder::codec_preferences()
                             .filter(|choice| !choice.restricted());
                         for value in std::iter::once(None)
@@ -1203,14 +1173,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                 }
                                 if menu_row(ui, t().viewer.audio_only_mode, "", None, true, false).clicked() {
                                     handle.request_audio_only(true);
-                                    #[cfg(windows)]
-                                    {
-                                        state.open = false;
-                                    }
-                                    #[cfg(target_os = "linux")]
-                                    {
-                                        close = true;
-                                    }
+                                    close = true;
                                 }
                                 section_separator(ui);
                                 let mut relay = snapshot.network.relay_enabled;
@@ -1246,19 +1209,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                         }
                                     }
                                 });
-                                #[cfg(windows)]
-                                {
-                                    let mode_label = match snapshot.mouse_preference {
-                                        MouseMode::Smart | MouseMode::View => t().viewer.mouse_smart,
-                                        MouseMode::Remote => t().viewer.mouse_remote,
-                                        MouseMode::Local => t().viewer.mouse_local,
-                                    };
-                                    if menu_row(ui, t().viewer.mouse_mode, mode_label, None, true, true).clicked() {
-                                        state.page = Page::Mouse;
-                                    }
-                                }
                                 switch_row(ui, t().viewer.intercept_shortcuts, &mut view.intercept_shortcuts);
-                                #[cfg(target_os = "linux")]
                                 draw_mouse_throttle(ui, handle, &mut state.local_error);
                                 // Pointing while not controlling: shown to the host and the others.
                                 let mut share_pointer = handle.share_pointer();
@@ -1415,7 +1366,6 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                         }
                     }
                     Page::Microphone => {
-                        #[cfg(target_os = "linux")]
                         {
                             let granted = granted(handle, farwing_protocol::caps::MICROPHONE);
                             let mut enabled = mic.enabled;
@@ -1486,46 +1436,6 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                             });
                         crate::ui::controls::observe_notice(ui.ctx(),"microphone-device-query",t().viewer.microphone_devices,crate::ui::controls::DialogIcon::Error,inputs.error.as_deref());
                     }
-                    #[cfg(windows)]
-                    Page::Mouse => {
-                        for (mode, label) in [
-                            (MouseMode::Smart, t().viewer.mouse_smart),
-                            (MouseMode::Remote, t().viewer.use_remote_mouse),
-                            (MouseMode::Local, t().viewer.use_local_mouse),
-                        ] {
-                            if menu_row(
-                                ui,
-                                label,
-                                "",
-                                Some(snapshot.mouse_preference == mode),
-                                snapshot.ready
-                                    && snapshot.mouse_modes_supported
-                                    && !snapshot.mouse_pending,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                crate::ui::controls::clear_notice(ctx, "remote-input-error");
-                                state.local_error = handle
-                                    .set_mouse_mode(mode)
-                                    .err()
-                                    .map(|error| error.to_string());
-                            }
-                        }
-                        section_separator(ui);
-                        draw_mouse_throttle(ui, handle, &mut state.local_error);
-                        separator(ui);
-                        ui.add_space(7.0);
-                        ui.label(
-                            RichText::new((t().viewer.release_shortcut)(
-                                &crate::application::viewer_shortcuts::label(
-                                    crate::application::viewer_shortcuts::Action::ReleaseMouse,
-                                ),
-                            ))
-                            .size(crate::ui::theme::TINY)
-                            .color(MUTED),
-                        );
-                    }
                     Page::Custom => {
                         ui.add_enabled_ui(snapshot.ready, |ui| {
                             state.dirty |= bitrate_editor(
@@ -1569,7 +1479,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
             });
         });
     if let Some((target, proposed)) = state.format_confirm {
-        let response = egui::Modal::new(viewport_key(viewport, "stream-format-confirmation"))
+        let response = egui::Modal::new(egui::Id::new((viewport, "stream-format-confirmation")))
             .frame(crate::ui::controls::dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(340.0);
@@ -1615,8 +1525,6 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
     }
     if back {
         state.page = match state.page {
-            #[cfg(windows)]
-            Page::Mouse => Page::Advanced,
             Page::Microphone | Page::DisplayAspect => Page::Advanced,
             Page::Camera(_) => Page::Camera(camera_menu::CameraPage::Root),
             _ => Page::Quality,
