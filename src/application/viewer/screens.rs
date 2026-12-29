@@ -308,6 +308,7 @@ impl ScreenPlayback {
             codec: codec(&track.metadata.codec)?,
             decoder: self.profile.decoder,
             title: format!("{}{alias}", crate::VIEWER_TITLE_PREFIX, alias = self.alias),
+            target_device_id: None,
             initial_width: screen.width,
             initial_height: screen.height,
             frame_rate: self.profile.stream_fps,

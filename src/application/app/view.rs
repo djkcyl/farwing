@@ -17,6 +17,7 @@ mod diagnostics_panel;
 mod host_assist;
 mod host_settings;
 mod logs;
+mod mcp;
 mod port_mapping;
 mod power;
 mod remote_diagnostics;
@@ -41,6 +42,7 @@ enum Page {
     Shortcuts,
     Logs,
     Plugins,
+    Mcp,
     About,
 }
 impl Page {
@@ -56,6 +58,7 @@ impl Page {
             Self::Shortcuts => "快捷键设置",
             Self::Logs => "日志设置",
             Self::Plugins => "插件管理",
+            Self::Mcp => "MCP 服务",
             Self::About => "关于",
         }
     }
@@ -86,6 +89,7 @@ pub(super) struct CenterUi {
     pub(super) shortcuts: crate::application::viewer_shortcuts::Editor,
 
     plugins: crate::plugins::Manager,
+    mcp: mcp::McpPageState,
 }
 
 struct DeviceEdit {
@@ -144,6 +148,7 @@ enum Icon {
     Logout,
     Logs,
     Plugins,
+    Mcp,
     Keyboard,
     Diagnostics,
 }
@@ -173,6 +178,15 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
         Icon::Keyboard => crate::ui::controls::paint_keyboard(p, rect, color),
         Icon::Plugins => {
             crate::plugins::paint_plugin_icon(p, rect, color);
+        }
+        Icon::Mcp => {
+            // Minimal connected-nodes glyph for Model Context Protocol
+            p.circle_stroke(q(0.0, -6.5), 2.5, s);
+            p.circle_stroke(q(-6.5, 5.5), 2.5, s);
+            p.circle_stroke(q(6.5, 5.5), 2.5, s);
+            p.line_segment([q(-1.5, -4.2), q(-5.0, 3.2)], s);
+            p.line_segment([q(1.5, -4.2), q(5.0, 3.2)], s);
+            p.line_segment([q(-4.0, 5.5), q(4.0, 5.5)], s);
         }
         Icon::Logs => {
             p.rect_stroke(
@@ -657,6 +671,7 @@ impl DeviceCenterApp {
                 },
             ))
             .show(ui, |ui| {
+                self.mcp_supervision_banner(ui);
                 self.alert(ui);
                 if self.center_ui.page == Page::DeviceDetails {
                     self.device_details_page(ui);
@@ -670,6 +685,8 @@ impl DeviceCenterApp {
                     self.logs_page(ui);
                 } else if self.center_ui.page == Page::Plugins {
                     self.center_ui.plugins.show(ui);
+                } else if self.center_ui.page == Page::Mcp {
+                    self.mcp_page(ui);
                 } else if self.center_ui.page == Page::About {
                     self.about_page(ui);
                 } else if self.center_ui.page == Page::Management {
@@ -810,6 +827,16 @@ impl DeviceCenterApp {
                     self.center_ui.page == Page::Plugins,
                 ) {
                     self.center_ui.page = Page::Plugins;
+                }
+                let mcp_active_count = crate::mcp::input_guard::active_supervised_devices().len();
+                if nav_item(
+                    ui,
+                    Icon::Mcp,
+                    "MCP 服务",
+                    (mcp_active_count > 0).then_some(mcp_active_count),
+                    self.center_ui.page == Page::Mcp,
+                ) {
+                    self.center_ui.page = Page::Mcp;
                 }
                 if nav_item(
                     ui,
@@ -1270,6 +1297,72 @@ impl DeviceCenterApp {
         crate::ui::controls::page_scroll("center-shortcuts-scroll").show(ui, |ui| {
             self.center_ui.shortcuts.draw(ui);
         });
+    }
+
+    fn mcp_supervision_banner(&mut self, ui: &mut egui::Ui) {
+        let supervised = crate::mcp::input_guard::active_supervised_devices();
+        if supervised.is_empty() {
+            return;
+        }
+        crate::ui::controls::section_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    for (idx, item) in supervised.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let dot_color = if item.paused_by_user { AMBER } else { BLUE };
+                            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.0, dot_color);
+
+                            let prefix = match (item.is_assistance, item.paused_by_user) {
+                                (true, true) => "MCP 远程协助已暂停",
+                                (true, false) => "MCP 远程协助",
+                                (false, true) => "MCP 控制已暂停",
+                                (false, false) => "MCP 控制中",
+                            };
+                            ui.label(
+                                RichText::new(format!("{prefix} · {}", item.alias))
+                                    .size(theme::COMPACT_TEXT)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                RichText::new(controlled_caption::duration(
+                                    item.started_at.elapsed().as_secs(),
+                                ))
+                                .size(theme::SMALL)
+                                .color(MUTED),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(crate::ui::controls::danger("中止")).clicked() {
+                                    crate::mcp::input_guard::abort_mcp_control(Some(
+                                        &item.device_id,
+                                    ));
+                                }
+                                let toggle_label =
+                                    if item.paused_by_user { "交还" } else { "接管" };
+                                if ui
+                                    .add(crate::ui::controls::secondary(toggle_label))
+                                    .clicked()
+                                {
+                                    crate::mcp::input_guard::set_paused_by_user(
+                                        &item.device_id,
+                                        !item.paused_by_user,
+                                    );
+                                }
+                                if ui.add(crate::ui::controls::secondary("查看画面")).clicked() {
+                                    self.open_or_focus_mcp_viewer(&item.device_id);
+                                }
+                            });
+                        });
+                        if idx + 1 < supervised.len() {
+                            ui.separator();
+                        }
+                    }
+                });
+        });
+        ui.add_space(12.0);
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {

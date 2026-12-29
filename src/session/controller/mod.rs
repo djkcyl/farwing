@@ -749,9 +749,157 @@ impl ControllerConnection {
         )
     }
 
+    pub(crate) async fn connect_mcp_assist(
+        client: &AuthenticatedClient,
+        request: crate::account::assist::AssistRequest,
+        options: ConnectionMediaOptions,
+        reporter: Option<&ConnectionProgressReporter>,
+        cancel: &CancellationToken,
+    ) -> Result<(Self, crate::account::assist::JoinReply)> {
+        request.validate()?;
+        client.account_info().await?;
+        let controller_id = client.device_id();
+        crate::account::api::validate_device_id(&controller_id)?;
+        let reply = assist::authorize_mcp(client, &request, reporter, cancel).await?;
+        let target_id = reply.publisher_device_id.clone();
+        let key = shared::key(&controller_id, &target_id);
+        let _gate = shared::acquire_connection(&key, cancel).await?;
+
+        let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
+        let profile = options.resolve(display)?;
+
+        if let Some((session, _, _, _)) = shared::get_assist(&key) {
+            let conn = Self::from_shared(session, profile, false)?;
+            return Ok((conn, reply));
+        }
+
+        let room = RoomSession::from_assist(&reply);
+        let international_connect = room.international_connect;
+        let expiration = international_connect.then(|| client.membership.cross_border_room());
+        let bitrate_limit = if international_connect {
+            match cancellable(cancel, client.international_bitrate_limit()).await {
+                Ok(limit) => limit,
+                Err(error) if cancel.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "international bitrate configuration unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let policy = client
+            .feature_catalog()
+            .policy(reply.publisher_platform, &reply.publisher_version_name);
+
+        let connection = Self::establish(
+            room,
+            expiration,
+            client,
+            &controller_id,
+            profile,
+            policy,
+            crate::session::negotiation::ControlConnectType::Assistance,
+            options.transport,
+            None,
+            crate::media::audio::AudioSettings {
+                volume: 0,
+                muted: true,
+            },
+            reporter,
+            cancel,
+            crate::session::negotiation::ControlPurpose::Viewing,
+        )
+        .await?;
+
+        let handle = connection.stream_control_handle();
+        handle.set_custom_bitrate_limit(bitrate_limit);
+        handle.mouse().set_keyboard_platform(reply.publisher_platform);
+
+        // Register in the isolated assistance shared pool so MCP headless video
+        // taps and GUI Control Center supervision viewer can share this session
+        // seamlessly without re-authorizing on the remote host.
+        shared::register_assist(
+            key,
+            &connection.forwarder.session,
+            client.ended(),
+            reply.device_name.clone(),
+            reply.publisher_platform,
+            reply.publisher_version_name.clone(),
+        );
+
+        // Release the initial viewing lease back to the pool so the session starts
+        // cleanly as a data/control holder until `screen_capture` or GUI viewer claims it.
+        let data_only = Self::from_shared(
+            Arc::clone(&connection.forwarder.session),
+            profile,
+            false,
+        )?;
+        let _ = connection.close().await;
+
+        if request.has_code() {
+            let _ = client
+                .remember_assist_code(
+                    request.connect_id.clone(),
+                    reply.publisher_device_id.clone(),
+                    request.connect_code.clone(),
+                )
+                .await;
+        }
+
+        Ok((data_only, reply))
+    }
+
+    pub(crate) async fn acquire_mcp_headless_video(
+        client: &AuthenticatedClient,
+        target_device_id: &str,
+        target_alias: &str,
+        is_assistance: bool,
+        options: ConnectionMediaOptions,
+        cancel: &CancellationToken,
+    ) -> Result<(Self, String, VideoCodec, crate::mcp::video_tap::HeadlessVideoTap)> {
+        let key = shared::key(&client.device_id(), target_device_id);
+        let _gate = shared::acquire_connection(&key, cancel).await?;
+        let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
+        let profile = options.resolve(display)?;
+        let session = if is_assistance {
+            shared::get_assist(&key).map(|(s, _, _, _)| s)
+        } else {
+            shared::get(&key)
+        }
+        .ok_or_else(|| anyhow!("设备 `{target_alias}` 尚未建立底层共享会话"))?;
+        let mut conn = Self::from_shared(session, profile, true)?;
+        conn.activate_viewing().await?;
+        let (video, codec) = conn.select_video_track().await?;
+        let peer = Arc::clone(&conn.peer);
+        let ssrc = video.ssrc;
+        let rt = tokio::runtime::Handle::current();
+        let pli_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let p = Arc::clone(&peer);
+            rt.spawn(async move {
+                let _ = p.request_keyframe(ssrc).await;
+            });
+        });
+        let tap = crate::mcp::video_tap::HeadlessVideoTap::start(codec, pli_cb)?;
+        conn.forwarder.add_video_sink(tap.video_sink()).await;
+        conn.forwarder.start();
+        let _ = conn.peer.request_keyframe(ssrc).await;
+        Ok((conn, video.id, codec, tap))
+    }
+
+    pub(crate) async fn activate_mcp_video_capture(&mut self) -> Result<()> {
+        self.activate_viewing().await
+    }
+
+    pub(crate) async fn close_shared_lease(self) -> Result<()> {
+        self.close().await
+    }
+
     pub(crate) async fn start_native_viewer_with_progress(
         &mut self,
         alias: &str,
+        target_device_id: Option<String>,
         reporter: Option<&ConnectionProgressReporter>,
         display: ViewerDisplayHandle,
     ) -> Result<(NativeViewerSession, PlaybackSummary)> {
@@ -819,6 +967,7 @@ impl ControllerConnection {
             codec,
             decoder: profile.decoder,
             title,
+            target_device_id,
             initial_width: profile.local_display.width,
             initial_height: profile.local_display.height,
             frame_rate: profile.stream_fps,

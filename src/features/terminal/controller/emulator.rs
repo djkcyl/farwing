@@ -258,6 +258,65 @@ impl Emulator {
         self.feed(b"\x1b[2J\x1b[H");
     }
 
+    /// Clean plain-text lines of the current visible terminal viewport (ANSI stripped).
+    pub(crate) fn plain_text_viewport(&self) -> String {
+        let grid = self.term.grid();
+        let mut lines = Vec::with_capacity(self.rows);
+        for row in 0..self.rows {
+            let line = Line(row as i32);
+            let mut buf = String::with_capacity(self.cols);
+            for col in 0..self.cols {
+                let cell = &grid[line][Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                buf.push(if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c });
+                if let Some(zw) = cell.zerowidth() {
+                    for &c in zw {
+                        buf.push(c);
+                    }
+                }
+            }
+            lines.push(buf.trim_end().to_owned());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// Clean plain-text lines including scrollback history above the viewport.
+    pub(crate) fn plain_text_with_history(&self) -> String {
+        let grid = self.term.grid();
+        let hist = grid.history_size() as i32;
+        let mut lines = Vec::with_capacity((hist as usize) + self.rows);
+        for row in -hist..(self.rows as i32) {
+            let line = Line(row);
+            let mut buf = String::with_capacity(self.cols);
+            for col in 0..self.cols {
+                let cell = &grid[line][Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                buf.push(if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c });
+                if let Some(zw) = cell.zerowidth() {
+                    for &c in zw {
+                        buf.push(c);
+                    }
+                }
+            }
+            lines.push(buf.trim_end().to_owned());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
     fn viewport_to_grid_point(&self, col: usize, viewport_row: usize) -> Point {
         let col = col.min(self.cols.saturating_sub(1));
         let row = viewport_row.min(self.rows.saturating_sub(1)) as i32;

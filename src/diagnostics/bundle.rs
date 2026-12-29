@@ -80,6 +80,9 @@ impl Task {
     pub fn start(input: Input, ctx: egui::Context) -> Result<Self> {
         Self::spawn(input, Some(ctx), false)
     }
+    pub fn start_headless(input: Input) -> Result<Self> {
+        Self::spawn(input, None, false)
+    }
     pub fn remote(input: Input) -> Result<Self> {
         Self::spawn(input, None, true)
     }

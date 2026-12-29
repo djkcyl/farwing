@@ -11,6 +11,7 @@ pub mod application;
 pub mod diagnostics;
 pub mod features;
 mod lifecycle;
+pub mod mcp;
 pub mod media;
 pub mod protocol;
 pub mod session;

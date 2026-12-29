@@ -20,6 +20,7 @@ captures/
 !/drivers/README.md
 !/drivers/display/UPSTREAM.md
 !/drivers/audio/UPSTREAM.md
+!/skills/openuuyc/SKILL.md
 !**/LICENSE*.md
 !**/COPYING*.md
 !**/NOTICE*.md

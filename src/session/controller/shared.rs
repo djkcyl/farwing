@@ -34,8 +34,61 @@ fn pool() -> &'static Mutex<HashMap<String, Weak<Session>>> {
     static POOL: OnceLock<Mutex<HashMap<String, Weak<Session>>>> = OnceLock::new();
     POOL.get_or_init(Mutex::default)
 }
+/// Separate shared-session pool for active MCP remote-assistance sessions so
+/// the Control Center GUI viewer can attach for live supervision without
+/// re-authorizing or colliding with ordinary account-owned device leases.
+pub(super) struct AssistSharedEntry {
+    pub session: Weak<Session>,
+    pub alias: String,
+    pub platform: i32,
+    pub version: String,
+}
+fn assist_pool() -> &'static Mutex<HashMap<String, AssistSharedEntry>> {
+    static POOL: OnceLock<Mutex<HashMap<String, AssistSharedEntry>>> = OnceLock::new();
+    POOL.get_or_init(Mutex::default)
+}
 pub(super) fn key(controller: &str, target: &str) -> String {
     format!("{controller}:{target}")
+}
+pub(super) fn register_assist(
+    key: String,
+    session: &Arc<Session>,
+    owner: CancellationToken,
+    alias: String,
+    platform: i32,
+    version: String,
+) {
+    *lock(&session.owner) = Some(owner);
+    let mut pool = lock(assist_pool());
+    pool.retain(|_, e| e.session.strong_count() > 0);
+    pool.insert(
+        key,
+        AssistSharedEntry {
+            session: Arc::downgrade(session),
+            alias,
+            platform,
+            version,
+        },
+    );
+}
+pub(super) fn get_assist(key: &str) -> Option<(Arc<Session>, String, i32, String)> {
+    let mut pool = lock(assist_pool());
+    pool.retain(|_, e| e.session.strong_count() > 0);
+    let entry = pool.get(key)?;
+    let session = entry.session.upgrade().filter(|s| {
+        s.ended.borrow().is_none()
+            && !lock(&s.lease_state).closing
+            && crate::platform::suspend::valid(s.power_epoch)
+            && lock(&s.owner)
+                .as_ref()
+                .is_none_or(|owner| !owner.is_cancelled())
+    })?;
+    Some((
+        session,
+        entry.alias.clone(),
+        entry.platform,
+        entry.version.clone(),
+    ))
 }
 pub(super) fn get(key: &str) -> Option<Arc<Session>> {
     let mut pool = lock(pool());

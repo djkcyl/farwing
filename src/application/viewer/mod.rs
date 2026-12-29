@@ -358,6 +358,7 @@ pub(crate) struct ViewerLaunchConfig {
     pub codec: VideoCodec,
     pub decoder: crate::media::selection::DecoderPreference,
     pub title: String,
+    pub target_device_id: Option<String>,
     // Backend allocation hint only. The bitstream supplies actual dimensions.
     pub initial_width: u32,
     pub initial_height: u32,
@@ -379,6 +380,7 @@ impl NativeViewerSession {
             codec,
             decoder,
             title,
+            target_device_id,
             initial_width,
             initial_height,
             frame_rate,
@@ -427,7 +429,7 @@ impl NativeViewerSession {
                         decode_enabled: manager_enabled,
                         decode_idle: decode_idle_sender,
                         pause_epoch: manager_pause_epoch,
-
+                        target_device_id,
                         surface_writer: display.surface_writer,
                     },
                     video_source,

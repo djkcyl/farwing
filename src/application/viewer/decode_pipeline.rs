@@ -36,6 +36,7 @@ pub(super) struct DecodedForwardContext<'a> {
     pub(super) performance: &'a PerformanceMonitor,
     pub(super) receiver_feedback: &'a mpsc::UnboundedSender<VideoReceiverFeedback>,
     pub(super) inflight: &'a mut HashMap<i64, u32>,
+    pub(super) target_device_id: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,7 +206,7 @@ pub(super) struct DecoderConfig {
     pub(super) decode_enabled: Arc<AtomicBool>,
     pub(super) decode_idle: tokio::sync::watch::Sender<u64>,
     pub(super) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
-
+    pub(super) target_device_id: Option<String>,
     pub(super) surface_writer: Option<crate::platform::surface::D3D11SurfaceWriter>,
 }
 
@@ -224,6 +225,18 @@ pub(super) fn decoder_manager(
     if shutdown.load(Ordering::Acquire) {
         return;
     }
+    struct McpGuiViewerRegistration(Option<String>);
+    impl Drop for McpGuiViewerRegistration {
+        fn drop(&mut self) {
+            if let Some(id) = self.0.take() {
+                crate::mcp::video_tap::unregister_gui_viewer(&id);
+            }
+        }
+    }
+    if let Some(id) = config.target_device_id.as_deref() {
+        crate::mcp::video_tap::register_gui_viewer(id);
+    }
+    let _mcp_viewer_guard = McpGuiViewerRegistration(config.target_device_id.clone());
     tracing::debug!(codec = ?config.codec, decoder = ?config.decoder,
         "native decoder initialization deferred until the first frame's parameter sets");
     let mut active_codec = config.codec;
@@ -278,6 +291,7 @@ pub(super) fn decoder_manager(
                     performance: &performance,
                     receiver_feedback: &receiver_feedback,
                     inflight: &mut inflight,
+                    target_device_id: config.target_device_id.as_deref(),
                 },
             );
         }
@@ -504,6 +518,7 @@ pub(super) fn decoder_manager(
                     performance: &performance,
                     receiver_feedback: &receiver_feedback,
                     inflight: &mut inflight,
+                    target_device_id: config.target_device_id.as_deref(),
                 },
             );
             if let Some(error) = input_error {
@@ -729,6 +744,17 @@ pub(super) fn forward_decoded_frames(
                 continue;
             }
         };
+        if crate::mcp::video_tap::has_pending_gui_snapshot()
+            && let Some(device_id) = context.target_device_id
+        {
+            crate::mcp::video_tap::maybe_fulfill_gui_snapshot(
+                device_id,
+                image.width,
+                image.height,
+                &surface,
+                timing.color,
+            );
+        }
         let decoded_at = image.ready_at;
         let _ = context
             .receiver_feedback
