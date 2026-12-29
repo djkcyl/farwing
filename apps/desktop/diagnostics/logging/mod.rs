@@ -182,6 +182,24 @@ impl Settings {
         EnvFilter::try_new(directives).context(crate::i18n::t().session.log_levels_invalid)
     }
 }
+#[test]
+fn module_levels_follow_shared_desktop_code() -> Result<()> {
+    let mut settings = Settings::default();
+    for id in ["app", "ui", "rtc", "viewer", "decoder"] {
+        settings.modules.insert(id.into(), Level::Debug);
+    }
+    let subscriber = tracing_subscriber::registry().with(settings.filter()?);
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(tracing::enabled!(target: "farwing::desktop::updates", tracing::Level::DEBUG));
+        assert!(tracing::enabled!(target: "farwing::desktop::ui::fonts", tracing::Level::DEBUG));
+        assert!(tracing::enabled!(target: "farwing::desktop::transport::nat", tracing::Level::DEBUG));
+        assert!(tracing::enabled!(target: "farwing::desktop::viewer::decode_pipeline", tracing::Level::DEBUG));
+        assert!(tracing::enabled!(target: "farwing_client_core::media::decoder::pool", tracing::Level::DEBUG));
+        assert!(!tracing::enabled!(target: "farwing::desktop::account::client", tracing::Level::DEBUG));
+    });
+    Ok(())
+}
+
 type FilterHandle = tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 struct State {
     settings: Settings,

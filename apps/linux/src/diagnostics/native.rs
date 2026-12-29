@@ -35,6 +35,7 @@ pub(crate) const APP: &[&str] = &[
     "farwing_client_core::session::controller",
     "farwing::session::controller",
     "farwing::desktop::controller",
+    "farwing::desktop::updates",
     "farwing_client_core::features::chat",
     "farwing::features::chat",
     "farwing_net::chat",
@@ -47,7 +48,6 @@ pub(crate) const HOST: &[&str] = &[
 pub(crate) const DECODER: &[&str] = &[
     "farwing::media::decoder",
     "farwing_client_core::media::decoder",
-    "farwing_client_core::media::decoder::pool",
     "farwing::media::decoder_result",
     "farwing_net::codec_parameters",
     "farwing_codec::decoder",
@@ -88,4 +88,4 @@ pub(crate) const PERFORMANCE: &[&str] = &[
     "farwing::transport::rtc::clock",
     "farwing_net::rtc::clock",
 ];
-pub(crate) const UI: &[&str] = &["farwing::ui", "farwing_ui"];
+pub(crate) const UI: &[&str] = &["farwing::ui", "farwing::desktop::ui", "farwing_ui"];
