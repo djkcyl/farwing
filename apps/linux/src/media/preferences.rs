@@ -11,7 +11,11 @@ pub(crate) fn modified() -> Option<std::time::SystemTime> {
 }
 
 pub fn load() -> Result<ConnectionMediaOptions> {
-    farwing_client_core::media::preferences::load_from(&path()?)
+    Ok(farwing_client_core::media::preferences::load_from(&path()?)?
+        .unwrap_or_else(|| ConnectionMediaOptions {
+            frame_rate: super::FrameRateChoice::Fps30,
+            ..Default::default()
+        }))
 }
 
 pub(crate) fn save(options: ConnectionMediaOptions) -> Result<()> {

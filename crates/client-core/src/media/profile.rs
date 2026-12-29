@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use crate::features::stream_control::controller::StreamQuality;
 use anyhow::{Result, bail};
 
 const FPS_CHOICES: [FrameRateChoice; 5] = [
@@ -207,8 +209,9 @@ pub struct ConnectionMediaOptions {
     pub codec: CodecPreference,
     pub decoder: super::selection::DecoderPreference,
     pub transport: TransportChoice,
-    #[cfg(all(target_os = "linux", feature = "controller"))]
-    pub quality: crate::features::stream_control::controller::StreamQuality,
+    #[cfg(feature = "controller")]
+    #[serde(skip_serializing_if = "StreamQuality::is_auto")]
+    pub quality: StreamQuality,
     /// Colour of this controller's cursor for the other participants
     /// (0xRRGGBB); 0 lets the host pick by join order.
     pub pointer_color: u32,
@@ -224,8 +227,8 @@ impl Default for ConnectionMediaOptions {
             codec: CodecPreference::Auto,
             decoder: Default::default(),
             transport: TransportChoice::Auto,
-            #[cfg(all(target_os = "linux", feature = "controller"))]
-            quality: crate::features::stream_control::controller::StreamQuality::Auto,
+            #[cfg(feature = "controller")]
+            quality: StreamQuality::Auto,
             pointer_color: 0,
         }
     }
@@ -243,8 +246,8 @@ pub struct ConnectionMediaProfile {
     pub decoder_fps_cap: u32,
     pub codec: CodecPreference,
     pub decoder: super::selection::DecoderPreference,
-    #[cfg(all(target_os = "linux", feature = "controller"))]
-    pub quality: crate::features::stream_control::controller::StreamQuality,
+    #[cfg(feature = "controller")]
+    pub quality: StreamQuality,
 }
 
 impl ConnectionMediaOptions {
@@ -261,7 +264,7 @@ impl ConnectionMediaOptions {
             decoder_fps_cap: display.refresh_hz.max(stream_fps),
             codec: self.codec,
             decoder: self.decoder,
-            #[cfg(all(target_os = "linux", feature = "controller"))]
+            #[cfg(feature = "controller")]
             quality: self.quality,
         })
     }

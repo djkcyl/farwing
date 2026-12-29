@@ -16,10 +16,7 @@ pub fn default_settings(profile: ConnectionMediaProfile) -> StreamControlSetting
     StreamControlSettings {
         true_color: false,
         hdr: false,
-        #[cfg(target_os = "linux")]
         quality: profile.quality,
-        #[cfg(not(target_os = "linux"))]
-        quality: StreamQuality::Auto,
         frame_rate: frame_rate_choice(profile.stream_fps),
         custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
     }
@@ -50,6 +47,10 @@ pub enum StreamQuality {
 }
 
 impl StreamQuality {
+    pub(crate) fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
     /// The tier's bitrate ceiling (bps) for `screen` at `fps` (the host
     /// caps it at the screen's refresh rate); `None` for 自动 and 自定义.
     pub fn ceiling(self, screen: &RemoteScreen, fps: u32, true_color: bool) -> Option<u32> {
@@ -233,7 +234,12 @@ mod tests {
 
     #[test]
     fn first_offer_respects_controller_display_and_saved_preferences() -> anyhow::Result<()> {
-        let profile = ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?;
+        let profile = ConnectionMediaOptions {
+            quality: StreamQuality::High,
+            ..Default::default()
+        }
+        .resolve(LocalDisplayInfo::FALLBACK)?;
+        assert_eq!(default_settings(profile).quality, StreamQuality::High);
         let mut preferences = StreamControlPreferences::from_saved(StreamControlSettings {
             hdr: true,
             custom_bitrate_mbps: 48,
