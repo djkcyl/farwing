@@ -4,7 +4,7 @@ mod page;
 
 use crate::account::api::{DeviceInfo, DeviceList};
 use crate::account::client::AuthenticatedClient;
-use crate::features::chat::ChatService;
+use crate::features::chat::{ChatService, LinuxChatFrontend};
 use crate::features::chat::state::Notice;
 use crate::i18n::t;
 use crate::ui::theme::{AMBER, SURFACE, TEXT};
@@ -25,7 +25,7 @@ impl LinuxChat {
         ctx: egui::Context,
     ) -> Self {
         let chat = Self {
-            service: ChatService::start(client, runtime, ctx),
+            service: ChatService::start(client, runtime, LinuxChatFrontend(ctx)),
             page: page::ChatUi::default(),
             status: None,
             notice: None,

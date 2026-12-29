@@ -9,8 +9,6 @@ use farwing_client_core::account::login;
 
 pub use login::{Credentials, LoginOutcome, LoginProgress};
 pub(crate) use login::LoginCommitGate;
-#[cfg(all(windows, feature = "desktop"))]
-pub(crate) use login::error_message;
 pub(crate) type PreparedLogin = login::PreparedLogin<KeyringSessionStore>;
 
 /// Command-line login: prompts for anything not given on the command line.
@@ -25,7 +23,6 @@ pub async fn interactive_login(
         println!("服务器已设置为 {}", config.origin());
     }
     let server = ServerConfig::require()?;
-    #[cfg(target_os = "linux")]
     let password_stdin = {
         use std::io::IsTerminal as _;
         let terminal = std::io::stdin().is_terminal();

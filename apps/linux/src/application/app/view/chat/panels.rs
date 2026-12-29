@@ -8,7 +8,7 @@ use crate::i18n::t;
 use crate::ui::theme::{HOVER, LINE, MUTED, TEXT};
 use egui::{Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Channel, GroupState, Id, Member, Message, Notify, Status};
-use crate::features::chat::service::{Search, SearchScope, VoiceModeration};
+use crate::features::chat::service::{Search, SearchScope};
 
 pub(crate) fn bytes(n: u64) -> String {
     let n = n as f64;
@@ -346,7 +346,7 @@ pub(super) fn user_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState
         && let Some(id) = v["channel"]["id"].as_str().and_then(|s| s.parse().ok())
     {
         chat_ui.group = None;
-        chat_ui.select_channel(farwing_protocol::chat::Id(id));
+        chat_ui.select_channel(Id(id));
         chat_ui.card = None;
         chat.forget("open_dm");
         return;
@@ -359,113 +359,6 @@ pub(super) fn user_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState
     }
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         chat_ui.card = None;
-    }
-}
-
-#[cfg(windows)]
-/// A voice participant's card: their volume here, and a moderator's mute
-/// and disconnect.
-pub(super) fn voice_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi) {
-    let Some((channel, participant, at)) = chat_ui.voice_card else { return };
-    let Some(p) = state
-        .snap
-        .as_ref()
-        .and_then(|s| s.voice.iter().find(|v| v.channel_id == channel))
-        .and_then(|v| v.participants.iter().find(|p| p.participant == participant))
-        .cloned()
-    else {
-        chat_ui.voice_card = None;
-        return;
-    };
-    let v = &t().voice;
-    let me = state.me().is_some_and(|u| u.user_id == p.user_id);
-    let moderate = state
-        .channel(channel)
-        .is_some_and(|(c, _, _)| c.permissions & farwing_protocol::chat::perm::VOICE_MODERATE != 0);
-    let area = egui::Area::new(ui.id().with("chat-voice-card"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(at + vec2(8.0, 0.0))
-        .show(ui.ctx(), |ui| {
-            parts::card_frame().show(ui, |ui| {
-                ui.set_width(220.0);
-                let name = state
-                    .members
-                    .values()
-                    .flat_map(|m| m.iter())
-                    .find(|m| m.user.user_id == p.user_id)
-                    .map(|m| parts::display_name(&m.user, &m.nickname))
-                    .or_else(|| state.me().filter(|u| u.user_id == p.user_id).map(|u| u.display_name().to_owned()))
-                    .unwrap_or_default();
-                ui.label(RichText::new(name).strong().color(TEXT));
-                if !me {
-                    let mut settings = chat.voice_settings();
-                    let mut volume = u32::from(*settings.volumes.get(&p.user_id).unwrap_or(&100));
-                    ui.label(parts::muted(v.user_volume));
-                    if ui.add(egui::Slider::new(&mut volume, 0..=200).suffix("%")).changed() {
-                        settings.volumes.insert(p.user_id.clone(), volume as u8);
-                        chat.set_voice_settings(settings.clone());
-                    }
-                    let muted = settings.muted.contains(&p.user_id);
-                    if ui.button(if muted { v.unmute_user } else { v.mute_user }).clicked() {
-                        if muted {
-                            settings.muted.remove(&p.user_id);
-                        } else {
-                            settings.muted.insert(p.user_id.clone());
-                        }
-                        chat.set_voice_settings(settings);
-                    }
-                }
-                if moderate {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let label = if p.server_muted { v.server_unmute } else { v.server_mute };
-                        if ui.button(label).clicked() {
-                            chat.moderate_voice(channel, participant, VoiceModeration::Mute(!p.server_muted));
-                        }
-                        let label = if p.server_deafened { v.server_undeafen } else { v.server_deafen };
-                        if ui.button(label).clicked() {
-                            chat.moderate_voice(channel, participant, VoiceModeration::Deafen(!p.server_deafened));
-                        }
-                        if !me && ui.button(RichText::new(v.kick).color(crate::ui::theme::RED)).clicked() {
-                            chat.disconnect_voice(channel, participant);
-                            chat_ui.voice_card = None;
-                        }
-                    });
-                    // Another voice channel of the group.
-                    let others: Vec<(Id, String)> = state
-                        .channel(channel)
-                        .and_then(|(_, g, _)| g)
-                        .map(|g| {
-                            g.channels
-                                .iter()
-                                .filter(|c| c.kind == farwing_protocol::chat::ChannelKind::Voice && c.id != channel)
-                                .map(|c| (c.id, c.name.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !others.is_empty() {
-                        ui.menu_button(v.move_to, |ui| {
-                            for (id, name) in others {
-                                if ui.button(name).clicked() {
-                                    chat.moderate_voice(channel, participant, VoiceModeration::Move(id));
-                                    chat_ui.voice_card = None;
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                }
-            });
-        });
-    if ui.input(|i| i.pointer.any_pressed())
-        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-        && !area.response.rect.contains(pos)
-        && pos.distance(at) > 4.0
-    {
-        chat_ui.voice_card = None;
-    }
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        chat_ui.voice_card = None;
     }
 }
 

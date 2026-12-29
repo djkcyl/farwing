@@ -11,18 +11,8 @@ pub const MAX_TOTAL_MIB: u64 = 256;
 pub const RETENTION_DAYS: u64 = 14;
 
 pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
-    #[cfg(all(windows, feature = "host"))]
-    if crate::platform::windows::host_service::vault::applies()? {
-        let base = crate::platform::windows::host_service::vault::root()?;
-        return Ok((base.clone(), base.join("logs")));
-    }
-    {
-        let base = crate::product::local_data_dir();
-        #[cfg(windows)]
-        let base = base.context("LOCALAPPDATA must be an absolute directory");
-        let base = base?;
-        Ok((base.clone(), base.join("logs")))
-    }
+    let base = crate::product::local_data_dir()?;
+    Ok((base.clone(), base.join("logs")))
 }
 
 fn create(path: &Path, append: bool) -> io::Result<File> {
@@ -49,18 +39,6 @@ fn open_lease(path: &Path) -> io::Result<File> {
 fn state_directory(directory: &Path) -> io::Result<PathBuf> {
     let state = directory.join(".state");
     fs::create_dir_all(&state)?;
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::{
-            Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW},
-            core::PCWSTR,
-        };
-        let path: Vec<u16> = state.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe { SetFileAttributesW(PCWSTR(path.as_ptr()), FILE_ATTRIBUTE_HIDDEN) }
-            .map_err(io::Error::other)?;
-    }
     Ok(state)
 }
 
@@ -77,27 +55,6 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::{
-                Win32::Storage::FileSystem::{
-                    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-                },
-                core::PCWSTR,
-            };
-            let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(from.as_ptr()),
-                    PCWSTR(to.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }?;
-        }
-        #[cfg(target_os = "linux")]
         fs::rename(&temporary, path)?;
 
         Ok(())
@@ -108,35 +65,6 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
     result.context(crate::i18n::t().session.log_settings_save_failed)
 }
 
-#[cfg(windows)]
-pub(super) fn open_directory(directory: &Path) -> Result<()> {
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::{
-            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-            core::{PCWSTR, w},
-        };
-        // Runtime.directory has already been resolved to the physical directory.
-        let path: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(path.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            )
-        };
-        if result.0 as isize <= 32 {
-            bail!("{}", (crate::i18n::t().session.log_folder_open_failed)(result.0 as isize));
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn open_directory(directory: &Path) -> Result<()> {
     let mut child = std::process::Command::new("xdg-open").arg(directory).spawn()?;
     std::thread::spawn(move || match child.wait() {
@@ -148,7 +76,6 @@ pub(super) fn open_directory(directory: &Path) -> Result<()> {
 }
 
 // Sync outside the producer and writer locks, at most once per watcher tick.
-// Windows directory enumeration can otherwise show stale size/time until close.
 struct PendingSync {
     file: File,
     written: AtomicU64,

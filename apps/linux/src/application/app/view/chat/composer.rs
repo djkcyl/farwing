@@ -22,7 +22,6 @@ pub(super) struct Suggest {
 
 pub(super) struct AttachmentPicker {
     dialog: FilePicker,
-    #[cfg(target_os = "linux")]
     channel: Id,
 }
 
@@ -49,20 +48,13 @@ pub(super) fn height(ui: &egui::Ui, chat_ui: &ChatUi, chat: &ChatService, channe
 pub(super) fn poll_files(ctx: &egui::Context, chat: &ChatService, chat_ui: &mut ChatUi) {
     let Some(picker) = &mut chat_ui.files else { return };
     if let Some(paths) = picker.dialog.poll(ctx) {
-        // The native picker can return after the user has switched channels.
-        #[cfg(windows)]
-        let channel = chat_ui.channel;
-        #[cfg(target_os = "linux")]
-        let channel = Some(picker.channel);
+        let channel = picker.channel;
         chat_ui.files = None;
-        if let Some(channel) = channel {
-            attach_paths(chat, channel, paths);
-        }
+        attach_paths(chat, channel, paths);
     }
 }
 
 pub(super) fn attach_paths(chat: &ChatService, channel: Id, paths: Vec<std::path::PathBuf>) {
-    #[cfg(target_os = "linux")]
     if paths.is_empty() {
         return;
     }
@@ -216,14 +208,6 @@ pub(super) fn composer(
             if draft(chat_ui, channel.id).is_empty() && chat_ui.editing.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                 edit_last(state, chat_ui, channel.id);
             }
-            // A pasted picture becomes an attachment.
-            #[cfg(windows)]
-            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::V))
-                && channel.permissions & perm::ATTACH != 0
-                && let Some(png) = crate::platform::windows::file_dialog::clipboard_png()
-            {
-                chat.attach(channel.id, vec![("image.png".into(), png)]);
-            }
         }
         let rounded = if chat_ui.reply.is_some() || chat_ui.editing.is_some() || !uploads.is_empty() {
             egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }
@@ -241,7 +225,6 @@ pub(super) fn composer(
                 {
                     chat_ui.files = Some(AttachmentPicker {
                         dialog: FilePicker::open(c.attach),
-                        #[cfg(target_os = "linux")]
                         channel: channel.id,
                     });
                 }

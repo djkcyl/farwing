@@ -33,15 +33,7 @@ pub(super) enum Glyph {
     Down,
     File,
     PersonAdd,
-    Mic,
-    MicOff,
-    Headset,
-    HeadsetOff,
     Phone,
-    PhoneDown,
-    Camera,
-    CameraOff,
-    Screen,
 }
 
 pub(super) fn paint_glyph(p: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32) {
@@ -173,33 +165,6 @@ pub(super) fn paint_glyph(p: &egui::Painter, rect: Rect, glyph: Glyph, color: Co
             p.line_segment([q(7.0, -5.0), q(7.0, 1.0)], s);
             p.line_segment([q(4.0, -2.0), q(10.0, -2.0)], s);
         }
-        Glyph::Mic | Glyph::MicOff => {
-            p.rect_stroke(
-                Rect::from_min_max(q(-3.0, -9.0), q(3.0, 2.0)),
-                3.0 * k,
-                s,
-                egui::StrokeKind::Middle,
-            );
-            p.add(egui::Shape::line(
-                vec![q(-6.5, -1.5), q(-6.0, 1.5), q(-4.0, 4.5), q(0.0, 6.0), q(4.0, 4.5), q(6.0, 1.5), q(6.5, -1.5)],
-                s,
-            ));
-            p.line_segment([q(0.0, 6.0), q(0.0, 9.0)], s);
-            if glyph == Glyph::MicOff {
-                p.line_segment([q(-8.0, -8.0), q(8.0, 8.0)], Stroke::new(1.6, color));
-            }
-        }
-        Glyph::Headset | Glyph::HeadsetOff => {
-            p.add(egui::Shape::line(
-                vec![q(-7.0, 3.0), q(-7.0, -1.0), q(-5.5, -5.5), q(-2.5, -7.5), q(2.5, -7.5), q(5.5, -5.5), q(7.0, -1.0), q(7.0, 3.0)],
-                s,
-            ));
-            p.rect_stroke(Rect::from_min_max(q(-8.5, 1.0), q(-4.5, 8.0)), 1.5 * k, s, egui::StrokeKind::Middle);
-            p.rect_stroke(Rect::from_min_max(q(4.5, 1.0), q(8.5, 8.0)), 1.5 * k, s, egui::StrokeKind::Middle);
-            if glyph == Glyph::HeadsetOff {
-                p.line_segment([q(-9.0, -8.0), q(9.0, 9.0)], Stroke::new(1.6, color));
-            }
-        }
         Glyph::Phone => {
             p.add(egui::Shape::closed_line(
                 vec![
@@ -219,55 +184,7 @@ pub(super) fn paint_glyph(p: &egui::Painter, rect: Rect, glyph: Glyph, color: Co
                 s,
             ));
         }
-        Glyph::Camera | Glyph::CameraOff => {
-            p.rect_stroke(Rect::from_min_max(q(-9.0, -5.5), q(3.5, 5.5)), 2.0 * k, s, egui::StrokeKind::Middle);
-            p.add(egui::Shape::closed_line(vec![q(3.5, -1.5), q(9.0, -5.0), q(9.0, 5.0), q(3.5, 1.5)], s));
-            if glyph == Glyph::CameraOff {
-                p.line_segment([q(-9.0, -8.0), q(8.0, 8.0)], Stroke::new(1.6, color));
-            }
-        }
-        Glyph::Screen => {
-            p.rect_stroke(Rect::from_min_max(q(-9.0, -7.0), q(9.0, 5.0)), 1.5 * k, s, egui::StrokeKind::Middle);
-            p.line_segment([q(0.0, 5.0), q(0.0, 8.5)], s);
-            p.line_segment([q(-4.0, 8.5), q(4.0, 8.5)], s);
-            p.add(egui::Shape::line(vec![q(-3.0, -1.0), q(0.0, -4.0), q(3.0, -1.0)], s));
-            p.line_segment([q(0.0, -4.0), q(0.0, 2.5)], s);
-        }
-        Glyph::PhoneDown => {
-            p.add(egui::Shape::closed_line(
-                vec![
-                    q(-10.0, 1.0),
-                    q(-9.0, -3.0),
-                    q(-4.0, -5.0),
-                    q(4.0, -5.0),
-                    q(9.0, -3.0),
-                    q(10.0, 1.0),
-                    q(9.0, 4.0),
-                    q(5.0, 3.0),
-                    q(4.0, 0.0),
-                    q(-4.0, 0.0),
-                    q(-5.0, 3.0),
-                    q(-9.0, 4.0),
-                ],
-                s,
-            ));
-        }
     }
-}
-
-/// The "live" pill's width.
-pub(super) fn live_width(p: &egui::Painter) -> f32 {
-    p.layout_no_wrap(t().voice.live.to_owned(), egui::FontId::proportional(10.5), Color32::WHITE).size().x + 10.0
-}
-
-/// The red "live" pill after a name; its width.
-pub(super) fn paint_live(p: &egui::Painter, right_center: Pos2) -> f32 {
-    let galley = p.layout_no_wrap(t().voice.live.to_owned(), egui::FontId::proportional(10.5), Color32::WHITE);
-    let size = vec2(galley.size().x + 10.0, 16.0);
-    let rect = Rect::from_min_size(Pos2::new(right_center.x - size.x, right_center.y - size.y / 2.0), size);
-    p.rect_filled(rect, 4.0, crate::ui::theme::RED);
-    p.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
-    size.x
 }
 
 /// A small square button with a painted glyph.
