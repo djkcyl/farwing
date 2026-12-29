@@ -127,17 +127,13 @@ pub(super) fn entries(
             request(ui.ctx(), handle, id, action);
             return true;
         }
-        if !screen.display.is_camera() && matches!(action, Action::Enter { .. } | Action::Exit) {
-            let mut remember = handle.device_preferences().remembered_super_screen.is_some();
-            if ui
-                .add_enabled_ui(ready, |ui| {
-                    switch_row(ui, t().viewer.remember_super_screen, &mut remember)
-                })
-                .inner
-                .changed()
-            {
-                handle.set_remember_super_screen(remember);
-            }
+        if action.global() && !screen.display.is_camera() {
+            ui.add_enabled_ui(ready, |ui| {
+                let mut remember = handle.device_preferences().remembered_super_screen.is_some();
+                if switch_row(ui, t().viewer.remember_super_screen, &mut remember).changed() {
+                    handle.set_remember_super_screen(remember);
+                }
+            });
         }
     }
     false

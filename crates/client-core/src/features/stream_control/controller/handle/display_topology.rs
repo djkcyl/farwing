@@ -2,7 +2,7 @@
 use super::requests::Waiting;
 use super::wire::{DisplayKind, DisplayOp, DisplayRequest, SessionBody};
 use super::*;
-use crate::account::feature_ability::Feature;
+use farwing_protocol::caps;
 
 #[cfg(test)]
 mod tests;
@@ -124,23 +124,23 @@ impl DisplayTopology {
         }
     }
 
-    /// The display the carried-out action leads to, once a list shows it.
-    pub fn observe(&mut self, screens: &[RemoteScreen]) {
-        let Some(pending) = &mut self.current else {
-            return;
-        };
+    /// An answer and the resulting display list, in either order, confirm a
+    /// topology change. Only a super screen operation yields a choice to save.
+    fn observe(&mut self, screens: &[RemoteScreen]) -> Option<bool> {
+        let pending = self.current.as_mut()?;
         if !pending.answered {
-            return;
+            return None;
         }
         self.status.transient_screens.clear();
-        if self.status.reported {
+        let reported = self.status.reported;
+        if reported {
             if !self.status.pending
                 || self
                     .status
                     .selected_screen
                     .is_some_and(|id| screens.iter().any(|s| s.id == id))
             {
-                return;
+                return None;
             }
             self.status.reported = false;
             self.status.selected_screen = None;
@@ -165,9 +165,7 @@ impl DisplayTopology {
             DisplayTopologyAction::Exit => exclusive.is_none().then(primary).flatten(),
             _ => exclusive,
         };
-        let Some(id) = selected else {
-            return;
-        };
+        let id = selected?;
         if matches!(pending.action, DisplayTopologyAction::Create { .. }) {
             // Bridge one creation report, not normal hot-unplug events.
             self.status.transient_screens = pending
@@ -194,6 +192,7 @@ impl DisplayTopology {
             }
             .into();
         }
+        (!reported && pending.action.global()).then_some(exclusive.is_some())
     }
 }
 
@@ -205,8 +204,8 @@ impl StreamControlState {
 }
 
 pub(super) fn support(state: &StreamControlState) -> DisplayTopologySupport {
-    let available = display_settings::supported(state)
-        && state.peer_supports(crate::protocol::peer::feature::DISPLAY_VIRTUAL);
+    let supported = display_settings::supported(state);
+    let available = supported && state.peer_supports(crate::protocol::peer::feature::DISPLAY_VIRTUAL);
     let super_screen = state
         .viewer.screens
         .iter()
@@ -236,14 +235,15 @@ pub(super) fn support(state: &StreamControlState) -> DisplayTopologySupport {
     } else {
         None
     };
+    let enter = available && !super_screen;
     DisplayTopologySupport {
         create: create_unavailable.is_none(),
-        create_visible: display_settings::supported(state) && !super_screen,
+        create_visible: supported && !super_screen,
         create_unavailable,
-        enter: available && !super_screen && feature_supported(state, Feature::Host),
+        enter,
         exit: available && super_screen,
         resolution_conversion: available,
-        fps_conversion: available && !super_screen && feature_supported(state, Feature::Host),
+        fps_conversion: enter,
     }
 }
 
@@ -313,53 +313,42 @@ impl StreamControlHandle {
     }
 
     // A data connection can outlive the viewer and later serve a different playback mode.
-    pub(crate) fn begin_video(&self, profile: crate::media::ConnectionMediaProfile) {
+    pub(crate) fn begin_video(&self, profile: ConnectionMediaProfile) {
         let mut state = lock(&self.shared);
         state.desktop_viewing = !profile.camera_only && !profile.audio_only && !profile.headless;
         state.arm_super_screen_restore();
     }
 
-    /// Consume the user's opt-in once for the whole viewer, not once per window.
     pub fn restore_super_screen(&self, origin: i32, width: u32, height: u32, dpi: u32) -> Result<()> {
-        let mut state = lock(&self.shared);
-        if !state.topology.status.restore_pending
-            || !state.viewing_enabled
-            || state.viewer.first_screen().is_none()
-            || !state.viewer.screens.iter().any(|s| s.id == origin && !s.display.is_camera())
-        {
-            return Ok(());
-        }
-        let Some(grants) = state.viewer.handshake.grants() else {
-            return Ok(());
-        };
-        use farwing_protocol::caps;
-        let permitted = [caps::VIEW, caps::CONTROL]
-            .into_iter()
-            .all(|required| grants.iter().any(|cap| cap == required));
-        state.topology.status.restore_pending = false;
-        if !permitted || !support(&state).enter || state.topology.status.pending {
-            return Ok(());
-        }
-        self.apply_topology_locked(
-            &mut state,
-            origin,
-            DisplayTopologyAction::Enter { width, height, dpi },
-        )
+        self.request_topology(origin, DisplayTopologyAction::Enter { width, height, dpi }, true)
     }
 
     /// Caller has shown the specific topology effect and received explicit confirmation.
     pub fn apply_display_topology(&self, origin: i32, action: DisplayTopologyAction) -> Result<()> {
-        self.apply_topology_locked(&mut lock(&self.shared), origin, action)
+        self.request_topology(origin, action, false)
     }
 
-    fn apply_topology_locked(
-        &self,
-        state: &mut StreamControlState,
-        origin: i32,
-        action: DisplayTopologyAction,
-    ) -> Result<()> {
-        ensure_ready(state)?;
-        let capabilities = support(state);
+    fn request_topology(&self, origin: i32, action: DisplayTopologyAction, restore: bool) -> Result<()> {
+        let mut state = lock(&self.shared);
+        let capabilities = support(&state);
+        if restore {
+            let Some(grants) = state.viewer.handshake.grants() else { return Ok(()) };
+            if !state.topology.status.restore_pending
+                || !state.viewing_enabled
+                || state.viewer.first_screen().is_none()
+                || !state.viewer.screens.iter().any(|s| s.id == origin && !s.display.is_camera())
+            {
+                return Ok(());
+            }
+            // Consume once across all windows, even if this session cannot enter.
+            let granted = |cap: &str| grants.iter().any(|g| g == cap);
+            let permitted = granted(caps::VIEW) && granted(caps::CONTROL);
+            state.topology.status.restore_pending = false;
+            if !permitted || !capabilities.enter || state.topology.status.pending {
+                return Ok(());
+            }
+        }
+        ensure_ready(&state)?;
         anyhow::ensure!(
             capabilities.resolution_conversion,
             "{}",
@@ -470,14 +459,14 @@ impl StreamControlHandle {
                     ..state.settings
                 };
                 let old = state.settings.frame_rate;
-                let fps_sequence = self.apply_settings_locked(state, settings)?;
+                let fps_sequence = self.apply_settings_locked(&mut state, settings)?;
                 rollback = Some((old, settings.frame_rate, fps_sequence));
                 op
             }
         };
         state.mouse.pause_layout();
         let sequence = self.send_request(
-            state,
+            &mut state,
             SessionBody::Display(DisplayRequest { op: Some(op) }),
             Waiting::Topology,
             display_settings::DISPLAY_REQUEST_TIMEOUT,
@@ -504,22 +493,13 @@ impl StreamControlHandle {
         Ok(())
     }
 
-    /// A successful answer and the resulting display list can arrive in either order.
-    /// An unsolicited layout change (including host cleanup) is not a user choice.
     pub(super) fn observe_topology(&self, state: &mut StreamControlState) {
-        let reported = state.topology.status.reported;
-        state.topology.observe(&state.viewer.screens);
-        let status = &state.topology.status;
-        if !reported && status.reported
-            && let Some(action) = status.action
-            && action.global()
-            && let Some(enabled) = &mut state.device_preferences.remembered_super_screen
+        if let Some(active) = state.topology.observe(&state.viewer.screens)
+            && let Some(saved) = &mut state.device_preferences.remembered_super_screen
+            && *saved != active
         {
-            let active = action != DisplayTopologyAction::Exit;
-            if *enabled != active {
-                *enabled = active;
-                self.publish_device_preferences(state);
-            }
+            *saved = active;
+            self.publish_device_preferences(state);
         }
     }
 
