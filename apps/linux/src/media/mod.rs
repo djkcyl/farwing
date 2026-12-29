@@ -5,6 +5,7 @@ pub(crate) mod audio;
 #[cfg(feature = "controller")]
 pub(crate) mod decoder;
 #[cfg(feature = "controller")]
+#[path = "../../../desktop/media/decoder_pool.rs"]
 pub(crate) mod decoder_pool;
 pub mod preferences;
 

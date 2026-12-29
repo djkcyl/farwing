@@ -1,7 +1,7 @@
 //! Decoder generation, format changes, completion feedback and frame delivery.
-use crate::i18n::t;
 use super::{DecodedVideoFrame, FrameQueue, FrameWake, mutex_lock};
 use crate::diagnostics::performance::PerformanceMonitor;
+use crate::i18n::t;
 use crate::media::VideoCodec;
 use crate::media::decoder::{
     DecodedBatch, DecodedFrame, DecoderOutputIssue, NativeVideoDecoder, Picture, PlaybackTarget,
@@ -31,7 +31,7 @@ pub(super) struct FrameTiming {
     pub(super) timer: farwing_net::rtc::DecodeTimer,
     pub(super) keyframe: bool,
     pub(super) sender_timing: FrameSenderTiming,
-    pub(super) frame_meta: Option<crate::media::frame_meta::FrameMeta>,
+    pub(super) frame_meta: Option<farwing_net::frame_meta::FrameMeta>,
     pub(super) bytes: usize,
 }
 
@@ -41,7 +41,7 @@ pub(crate) struct DecodedObservation {
     pub rtp_timestamp: u32,
     pub decoded_at: Instant,
     pub keyframe: bool,
-    pub frame_meta: Option<crate::media::frame_meta::FrameMeta>,
+    pub frame_meta: Option<farwing_net::frame_meta::FrameMeta>,
     pub bytes: usize,
     /// Hash of the decoded picture (software decoding only), to compare two
     /// viewers of one stream.
@@ -237,10 +237,7 @@ pub(super) fn decoder_manager(
         }
         let pool = pool.as_mut().expect("decoder opened before admission");
         pool.set_notification(notification.clone());
-        let render_color = frame
-            .color_space
-            .map(RenderColor::from)
-            .unwrap_or_default();
+        let render_color = frame.color_space.map(RenderColor::from).unwrap_or_default();
         // Bit depth controls sample precision, not the transfer function.
         // Preserve explicit SDR/PQ metadata through to the renderer.
         timings.push_back(FrameTiming {
@@ -518,6 +515,7 @@ pub(super) fn forward_decoded_frames(
         }
         // Hidden tabs have no presentation queue. Keep decoder feedback alive
         // during the short capture grace period, releasing surfaces.
+        #[cfg(windows)]
         if !context.frame_wake.visible.load(Ordering::Acquire) {
             continue;
         }
@@ -525,21 +523,26 @@ pub(super) fn forward_decoded_frames(
             continue;
         };
         let mut queue = mutex_lock(context.frame_queue);
-        let replaced = queue.push(DecodedVideoFrame {
-            is_new_picture: timing.is_new_picture,
-            width: image.width,
-            height: image.height,
-            surface,
-            color: timing.color,
-            received_at: timing.received_at,
-            decoded_at,
-            assembly_delay: timing.assembled_at.duration_since(timing.received_at),
-            input_queue_delay: submitted_at.duration_since(timing.assembled_at),
-            decode_pipeline_delay: decoded_at.duration_since(submitted_at),
-            sender_timing: timing.sender_timing,
-            rtp_timestamp: timing.rtp_timestamp,
-        }, Instant::now());
-        context.performance.set_presentation_queue_frames(queue.len());
+        let replaced = queue.push(
+            DecodedVideoFrame {
+                is_new_picture: timing.is_new_picture,
+                width: image.width,
+                height: image.height,
+                surface,
+                color: timing.color,
+                received_at: timing.received_at,
+                decoded_at,
+                assembly_delay: timing.assembled_at.duration_since(timing.received_at),
+                input_queue_delay: submitted_at.duration_since(timing.assembled_at),
+                decode_pipeline_delay: decoded_at.duration_since(submitted_at),
+                sender_timing: timing.sender_timing,
+                rtp_timestamp: timing.rtp_timestamp,
+            },
+            Instant::now(),
+        );
+        context
+            .performance
+            .set_presentation_queue_frames(queue.len());
         drop(queue);
         for _ in &replaced {
             context.performance.record_dropped_present_frame();

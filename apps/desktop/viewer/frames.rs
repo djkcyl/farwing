@@ -38,20 +38,6 @@ pub(super) fn take_next_frame(
     frame
 }
 
-pub(super) struct FrameWake {
-    pub(super) context: egui::Context,
-    pub(super) viewport: Mutex<Option<egui::ViewportId>>,
-}
-
-impl FrameWake {
-    pub(super) fn notify(&self) {
-        let viewport = *mutex_lock(&self.viewport);
-        if let Some(viewport) = viewport {
-            self.context.request_repaint_of(viewport);
-        }
-    }
-}
-
 pub(super) fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

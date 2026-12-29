@@ -1,9 +1,9 @@
 //! Linux controller playback: the shared receive/decode loop and an egui presenter.
-#[path = "decode_pipeline.rs"]
+#[path = "../../../../desktop/viewer/decode_pipeline.rs"]
 mod decode_pipeline;
-#[path = "frames.rs"]
+#[path = "../../../../desktop/viewer/frames.rs"]
 mod frames;
-#[path = "present_queue.rs"]
+#[path = "../../../../desktop/viewer/present_queue.rs"]
 mod present_queue;
 
 use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
@@ -47,11 +47,26 @@ mod performance_panel;
 #[path = "stream_menu.rs"]
 mod stream_menu;
 
+#[derive(Clone)]
+struct FrameWake {
+    context: egui::Context,
+    viewport: Arc<Mutex<Option<egui::ViewportId>>>,
+}
+
+impl FrameWake {
+    fn notify(&self) {
+        let viewport = *mutex_lock(&self.viewport);
+        if let Some(viewport) = viewport {
+            self.context.request_repaint_of(viewport);
+        }
+    }
+}
+
 struct LinuxDecoder {
     track: i32,
     binding: AtomicU64,
     frames: FrameQueue,
-    wake: Arc<FrameWake>,
+    wake: FrameWake,
     performance: PerformanceMonitor,
     error: Arc<Mutex<Option<String>>>,
     sender: mpsc::UnboundedSender<EncodedVideoFrame>,
@@ -73,10 +88,10 @@ impl LinuxDecoder {
         let (sender, receiver) = mpsc::unbounded_channel();
         let (startup_sender, startup) = oneshot::channel();
         let frames = Arc::new(Mutex::new(present_queue::new()));
-        let wake = Arc::new(FrameWake {
+        let wake = FrameWake {
             context: ctx,
-            viewport: Mutex::new(None),
-        });
+            viewport: Arc::new(Mutex::new(None)),
+        };
         let (decode_idle, idle) = tokio::sync::watch::channel(0);
         let activity = DecodeActivity {
             software: Arc::new(AtomicBool::new(true)),
@@ -97,6 +112,7 @@ impl LinuxDecoder {
             decode_idle,
             pause_epoch: activity.pause_epoch.clone(),
             target: Default::default(),
+            observer: None,
         };
         let decoder = {
             let frames = frames.clone();

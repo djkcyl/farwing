@@ -30,6 +30,10 @@ pub(crate) struct DecoderPool {
     error_count: u32,
     notification: crate::media::decode_api::DecoderNotification,
     callback_result: Option<VideoDecodeResult>,
+    blocked_reason: Option<String>,
+    // Keep the software lease across release and reconfiguration.
+    #[cfg(windows)]
+    software_slot: Option<std::rc::Rc<crate::media::decoder::software_slot::SoftwareSlot>>,
     target: PlaybackTarget,
 }
 
@@ -50,20 +54,22 @@ impl DecoderPool {
         preference: crate::media::selection::DecoderPreference,
         extra_data: Bytes,
     ) -> Self {
-        let candidates =
-            preferred_candidates(codec, preference, decoder.target())
-                .into_iter()
-                .map(|kind| Candidate {
-                    kind,
-                    enabled: true,
-                })
-                .collect::<Vec<_>>();
+        let candidates = preferred_candidates(codec, preference, decoder.target())
+            .into_iter()
+            .map(|kind| Candidate {
+                kind,
+                enabled: true,
+            })
+            .collect::<Vec<_>>();
         let active = candidates
             .iter()
             .position(|entry| entry.kind == decoder.candidate())
             .expect("opened decoder belongs to the configured candidate list");
         Self {
             target: decoder.target().clone(),
+            blocked_reason: None,
+            #[cfg(windows)]
+            software_slot: decoder.software_slot(),
             decoder: Some(decoder),
             candidates,
             active,
@@ -113,6 +119,10 @@ impl DecoderPool {
         self.decoder
             .as_ref()
             .is_some_and(NativeVideoDecoder::is_software)
+    }
+
+    pub(crate) fn blocked_reason(&self) -> Option<&str> {
+        self.blocked_reason.as_deref()
     }
 
     pub(crate) fn set_notification(
@@ -183,14 +193,13 @@ impl DecoderPool {
         }
         if codec_changed {
             self.codec = codec;
-            self.candidates =
-                preferred_candidates(codec, self.preference, &self.target)
-                    .into_iter()
-                    .map(|kind| Candidate {
-                        kind,
-                        enabled: true,
-                    })
-                    .collect();
+            self.candidates = preferred_candidates(codec, self.preference, &self.target)
+                .into_iter()
+                .map(|kind| Candidate {
+                    kind,
+                    enabled: true,
+                })
+                .collect();
             self.active = 0;
             self.format = None;
         }
@@ -302,6 +311,7 @@ impl DecoderPool {
         format: Option<VideoFormatSignature>,
     ) -> bool {
         self.error_count = 0;
+        self.blocked_reason = None;
         for index in indices {
             let entry = &self.candidates[index];
             if !entry.enabled {
@@ -323,8 +333,18 @@ impl DecoderPool {
                 self.frame_rate,
                 self.extra_data.clone(),
                 self.target.clone(),
+                #[cfg(windows)]
+                self.software_slot.clone(),
             ) {
                 Ok(mut decoder) => {
+                    #[cfg(windows)]
+                    {
+                        decoder.describe_selection(
+                            self.preference,
+                            self.candidates.iter().any(|c| !c.enabled),
+                        );
+                        self.software_slot = decoder.software_slot();
+                    }
                     decoder.set_notification(self.notification.clone());
 
                     self.target = decoder.target().clone();
@@ -333,12 +353,20 @@ impl DecoderPool {
                     return true;
                 }
                 Err(error) => {
+                    #[cfg(windows)]
+                    if error.is::<crate::media::decoder::software_slot::SoftwarePlaybackBusy>() {
+                        self.blocked_reason = Some(error.to_string());
+                    }
                     tracing::warn!(candidate = ?entry.kind, %error,
                         width, height, "decoder candidate rejected current configuration");
                 }
             }
         }
 
+        #[cfg(windows)]
+        {
+            self.software_slot = None;
+        }
         false
     }
 }
