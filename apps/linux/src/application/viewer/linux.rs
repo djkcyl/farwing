@@ -32,20 +32,22 @@ pub(crate) use linux_view::{Playback, ViewerWindow, viewport_builder};
 mod linux_screens;
 pub(crate) use linux_screens::LinuxVideo;
 use linux_screens::ScreenStreams;
-#[path = "annotation.rs"]
+#[path = "../../../../desktop/viewer/annotation.rs"]
 mod annotation;
-#[path = "audio_view.rs"]
+#[path = "../../../../desktop/viewer/audio_view.rs"]
 mod audio_view;
-#[path = "hud.rs"]
+#[path = "../../../../desktop/viewer/hud.rs"]
 mod hud;
-#[path = "participants.rs"]
+#[path = "../../../../desktop/viewer/participants.rs"]
 mod participants;
-#[path = "performance_alerts.rs"]
+#[path = "../../../../desktop/viewer/performance_alerts.rs"]
 mod performance_alerts;
-#[path = "performance_panel.rs"]
+#[path = "../../../../desktop/viewer/performance_panel.rs"]
 mod performance_panel;
-#[path = "stream_menu.rs"]
+#[path = "../../../../desktop/viewer/stream_menu.rs"]
 mod stream_menu;
+#[path = "stream_options.rs"]
+mod stream_options;
 
 #[derive(Clone)]
 struct FrameWake {

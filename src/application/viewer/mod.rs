@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use stream_menu::{StreamControlUi, show_stream_control_window};
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "../../../apps/desktop/viewer/audio_view.rs"]
 mod audio_view;
 pub(crate) mod window;
 pub use window::{
@@ -20,14 +21,20 @@ pub use window::{
     run_saved_viewer_window,
 };
 pub(crate) mod device_switch;
+#[path = "../../../apps/desktop/viewer/performance_alerts.rs"]
 mod performance_alerts;
+#[path = "../../../apps/desktop/viewer/performance_panel.rs"]
 mod performance_panel;
 pub(crate) use audio_view::AudioView;
 mod screens;
+#[path = "../../../apps/desktop/viewer/stream_menu.rs"]
 mod stream_menu;
+mod stream_options;
 
+#[path = "../../../apps/desktop/viewer/annotation.rs"]
 mod annotation;
 mod display_transition;
+#[path = "../../../apps/desktop/viewer/participants.rs"]
 mod participants;
 mod polling_warning;
 pub(crate) mod room_notices;
@@ -555,4 +562,5 @@ impl Drop for NativeViewerSession {
 #[path = "../../../apps/desktop/viewer/decode_pipeline.rs"]
 mod decode_pipeline;
 pub(crate) mod dev_video;
+#[path = "../../../apps/desktop/viewer/hud.rs"]
 mod hud;

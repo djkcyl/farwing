@@ -1,4 +1,5 @@
 //! Viewer-only stream settings UI. Protocol decisions stay in stream_control.
+use super::stream_options;
 use crate::features::viewing_settings::PerformancePanelMode;
 use crate::i18n::t;
 use egui::{Align, FontId, RichText, Sense, Stroke, vec2};
@@ -40,6 +41,7 @@ enum Page {
     Advanced,
     Audio,
     Microphone,
+    Mouse,
     DisplayAspect,
     Display,
     /// A camera tab's parameters and adjustments.
@@ -57,6 +59,7 @@ impl Page {
             Self::Advanced => t.advanced_settings,
             Self::Audio => t.audio,
             Self::Microphone => t.microphone,
+            Self::Mouse => t.mouse_mode,
             Self::DisplayAspect => t.local_aspect,
             Self::Display => t.display_settings,
             Self::Camera(page) => page.title(),
@@ -76,6 +79,16 @@ pub(super) struct StreamControlUi {
     remote_notice_shown: Option<u64>,
     /// A running "Get remote clipboard": the number of formats or the error.
     clipboard_pull: Option<std::sync::Arc<std::sync::Mutex<Option<Result<usize, String>>>>>,
+}
+
+impl StreamControlUi {
+    pub(super) fn reset_for_screen(&mut self) {
+        // A tab change keeps the window and the session's notice sequence.
+        *self = Self {
+            remote_notice_shown: self.remote_notice_shown,
+            ..Self::default()
+        };
+    }
 }
 
 pub(super) struct LocalViewSettings {
@@ -1100,10 +1113,9 @@ pub(super) fn show_stream_control_window(
                     }
                     Page::Codec => {
                         let codec = handle.device_preferences().codec;
-                        let choices = crate::media::decoder::codec_preferences()
-                            .filter(|choice| !choice.restricted());
                         for value in std::iter::once(None)
-                            .chain(choices.map(Some)) {
+                            .chain(stream_options::codec_preferences().map(Some))
+                        {
                             if menu_row(ui, value.map_or(t().viewer.follow_global, |value| value.label()), "", Some(codec == value), true, false).clicked()
                                 && codec != value
                                 && let Err(error) = handle.set_codec_preference(value)
@@ -1173,7 +1185,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                 }
                                 if menu_row(ui, t().viewer.audio_only_mode, "", None, true, false).clicked() {
                                     handle.request_audio_only(true);
-                                    close = true;
+                                    close |= stream_options::CLOSE_ON_AUDIO_ONLY_REQUEST;
                                 }
                                 section_separator(ui);
                                 let mut relay = snapshot.network.relay_enabled;
@@ -1209,8 +1221,35 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                         }
                                     }
                                 });
-                                switch_row(ui, t().viewer.intercept_shortcuts, &mut view.intercept_shortcuts);
-                                draw_mouse_throttle(ui, handle, &mut state.local_error);
+                                if stream_options::MOUSE_MODE_MENU {
+                                    let mode_label = match snapshot.mouse_preference {
+                                        MouseMode::Smart | MouseMode::View => {
+                                            t().viewer.mouse_smart
+                                        }
+                                        MouseMode::Remote => t().viewer.mouse_remote,
+                                        MouseMode::Local => t().viewer.mouse_local,
+                                    };
+                                    if menu_row(
+                                        ui,
+                                        t().viewer.mouse_mode,
+                                        mode_label,
+                                        None,
+                                        true,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.page = Page::Mouse;
+                                    }
+                                }
+                                switch_row(
+                                    ui,
+                                    t().viewer.intercept_shortcuts,
+                                    &mut view.intercept_shortcuts,
+                                );
+                                if !stream_options::MOUSE_MODE_MENU {
+                                    draw_mouse_throttle(ui, handle, &mut state.local_error);
+                                }
                                 // Pointing while not controlling: shown to the host and the others.
                                 let mut share_pointer = handle.share_pointer();
                                 if switch_row(ui, t().viewer.share_pointer, &mut share_pointer).changed() {
@@ -1366,7 +1405,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                         }
                     }
                     Page::Microphone => {
-                        {
+                        if stream_options::MICROPHONE_TOGGLE_IN_MENU {
                             let granted = granted(handle, farwing_protocol::caps::MICROPHONE);
                             let mut enabled = mic.enabled;
                             let available = enabled
@@ -1435,6 +1474,46 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                 }
                             });
                         crate::ui::controls::observe_notice(ui.ctx(),"microphone-device-query",t().viewer.microphone_devices,crate::ui::controls::DialogIcon::Error,inputs.error.as_deref());
+                    }
+                    Page::Mouse => {
+                        for (mode, label) in [
+                            (MouseMode::Smart, t().viewer.mouse_smart),
+                            (MouseMode::Remote, t().viewer.use_remote_mouse),
+                            (MouseMode::Local, t().viewer.use_local_mouse),
+                        ] {
+                            if menu_row(
+                                ui,
+                                label,
+                                "",
+                                Some(snapshot.mouse_preference == mode),
+                                snapshot.ready
+                                    && snapshot.mouse_modes_supported
+                                    && !snapshot.mouse_pending,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                crate::ui::controls::clear_notice(ctx, "remote-input-error");
+                                state.local_error = handle
+                                    .set_mouse_mode(mode)
+                                    .err()
+                                    .map(|error| error.to_string());
+                            }
+                        }
+                        section_separator(ui);
+                        draw_mouse_throttle(ui, handle, &mut state.local_error);
+                        separator(ui);
+                        ui.add_space(7.0);
+                        use crate::application::viewer_shortcuts;
+                        let shortcut =
+                            viewer_shortcuts::bound(viewer_shortcuts::Action::ReleaseMouse);
+                        ui.label(
+                            RichText::new((t().viewer.release_shortcut)(
+                                shortcut.as_deref().unwrap_or(t().controls.shortcut_unbound),
+                            ))
+                            .size(crate::ui::theme::TINY)
+                            .color(MUTED),
+                        );
                     }
                     Page::Custom => {
                         ui.add_enabled_ui(snapshot.ready, |ui| {
@@ -1525,7 +1604,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
     }
     if back {
         state.page = match state.page {
-            Page::Microphone | Page::DisplayAspect => Page::Advanced,
+            Page::Mouse | Page::Microphone | Page::DisplayAspect => Page::Advanced,
             Page::Camera(_) => Page::Camera(camera_menu::CameraPage::Root),
             _ => Page::Quality,
         };
