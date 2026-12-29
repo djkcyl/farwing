@@ -11,13 +11,11 @@ use farwing_protocol::chat::{ChatUser, GroupState, Id, Status};
 pub(crate) use farwing_ui::chat::{Glyph, badge, card_frame, glyph_button, muted, paint_glyph};
 
 /// The "live" pill's width.
-#[cfg(windows)]
 pub(crate) fn live_width(p: &egui::Painter) -> f32 {
     p.layout_no_wrap(t().voice.live.to_owned(), egui::FontId::proportional(10.5), Color32::WHITE).size().x + 10.0
 }
 
 /// The red "live" pill after a name; its width.
-#[cfg(windows)]
 pub(crate) fn paint_live(p: &egui::Painter, right_center: Pos2) -> f32 {
     let galley = p.layout_no_wrap(t().voice.live.to_owned(), egui::FontId::proportional(10.5), Color32::WHITE);
     let size = vec2(galley.size().x + 10.0, 16.0);

@@ -16,6 +16,17 @@ use tokio::runtime::Handle;
 
 use crate::ui::ADAPTIVE_LAYOUT;
 
+type VoiceUi = ();
+type ShareDraft = std::convert::Infallible;
+
+const MEDIA: page::Media = page::Media {
+    clipboard_png: None,
+    voice_channel: |_, _, _, _, _, response| {
+        response.on_hover_text(voice_hint());
+    },
+    calls: None,
+};
+
 fn connection_banner(ui: &mut egui::Ui, banner: egui::Rect, chat: &ChatService, connection: Connection) {
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(banner.shrink2(egui::vec2(14.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),

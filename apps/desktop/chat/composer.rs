@@ -213,10 +213,10 @@ pub(super) fn composer(
                 edit_last(state, chat_ui, channel.id);
             }
             // A pasted picture becomes an attachment.
-            #[cfg(windows)]
-            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::V))
+            if let Some(clipboard_png) = super::MEDIA.clipboard_png
+                && ui.input(|i| i.modifiers.command && i.key_pressed(Key::V))
                 && channel.permissions & perm::ATTACH != 0
-                && let Some(png) = super::file_picker::clipboard_png()
+                && let Some(png) = clipboard_png()
             {
                 chat.attach(channel.id, vec![("image.png".into(), png)]);
             }

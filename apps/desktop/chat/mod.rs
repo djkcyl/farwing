@@ -1,7 +1,7 @@
 //! The chat page of the device center (`docs/protocol/chat-design.md`
 //! §12.1): groups on the left, then channels or direct messages, the
 //! messages with the composer, and the members or a panel on the right.
-use super::{ADAPTIVE_LAYOUT, file_picker};
+use super::{ADAPTIVE_LAYOUT, MEDIA, file_picker};
 use crate::account::api::{DeviceInfo, DeviceList};
 use crate::features::chat::ChatService;
 use crate::features::chat::service::Search;
@@ -12,6 +12,27 @@ use crate::ui::theme::{BG, LINE, MUTED, SIDEBAR, SURFACE, TEXT};
 use egui::{Align, Color32, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Attachment, Id, Message};
 use std::collections::{HashMap, HashSet};
+
+/// The window owns media resources. Text-only clients still present voice
+/// channels, and image paste can be offered independently of calling.
+pub(super) struct Media {
+    pub clipboard_png: Option<fn() -> Option<Vec<u8>>>,
+    pub voice_channel: fn(&mut egui::Ui, &ChatService, &ChatState, &mut ChatUi, Id, egui::Response),
+    pub calls: Option<CallControls>,
+}
+
+pub(super) struct CallControls {
+    pub start: fn(&ChatService, Id),
+    pub strip_height: fn(&ChatState) -> f32,
+    pub strip: fn(&mut egui::Ui, &ChatService, &ChatState, &mut ChatUi, egui::Rect),
+    pub mute_controls: fn(&mut egui::Ui, &ChatService, &ChatState, &mut super::VoiceUi),
+    pub card: fn(&mut egui::Ui, &ChatService, &ChatState, &mut super::VoiceUi),
+    pub theater: fn(&egui::Context, &ChatService, &ChatState, &mut super::VoiceUi),
+    pub stage: fn(&mut ChatUi, &mut egui::Ui, &ChatService, &ChatState, Id, bool, &mut egui::Rect),
+    pub share: fn(&mut super::ShareDraft, &egui::Context, &ChatService, &ChatState) -> bool,
+    pub settings_width: fn(&super::VoiceUi) -> f32,
+    pub settings_tab: fn(&mut super::VoiceUi, &mut egui::Ui, &ChatService) -> bool,
+}
 
 mod composer;
 mod dialogs;
@@ -38,7 +59,6 @@ pub(super) enum Dialog {
     Link { href: String, trust: bool },
     Confirm { title: String, action: Confirmed },
     StartDm,
-    #[cfg(windows)]
     Share(super::ShareDraft),
 }
 
@@ -94,7 +114,6 @@ pub(crate) struct ChatUi {
     files: Option<composer::AttachmentPicker>,
     settings: settings::SettingsUi,
     folded: HashSet<Id>,
-    #[cfg(windows)]
     pub(super) voice: super::VoiceUi,
     trusted: HashSet<String>,
     /// Open this channel once it is known (a new DM or group).
@@ -137,7 +156,6 @@ impl Default for ChatUi {
             files: None,
             settings: settings::SettingsUi::default(),
             folded: HashSet::new(),
-            #[cfg(windows)]
             voice: super::VoiceUi::default(),
             trusted: HashSet::new(),
             open: None,
@@ -291,14 +309,14 @@ impl ChatUi {
             });
         }
         panels::user_card(ui, chat, &state, self);
-        #[cfg(windows)]
-        super::voice_sidebar::voice_card(ui, chat, &state, &mut self.voice);
+        if let Some(calls) = &MEDIA.calls {
+            (calls.card)(ui, chat, &state, &mut self.voice);
+        }
         dialogs::show(ui.ctx(), chat, &state, self);
         settings::show(ui.ctx(), chat, &state, self);
         dialogs::image_viewer(ui.ctx(), chat, self);
-        #[cfg(windows)]
-        if self.voice.stage.theater {
-            super::stage::theater(ui.ctx(), chat, &state, &mut self.voice);
+        if let Some(calls) = &MEDIA.calls {
+            (calls.theater)(ui.ctx(), chat, &state, &mut self.voice);
         }
         composer::poll_files(ui.ctx(), chat, self);
         // Files dropped on the window go to the open channel.
@@ -353,8 +371,9 @@ impl ChatUi {
                 |ui| self.chat_header(ui, chat, state, channel, group, dm, devices),
             )
             .inner;
-        #[cfg(windows)]
-        self.call_and_stage(ui, chat, state, channel_id, dm.is_some(), &mut body);
+        if let Some(calls) = &MEDIA.calls {
+            (calls.stage)(self, ui, chat, state, channel_id, dm.is_some(), &mut body);
+        }
         let composer_h = composer::height(ui, self, chat, channel_id);
         let list = egui::Rect::from_min_max(body.min, egui::pos2(body.right(), body.bottom() - composer_h));
         let input = egui::Rect::from_min_max(egui::pos2(body.left(), list.bottom()), body.max);
@@ -414,13 +433,13 @@ impl ChatUi {
         }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             let c = &t().chat;
-            #[cfg(windows)]
-            if let Some(dm) = dm
+            if let Some(calls) = &MEDIA.calls
+                && let Some(dm) = dm
                 && dm.friends
                 && state.snap.as_ref().is_some_and(|s| !s.calls.iter().any(|x| x.channel_id == channel.id))
                 && glyph_button(ui, Glyph::Phone, t().voice.call, false).clicked()
             {
-                chat.start_call(channel.id);
+                (calls.start)(chat, channel.id);
             }
             if glyph_button(ui, Glyph::Search, c.search, self.panel == Some(Panel::Search)).clicked() {
                 self.panel = if self.panel == Some(Panel::Search) { None } else { Some(Panel::Search) };

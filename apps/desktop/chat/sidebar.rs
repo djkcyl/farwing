@@ -1,7 +1,6 @@
 //! The groups rail and the column beside it: a group's channels, or the
 //! direct messages and invitations; the user's bar at the bottom.
-#[cfg(windows)]
-use super::super::voice_sidebar;
+use super::MEDIA;
 use super::parts::{self, Glyph};
 use super::{ChatUi, Dialog};
 use crate::features::chat::ChatService;
@@ -126,15 +125,15 @@ pub(super) fn side(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, cha
     let full = ui.max_rect();
     let bar = Rect::from_min_max(egui::pos2(full.left(), full.bottom() - 52.0), full.max);
     let list_bottom = bar.top();
-    #[cfg(windows)]
-    let list_bottom = list_bottom - voice_sidebar::strip_height(state);
+    let list_bottom = list_bottom - MEDIA.calls.as_ref().map_or(0.0, |calls| (calls.strip_height)(state));
     let list = Rect::from_min_max(full.min, egui::pos2(full.right(), list_bottom));
     ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| match chat_ui.group {
         Some(g) => group_side(ui, chat, state, chat_ui, g),
         None => dm_side(ui, chat, state, chat_ui),
     });
-    #[cfg(windows)]
-    voice_sidebar::strip(ui, chat, state, chat_ui, Rect::from_min_max(list.left_bottom(), bar.right_top()));
+    if let Some(calls) = &MEDIA.calls {
+        (calls.strip)(ui, chat, state, chat_ui, Rect::from_min_max(list.left_bottom(), bar.right_top()));
+    }
     ui.painter().rect_filled(bar, 0.0, SIDEBAR);
     ui.painter().hline(bar.x_range(), bar.top(), Stroke::new(1.0, LINE));
     ui.scope_builder(
@@ -223,10 +222,7 @@ fn group_side(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui:
                     chat_ui.select_channel(c.id);
                 }
                 if c.kind == ChannelKind::Voice {
-                    #[cfg(windows)]
-                    voice_sidebar::channel(ui, chat, state, chat_ui, c.id, response);
-                    #[cfg(not(windows))]
-                    response.on_hover_text(super::super::voice_hint());
+                    (MEDIA.voice_channel)(ui, chat, state, chat_ui, c.id, response);
                 }
             }
         });
@@ -315,7 +311,8 @@ fn user_bar(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
         if parts::glyph_button(ui, Glyph::Gear, t().chat.settings, false).clicked() {
             chat_ui.dialog = Some(Dialog::Me);
         }
-        #[cfg(windows)]
-        voice_sidebar::mute_controls(ui, chat, state, &mut chat_ui.voice);
+        if let Some(calls) = &MEDIA.calls {
+            (calls.mute_controls)(ui, chat, state, &mut chat_ui.voice);
+        }
     });
 }

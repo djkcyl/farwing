@@ -18,6 +18,27 @@ use voice_dialogs::ShareDraft;
 
 use crate::ui::ADAPTIVE_LAYOUT;
 
+const MEDIA: page::Media = page::Media {
+    clipboard_png: Some(file_picker::clipboard_png),
+    voice_channel: voice_sidebar::channel,
+    calls: Some(page::CallControls {
+        start: |chat, channel| chat.start_call(channel),
+        strip_height: voice_sidebar::strip_height,
+        strip: voice_sidebar::strip,
+        mute_controls: voice_sidebar::mute_controls,
+        card: voice_sidebar::voice_card,
+        theater: |ctx, chat, state, voice| {
+            if voice.stage.theater {
+                stage::theater(ctx, chat, state, voice);
+            }
+        },
+        stage: ChatUi::call_and_stage,
+        share: ShareDraft::show,
+        settings_width: |voice| if voice.me_tab == 1 { 710.0 } else { 420.0 },
+        settings_tab: VoiceUi::settings_tab,
+    }),
+};
+
 #[derive(Default)]
 struct VoiceUi {
     /// The ringing call whose dialog was answered here.

@@ -257,22 +257,21 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
             });
             keep &= !response.should_close();
         }
-        #[cfg(windows)]
-        Dialog::Share(draft) => keep = draft.show(ctx, chat, state),
+        Dialog::Share(draft) => {
+            keep = super::MEDIA.calls.as_ref().is_some_and(|calls| (calls.share)(draft, ctx, chat, state));
+        }
         Dialog::Me => {
             let Some(snap) = &state.snap else { return };
             let mut prefs: Prefs = snap.prefs.clone();
             let before = prefs.clone();
             let response = egui::Modal::new(egui::Id::new("chat-me")).frame(dialog_frame()).show(ctx, |ui| {
-                let width = 420.0;
-                #[cfg(windows)]
-                let width = if chat_ui.voice.me_tab == 1 { 710.0 } else { width };
+                let calls = super::MEDIA.calls.as_ref();
+                let width = calls.map_or(420.0, |calls| (calls.settings_width)(&chat_ui.voice));
                 ui.set_width(width);
                 if dialog_header(ui, c.settings, DialogIcon::Edit, true) {
                     keep = false;
                 }
-                #[cfg(windows)]
-                if chat_ui.voice.settings_tab(ui, chat) {
+                if calls.is_some_and(|calls| (calls.settings_tab)(&mut chat_ui.voice, ui, chat)) {
                     let (_, close) = dialog_actions(ui, None, Some(t().common.close));
                     keep &= !close;
                     return;
@@ -403,14 +402,14 @@ fn settle(chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi) {
         chat.forget("open_dm");
     }
     // A call from the friends page: the direct message opens and rings.
-    #[cfg(windows)]
-    if let Some(Answer::Done(v)) = answer(state, "call_dm")
+    if let Some(calls) = &super::MEDIA.calls
+        && let Some(Answer::Done(v)) = answer(state, "call_dm")
         && let Some(id) = v["channel"]["id"].as_str().and_then(|s| s.parse().ok())
     {
         chat_ui.group = None;
         chat_ui.select_channel(Id(id));
         chat.forget("call_dm");
-        chat.start_call(Id(id));
+        (calls.start)(chat, Id(id));
     }
 }
 
