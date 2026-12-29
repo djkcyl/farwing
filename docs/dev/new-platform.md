@@ -41,7 +41,8 @@ Linux 主控可参考[设备同步](../../apps/linux/src/session/controller/devi
 
 ```text
 你的应用（apps/<平台>/）
-  ├── 界面、窗口、解码与呈现、输入、凭据存储、系统集成
+  ├── 原生窗口、解码与呈现、输入、凭据存储、系统集成
+  ├── apps/desktop          可选的桌面应用组装、通道和窗口内容
   ├── farwing-ui            可选的 egui 主题、观看控件和性能面板
   ├── farwing-audio         声音处理、播放与麦克风（依赖 farwing-client-core）
   └── farwing-client-core   账号、会话、功能状态、媒体策略
@@ -57,8 +58,8 @@ Linux 主控可参考[设备同步](../../apps/linux/src/session/controller/devi
 | [`crates/net`](../../crates/net) | 建连、分帧、消息路由、传输恢复、拥塞控制、重传与纠错 | 登录、授权、配置文件、文案 |
 | [`crates/client-core`](../../crates/client-core) | 设备与账号、控制面接口、会话编排、权限、功能状态 | 窗口、系统接口、硬件 |
 | [`crates/audio`](../../crates/audio) | Opus 编解码、抖动缓冲、混音、重采样、回声消除，以及用它们的播放和麦克风；经 `cpal` 打开声音设备 | 设备选择的界面与保存；某个系统特有的音频接口，由应用通过挂钩加入（第 5 节） |
-| [`crates/ui`](../../crates/ui) | 主题、基本控件、连接进度、设备菜单、画面标签、标题按钮、紧凑性能面板 | 窗口事件、解码、网络、系统字体和设备操作 |
-| [`apps/desktop`](../../apps/desktop) | 两端按模块引入同一份 Rust 源码：本地化界面、主控通道、解码队列、文件和转发窗口 | 独立入口、操作系统资源所有权 |
+| [`crates/ui`](../../crates/ui) | 内置字体、主题、基本控件、连接进度、设备菜单、画面标签、标题按钮、紧凑性能面板 | 窗口事件、解码、网络、系统字体和设备操作 |
+| [`apps/desktop`](../../apps/desktop) | 桌面账号、连接池、主控通道、解码和呈现队列、文件和转发窗口 | 独立入口、操作系统资源所有权 |
 | 应用 | 生命周期、界面、本机资源、系统权限、安装与更新 | 另一套握手、重连、文件协议或码率算法 |
 
 规则：
@@ -68,6 +69,23 @@ Linux 主控可参考[设备同步](../../apps/linux/src/session/controller/devi
 3. `farwing-net` 和 `farwing-client-core` 只依赖平台无关的类型和接口。系统 API、原生窗口和设备句柄由应用封装。`farwing-client-core` 设了 `#![forbid(unsafe_code)]`。`farwing-audio` 的抖动缓冲使用 C++，`unsafe` 限于这处绑定。
 4. 不改 `vendor/`。Windows 客户端和服务端共用这套 WebRTC 补丁，确有问题请先开 issue。
 5. 不另写握手、重连、保活、码率或文件协议。共享实现不够用时，改共享实现。
+
+### 复用桌面应用
+
+接入自有界面时，可以直接使用下文的共享库和会话接口。希望复用 Farwing 桌面界面时，从 [Windows 入口](../../src/lib.rs) 和 [Linux 入口](../../apps/linux/src/lib.rs) 对照接入。`apps/desktop` 是随应用编译的 Rust 模块，使用应用提供的凭据、网络监听、媒体设备和窗口类型。它没有独立的 Cargo 清单。
+
+| 接入位置 | 共享实现 | 本机需要提供 |
+| --- | --- | --- |
+| [桌面入口](../../apps/desktop/mod.rs) | 账号、注册生命周期、信令、连接池、观看流程、更新和通用控件 | 独立的应用清单、原生后端和角色选择。先对照 [Linux 主控](../../apps/linux/Cargo.toml) 逐项接入 |
+| [文件后端](../../apps/desktop/file_transfer/storage.rs) | 两个桌面端的目录扫描、文件计划、写入和续传，内部装配 `LocalFiles` | 本机路径和目录操作。保留在文件模块内，避免目录句柄和接收中的文件对其他模块可见。也可直接实现 [`LocalFiles`](../../crates/client-core/src/features/file_transfer/storage.rs) |
+| [快捷键编辑器](../../apps/desktop/shortcut_editor.rs) | 编辑、冲突校验和保存 | 窗口持有按键录制状态和文件锁。结束、失焦或取消时释放本机捕获 |
+| [聊天页面](../../apps/desktop/chat/mod.rs) | 消息、会话、文件选择交互和设置 | 由窗口提供 `Media`、文件选择器及原生通话状态。纯文字端可以不提供通话和粘贴图片的能力 |
+
+文件、快捷键和聊天分别在对应的原生模块内接入，其余共享代码由桌面入口组织。新增通用逻辑时，优先扩展现有共享库或入口下的模块，避免在两个应用目录里分别增加指向同一源码的路径。
+
+`controller` 决定是否接入观看和控制能力，`device-center` 只选择桌面控件和窗口内容。Windows 的 `desktop` 和 Linux 的 `controller` 已选中它。Windows 单独启用 `device-center` 可检查控件是否意外依赖被控功能。这个组合不包含完整的设备中心可执行程序。
+
+[内置字体](../../crates/ui/src/fonts.rs) 由 `farwing-ui` 的[构建脚本](../../crates/ui/build.rs) 处理。原生端负责寻找系统中文字体。不同窗口可以共享字节，各自保留字体回退顺序。
 
 ## 3. 建立工程
 
@@ -200,7 +218,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 主控端和未完成全套被控能力的原型先传 `supports_host = false`。不要仅根据 Cargo 的 `host` 开关宣布设备可被控。若需在设备列表里逐项公布部分被控能力，需先单独评审注册接口与兼容性。
 
-登录生效后由账号持有者调用 [`client::publication::Publisher::schedule`](../../crates/client-core/src/account/client/publication.rs)。应用提供已保存的登录身份、设备资料、壁纸来源与刷新通知。共享库安排发布和重试，并在登录身份变更后停止旧任务。参见 [Windows 资料采集](../../src/account/publication.rs)。
+桌面端通过 [`DeviceRuntime`](../../apps/desktop/account/device.rs) 持有注册任务。在应用的账号模块里选择 `PUBLISH`。[Linux 主控](../../apps/linux/src/account/mod.rs) 只在注册时上报设备信息。[Windows 客户端](../../src/account/mod.rs) 启用后台上报，并检查当前进程是否持有发布权。启用后，登录生效时由账号持有者调用 [`client::publication::Publisher::schedule`](../../crates/client-core/src/account/client/publication.rs)。应用提供已保存的登录身份、设备资料、壁纸来源与刷新通知。共享库安排发布和重试，并在登录身份变更后停止旧任务。参见 [Windows 资料采集](../../src/account/publication.rs)。
 
 ### 接入完整主控
 
@@ -214,6 +232,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 5. **释放连接。** 观看独占媒体，数据服务各自保留连接租约。关掉观看窗口时释放本地输入和音频，仍有数据任务时只停止画面采集。手动持有的连接应调用 `close`，最后一个使用者负责关闭信令。应用退出时先对各服务调用 `shutdown_all`，再关闭连接池，见 [Windows 退出顺序](../../src/session/controller/mod.rs)。
 
 ### 接入观看窗口
+
+复用桌面观看模块时，实现 [`DecoderBackend`](../../crates/client-core/src/media/decoder/pool.rs) 的候选枚举、格式支持、打开和状态读取。共享的 `DecoderPool` 负责首帧候选选择、关键帧重配和失败回退。受容量限制的解码器可以通过 `Lease` 在重建期间保留占用。参考 [Windows 软件解码名额](../../src/media/decoder/mod.rs) 和 [Linux VA-API 与软件解码](../../apps/linux/src/media/decoder/linux.rs)。
+
+[帧通知接口](../../apps/desktop/viewer/decode_pipeline.rs) 将是否入队和如何唤醒呈现线程交给窗口。Windows 隐藏标签页时继续处理解码反馈，Linux 在视口挂接前允许首帧入队。[菜单选项](../../apps/desktop/viewer/stream_menu.rs) 由应用提供，包括支持的编码偏好、鼠标模式和麦克风入口。
 
 1. **解码切换。** 每路视频维护一份 [`DecoderCutoverState`](../../crates/client-core/src/media/decoder/stream.rs)。首次打开解码器时，`initial_geometry` 依次尝试可见尺寸、编码尺寸和启动提示尺寸。后续帧交给 `evaluate`，按返回值丢帧、请求关键帧或重置解码器。用 `token` 关联异步输出，更换解码实例时调用 `replace_instance`。参考 [桌面解码流程](../../apps/desktop/viewer/decode_pipeline.rs)。
 2. **排队和呈现。** 为本地解码帧实现 [`Picture`](../../crates/client-core/src/media/present_queue.rs)，返回 90 kHz 的 RTP 时间戳。创建 `PresentQueue::new(catch_up)`，通过 `set_refresh` 传入所在显示器的刷新率。低延迟模式启用追帧，影院模式调用 `set_catch_up(false)`。解码线程 `push` 后处理被替换的帧，呈现线程用 `take` 取帧。暂时不能显示时用 `restore` 还帧，实际显示成功后调用 `shown`。应用负责线程同步和纹理所有权。
@@ -241,7 +263,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 ### 网络配置和直连
 
-每份应用配置建立一个 [`NetworkProfile`](../../crates/client-core/src/transport/nat.rs)。`ConnectionPeer::network()` 返回 `&'static NetworkProfile`，可以用 `static LazyLock` 让同一配置下的会话和后台监视任务复用它。Windows 的[创建入口](../../apps/desktop/transport/nat/mod.rs)分别在用户进程和后台服务中运行，后台服务的设置仍通过原有管道管理。
+采用桌面入口时，复用 [连接池和关闭顺序](../../apps/desktop/controller/mod.rs)、[信令配置](../../apps/desktop/transport/signal.rs) 和[主控通道](../../apps/desktop/controller/channels.rs)。原生端提供网络路径标识、变化通知、局域网地址和设备信息。文件、转发、诊断服务都释放后，再关闭连接池。
+
+每份应用配置建立一个 [`NetworkProfile`](../../crates/client-core/src/transport/nat.rs)。`ConnectionPeer::network()` 返回 `&'static NetworkProfile`，可以用 `static LazyLock` 让同一配置下的会话和后台监视任务复用它。[桌面创建入口](../../apps/desktop/transport/nat/mod.rs) 由 Windows 和 Linux 复用。Windows 用户进程与后台服务各持有自己的实例，后台服务的设置仍通过原有管道管理。
 
 构造时传入配置目录读取函数和 IPv4 默认路由读取函数。后者是 `fn() -> Option<farwing_net::nat::Network>`，不能捕获局部变量。还没有路由探测实现时可以传 `|| None`，共享库会跳过 NAT 行为探测。
 
@@ -335,6 +359,8 @@ tokio-util = { version = "0.7", features = ["rt"] }
 2. 调用 `ChatService::start(client, runtime, frontend)`。窗口通过 `view()` 读取共享快照，通过 `set_focus`、`set_hidden` 和 `activity` 更新焦点、可见性与活跃状态。收到连接由另一端接管的通知后，等用户主动选择 `take_over()` 再恢复。退出账号时调用 `stop()`。
 3. [历史缓存](../../crates/client-core/src/features/chat/cache.rs) 可选。按服务器和账号隔离，每个频道保留最近 200 条。接入时提供保护和解保护字节的函数，无法安全保存时让 `cache()` 返回 `None`。应用在退出时清理缓存。参见 [Windows 的 DPAPI 适配](../../src/features/chat/cache.rs)。
 4. [消息列表](../../crates/client-core/src/features/chat/list.rs) 的 `Heights` 可以计算可见行范围。控件绘制、字体和纹理生命周期仍由应用管理。
+
+桌面聊天使用 [`Media`](../../apps/desktop/chat/mod.rs) 分别接入语音和图片粘贴。[Windows](../../src/application/app/view/chat/mod.rs) 提供两项能力，[Linux](../../apps/linux/src/application/linux/chat.rs) 当前仅提供文字交互和语音频道提示。提供图片来源后，聊天输入框仍会先检查当前频道的附件权限。
 
 ### 语音频道和私信通话
 
@@ -450,7 +476,7 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 `Presentation::open_switch_window` 默认在原窗口切换。Linux 使用新的观看窗口接管目标，等新画面可呈现后再关闭原窗口；连接失败或取消时保留原窗口。两种方式都由共享会话校验目标和权限。
 
-`LocalFiles::DownloadRoot` 表示一次传输持有的本机目录。历史记录保存路径，续传和清理通过 `resume_root` 重新打开它。Linux 保留目录文件描述符，Windows 使用路径并在写入期间持有目录锁。远端文件服务建连期间可浏览本地目录。
+主控下载和被控接收上传共用 `LocalFiles::DownloadRoot`。它表示一次传输持有的本机目录。历史记录只保存路径，续传和清理通过 `resume_root` 重新打开它。使用 [`resume_child`](../../crates/client-core/src/features/file_transfer/storage.rs) 检查规范化后的目标。只接受原目录或最初选中的直接子目录，包括自动重命名的目录。已删除时返回 `Ok(None)`，清理跳过，续传报错，不另建目录。Linux 保留目录文件描述符，Windows 使用路径并在写入期间持有目录锁。远端文件服务建连期间可浏览本地目录。[文件窗口](../../apps/desktop/file_transfer/window/mod.rs) 通过 `BrowserOptions` 获取本机默认目录、快捷入口、根目录编辑规则和标签布局。
 
 存储类接口有两点要照做：
 
@@ -467,13 +493,13 @@ Windows 的探测逻辑在 [`src/media/decoder/mod.rs`](../../src/media/decoder/
 
 - 协调同一设备的进程归属，启动与停止系统服务，验证本机通信对端身份并传递服务快照。
 
-- Win32 原始输入、钩子、焦点和按键采样、扫描码转换、输入法、光标捕获及快捷键文件监听。网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
+- Win32 原始输入、钩子、焦点和按键采样、扫描码转换、输入法、光标捕获、快捷键录制及保存时的进程间锁。网页端的映射在 [`server/web/src/lib/input.ts`](../../server/web/src/lib/input.ts)，消息定义见 [对端消息定义](../protocol/peer-messages.md)。
 - 剪贴板格式注册、系统通知、OLE 延迟读取与消息泵，以及拖放窗口、文件对象、选区图像、鼠标状态和原手势的系统操作。
-- 文件路径和目录句柄、临时文件提交、文件传输与端口转发的界面。
+- 文件路径和目录句柄、临时文件提交、文件与转发窗口的创建和焦点管理。
 - 本机解码能力和显示器探测、窗口呈现、网络变化通知、本地唤醒、升级提示与输入拦截、诊断日志脱敏与打包、保存目录选择。
 - 系统音频设备接线、按键状态、回声参考、本机摄像头与窗口采集、解码呈现。
-- 聊天、通话和设备选择界面，图片纹理、DPAPI 缓存保护、下载路径选择和麦克风试录。
-- 设备中心专用样式、系统字体、品牌素材、托盘和窗口循环，见 [`src/ui`](../../src/ui)。
+- 通话与共享选择界面、聊天文件选择、图片纹理、DPAPI 缓存保护、下载路径选择和麦克风试录。
+- 系统字体查找、任务栏图标、托盘和原生窗口循环，见 [`src/ui`](../../src/ui)。
 - 被控端的原生采集、显卡和编码器驱动、系统显示配置读写、虚拟屏幕驱动及恢复记录存储。输入注入、参与者提示和系统操作也由应用接入。
 
 ### 桌面窗口有哪些可以复用
@@ -515,7 +541,19 @@ cargo test --locked --manifest-path crates/ui/Cargo.toml --lib --test viewer
 cargo test --locked --manifest-path xtask/Cargo.toml --test rtc_sources
 ```
 
-在 Linux 上验证独立主控：
+在 Windows 上检查完整客户端以及精简角色。修改桌面控件时，单独检查 `device-center`，确认组件没有引入后台服务或驱动依赖。
+
+```sh
+cargo check --locked --lib --bins --tests
+cargo check --locked --lib --no-default-features --features controller
+cargo check --locked --lib --no-default-features --features device-center
+cargo check --locked --lib --no-default-features --features host
+cargo check --locked --lib --no-default-features --features publish
+cargo check --locked --lib --no-default-features --features controller,publish
+cargo fast-test --locked --lib --bin Farwing
+```
+
+在 Linux 上验证独立主控。
 
 ```sh
 cargo build --locked --manifest-path apps/linux/Cargo.toml --bin Farwing
@@ -535,7 +573,7 @@ cargo test --locked --manifest-path crates/client-core/Cargo.toml --all-features
 ## 9. 提交 PR
 
 - 基于 `next` 分支，一个 PR 只做一件事。
-- 共享库的改动和平台代码分开提交。仓库暂时没有 CI，共享库的改动要在 Windows 上复核，请尽量小，并说明改动的原因。
+- 共享库的改动和平台代码分开提交。对 `next` 的推送和 PR 会运行 [Linux 主控构建与测试](../../.github/workflows/linux.yml)。共享代码还要按改动范围在 Windows 上复核。
 - 平台 PR 不改 `vendor/`、`server/` 和 `crates/protocol` 里的线上类型。
 - 说明里写清楚：目标平台与架构、第 8 节的命令各自的结果、手动验证了哪些场景、哪些没有验证。
 - 提交信息用英文：一行标题，正文用完整的句子说明改了什么、为什么。
