@@ -1,4 +1,4 @@
-//! Keep the Windows network watcher alive while the shared NAT monitor runs.
+//! Keep the Linux network watcher alive while the shared NAT monitor runs.
 use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::platform::network;
 use crate::transport::NETWORK;

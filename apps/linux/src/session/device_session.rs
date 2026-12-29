@@ -1,9 +1,7 @@
-//! Profile credentials, hardware sampling and the optional resident owner.
+//! Linux credentials and hardware sampling for the shared registration runtime.
 use crate::account::auth::CredentialStores;
 use crate::account::reporting;
 use crate::account::server::{ProfileServer, ServerConfig};
-#[cfg(all(windows, feature = "host"))]
-use crate::platform::presence;
 use anyhow::Result;
 use farwing_client_core::account::registration::{Reply, Request, runtime};
 
@@ -27,7 +25,7 @@ pub(crate) struct DeviceRuntime {
 
 impl DeviceRuntime {
     pub(crate) fn start(stores: CredentialStores) -> Result<Self> {
-        let runtime = runtime::Runtime::start(stores.identities()?, Windows)?;
+        let runtime = runtime::Runtime::start(stores.identities()?, Linux)?;
         Ok(Self { stores, runtime })
     }
 
@@ -43,47 +41,12 @@ impl DeviceRuntime {
     }
 }
 
-impl DeviceHandle {
-    pub(crate) fn publishes_locally(&self) -> bool {
-        #[cfg(all(windows, feature = "host"))]
-        if presence::managed() {
-            return false;
-        }
-        true
-    }
-}
-
 #[derive(Clone, Copy)]
-struct Windows;
+struct Linux;
 
-impl runtime::Backend for Windows {
+impl runtime::Backend for Linux {
     fn server(&self) -> Result<ServerConfig> {
         ServerConfig::require()
-    }
-
-    #[cfg(feature = "host")]
-    async fn delegate_initialization(
-        &self,
-        force: bool,
-    ) -> Option<Result<crate::account::auth::NativeIdentity>> {
-        if presence::managed() {
-            Some(presence::initialize(force).await)
-        } else {
-            None
-        }
-    }
-
-    #[cfg(feature = "host")]
-    async fn delegate_change(&self, change: &runtime::Change) -> Option<Result<()>> {
-        if !presence::managed() {
-            return None;
-        }
-        Some(match change {
-            runtime::Change::Policy(value) => presence::set_policy(*value).await,
-            runtime::Change::Name { expected_id, value } => {
-                presence::set_device_name(expected_id.clone(), value.clone()).await
-            }
-        })
     }
 
     async fn register(&self, request: Request) -> Result<Reply> {

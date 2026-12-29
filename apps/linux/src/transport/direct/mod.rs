@@ -1,23 +1,8 @@
-//! Direct connections without the server (`docs/protocol/v2-design.md` §12).
-//!
-//! A host runs a small signalling endpoint ([`host`]): TLS over TCP, the
-//! realtime [`Envelope`]s length-prefixed, and a handshake that binds both
-//! device keys to the TLS channel. A controller connects to it with
-//! [`client`]; the session that follows is negotiated exactly as through the
-//! server. [`lan`] finds hosts on the local network; [`store`] keeps paired
-//! devices, the account's device list and the pairing code.
-
-#[cfg(feature = "controller")]
+//! Controller identity, LAN discovery and pairing for direct connections.
 pub(crate) mod client;
-#[cfg(all(windows, feature = "host"))]
-pub(crate) mod host;
 pub(crate) mod lan;
-#[cfg(all(windows, feature = "host"))]
-pub(crate) mod managed;
 pub(crate) mod store;
-pub(crate) use farwing_client_core::transport::direct::LocalDevice;
-#[cfg(feature = "controller")]
-pub(crate) use farwing_client_core::transport::direct::Target;
+pub(crate) use farwing_client_core::transport::direct::{LocalDevice, Target};
 
 use anyhow::Result;
 

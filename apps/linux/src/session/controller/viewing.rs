@@ -1,12 +1,8 @@
-//! Windows account and device ownership for shared viewing sessions.
+//! Linux account and device ownership for shared viewing sessions.
 use crate::account::client::AuthenticatedClient;
-use crate::session::presence::{self, PresenceMode};
 use anyhow::Result;
 use farwing_client_core::session::controller::viewing::ViewerClient;
-pub(crate) use farwing_client_core::session::controller::viewing::{
-    Presentation, SwitchRequest, VideoPlayer, ViewerTarget, ViewingRequest,
-    run_viewer_connection_owner,
-};
+use farwing_client_core::session::presence::ActivePresence;
 use farwing_client_core::transport::direct::LocalDevice;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -29,7 +25,7 @@ impl ViewerClient for AuthenticatedClient {
     }
 
     async fn run_presence(self: Arc<Self>, stop: CancellationToken, cancel: CancellationToken) {
-        presence::start_account(self, PresenceMode::current())
+        ActivePresence::start_account(self, crate::transport::signal::PROFILE)
             .run_viewer(stop, cancel)
             .await;
     }

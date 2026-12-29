@@ -47,22 +47,6 @@ pub(super) async fn connect(
     Ok(NativePeer::assemble(peer, native.expect("the channels were bound")))
 }
 
-impl NativeEndpoints {
-    pub(crate) fn native() -> Self {
-        crate::features::remote_input::use_platform_timer();
-        Self {
-            microphone: crate::media::microphone::Microphone::new(),
-            clipboard: crate::features::clipboard::Clipboard::new(),
-            drag_drop: crate::features::drag_drop::controller::Controller::new(
-                crate::features::drag_drop::Windows,
-            ),
-            files: Arc::new(crate::features::file_transfer::Transport::default()),
-            mouse: Default::default(),
-            audio: crate::media::audio::AudioPlayback::new(),
-        }
-    }
-}
-
 fn controller_hello() -> peer::Hello {
     let mut hello = peer::hello(&[
         feature::TOUCH,
@@ -96,7 +80,7 @@ fn bind(
         (*stream_control).clone(),
         control_messages,
         echo_responses,
-        Arc::new(stream_control.drag_drop().clone()),
+        Arc::new(()),
     );
     (bound, stream_control)
 }
@@ -104,13 +88,15 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::file_transfer::{Inbound, wire};
     use crate::features::port_mapping;
     use crate::protocol::host_event::encode_permissions;
     use crate::protocol::peer::channel as label;
+    use crate::transport::transfer::{Chunk, kind};
     use bytes::Bytes;
+    use farwing_client_core::features::file_transfer::{controller::Inbound, wire};
     use farwing_net::nat;
     use farwing_protocol::caps;
+    use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]

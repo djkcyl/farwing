@@ -589,20 +589,6 @@ impl Pairing {
                     &task_cancel,
                 )
                 .await?;
-                let previous = store::find_trusted(&host.public_key);
-                store::save_trusted(store::TrustedDevice {
-                    device_id: host.device_id,
-                    public_key: host.public_key,
-                    name: host.name.clone(),
-                    grants: previous
-                        .as_ref()
-                        .map_or_else(farwing_protocol::caps::all, |peer| peer.grants.clone()),
-                    trusted_at: previous
-                        .as_ref()
-                        .map_or_else(|| chrono::Utc::now().timestamp(), |peer| peer.trusted_at),
-                    last_seen: previous.as_ref().map_or(0, |peer| peer.last_seen),
-                    paired: true,
-                })?;
                 Ok(host.name)
             }
             .await;
