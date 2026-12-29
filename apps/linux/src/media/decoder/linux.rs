@@ -1,5 +1,5 @@
 use std::hash::{DefaultHasher, Hasher};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -9,10 +9,21 @@ use farwing_protocol::session;
 
 use super::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
 use crate::media::decode_api::{DecodeError, DecoderNotification};
-use crate::media::selection::{DecoderPreference, ProcessingMode};
+use crate::media::selection::DecoderPreference;
 use crate::media::video_color::{ColorMatrix, RenderColor};
 use crate::media::video_format::{VideoFormatSignature, parse_stream_format};
 use crate::media::{CodecPreference, ConnectionMediaProfile, VideoCodec};
+
+#[cfg(test)]
+macro_rules! fixture {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/media/decoder/fixtures/",
+            $name
+        ))
+    };
+}
 
 mod vaapi;
 
@@ -458,10 +469,6 @@ fn software_error(error: Error) -> DecodeError {
     }
 }
 
-pub(crate) fn prepare_native_decoder_support(_mode: ProcessingMode, _delay: Duration) {
-    // VA-API discovers render nodes on first use.
-}
-
 pub(crate) fn detect_native_decoder_support(
     profile: ConnectionMediaProfile,
 ) -> Result<Vec<session::Decoder>> {
@@ -513,7 +520,7 @@ mod tests {
     use super::*;
     use crate::media::decoder_pool::DecoderPool;
     use crate::media::decoder_result::{VideoDecodeResult, from_error};
-    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, selection::ProcessingMode};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -587,7 +594,7 @@ mod tests {
             .is_err()
         );
 
-        let au = include_bytes!("fixtures/matrix/h264_1920x1080.annexb");
+        let au = fixture!("matrix/h264_1920x1080.annexb");
         let format = parse_stream_format(VideoCodec::H264, au).unwrap();
         assert_eq!((format.coded_width, format.coded_height), (1920, 1088));
         let mut decoder = NativeVideoDecoder::open(
@@ -614,7 +621,7 @@ mod tests {
         assert!(uv.chunks_exact(2).all(|pair| pair == [96, 160]));
         assert!(decoder.poll().frames.is_empty());
 
-        let au = include_bytes!("fixtures/matrix/h264_444_1280x720.annexb");
+        let au = fixture!("matrix/h264_444_1280x720.annexb");
         let format = parse_stream_format(VideoCodec::H264, au).unwrap();
         assert_eq!(format.chroma_format_idc, 3);
         let mut parameters = Vec::new();
@@ -656,8 +663,8 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn software_av1_presents_visible_size_after_reset() {
-        use crate::media::av1;
         use farwing_codec::syntax::av1::visible;
+        use farwing_net::av1;
 
         let options = ConnectionMediaOptions {
             codec: CodecPreference::Av1,
@@ -677,7 +684,7 @@ mod tests {
             detect_native_decoder_support(profile).unwrap(),
             [nv12, session::Decoder { chroma444: true, ..nv12 }]
         );
-        let sdr_10_bit = include_bytes!("fixtures/matrix/av1_10_1280x720.obu");
+        let sdr_10_bit = fixture!("matrix/av1_10_1280x720.obu");
         let result = NativeVideoDecoder::open(
             VideoCodec::Av1,
             1280,
@@ -714,14 +721,14 @@ mod tests {
         );
         for (fixture, chroma, first_pixel, inner_pixel, last_pixel) in [
             (
-                include_bytes!("fixtures/matrix/av1_8_1280x720.obu").as_slice(),
+                fixture!("matrix/av1_8_1280x720.obu").as_slice(),
                 1,
                 [64, 64, 64, 255],
                 [192, 192, 192, 255],
                 [64, 64, 64, 255],
             ),
             (
-                include_bytes!("fixtures/matrix/av1_444_8_1280x720.obu").as_slice(),
+                fixture!("matrix/av1_444_8_1280x720.obu").as_slice(),
                 3,
                 [13, 109, 0, 255],
                 [141, 237, 95, 255],
@@ -835,8 +842,8 @@ mod tests {
     }
 
     fn check_h264_resize_and_reset(preference: DecoderPreference) {
-        const SMALL: &[u8] = include_bytes!("fixtures/h264.annexb");
-        const LARGE: &[u8] = include_bytes!("fixtures/h264_resize.annexb");
+        const SMALL: &[u8] = fixture!("h264.annexb");
+        const LARGE: &[u8] = fixture!("h264_resize.annexb");
         // Annex-B SPS/PPS seed each decoder. The first picture uses only the
         // VCL NALs through the next frame's AUD, without in-band parameters.
         let small = &SMALL[666..4647];
@@ -953,12 +960,12 @@ mod tests {
             (
                 1920,
                 1080,
-                include_bytes!("fixtures/matrix/h264_1920x1080.annexb").as_slice(),
+                fixture!("matrix/h264_1920x1080.annexb").as_slice(),
             ),
             (
                 3840,
                 2160,
-                include_bytes!("fixtures/matrix/h264_3840x2160.annexb").as_slice(),
+                fixture!("matrix/h264_3840x2160.annexb").as_slice(),
             ),
         ] {
             if width > cap.width || height > cap.height {

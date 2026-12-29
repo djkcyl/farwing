@@ -1,25 +1,9 @@
-#[cfg(windows)]
-pub(crate) mod diagnostics;
-#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(windows)]
-mod windows;
 
-#[cfg(target_os = "linux")]
 pub(crate) use linux::{
     CpuVideoFrame as RenderSurface, DecoderCandidate, NativeVideoDecoder, PlaybackTarget,
-    codec_preferences, detect_native_decoder_support, preferred_candidates,
-    prepare_native_decoder_support, supports,
+    codec_preferences, detect_native_decoder_support, preferred_candidates, supports,
 };
-#[cfg(windows)]
-pub(crate) use windows::{
-    NativeVideoDecoder, PROBE_SIZES, PlaybackTarget, RenderSurface, detect_native_decoder_support,
-    prepare_native_decoder_support, software_slot,
-};
-#[cfg(windows)]
-pub(super) use windows::preferred_candidates;
-#[cfg(windows)]
-pub(super) use farwing_client_core::media::decoder::{DecoderCandidate, supports};
 
 pub(crate) enum Picture {
     Surface(RenderSurface),

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn real_1080p_sps_crops_macroblock_padding() {
-    let data = include_bytes!("../../fixtures/matrix/h264_1920x1080.annexb");
+    let data = fixture!("matrix/h264_1920x1080.annexb");
     let sps = AnnexBSplitter::new(data)
         .find(|nal| nal[0] & 31 == 7)
         .unwrap();
@@ -52,8 +52,8 @@ fn crop_keeps_left_and_top_origin_and_rejects_invalid_sizes() {
 #[test]
 #[ignore = "requires a DRM render node with H.264 VA-API decoding"]
 fn vaapi_canceled_parameter_au_does_not_replace_seed() {
-    let small = include_bytes!("../../fixtures/h264.annexb");
-    let large = include_bytes!("../../fixtures/h264_resize.annexb");
+    let small = fixture!("h264.annexb");
+    let large = fixture!("h264_resize.annexb");
     let mut session = Session::open(256, 256, Bytes::from_static(&small[6..45])).unwrap();
     let cancel = AtomicBool::new(true);
     assert_eq!(
