@@ -103,6 +103,7 @@ impl StreamControlHandle {
                 );
             }
             state.topology.disconnect();
+            state.arm_super_screen_restore();
             state
                 .display_changes
                 .cancel_all(t().features.stream_display_disconnected_unconfirmed);
@@ -167,6 +168,8 @@ impl StreamControlHandle {
         }
         state.viewing_enabled = enabled;
         if !enabled {
+            state.desktop_viewing = false;
+            state.topology.status.restore_pending = false;
             state.restore_input_pending = false;
             self.disable_microphone_locked(&mut state);
             self.endpoints.clipboard.suspend();
@@ -247,7 +250,7 @@ impl StreamControlHandle {
             // request left, or nothing.
             match received.body {
                 Some(SessionBody::Displays(list)) => {
-                    super::display_settings::apply_displays(&mut state, list);
+                    super::display_settings::apply_displays(self, &mut state, list);
                     self.protocol_changed.notify_waiters();
                 }
                 Some(SessionBody::Stream(stream)) => apply_stream_state(&mut state, stream),
@@ -273,7 +276,7 @@ impl StreamControlHandle {
             }
             SessionBody::Stream(stream) => apply_stream_state(&mut state, stream),
             SessionBody::Displays(list) => {
-                super::display_settings::apply_displays(&mut state, list);
+                super::display_settings::apply_displays(self, &mut state, list);
                 self.protocol_changed.notify_waiters();
             }
             SessionBody::Cameras(list) => state.cameras.list = list.cameras,

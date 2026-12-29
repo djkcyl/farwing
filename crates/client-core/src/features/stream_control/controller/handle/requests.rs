@@ -76,7 +76,11 @@ impl StreamControlHandle {
                 let _ = caller.send(text());
             }
             Waiting::Display(screen) => state.display_changes.settle(screen, text().err()),
-            Waiting::Topology => self.topology_settled(state, text()),
+            Waiting::Topology => {
+                if state.topology.status.sequence.map(super::wire::request_id) == Some(id) {
+                    self.topology_settled(state, text());
+                }
+            }
             Waiting::Stream {
                 settings,
                 persist,

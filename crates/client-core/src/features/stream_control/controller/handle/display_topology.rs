@@ -1,8 +1,11 @@
-//! Explicit remote display topology actions; ordinary capture settings remain independent.
+//! Remote display topology actions; ordinary capture settings remain independent.
 use super::requests::Waiting;
 use super::wire::{DisplayKind, DisplayOp, DisplayRequest, SessionBody};
 use super::*;
 use crate::account::feature_ability::Feature;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayTopologyAction {
@@ -69,6 +72,8 @@ pub struct DisplayTopologySupport {
 
 #[derive(Clone, Debug, Default)]
 pub struct DisplayTopologyStatus {
+    /// The desktop player must supply its current monitor size for this view.
+    pub restore_pending: bool,
     /// Names the operation (a new one, a new number).
     pub sequence: Option<i64>,
     pub origin_screen: i32,
@@ -192,6 +197,13 @@ impl DisplayTopology {
     }
 }
 
+impl StreamControlState {
+    pub(super) fn arm_super_screen_restore(&mut self) {
+        self.topology.status.restore_pending = self.desktop_viewing
+            && self.device_preferences.remembered_super_screen == Some(true);
+    }
+}
+
 pub(super) fn support(state: &StreamControlState) -> DisplayTopologySupport {
     let available = display_settings::supported(state)
         && state.peer_supports(crate::protocol::peer::feature::DISPLAY_VIRTUAL);
@@ -288,11 +300,66 @@ impl StreamControlHandle {
                 })
     }
 
+    pub fn set_remember_super_screen(&self, enabled: bool) {
+        let mut state = lock(&self.shared);
+        if enabled == state.device_preferences.remembered_super_screen.is_some() {
+            return;
+        }
+        state.topology.status.restore_pending = false;
+        state.device_preferences.remembered_super_screen = enabled.then(|| {
+            state.viewer.screens.iter().any(|s| s.display.kind == DisplayKind::Exclusive)
+        });
+        self.publish_device_preferences(&mut state);
+    }
+
+    // A data connection can outlive the viewer and later serve a different playback mode.
+    pub(crate) fn begin_video(&self, profile: crate::media::ConnectionMediaProfile) {
+        let mut state = lock(&self.shared);
+        state.desktop_viewing = !profile.camera_only && !profile.audio_only && !profile.headless;
+        state.arm_super_screen_restore();
+    }
+
+    /// Consume the user's opt-in once for the whole viewer, not once per window.
+    pub fn restore_super_screen(&self, origin: i32, width: u32, height: u32, dpi: u32) -> Result<()> {
+        let mut state = lock(&self.shared);
+        if !state.topology.status.restore_pending
+            || !state.viewing_enabled
+            || state.viewer.first_screen().is_none()
+            || !state.viewer.screens.iter().any(|s| s.id == origin && !s.display.is_camera())
+        {
+            return Ok(());
+        }
+        let Some(grants) = state.viewer.handshake.grants() else {
+            return Ok(());
+        };
+        use farwing_protocol::caps;
+        let permitted = [caps::VIEW, caps::CONTROL]
+            .into_iter()
+            .all(|required| grants.iter().any(|cap| cap == required));
+        state.topology.status.restore_pending = false;
+        if !permitted || !support(&state).enter || state.topology.status.pending {
+            return Ok(());
+        }
+        self.apply_topology_locked(
+            &mut state,
+            origin,
+            DisplayTopologyAction::Enter { width, height, dpi },
+        )
+    }
+
     /// Caller has shown the specific topology effect and received explicit confirmation.
     pub fn apply_display_topology(&self, origin: i32, action: DisplayTopologyAction) -> Result<()> {
-        let mut state = lock(&self.shared);
-        ensure_ready(&state)?;
-        let capabilities = support(&state);
+        self.apply_topology_locked(&mut lock(&self.shared), origin, action)
+    }
+
+    fn apply_topology_locked(
+        &self,
+        state: &mut StreamControlState,
+        origin: i32,
+        action: DisplayTopologyAction,
+    ) -> Result<()> {
+        ensure_ready(state)?;
+        let capabilities = support(state);
         anyhow::ensure!(
             capabilities.resolution_conversion,
             "{}",
@@ -403,14 +470,14 @@ impl StreamControlHandle {
                     ..state.settings
                 };
                 let old = state.settings.frame_rate;
-                let fps_sequence = self.apply_settings_locked(&mut state, settings)?;
+                let fps_sequence = self.apply_settings_locked(state, settings)?;
                 rollback = Some((old, settings.frame_rate, fps_sequence));
                 op
             }
         };
         state.mouse.pause_layout();
         let sequence = self.send_request(
-            &mut state,
+            state,
             SessionBody::Display(DisplayRequest { op: Some(op) }),
             Waiting::Topology,
             display_settings::DISPLAY_REQUEST_TIMEOUT,
@@ -432,9 +499,28 @@ impl StreamControlHandle {
                 ..Default::default()
             },
         };
-        tracing::info!(?action, origin, "explicit display topology operation sent");
+        tracing::info!(?action, origin, "display topology operation sent");
         self.endpoints.mouse.repaint();
         Ok(())
+    }
+
+    /// A successful answer and the resulting display list can arrive in either order.
+    /// An unsolicited layout change (including host cleanup) is not a user choice.
+    pub(super) fn observe_topology(&self, state: &mut StreamControlState) {
+        let reported = state.topology.status.reported;
+        state.topology.observe(&state.viewer.screens);
+        let status = &state.topology.status;
+        if !reported && status.reported
+            && let Some(action) = status.action
+            && action.global()
+            && let Some(enabled) = &mut state.device_preferences.remembered_super_screen
+        {
+            let active = action != DisplayTopologyAction::Exit;
+            if *enabled != active {
+                *enabled = active;
+                self.publish_device_preferences(state);
+            }
+        }
     }
 
     /// The host answered the topology operation.
@@ -454,8 +540,7 @@ impl StreamControlHandle {
                     state.topology.status.message =
                         t().features.stream_waiting_display_state.into();
                 }
-                let screens = state.viewer.screens.clone();
-                state.topology.observe(&screens);
+                self.observe_topology(state);
             }
             Err(error) => {
                 state.topology.status.pending = false;

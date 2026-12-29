@@ -394,6 +394,7 @@ impl<P: ConnectionPeer> ControllerConnection<P> {
         let video = self.select_video_track(camera).await?;
         let (codec, index) = video_format(&video)?;
         self.session_peer().set_stream_video_stream(codec, index);
+        self.stream_control_handle().begin_video(self.profile);
         let performance = self.performance_monitor().for_video_track(index as u64);
         let name = match codec {
             VideoCodec::H264 => "H.264/AVC",

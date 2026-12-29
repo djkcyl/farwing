@@ -307,6 +307,15 @@ mod tests {
         let store = ViewingSettingsStore::new(&dir, "user", DEVICE)?;
         assert!(store.load().await?.is_none());
         assert!(store.load_audio().await?.is_none());
+        assert_eq!(store.load_device().await?.remembered_super_screen, None);
+        let legacy: DevicePreferences = serde_json::from_str(r#"{"cinema":true}"#)?;
+        assert_eq!(legacy.remembered_super_screen, None);
+        assert!(serde_json::to_value(legacy)?.get("remembered_super_screen").is_none());
+        for value in [false, true] {
+            let preferences = DevicePreferences { remembered_super_screen: Some(value), ..legacy };
+            store.save_device(preferences).await?;
+            assert_eq!(store.load_device().await?, preferences);
+        }
         store.save_audio(AudioSettings { volume: 60, muted: true }).await?;
         let audio = store.load_audio().await?.expect("saved");
         assert_eq!((audio.volume, audio.muted), (60, true));
@@ -317,6 +326,10 @@ mod tests {
         // Another account has its own file.
         let other = ViewingSettingsStore::new(&dir, "other", DEVICE)?;
         assert!(other.load_audio().await?.is_none());
+        assert_eq!(other.load_device().await?.remembered_super_screen, None);
+        let second = ViewingSettingsStore::new(&dir, "user", "a2b3c4d5e6f7g2h4")?;
+        assert_eq!(second.load_device().await?.remembered_super_screen, None);
+        assert_eq!(store.load_device().await?.remembered_super_screen, Some(true));
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
