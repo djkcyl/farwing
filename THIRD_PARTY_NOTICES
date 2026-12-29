@@ -33,7 +33,7 @@ Linux VA-API bindings:
 vendor/libva-sys/ contains allowlisted Rust ABI declarations generated from
 Intel libva 2.24.1 va.h and va_drm.h. Their MIT notices are retained in
 vendor/libva-sys/LICENSE; see generate.sh there for regeneration.
-The Linux build generates additional HEVC decode structures from
+The Linux build generates additional HEVC and AV1 decode structures from
 the system libva headers (Intel Corporation, MIT) using rust-bindgen.
 Source: https://github.com/intel/libva/tree/2.24.1
 libva, libva-drm and GPU drivers are loaded from the system, not bundled.
@@ -48,7 +48,8 @@ Source: https://github.com/kixelated/goog_cc
 FFmpeg-derived Rust decoding and DXVA parameter implementations:
 LGPL-2.1-or-later.
 Principal locations: crates/codec/kernels/h264/, crates/codec/src/syntax/hevc.rs,
-src/platform/windows/decoder/rust_dxva/ and apps/linux/src/media/decoder/linux/vaapi/hevc/.
+src/platform/windows/decoder/rust_dxva/ and the HEVC and AV1 parameter
+implementations under apps/linux/src/media/decoder/linux/vaapi/.
 Retained original author attributions include Michael Niedermayer, Loren
 Merritt, Daniel Kang, Laurent Aimar, and Hendrik Leppkes. File-specific
 sources and attributions must also be preserved. Rust ports, SIMD

@@ -349,7 +349,7 @@ impl NativeVideoDecoder {
                         picture: Picture::Surface(CpuVideoFrame {
                             width: frame.width,
                             height: frame.height,
-                            coded_width: frame.width,
+                            coded_width: frame.width.next_multiple_of(2),
                             coded_height: frame.height,
                             pixels: CpuPixels::Nv12(frame.data.into()),
                         }),
@@ -455,7 +455,7 @@ pub(crate) fn detect_native_decoder_support(
                 width,
                 height,
                 hardware: true,
-                av1_visible_size: false,
+                av1_visible_size: codec == VideoCodec::Av1,
             });
         }
         if profile.decoder.mode.software() {
@@ -549,17 +549,6 @@ mod tests {
             })
             .is_err()
         );
-        assert!(
-            detect_native_decoder_support(ConnectionMediaProfile {
-                codec: CodecPreference::Av1,
-                decoder: DecoderPreference {
-                    mode: ProcessingMode::Hardware,
-                    ..profile.decoder
-                },
-                ..profile
-            })
-            .is_err()
-        );
 
         let au = fixture!("matrix/h264_1920x1080.annexb");
         let format = parse_stream_format(VideoCodec::H264, au).unwrap();
@@ -635,6 +624,7 @@ mod tests {
 
         let options = ConnectionMediaOptions {
             codec: CodecPreference::Av1,
+            decoder: DecoderPreference::from_hardware(false),
             ..ConnectionMediaOptions::default()
         };
         let profile = options.resolve(LocalDisplayInfo::FALLBACK).unwrap();
@@ -651,6 +641,20 @@ mod tests {
             detect_native_decoder_support(profile).unwrap(),
             [nv12, session::Decoder { chroma444: true, ..nv12 }]
         );
+        // AV1 Profile 0 hardware must not claim a 4:4:4 stream, even when present.
+        let full_chroma = fixture!("matrix/av1_444_8_1280x720.obu");
+        let fallback = NativeVideoDecoder::open(
+            VideoCodec::Av1,
+            1280,
+            720,
+            60,
+            DecoderPreference::default(),
+            av1::parameters(full_chroma).unwrap(),
+            &PlaybackTarget::default(),
+        )
+        .unwrap();
+        assert!(fallback.is_software());
+        drop(fallback);
         let sdr_10_bit = fixture!("matrix/av1_10_1280x720.obu");
         let result = NativeVideoDecoder::open(
             VideoCodec::Av1,
@@ -774,7 +778,7 @@ mod tests {
             32,
             32,
             30,
-            DecoderPreference::default(),
+            DecoderPreference::from_hardware(false),
             Bytes::new(),
             &PlaybackTarget::default(),
         )
@@ -893,6 +897,62 @@ mod tests {
         assert!(recovered.replaced);
         assert_eq!(recovered.result, None);
         assert!(pool.decoder().is_some());
+    }
+
+    #[test]
+    #[ignore = "requires a DRM render node with AV1 Profile 0 VA-API decoding"]
+    fn vaapi_av1_preserves_visible_geometry_and_resets_references() {
+        use farwing_codec::syntax::av1::visible;
+        let options = ConnectionMediaOptions {
+            codec: CodecPreference::Av1,
+            decoder: DecoderPreference {
+                mode: ProcessingMode::Hardware,
+                gpu: None,
+            },
+            ..Default::default()
+        };
+        let profile = options.resolve(LocalDisplayInfo::FALLBACK).unwrap();
+        let caps = detect_native_decoder_support(profile).unwrap();
+        assert!(matches!(
+            caps.as_slice(),
+            [session::Decoder {
+                codec: session::Codec::Av1,
+                hardware: true,
+                chroma444: false,
+                bit10: false,
+                av1_visible_size: true,
+                ..
+            }]
+        ));
+
+        let au = visible::declare(fixture!("matrix/av1_8_1280x720.obu").to_vec(), (1269, 715));
+        let mut decoder = NativeVideoDecoder::open(
+            VideoCodec::Av1,
+            1269,
+            715,
+            60,
+            options.decoder,
+            farwing_net::av1::parameters(&au).unwrap(),
+            &PlaybackTarget::default(),
+        )
+        .unwrap();
+        assert_eq!(decoder.candidate(), DecoderCandidate::Vaapi);
+        let first = take_picture(decoder.push(&au, 1), 1);
+        assert_eq!(first.size(), (1269, 715));
+        let rgba = first.rgba(RenderColor::default()).unwrap();
+        assert_rgba_pixel(&rgba, 1269, 639, 359, [192, 192, 192, 255]);
+        assert_rgba_pixel(&rgba, 1269, 1268, 714, [64, 64, 64, 255]);
+        decoder.reset_for_keyframe().unwrap();
+        let frame = farwing_net::av1::units(&au)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|unit| unit.kind == 6)
+            .unwrap();
+        let recovered = take_picture(decoder.push(frame.bytes, 2), 2);
+        assert_eq!(
+            first.luma_hash(1269, 715).unwrap(),
+            recovered.luma_hash(1269, 715).unwrap()
+        );
     }
 
     #[test]

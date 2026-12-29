@@ -19,6 +19,7 @@ pub(super) const H264: [VAProfile::Type; 4] = [
     VAProfile::VAProfileH264Baseline,
 ];
 pub(super) const HEVC: [VAProfile::Type; 1] = [VAProfile::VAProfileHEVCMain];
+pub(super) const AV1: [VAProfile::Type; 1] = [VAProfile::VAProfileAV1Profile0];
 
 // Keep the same 4K surface budget as H.264, including coded padding.
 const CODED_LIMIT: (u32, u32) = (4096, 2304);
@@ -201,6 +202,7 @@ fn discover() -> Vec<Capability> {
         for profile in H264
             .into_iter()
             .chain(HEVC)
+            .chain(AV1)
             .filter(|profile| profiles.contains(profile))
         {
             let Some(limits) = display.limits(profile) else {
@@ -246,7 +248,7 @@ pub(crate) fn max_size(codec: VideoCodec) -> Option<(u32, u32)> {
     let profiles: &[VAProfile::Type] = match codec {
         VideoCodec::H264 => &H264,
         VideoCodec::H265 => &HEVC,
-        VideoCodec::Av1 => return None,
+        VideoCodec::Av1 => &AV1,
     };
     CAPABILITIES
         .iter()
@@ -267,6 +269,11 @@ pub(super) enum Parameters<'a> {
         &'a abi::VAPictureParameterBufferHEVC,
         Option<&'a abi::VAIQMatrixBufferHEVC>,
         &'a [(abi::VASliceParameterBufferHEVC, &'a [u8])],
+    ),
+    Av1(
+        &'a abi::VADecPictureParameterBufferAV1,
+        &'a [abi::VASliceParameterBufferAV1],
+        &'a [u8],
     ),
 }
 
@@ -428,6 +435,10 @@ impl Pool {
                 for (control, nal) in slices {
                     buffers.slices(std::slice::from_ref(control), nal)?;
                 }
+            }
+            Parameters::Av1(picture, tiles, bytes) => {
+                buffers.push(VAPictureParameterBufferType, std::slice::from_ref(picture))?;
+                buffers.slices(tiles, bytes)?;
             }
         }
         check_cancel(cancel)?;

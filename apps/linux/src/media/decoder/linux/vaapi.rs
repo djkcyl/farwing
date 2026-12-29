@@ -1,4 +1,5 @@
 //! VA-API VLD sessions sharing one DRM inventory and owned NV12 readback.
+mod av1;
 mod display;
 mod h264;
 mod hevc;
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) struct Frame {
     pub(super) width: u32,
     pub(super) height: u32,
-    /// Tight NV12: all luma rows followed by the interleaved UV rows.
+    /// NV12: luma followed by UV, both with the visible width rounded up to a pair.
     pub(super) data: Vec<u8>,
 }
 
@@ -31,6 +32,7 @@ pub(super) use display::max_size;
 pub(super) enum Session {
     H264(Box<h264::Session>),
     Hevc(Box<hevc::Session>),
+    Av1(Box<av1::Session>),
 }
 
 impl Session {
@@ -45,7 +47,9 @@ impl Session {
                 width, height, parameters,
             )?))),
             VideoCodec::H265 => Ok(Self::Hevc(Box::new(hevc::Session::open(parameters)?))),
-            VideoCodec::Av1 => Err(DecodeError::Unsupported),
+            VideoCodec::Av1 => Ok(Self::Av1(Box::new(av1::Session::open(
+                width, height, parameters,
+            )?))),
         }
     }
 
@@ -53,6 +57,7 @@ impl Session {
         match self {
             Self::H264(session) => session.reset(),
             Self::Hevc(session) => session.reset(),
+            Self::Av1(session) => session.reset(),
         }
     }
 
@@ -64,6 +69,7 @@ impl Session {
         match self {
             Self::H264(session) => session.decode(data, cancel),
             Self::Hevc(session) => session.decode(data, cancel),
+            Self::Av1(session) => session.decode(data, cancel),
         }
     }
 }
