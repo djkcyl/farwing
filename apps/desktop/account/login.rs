@@ -9,9 +9,6 @@ use farwing_client_core::account::login;
 
 pub use login::{Credentials, LoginOutcome, LoginProgress};
 pub(crate) use login::LoginCommitGate;
-#[cfg(windows)]
-#[cfg(feature = "desktop")]
-pub(crate) use login::error_message;
 pub(crate) type PreparedLogin = login::PreparedLogin<KeyringSessionStore>;
 
 /// Command-line login: prompts for anything not given on the command line.

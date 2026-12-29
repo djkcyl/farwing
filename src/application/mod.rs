@@ -4,8 +4,7 @@
 pub mod app;
 pub mod cli;
 #[cfg(feature = "controller")]
-#[path = "../../apps/desktop/device_status.rs"]
-mod device_status;
+use crate::desktop::device_status;
 #[cfg(feature = "controller")]
 pub(crate) mod dev_input;
 #[cfg(all(feature = "controller", feature = "publish"))]
@@ -20,8 +19,7 @@ pub mod viewer;
 #[cfg(feature = "controller")]
 pub(crate) mod viewer_shortcuts;
 #[cfg(feature = "controller")]
-#[path = "../../apps/desktop/wallpaper/mod.rs"]
-pub(crate) mod wallpaper;
+pub(crate) use crate::desktop::wallpaper;
 
 #[cfg(feature = "desktop")]
 mod windows;

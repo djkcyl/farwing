@@ -5,8 +5,7 @@ mod center;
 mod cli;
 #[path = "linux/chat.rs"]
 mod chat;
-#[path = "../../../desktop/device_status.rs"]
-mod device_status;
+use crate::desktop::device_status;
 #[path = "linux/device_switch.rs"]
 mod device_switch;
 #[path = "linux/joins.rs"]
@@ -25,8 +24,7 @@ pub(crate) mod viewer_shortcuts;
 pub(crate) mod viewer;
 #[path = "linux/viewers.rs"]
 mod viewers;
-#[path = "../../../desktop/wallpaper/mod.rs"]
-pub(crate) mod wallpaper;
+pub(crate) use crate::desktop::wallpaper;
 
 use crate::account::api::{DeviceInfo, DeviceList};
 use crate::account::client::{AuthenticatedClient, NoSavedSession};

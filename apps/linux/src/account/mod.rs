@@ -3,13 +3,8 @@
 pub use farwing_client_core::account::{api, assist, compat};
 pub(crate) use farwing_client_core::account::{device_change, feature_ability, power, session_restore};
 
-#[path = "../../../desktop/account/auth/mod.rs"]
-pub mod auth;
-#[path = "../../../desktop/account/client.rs"]
-pub mod client;
-#[path = "../../../desktop/account/login.rs"]
-pub mod login;
-#[path = "../../../desktop/account/reporting.rs"]
-pub(crate) mod reporting;
-#[path = "../../../desktop/account/server.rs"]
-pub mod server;
+pub use crate::desktop::account::{auth, client, login, server};
+pub(crate) use crate::desktop::account::reporting;
+
+// This controller reports its device facts at registration only.
+pub(crate) const PUBLISH: Option<client::Publish> = None;

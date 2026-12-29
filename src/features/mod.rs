@@ -17,8 +17,7 @@ pub(crate) mod port_mapping;
 #[cfg(feature = "controller")]
 pub(crate) mod remote_input;
 #[cfg(feature = "controller")]
-#[path = "../../apps/desktop/remote_upgrade.rs"]
-pub(crate) mod remote_upgrade;
+pub(crate) use crate::desktop::remote_upgrade;
 pub mod stream_control;
 #[cfg(feature = "controller")]
 pub(crate) mod viewing_settings;

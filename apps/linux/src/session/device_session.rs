@@ -1,50 +1,14 @@
 //! Linux credentials and hardware sampling for the shared registration runtime.
-use crate::account::auth::CredentialStores;
+pub(crate) use crate::desktop::account::device::{DeviceHandle, DeviceRuntime};
 use crate::account::reporting;
 use crate::account::server::{ProfileServer, ServerConfig};
 use anyhow::Result;
 use farwing_client_core::account::registration::{Reply, Request, runtime};
 
-#[derive(Clone)]
-pub(crate) struct DeviceHandle {
-    pub(crate) stores: CredentialStores,
-    queue: runtime::Handle,
-}
-
-impl std::ops::Deref for DeviceHandle {
-    type Target = runtime::Handle;
-    fn deref(&self) -> &Self::Target {
-        &self.queue
-    }
-}
-
-pub(crate) struct DeviceRuntime {
-    stores: CredentialStores,
-    runtime: runtime::Runtime,
-}
-
-impl DeviceRuntime {
-    pub(crate) fn start(stores: CredentialStores) -> Result<Self> {
-        let runtime = runtime::Runtime::start(stores.identities()?, Linux)?;
-        Ok(Self { stores, runtime })
-    }
-
-    pub(crate) fn handle(&self) -> DeviceHandle {
-        DeviceHandle {
-            stores: self.stores.clone(),
-            queue: self.runtime.handle(),
-        }
-    }
-
-    pub(crate) async fn close(self) {
-        self.runtime.close().await;
-    }
-}
-
 #[derive(Clone, Copy)]
-struct Linux;
+pub(crate) struct Registration;
 
-impl runtime::Backend for Linux {
+impl runtime::Backend for Registration {
     fn server(&self) -> Result<ServerConfig> {
         ServerConfig::require()
     }

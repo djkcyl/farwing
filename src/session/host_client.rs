@@ -126,6 +126,37 @@ impl HostClient {
     }
 }
 
+impl AuthenticatedClient {
+    /// Cache the friends' devices that may control this one, for admitting
+    /// them on direct connections (`docs/access-model.md` §2.2).
+    async fn refresh_friend_access(&self) -> Result<()> {
+        if self.is_guest() {
+            anyhow::bail!("{}", t().common.signed_out);
+        }
+        let list = self
+            .request_waiting(|api| async move { api.friend_access().await })
+            .await?;
+        let devices = list
+            .devices
+            .into_iter()
+            .map(|d| crate::transport::direct::store::FriendDevice {
+                device_id: d.device_id,
+                public_key: d.public_key,
+                alias: d.alias,
+                user_id: d.user_id,
+                nickname: d.nickname,
+                grants: d.grants,
+            })
+            .collect();
+        crate::transport::direct::store::save_friend_devices(
+            self.user_id(),
+            &crate::transport::direct::local_device()?.identity.device_id,
+            devices,
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

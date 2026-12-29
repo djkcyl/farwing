@@ -639,7 +639,7 @@ pub(super) async fn gui_worker_loop(
                                 let _ = progress.send(event);
                             })
                             .await
-                            .map_err(|error| anyhow!(login::error_message(&error)))
+                            .map_err(|error| anyhow!(farwing_client_core::account::login::error_message(&error)))
                         }),
                     });
                 }

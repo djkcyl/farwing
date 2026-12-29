@@ -46,7 +46,7 @@ pub(crate) fn connection_status(device: &DeviceInfo, controller: &str) -> Device
     resolve(device, Some(controller), None, false, false)
 }
 
-pub(super) fn resolve(
+pub(crate) fn resolve(
     device: &DeviceInfo,
     controller: Option<&str>,
     viewer: Option<bool>,

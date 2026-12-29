@@ -1,47 +1,11 @@
 //! Profile credentials, hardware sampling and the optional resident owner.
-use crate::account::auth::CredentialStores;
+pub(crate) use crate::desktop::account::device::{DeviceHandle, DeviceRuntime};
 use crate::account::reporting;
 use crate::account::server::{ProfileServer, ServerConfig};
 #[cfg(feature = "host")]
 use crate::platform::presence;
 use anyhow::Result;
 use farwing_client_core::account::registration::{Reply, Request, runtime};
-
-#[derive(Clone)]
-pub(crate) struct DeviceHandle {
-    pub(crate) stores: CredentialStores,
-    queue: runtime::Handle,
-}
-
-impl std::ops::Deref for DeviceHandle {
-    type Target = runtime::Handle;
-    fn deref(&self) -> &Self::Target {
-        &self.queue
-    }
-}
-
-pub(crate) struct DeviceRuntime {
-    stores: CredentialStores,
-    runtime: runtime::Runtime,
-}
-
-impl DeviceRuntime {
-    pub(crate) fn start(stores: CredentialStores) -> Result<Self> {
-        let runtime = runtime::Runtime::start(stores.identities()?, Windows)?;
-        Ok(Self { stores, runtime })
-    }
-
-    pub(crate) fn handle(&self) -> DeviceHandle {
-        DeviceHandle {
-            stores: self.stores.clone(),
-            queue: self.runtime.handle(),
-        }
-    }
-
-    pub(crate) async fn close(self) {
-        self.runtime.close().await;
-    }
-}
 
 impl DeviceHandle {
     pub(crate) fn publishes_locally(&self) -> bool {
@@ -54,9 +18,9 @@ impl DeviceHandle {
 }
 
 #[derive(Clone, Copy)]
-struct Windows;
+pub(crate) struct Registration;
 
-impl runtime::Backend for Windows {
+impl runtime::Backend for Registration {
     fn server(&self) -> Result<ServerConfig> {
         ServerConfig::require()
     }

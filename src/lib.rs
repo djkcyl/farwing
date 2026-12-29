@@ -28,8 +28,9 @@ pub mod account;
 pub mod application;
 pub mod diagnostics;
 pub mod features;
-#[path = "../apps/desktop/i18n/mod.rs"]
-pub mod i18n;
+#[path = "../apps/desktop/mod.rs"]
+mod desktop;
+pub use desktop::i18n;
 pub mod media;
 pub use farwing_client_core::protocol;
 pub mod session;
