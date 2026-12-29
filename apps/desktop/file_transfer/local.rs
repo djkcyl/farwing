@@ -1,8 +1,5 @@
 //! Desktop filesystem implementation for FILE v2 controller and host tasks.
-use super::{
-    model::{FileEntry, FileInfo, PartialFile},
-    native, storage,
-};
+use super::{self as storage, FileEntry, FileInfo, PartialFile, native};
 use anyhow::Result;
 use farwing_client_core::features::file_transfer::{
     plan::Holding,
@@ -14,7 +11,11 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct NativeFiles;
+#[cfg(feature = "controller")]
+#[path = "service.rs"]
+pub(crate) mod service;
+
+pub(in crate::features::file_transfer) struct NativeFiles;
 
 impl LocalFiles for NativeFiles {
     type DownloadRoot = native::ReceiveRoot;

@@ -1,22 +1,22 @@
-use super::window::{self, Place};
+use super::window;
 use crate::account::{api::DeviceInfo, client::AuthenticatedClient};
 use crate::media::ConnectionMediaOptions;
 use crate::ui::controls;
 use anyhow::Result;
 use std::sync::Arc;
 
-pub(super) const EDIT_ROOT_SHORTCUTS: bool = false;
-pub(super) const MEASURE_LABELS: bool = true;
+const BROWSER: window::BrowserOptions = window::BrowserOptions {
+    default_directory,
+    places: Vec::new,
+    edit_root_shortcuts: false,
+    measure_labels: true,
+};
 
-pub(super) fn default_directory() -> Option<String> {
+fn default_directory() -> Option<String> {
     super::native::default_local_directory()?
         .into_os_string()
         .into_string()
         .ok()
-}
-
-pub(super) fn places() -> Vec<(Place, String)> {
-    Vec::new()
 }
 
 pub(crate) struct Window {
@@ -33,7 +33,7 @@ impl Window {
         crate::account::api::validate_device_id(&device.device_id)?;
         Ok(Self {
             id: egui::ViewportId::from_hash_of(("files", client.device_id(), &device.device_id)),
-            content: window::Window::new(client, device, options),
+            content: window::Window::new(client, device, options, BROWSER),
         })
     }
 

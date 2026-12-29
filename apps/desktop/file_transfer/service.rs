@@ -1,5 +1,5 @@
 //! Bind the controller service to this application's filesystem backend.
-use super::local::NativeFiles;
+use super::NativeFiles;
 use crate::account::client::AuthenticatedClient;
 use farwing_client_core::features::file_transfer::service;
 pub(crate) use service::*;

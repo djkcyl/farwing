@@ -19,6 +19,10 @@ pub(crate) mod port_mapping {
     pub(crate) mod window;
 }
 pub mod product;
+#[cfg(feature = "device-center")]
+pub(crate) mod file_transfer {
+    pub(crate) mod window;
+}
 pub mod i18n;
 #[cfg(feature = "controller")]
 pub(crate) mod remote_upgrade;

@@ -1,4 +1,5 @@
-use super::{model::FileEntry, service::*};
+use crate::features::file_transfer::service::{self, *};
+use farwing_client_core::features::file_transfer::model::FileEntry;
 use crate::account::{api::DeviceInfo, client::AuthenticatedClient};
 use crate::i18n::t;
 use crate::media::ConnectionMediaOptions;
@@ -9,9 +10,16 @@ mod browser;
 mod queue;
 use crate::ui::controls::files::{self, Icon};
 use browser::Pane;
-pub(super) use browser::Place;
+pub(crate) use browser::Place;
 
-pub(super) fn viewport(alias: &str) -> egui::ViewportBuilder {
+pub(crate) struct BrowserOptions {
+    pub default_directory: fn() -> Option<String>,
+    pub places: fn() -> Vec<(Place, String)>,
+    pub edit_root_shortcuts: bool,
+    pub measure_labels: bool,
+}
+
+pub(crate) fn viewport(alias: &str) -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
         .with_title(format!(
             "{} · {} · {}",
@@ -24,9 +32,9 @@ pub(super) fn viewport(alias: &str) -> egui::ViewportBuilder {
         .with_min_inner_size(theme::FILES_WINDOW_MIN)
 }
 
-pub(super) struct Window {
-    pub(super) client: Arc<AuthenticatedClient>,
-    pub(super) alias: String,
+pub(crate) struct Window {
+    pub(crate) client: Arc<AuthenticatedClient>,
+    pub(crate) alias: String,
     handle: Handle,
     local: Pane,
     remote: Pane,
@@ -57,18 +65,19 @@ enum Action {
     Delete(FileEntry),
 }
 impl Window {
-    pub(super) fn new(
+    pub(crate) fn new(
         client: Arc<AuthenticatedClient>,
         device: DeviceInfo,
         options: ConnectionMediaOptions,
+        browser: BrowserOptions,
     ) -> Self {
         let alias = device.alias.clone();
-        let handle = super::service::start(Arc::clone(&client), device, options);
+        let handle = service::start(Arc::clone(&client), device, options);
         let previous = handle.snapshot();
         let local = if !previous.local.path.is_empty() {
             previous.local.path
         } else {
-            super::ui::default_directory().unwrap_or_else(|| ":/".into())
+            (browser.default_directory)().unwrap_or_else(|| ":/".into())
         };
         let remote = if previous.remote.path.is_empty() {
             ":/".into()
@@ -80,8 +89,8 @@ impl Window {
             client,
             alias,
             handle,
-            local: Pane::new(local, super::ui::places()),
-            remote: Pane::new(remote, Vec::new()),
+            local: Pane::new(local, (browser.places)(), &browser),
+            remote: Pane::new(remote, Vec::new(), &browser),
             ready: false,
             connection_generation: 0,
             dialog: None,
@@ -94,7 +103,7 @@ impl Window {
         }
     }
 
-    pub(super) fn draw(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         let s = self.handle.snapshot();
         if s.connected && (!self.ready || self.connection_generation != s.connection_generation) {
             self.ready = true;

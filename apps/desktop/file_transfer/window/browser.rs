@@ -1,4 +1,4 @@
-use super::super::ui::{EDIT_ROOT_SHORTCUTS, MEASURE_LABELS};
+use super::BrowserOptions;
 use super::{Action, FileEntry, Listing, controls, theme};
 use crate::ui::controls::files::{self, Icon};
 use crate::i18n::t;
@@ -23,6 +23,8 @@ pub(super) struct Pane {
     scroll_to: Option<usize>,
     /// Common locations: [`Place`] and path.
     places: Vec<(Place, String)>,
+    edit_root_shortcuts: bool,
+    measure_labels: bool,
     cache: Arc<Vec<FileEntry>>,
     visible: Vec<usize>,
     filter: String,
@@ -32,7 +34,7 @@ pub(super) struct Pane {
 }
 
 impl Pane {
-    pub fn new(path: String, places: Vec<(Place, String)>) -> Self {
+    pub fn new(path: String, places: Vec<(Place, String)>, options: &BrowserOptions) -> Self {
         Self {
             address: path.clone(),
             path,
@@ -50,6 +52,8 @@ impl Pane {
             cursor: None,
             scroll_to: None,
             places,
+            edit_root_shortcuts: options.edit_root_shortcuts,
+            measure_labels: options.measure_labels,
             cache: Arc::default(),
             visible: Vec::new(),
             filter: String::new(),
@@ -240,7 +244,7 @@ pub(super) fn show(
     } else {
         t().features.transfer_local
     };
-    let alias_offset = if MEASURE_LABELS {
+    let alias_offset = if p.measure_labels {
         let side = ui.painter().layout_no_wrap(side.into(), font, theme::TEXT);
         let width = side.size().x;
         ui.painter().galley(
@@ -460,7 +464,7 @@ pub(super) fn show(
         .iter()
         .find(|e| p.selection.contains(&e.full_path));
     let single = enabled
-        && (remote || p.path != ":/" || EDIT_ROOT_SHORTCUTS)
+        && (remote || p.path != ":/" || p.edit_root_shortcuts)
         && p.selection.len() == 1
         && one.is_some_and(|e| e.entry_type != 3);
     let actions = row(100., theme::CONTROL_HEIGHT);
@@ -472,7 +476,7 @@ pub(super) fn show(
     } else {
         format!("{} →", t().features.transfer_upload)
     };
-    let transfer_width = if MEASURE_LABELS {
+    let transfer_width = if p.measure_labels {
         ui.painter()
             .layout_no_wrap(
                 transfer_label.clone(),
@@ -704,7 +708,7 @@ pub(super) fn show(
 
 /// A common location in the place bar.
 #[derive(Clone, Copy)]
-pub(in crate::features::file_transfer) enum Place {
+pub(crate) enum Place {
     Desktop,
     Downloads,
     Documents,
@@ -777,7 +781,7 @@ fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
 /// locations of a listing's root are named here (a host sends its own
 /// language's names).
 fn display_name(e: &FileEntry) -> std::borrow::Cow<'_, str> {
-    use crate::features::file_transfer::model::entry;
+    use farwing_client_core::features::file_transfer::model::entry;
     let names = &t().system;
     let location = match e.icon_type.as_str() {
         "document" => names.location_documents,

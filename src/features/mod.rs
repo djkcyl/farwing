@@ -6,6 +6,7 @@ pub(crate) mod chat;
 pub(crate) mod voice;
 pub(crate) mod clipboard;
 pub(crate) mod drag_drop;
+#[cfg(any(feature = "controller", feature = "host"))]
 pub(crate) mod file_transfer;
 #[cfg(feature = "host")]
 pub(crate) mod host;

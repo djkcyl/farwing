@@ -9,14 +9,18 @@ use anyhow::Result;
 use std::sync::Arc;
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads};
 
-pub(super) const EDIT_ROOT_SHORTCUTS: bool = true;
-pub(super) const MEASURE_LABELS: bool = false;
+const BROWSER: window::BrowserOptions = window::BrowserOptions {
+    default_directory,
+    places,
+    edit_root_shortcuts: true,
+    measure_labels: false,
+};
 
-pub(super) fn default_directory() -> Option<String> {
+fn default_directory() -> Option<String> {
     known_folder(&FOLDERID_Downloads).map(|p| p.to_string_lossy().into_owned())
 }
 
-pub(super) fn places() -> Vec<(Place, String)> {
+fn places() -> Vec<(Place, String)> {
     [
         (Place::Desktop, FOLDERID_Desktop),
         (Place::Downloads, FOLDERID_Downloads),
@@ -44,7 +48,7 @@ pub(crate) fn open(
         factory: Box::new(move |ctx, _| {
             theme::configure(ctx);
             let _enter = runtime.enter();
-            Box::new(Window::new(client, device, options))
+            Box::new(Window::new(client, device, options, BROWSER))
         }),
     })
 }

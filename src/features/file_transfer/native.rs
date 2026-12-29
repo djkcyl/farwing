@@ -21,9 +21,7 @@ pub(super) use std::fs::read_dir as scan_dir;
 pub(super) type ReceiveRoot = PathBuf;
 pub(super) type ParentLease = Vec<File>;
 
-#[cfg(any(feature = "controller", feature = "host"))]
 mod management;
-#[cfg(any(feature = "controller", feature = "host"))]
 pub(super) use management::{destination_key, download_target, manage, resume_target};
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
