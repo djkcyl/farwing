@@ -89,7 +89,7 @@ impl ThreadedWindowsApp {
             &session.stream_control,
         )?);
         self.annotation.bind(session.stream_control.clone());
-        self.stream_control_ui = StreamControlUi::default();
+        self.stream_control_ui.reset_for_screen();
         self.mouse.release(window);
         self.mouse = crate::application::viewer::windows_mouse::WindowMouse::new(
             window,
@@ -235,7 +235,7 @@ impl ThreadedWindowsApp {
             _ => return Dispatch::Pass,
         };
         self.input
-            .event(input, viewer_shortcuts::runtime(), || match event {
+            .event(input, &viewer_shortcuts::RUNTIME, || match event {
                 WindowEvent::KeyboardInput { event, .. } => {
                     viewer_shortcuts::physical_key(event.physical_key)
                 }

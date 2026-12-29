@@ -3,6 +3,7 @@ pub use super::state::{Command, Direction, Listing, Record, Snapshot, TaskState,
 use super::{
     controller::Transport,
     lock,
+    model::FileEntry,
     storage::{Change, LocalFiles, Store},
     tasks,
 };
@@ -216,6 +217,135 @@ async fn connect<C: ServiceClient>(
     let policy = client.account().feature_catalog().policy_for(d);
     ControllerConnection::<C::Peer>::connect_files(client.account(), d, policy, options, stop).await
 }
+
+struct Queries {
+    state: Arc<Mutex<Snapshot>>,
+    stop: CancellationToken,
+    list: fn(&str) -> Result<Vec<FileEntry>>,
+    local: CancellationToken,
+    remote: CancellationToken,
+    jobs: tokio::task::JoinSet<()>,
+}
+
+impl Queries {
+    fn new(
+        state: Arc<Mutex<Snapshot>>,
+        stop: CancellationToken,
+        list: fn(&str) -> Result<Vec<FileEntry>>,
+    ) -> Self {
+        Self {
+            state,
+            local: stop.child_token(),
+            remote: stop.child_token(),
+            stop,
+            list,
+            jobs: tokio::task::JoinSet::new(),
+        }
+    }
+
+    fn cancel_browsing(&self) {
+        self.local.cancel();
+        self.remote.cancel();
+        let mut s = lock(&self.state);
+        s.local.busy = false;
+        s.remote.busy = false;
+    }
+
+    fn browse(&mut self, remote: bool, path: String, wire: Option<&Arc<Transport>>) -> Result<()> {
+        ensure!(
+            !path.contains('\0') && path.len() < 65536,
+            "{}",
+            t().features.transfer_directory_path_invalid
+        );
+        let query = if remote {
+            &mut self.remote
+        } else {
+            &mut self.local
+        };
+        query.cancel();
+        *query = self.stop.child_token();
+        let token = query.clone();
+        let revision = {
+            let mut s = lock(&self.state);
+            let l = if remote { &mut s.remote } else { &mut s.local };
+            l.revision += 1;
+            l.path = path.clone();
+            l.entries = Arc::default();
+            l.busy = true;
+            l.error = None;
+            l.revision
+        };
+        let state = self.state.clone();
+        let list = self.list;
+        let wire = wire.cloned();
+        self.jobs.spawn(async move {
+            let result = if remote {
+                match wire {
+                    Some(wire) => tasks::directory(wire, path, token.clone()).await,
+                    None => Err(anyhow::anyhow!(
+                        "{}",
+                        t().features.transfer_connection_not_ready
+                    )),
+                }
+            } else {
+                tokio::task::spawn_blocking(move || list(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()))
+            };
+            let mut s = lock(&state);
+            let l = if remote { &mut s.remote } else { &mut s.local };
+            if token.is_cancelled() || l.revision != revision {
+                return;
+            }
+            l.busy = false;
+            match result {
+                Ok(entries) => l.entries = Arc::new(entries),
+                Err(e) => l.error = Some(e.to_string()),
+            }
+        });
+        Ok(())
+    }
+
+    // A local listing does not need a connection. Preserve command order by
+    // leaving the first other command for the dispatcher after the handshake.
+    async fn while_connecting<T>(
+        &mut self,
+        attempt: impl Future<Output = T>,
+        attempt_stop: &CancellationToken,
+        windows: &mut tokio::sync::watch::Receiver<usize>,
+        commands: &mut mpsc::Receiver<Command>,
+    ) -> (T, Option<Command>) {
+        tokio::pin!(attempt);
+        let mut deferred = None;
+        loop {
+            tokio::select! {
+                result = &mut attempt => return (result, deferred),
+                changed = windows.changed() => {
+                    if changed.is_err() || *windows.borrow() == 0 {
+                        self.cancel_browsing();
+                        attempt_stop.cancel();
+                    }
+                }
+                Some(result) = self.jobs.join_next() => {
+                    if let Err(e) = result {
+                        lock(&self.state).error = Some(e.to_string());
+                    }
+                }
+                Some(command) = commands.recv(), if deferred.is_none() && !attempt_stop.is_cancelled() => {
+                    match command {
+                        Command::Browse(false, path) => {
+                            if *windows.borrow() > 0 && let Err(e) = self.browse(false, path, None) {
+                                lock(&self.state).error = Some(format!("{e:#}"));
+                            }
+                        }
+                        other => deferred = Some(other),
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn run<C: ServiceClient, F: LocalFiles>(
     client: Arc<C>,
     device: crate::account::api::DeviceInfo,
@@ -235,7 +365,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
         .data_dir()
         .context(t().features.transfer_config_dir_unavailable)?;
     let store = Store::new(&dir, client.account().user_id(), &device.device_id)?;
-    let mut records = store.load::<F>()?;
+    let mut records = store.load()?;
     for r in &mut records {
         if matches!(r.state, TaskState::Running | TaskState::Queued) {
             r.state = TaskState::Paused;
@@ -255,20 +385,14 @@ async fn run<C: ServiceClient, F: LocalFiles>(
     let mut had_window = false;
     let mut tick = tokio::time::interval(Duration::from_millis(150));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut queries = tokio::task::JoinSet::new();
-    let mut remote_query = stop.child_token();
-    let mut local_query = stop.child_token();
+    let mut queries = Queries::new(state.clone(), stop.clone(), F::list);
     loop {
         let visible = *windows.borrow_and_update() > 0;
         if visible && !had_window && wire.is_none() {
             connecting = true;
         }
         if !visible && had_window {
-            remote_query.cancel();
-            local_query.cancel();
-            let mut s = lock(&state);
-            s.local.busy = false;
-            s.remote.busy = false;
+            queries.cancel_browsing();
         }
         had_window = visible;
         if !visible
@@ -279,6 +403,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
         {
             connecting = false;
         }
+        let mut deferred = None;
         if connecting && !stop.is_cancelled() {
             {
                 let mut s = lock(&state);
@@ -299,15 +424,10 @@ async fn run<C: ServiceClient, F: LocalFiles>(
                 }
                 Ok(c)
             };
-            tokio::pin!(attempt_future);
-            let attempt = loop {
-                tokio::select! {
-                    result=&mut attempt_future=>break result,
-                    changed=windows.changed()=>{
-                        if changed.is_err() || *windows.borrow() == 0 {attempt_stop.cancel();}
-                    }
-                }
-            };
+            let (attempt, command) = queries
+                .while_connecting(attempt_future, &attempt_stop, &mut windows, &mut commands)
+                .await;
+            deferred = command;
             let cancelled = attempt_stop.is_cancelled();
             match attempt {
                 Ok(c) => {
@@ -333,7 +453,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
             for (c, _) in running.values() {
                 c.cancel();
             }
-            remote_query.cancel();
+            queries.remote.cancel();
             if let Err(error) = pause_queued(&repo) {
                 repo.report(error.to_string());
             }
@@ -358,7 +478,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
             if let Err(error) = pause_queued(&repo) {
                 repo.report(error.to_string());
             }
-            remote_query.cancel();
+            queries.remote.cancel();
             let mut s = lock(&state);
             s.connected = false;
             s.remote.busy = false;
@@ -424,7 +544,13 @@ async fn run<C: ServiceClient, F: LocalFiles>(
         let queued = lock(&repo.records)
             .iter()
             .any(|r| r.state == TaskState::Queued);
-        if !attached && running.is_empty() && !queued && queries.is_empty() && commands.is_empty() {
+        if !attached
+            && running.is_empty()
+            && !queued
+            && queries.jobs.is_empty()
+            && deferred.is_none()
+            && commands.is_empty()
+        {
             // Release only the file-transfer connection lease; viewing and port
             // forwarding keep their own leases on the shared device session.
             if let Some(tx) = end.take() {
@@ -438,15 +564,22 @@ async fn run<C: ServiceClient, F: LocalFiles>(
             s.connected = false;
             s.connecting = false;
         }
-        let ticking =
-            attached || wire.is_some() || !running.is_empty() || !queries.is_empty() || connecting;
-        let command = tokio::select! {
-            biased;
-            _=stop.cancelled()=>continue,
-            _=windows.changed()=>continue,
-            _=tick.tick(),if ticking=>continue,
-            Some(result)=queries.join_next(),if !queries.is_empty()=>{if let Err(e)=result{repo.report(e.to_string());}continue;},
-            v=commands.recv()=>match v{Some(c)=>c,None=>break}
+        let ticking = attached
+            || wire.is_some()
+            || !running.is_empty()
+            || !queries.jobs.is_empty()
+            || connecting;
+        let command = if let Some(command) = deferred {
+            command
+        } else {
+            tokio::select! {
+                biased;
+                _=stop.cancelled()=>continue,
+                _=windows.changed()=>continue,
+                _=tick.tick(),if ticking=>continue,
+                Some(result)=queries.jobs.join_next(),if !queries.jobs.is_empty()=>{if let Err(e)=result{repo.report(e.to_string());}continue;},
+                v=commands.recv()=>match v{Some(c)=>c,None=>break}
+            }
         };
         if *windows.borrow() == 0 && matches!(command, Command::Browse(..) | Command::Connect) {
             continue;
@@ -516,68 +649,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
                         connecting = true;
                     }
                 }
-                Command::Browse(remote, path) => {
-                    ensure!(
-                        !path.contains('\0') && path.len() < 65536,
-                        "{}",
-                        t().features.transfer_directory_path_invalid
-                    );
-                    let token = if remote {
-                        remote_query.cancel();
-                        remote_query = stop.child_token();
-                        remote_query.clone()
-                    } else {
-                        local_query.cancel();
-                        local_query = stop.child_token();
-                        local_query.clone()
-                    };
-                    let rev = {
-                        let mut s = lock(&state);
-                        let l = if remote { &mut s.remote } else { &mut s.local };
-                        l.revision += 1;
-                        l.path = path.clone();
-                        l.entries = Arc::default();
-                        l.busy = true;
-                        l.error = None;
-                        l.revision
-                    };
-                    let state = state.clone();
-                    let w = wire.clone();
-                    queries.spawn(async move {
-                        let result = if remote {
-                            match w {
-                                Some(w) => tasks::directory(w, path, token.clone()).await,
-                                None => Err(anyhow::anyhow!(
-                                    "{}",
-                                    t().features.transfer_connection_not_ready
-                                )),
-                            }
-                        } else {
-                            tokio::task::spawn_blocking(move || F::list(&path))
-                                .await
-                                .unwrap_or_else(|e| Err(e.into()))
-                        };
-                        if token.is_cancelled() {
-                            return;
-                        }
-                        let mut s = lock(&state);
-                        let l = if remote { &mut s.remote } else { &mut s.local };
-                        if l.revision != rev {
-                            return;
-                        }
-                        l.busy = false;
-                        match result {
-                            Ok(v) => {
-                                l.entries = Arc::new(v);
-                                l.error = None
-                            }
-                            Err(e) => {
-                                l.entries = Arc::default();
-                                l.error = Some(e.to_string())
-                            }
-                        }
-                    });
-                }
+                Command::Browse(remote, path) => queries.browse(remote, path, wire.as_ref())?,
                 Command::Add(records) => {
                     ensure!(
                         wire.is_some(),
@@ -657,8 +729,11 @@ async fn run<C: ServiceClient, F: LocalFiles>(
                     ) {
                         let cleanup: Result<()> = async {
                             if r.direction == Direction::Download {
-                                if let Some(root) = &r.local_root {
-                                    F::cleanup(root, &r.key, &r.partial)?;
+                                if let Some(selected) = &r.local_root
+                                    && let Some(root) =
+                                        F::resume_root(r.destination.as_ref(), selected)?
+                                {
+                                    F::cleanup(&root, &r.key, &r.partial)?;
                                 }
                             } else if r.started {
                                 let w = wire
@@ -697,7 +772,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
                     let repo = repo.clone();
                     let w = wire.clone();
                     let token = stop.child_token();
-                    queries.spawn(async move {
+                    queries.jobs.spawn(async move {
                         let result = manage::<F>(c, w, token).await;
                         let mut s = lock(&repo.view);
                         s.operation_busy = false;
@@ -719,8 +794,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
             repo.report(format!("{e:#}"));
         }
     }
-    remote_query.cancel();
-    local_query.cancel();
+    queries.cancel_browsing();
     if let Err(error) = pause_queued(&repo) {
         repo.report(error.to_string());
     }
@@ -735,7 +809,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
     for (_, (_, t)) in running {
         let _ = t.await;
     }
-    while queries.join_next().await.is_some() {}
+    while queries.jobs.join_next().await.is_some() {}
     if let Some(t) = alive {
         let _ = t.await;
     }
@@ -765,22 +839,8 @@ async fn manage<F: LocalFiles>(
         Command::Delete(r, p, recursive) => (r, p, Change::Delete { recursive }),
         _ => unreachable!(),
     };
-    if let Change::Create(name) | Change::Rename(name) = &action {
-        ensure!(
-            F::safe_relative(name)?.components().count() == 1,
-            "{}",
-            t().features.transfer_name_has_path
-        );
-    }
-    if !matches!(action, Change::Create(_)) {
-        let target = path.trim_end_matches(['\\', '/']);
-        ensure!(
-            !target.is_empty() && !target.ends_with(':'),
-            "{}",
-            t().features.transfer_cannot_change_drive_root
-        );
-    }
     if remote {
+        action.validate_wire(&path)?;
         let wire = wire.context(t().features.transfer_connection_not_ready)?;
         return match action {
             Change::Create(name) => tasks::make_dir(wire, path, name, stop).await.map(drop),
@@ -789,4 +849,45 @@ async fn manage<F: LocalFiles>(
         };
     }
     tokio::task::spawn_blocking(move || F::change(&path, action, &stop)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_listing_is_visible_before_the_connection_is_ready() {
+        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let stop = CancellationToken::new();
+        let mut queries = Queries::new(state.clone(), stop.clone(), |path| {
+            assert_eq!(path, ":/");
+            Ok(vec![FileEntry {
+                name: "Home".into(),
+                ..Default::default()
+            }])
+        });
+        let (_window, mut windows) = tokio::sync::watch::channel(1);
+        let (tx, mut commands) = mpsc::channel(1);
+        let (ready, handshake) = tokio::sync::oneshot::channel();
+        let attempt = queries.while_connecting(handshake, &stop, &mut windows, &mut commands);
+        let browse = async {
+            tx.send(Command::Browse(false, ":/".into())).await.unwrap();
+            tx.send(Command::Browse(true, "D:\\".into())).await.unwrap();
+            let _slot = tx.reserve().await.unwrap();
+            while lock(&state).local.busy {
+                tokio::task::yield_now().await;
+            }
+            let snapshot = lock(&state);
+            assert_eq!(snapshot.local.entries[0].name, "Home");
+            assert!(snapshot.remote.path.is_empty());
+            ready.send(()).unwrap();
+        };
+        let ((result, deferred), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(attempt, browse)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(matches!(deferred, Some(Command::Browse(true, path)) if path == "D:\\"));
+    }
 }

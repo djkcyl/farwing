@@ -200,13 +200,15 @@ fn check_manifest(_: &Path, _: &Path) -> Result<()> {
 }
 
 fn command(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(program);
-
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut command = Command::new(program);
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW for build/check helpers.
+        command
     }
-    command
+    #[cfg(not(windows))]
+    Command::new(program)
 }
 
 fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {

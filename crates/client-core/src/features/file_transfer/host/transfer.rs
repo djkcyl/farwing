@@ -178,7 +178,7 @@ fn prepare_upload<S: Store>(
         )
     );
     let items = upload.items.iter().map(FileInfo::from).collect::<Vec<_>>();
-    S::Local::validate_manifest(&items)?;
+    plan::validate_manifest(&items)?;
     let record_lock = store.reserve_record(&upload.key)?;
     let destination = S::directory(&upload.dir)?;
     let mut record = match store.load(&upload.key)? {
@@ -549,7 +549,7 @@ fn scan_sources<S: Store>(
         }
     }
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    S::Local::validate_manifest(&files)?;
+    plan::validate_manifest(&files)?;
     Ok((
         root.context(t().features.transfer_download_path_invalid)?,
         String::new(),

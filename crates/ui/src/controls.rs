@@ -1,6 +1,7 @@
 //! Appearance and sizing shared by the viewer and device center.
 use crate::theme::{self, HOVER, LINE, MUTED, SURFACE, TEXT};
 use egui::{Color32, RichText, Stroke, vec2};
+pub mod center;
 mod inputs;
 pub use inputs::{number_input, singleline};
 

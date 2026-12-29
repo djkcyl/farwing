@@ -63,6 +63,13 @@ pub trait Presentation: Send + Sync {
     );
     fn switch_failed(&self, message: String);
 
+    /// A multi-window frontend can hand the switch to a second viewer owner.
+    /// That owner resolves the target and starts playback while this one stays live.
+    /// Return false to replace this room in place instead.
+    fn open_switch_window(&self, _target: &ViewerTarget) -> bool {
+        false
+    }
+
     fn replace_room(
         &self,
         alias: &str,
@@ -320,6 +327,9 @@ pub async fn run_viewer_connection_owner<P: Presentation>(
                     }
                     Some(request) = switch_receiver.recv() => {
                         if request.from != resolved.target_device_id || request.target.device_id == resolved.target_device_id { continue; }
+                        if playback.output.open_switch_window(&request.target) {
+                            continue;
+                        }
                         // Revalidate the real ID while the old room continues playing.
                         let next = cancellable(cancel, resolve_connection_with_client(
                             Arc::clone(&resolved.client), &request.target.alias, options, None,

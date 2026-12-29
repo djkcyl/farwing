@@ -24,7 +24,7 @@ mod assist;
 mod direct;
 pub(crate) mod friends;
 mod notices;
-mod recents;
+use farwing_client_core::account::recents;
 mod records;
 mod controlled_caption;
 mod device_status;
@@ -36,6 +36,7 @@ pub mod instance;
 pub(crate) mod maintenance;
 mod login_form;
 mod power;
+#[path = "../../../apps/desktop/updates/mod.rs"]
 mod updates;
 mod view;
 
@@ -206,7 +207,7 @@ impl DeviceCenterApp {
         display_warning: Option<String>,
     ) -> Self {
         Self {
-            updates: updates::UpdateCheck::start(ctx),
+            updates: updates::UpdateCheck::start(ctx, updates::ReleaseSource::Profile),
             center_ui: CenterUi::new(),
             viewers: Default::default(),
             assist: AssistUi::default(),

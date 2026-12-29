@@ -1,5 +1,20 @@
 //! Windows GUI ownership and shared application controls.
 pub(crate) mod branding;
+#[cfg(feature = "desktop")]
+#[path = "../../apps/desktop/ui/center_icon.rs"]
+pub(crate) mod center_icon;
+#[cfg(feature = "desktop")]
+#[path = "../../apps/desktop/ui/device_list.rs"]
+pub(crate) mod device_list;
+#[cfg(feature = "desktop")]
+#[path = "../../apps/desktop/ui/device_visuals.rs"]
+pub(crate) mod device_visuals;
+#[cfg(feature = "desktop")]
+#[path = "../../apps/desktop/ui/log_settings.rs"]
+pub(crate) mod log_settings;
+#[cfg(feature = "desktop")]
+#[path = "../../apps/desktop/ui/login.rs"]
+pub(crate) mod login;
 
 #[cfg(feature = "desktop")]
 mod app;
@@ -12,6 +27,7 @@ pub(crate) mod controls;
 #[cfg(feature = "controller")]
 pub(crate) mod fonts;
 #[cfg(feature = "controller")]
+#[path = "../../apps/desktop/ui/shortcuts.rs"]
 pub(crate) mod shortcuts;
 #[cfg(feature = "controller")]
 pub(crate) mod theme;

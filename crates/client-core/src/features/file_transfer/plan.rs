@@ -11,11 +11,44 @@ use std::path::{Path, PathBuf};
 pub const MAX_FILES: usize = 100_000;
 const TAIL: u64 = 1024 * 1024;
 
-/// The platform validates its own paths and returns a name for duplicate checks.
-pub fn validate_manifest(
-    files: &[FileInfo],
-    name_key: impl Fn(&str) -> Result<String>,
-) -> Result<u64> {
+/// FILE v2 relative names must be safe on either endpoint. Native browser
+/// operations can have different rules (e.g. a literal backslash on Linux).
+pub fn safe_relative(name: &str) -> Result<PathBuf> {
+    ensure!(
+        !name.is_empty() && name.encode_utf16().count() < 30_000,
+        "{}",
+        t().features.transfer_name_empty_or_long
+    );
+    let mut result = PathBuf::new();
+    for part in name.split(['\\', '/']) {
+        ensure!(
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && !part.ends_with(['.', ' '])
+                && !part.chars().any(|c| c < ' ' || ":<>\"|?*".contains(c)),
+            "{}",
+            t().features.transfer_unsafe_path
+        );
+        let stem = part.split('.').next().unwrap_or("").to_uppercase();
+        ensure!(
+            !matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+            ) && !(stem.starts_with("COM") || stem.starts_with("LPT"))
+                .then(|| &stem[3..])
+                .is_some_and(|n| matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )),
+            "{}",
+            t().features.transfer_reserved_name
+        );
+        result.push(part);
+    }
+    Ok(result)
+}
+
+pub fn validate_manifest(files: &[FileInfo]) -> Result<u64> {
     ensure!(
         files.len() <= MAX_FILES,
         "{}",
@@ -24,8 +57,9 @@ pub fn validate_manifest(
     let mut names = std::collections::HashSet::new();
     let mut total = 0u64;
     for f in files {
+        safe_relative(&f.rel_path)?;
         ensure!(
-            names.insert(name_key(&f.rel_path)?),
+            names.insert(f.rel_path.replace('/', "\\").to_lowercase()),
             "{}",
             t().features.transfer_manifest_duplicate
         );
@@ -119,7 +153,7 @@ pub fn plan(
     item: &FileInfo,
     policy: i32,
     old: Option<&PartialFile>,
-    exists: impl FnOnce() -> bool,
+    exists: impl FnOnce() -> Result<bool>,
     inspect: impl FnOnce(&str) -> Result<Existing>,
 ) -> Result<Holding> {
     let mut plan = ItemPlan::default();
@@ -145,7 +179,7 @@ pub fn plan(
             info: item.clone(),
             target: item.rel_path.clone(),
             done: false,
-            skipped: !item.directory && policy == conflict::SKIP && exists(),
+            skipped: !item.directory && policy == conflict::SKIP && exists()?,
         }
     };
     plan.skip = partial.skipped || partial.done;
@@ -170,24 +204,28 @@ pub fn on_conflict(
         conflict::SKIP => return Ok(Conflict::Skip),
         _ => {}
     }
-    let stem = relative
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .context(t().features.transfer_file_name_invalid)?
-        .to_owned();
-    let ext = relative
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| format!(".{s}"))
-        .unwrap_or_default();
     let mut target = relative.to_path_buf();
-    for n in 1..10000 {
-        target.set_file_name(format!("{stem} ({n}){ext}"));
+    for name in numbered_names(relative)? {
+        target.set_file_name(name);
         if !exists(&target) {
             return Ok(Conflict::Rename(target));
         }
     }
     anyhow::bail!("{}", t().features.transfer_unique_name_unavailable)
+}
+
+/// Linux tries each candidate with an atomic no-replace rename.
+pub fn numbered_names(relative: &Path) -> Result<impl Iterator<Item = String> + '_> {
+    let stem = relative
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context(t().features.transfer_file_name_invalid)?;
+    let ext = relative
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_default();
+    Ok((1..10000).map(move |n| format!("{stem} ({n}){ext}")))
 }
 
 #[cfg(test)]
@@ -196,9 +234,42 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn transfer_names_use_portable_paths_and_case_insensitive_duplicate_checks() {
+        assert!(safe_relative("a/b/c.txt").is_ok());
+        for bad in [
+            "",
+            "/absolute",
+            "a\0b",
+            "../x",
+            "a/../b",
+            "a//b",
+            "con",
+            "LPT1.txt",
+            "a/nul.txt",
+            "x:y",
+            "dot.",
+        ] {
+            assert!(safe_relative(bad).is_err(), "{bad}");
+        }
+        assert!(
+            validate_manifest(&[
+                FileInfo::directory("a/b".into()),
+                FileInfo::file("A\\B".into(), 1, 0),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn resume_confirms_a_matching_tail_or_restarts() -> Result<()> {
         let item = FileInfo::file("clip".into(), 8, 100);
-        let first = plan(&item, conflict::RENAME, None, || false, |_| unreachable!())?;
+        let first = plan(
+            &item,
+            conflict::RENAME,
+            None,
+            || unreachable!(),
+            |_| unreachable!(),
+        )?;
         let resumed = plan(
             &item,
             conflict::RENAME,
@@ -228,7 +299,13 @@ mod tests {
     #[test]
     fn a_saved_file_needs_both_the_original_size_and_time() -> Result<()> {
         let item = FileInfo::file("clip".into(), 8, 100);
-        let first = plan(&item, conflict::RENAME, None, || false, |_| unreachable!())?;
+        let first = plan(
+            &item,
+            conflict::RENAME,
+            None,
+            || unreachable!(),
+            |_| unreachable!(),
+        )?;
         for (size, modified_ns, done) in [(8, 100, true), (7, 100, false), (8, 99, false)] {
             let resumed = plan(
                 &item,

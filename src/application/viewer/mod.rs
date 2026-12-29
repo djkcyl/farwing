@@ -2,11 +2,7 @@ use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::i18n::t;
 use crate::media::VideoCodec;
-use crate::media::decoder::RenderSurface;
-use crate::media::video_color::RenderColor;
-use crate::transport::rtc::{
-    EncodedVideoFrame, FrameSenderTiming, VideoFrameSink,
-};
+use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use anyhow::{Context, Result, anyhow, bail};
 use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
 pub(super) use hud::{PerformancePanelMode, show_performance_overlay};
@@ -17,6 +13,7 @@ use std::time::{Duration, Instant};
 use stream_menu::{StreamControlUi, show_stream_control_window};
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "../../../apps/desktop/viewer/audio_view.rs"]
 mod audio_view;
 pub(crate) mod window;
 pub use window::{
@@ -24,14 +21,20 @@ pub use window::{
     run_saved_viewer_window,
 };
 pub(crate) mod device_switch;
+#[path = "../../../apps/desktop/viewer/performance_alerts.rs"]
 mod performance_alerts;
+#[path = "../../../apps/desktop/viewer/performance_panel.rs"]
 mod performance_panel;
 pub(crate) use audio_view::AudioView;
 mod screens;
+#[path = "../../../apps/desktop/viewer/stream_menu.rs"]
 mod stream_menu;
+mod stream_options;
 
+#[path = "../../../apps/desktop/viewer/annotation.rs"]
 mod annotation;
 mod display_transition;
+#[path = "../../../apps/desktop/viewer/participants.rs"]
 mod participants;
 mod polling_warning;
 pub(crate) mod room_notices;
@@ -181,39 +184,12 @@ impl ConnectionProgressApp {
 
 mod connection_progress;
 
-#[derive(Debug)]
-struct DecodedVideoFrame {
-    is_new_picture: Option<bool>,
-    width: u32,
-    height: u32,
-    surface: RenderSurface,
-    color: RenderColor,
-    received_at: Instant,
-    decoded_at: Instant,
-    assembly_delay: Duration,
-    input_queue_delay: Duration,
-    decode_pipeline_delay: Duration,
-    sender_timing: FrameSenderTiming,
-    rtp_timestamp: u32,
-}
-
+#[path = "../../../apps/desktop/viewer/frames.rs"]
+mod frames;
+use frames::{DecodedVideoFrame, FrameQueue, mutex_lock, take_next_frame};
+#[path = "../../../apps/desktop/viewer/present_queue.rs"]
 mod present_queue;
 use present_queue::{PresentQueue, catch_up_override};
-
-// Presentation owns the pending decoded pictures (normally one; see
-// `present_queue`). Replacing a picture releases its display lease; the
-// decoder retains its own references.
-type FrameQueue = Arc<Mutex<PresentQueue>>;
-
-/// The presentation clock must not throttle decoding of reference pictures.
-fn take_next_frame(
-    queue: &mut PresentQueue,
-    performance: &PerformanceMonitor,
-) -> Option<DecodedVideoFrame> {
-    let frame = queue.take();
-    performance.set_presentation_queue_frames(queue.len());
-    frame
-}
 
 #[derive(Clone, Default)]
 struct FrameWake {
@@ -583,11 +559,8 @@ impl Drop for NativeViewerSession {
     }
 }
 
-fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
+#[path = "../../../apps/desktop/viewer/decode_pipeline.rs"]
 mod decode_pipeline;
 pub(crate) mod dev_video;
+#[path = "../../../apps/desktop/viewer/hud.rs"]
 mod hud;

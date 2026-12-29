@@ -217,7 +217,7 @@ pub(crate) fn report(run: &Run<'_>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::frame_meta::{FrameMeta, flags};
+    use farwing_net::frame_meta::{FrameMeta, flags};
 
     fn frame(start: Instant, ms: u64, timestamp: u32, keyframe: bool, recovery: bool) -> DecodedObservation {
         DecodedObservation {

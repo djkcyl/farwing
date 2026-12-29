@@ -5,57 +5,16 @@ use crate::platform::decoder::playback::{probe_hardware_decoders, probe_software
 pub(crate) use crate::platform::decoder::playback::{PROBE_SIZES, PlaybackTarget, RenderSurface};
 pub(crate) use crate::platform::decoder::software_slot;
 use anyhow::{Context, Result, anyhow};
-use farwing_client_core::media::decoder::{DecoderCandidate, advertised};
+use farwing_client_core::media::decoder::advertised;
+pub(super) use farwing_client_core::media::decoder::{DecoderCandidate, supports};
 use bytes::Bytes;
 use farwing_protocol::session::Decoder;
 
 pub(crate) mod diagnostics;
 
-pub(crate) enum Picture {
-    Surface(RenderSurface),
-    Cpu(farwing_codec::decoder::Frame),
-}
-
-impl Picture {
-    /// Match the presenter's readback: hash visible rows only, excluding padding and planar chroma.
-    pub(crate) fn luma_hash(&self, width: u32, height: u32) -> Option<u64> {
-        use std::hash::Hasher;
-        let frame = match self {
-            Self::Surface(surface) => return surface.luma_hash(width, height).ok(),
-            Self::Cpu(frame) => frame,
-        };
-        let (stride, _) = frame.format.layout(frame.coded_width as usize, frame.coded_height as usize)?;
-        let visible = width as usize * (stride / frame.coded_width as usize);
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        for line in frame.data.chunks_exact(stride).take(height as usize) {
-            hash.write(&line[..visible]);
-        }
-        Some(hash.finish())
-    }
-}
-
-pub(crate) struct DecodedFrame {
-    pub pts: i64,
-    pub width: u32,
-    pub height: u32,
-    pub picture: Picture,
-    pub ready_at: std::time::Instant,
-}
-
-#[derive(Default)]
-pub(crate) struct DecodedBatch {
-    pub frames: Vec<DecodedFrame>,
-    pub input_error: Option<anyhow::Error>,
-    pub output_issues: Vec<DecoderOutputIssue>,
-}
-
-pub(crate) enum DecoderOutputIssue {
-    Dropped(i64),
-    Failed {
-        token: Option<i64>,
-        error: anyhow::Error,
-    },
-}
+#[path = "../../../apps/desktop/media/decoder_output.rs"]
+mod output;
+pub(crate) use output::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
 
 pub(crate) struct NativeVideoDecoder {
     decoder: Box<WindowsVideoDecoder>,
@@ -348,29 +307,3 @@ pub(crate) fn detect_native_decoder_support(
     .join()
     .map_err(|_| anyhow!("native capability probe thread panicked"))?
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cpu_picture_hash_ignores_padding_and_planar_chroma() {
-        let hash = |data: [u8; 12]| {
-            Picture::Cpu(farwing_codec::decoder::Frame {
-                pts: 0,
-                width: 2,
-                height: 2,
-                coded_width: 4,
-                coded_height: 2,
-                format: farwing_codec::PixelFormat::Nv12,
-                data: Bytes::copy_from_slice(&data),
-            })
-            .luma_hash(2, 2)
-            .unwrap()
-        };
-        let first = hash([1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(first, hash([1, 2, 7, 7, 3, 4, 7, 7, 5, 6, 7, 8]));
-        assert_ne!(first, hash([1, 2, 0, 0, 3, 9, 0, 0, 0, 0, 0, 0]));
-    }
-}
-

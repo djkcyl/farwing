@@ -3,10 +3,9 @@ use super::ConnectionMediaOptions;
 use anyhow::{Context, Result};
 use std::path::Path;
 
-pub fn load_from(path: &Path) -> Result<ConnectionMediaOptions> {
-    Ok(crate::storage::read(path)
-        .context(crate::i18n::t().session.media_settings_read_failed)?
-        .unwrap_or_default())
+/// A missing profile lets the application choose its first-run settings.
+pub fn load_from(path: &Path) -> Result<Option<ConnectionMediaOptions>> {
+    crate::storage::read(path).context(crate::i18n::t().session.media_settings_read_failed)
 }
 
 pub fn save_to(path: &Path, options: ConnectionMediaOptions) -> Result<()> {
@@ -24,8 +23,10 @@ mod tests {
     fn persist_defaults_without_session_flags_and_keep_valid_file_on_error() {
         let path =
             std::env::temp_dir().join(format!("farwing-media-{}.json", uuid::Uuid::new_v4()));
-        assert_eq!(load_from(&path).unwrap(), ConnectionMediaOptions::default());
+        assert_eq!(load_from(&path).unwrap(), None);
         let saved = ConnectionMediaOptions {
+            #[cfg(feature = "controller")]
+            quality: crate::features::stream_control::controller::StreamQuality::High,
             frame_rate: FrameRateChoice::Fps90,
             codec: CodecPreference::H265,
             ..Default::default()
@@ -43,7 +44,7 @@ mod tests {
         let mut invalid = saved;
         invalid.decoder.mode = ProcessingMode::Software;
         assert!(save_to(&path, invalid).is_err());
-        assert_eq!(load_from(&path).unwrap(), saved);
+        assert_eq!(load_from(&path).unwrap(), Some(saved));
         crate::storage::remove(&path).unwrap();
     }
 }
