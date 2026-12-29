@@ -1,15 +1,50 @@
 //! Text chat in the Linux device center.
-#[path = "../app/view/chat/mod.rs"]
+#[path = "../app/view/chat/file_picker.rs"]
+mod file_picker;
+#[path = "../../../../desktop/chat/mod.rs"]
 mod page;
 
 use crate::account::api::{DeviceInfo, DeviceList};
 use crate::account::client::AuthenticatedClient;
 use crate::features::chat::{ChatService, LinuxChatFrontend};
-use crate::features::chat::state::Notice;
+use crate::features::chat::state::{ChatState, Connection, Notice};
 use crate::i18n::t;
 use crate::ui::theme::{AMBER, SURFACE, TEXT};
+use farwing_protocol::chat::{Id, perm};
 use std::sync::Arc;
 use tokio::runtime::Handle;
+
+const ADAPTIVE_LAYOUT: bool = true;
+
+fn connection_banner(ui: &mut egui::Ui, banner: egui::Rect, chat: &ChatService, connection: Connection) {
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(banner.shrink2(egui::vec2(14.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            let elsewhere = connection == Connection::Elsewhere;
+            ui.colored_label(AMBER, if elsewhere { t().chat.elsewhere } else { t().chat.offline });
+            if elsewhere && ui.small_button(t().chat.use_here).clicked() {
+                chat.take_over();
+            }
+        },
+    );
+}
+
+fn voice_hint() -> &'static str {
+    match crate::i18n::language() {
+        crate::i18n::Language::ZhCn => "可查看文字消息；Linux 暂不支持加入语音。",
+        crate::i18n::Language::En => "Text messages are available; joining voice is not yet supported on Linux.",
+    }
+}
+
+impl page::ChatUi {
+    fn drop_target(&self, state: &ChatState) -> Option<Id> {
+        self.channel.filter(|&id| {
+            state.channel(id).is_some_and(|(channel, _, _)| {
+                channel.permissions & perm::ATTACH != 0 && channel.permissions & perm::SEND != 0
+            })
+        })
+    }
+}
 
 pub(super) struct LinuxChat {
     service: ChatService,

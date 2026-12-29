@@ -8,6 +8,8 @@ pub(super) struct FilePicker {
 }
 
 impl FilePicker {
+    pub(super) const MODAL: bool = true;
+
     pub(super) fn open(title: &'static str) -> Self {
         Self { title, path: String::new(), invalid: false }
     }
