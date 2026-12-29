@@ -10,3 +10,8 @@ description = "Shared egui theme and viewer controls for Farwing desktop clients
 
 [dependencies]
 egui = { version = "0.36.1", default-features = false }
+flate2 = "1.1.10"
+
+[build-dependencies]
+epaint_default_fonts = "=0.36.1"
+flate2 = "1.1.10"

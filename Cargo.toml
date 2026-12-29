@@ -17,7 +17,7 @@ default = ["desktop", "plugins"]
 controller = [
     "farwing-client-core/controller", "farwing-audio/controller",
     "dep:farwing-ui", "dep:egui", "dep:egui-directx11", "dep:egui-winit", "dep:winit",
-    "dep:epaint_default_fonts", "dep:flate2", "dep:memmap2",
+    "dep:memmap2",
 ]
 publish = [
     "farwing-client-core/publish", "farwing-audio/publish",
@@ -46,7 +46,6 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dunce = "1.0"
 dpi = "0.1.2"
 egui = { version = "0.36.1", optional = true, default-features = false, features = ["bytemuck"] }
-flate2 = { version = "1.1.10", optional = true }
 futures-util = "0.3.34"
 farwing-amf-sys = { optional = true, path = "vendor/amf-sys" }
 farwing-vpl-sys = { optional = true, path = "vendor/vpl-sys" }
@@ -80,8 +79,6 @@ regex = { version = "1.13.1", optional = true }
 [build-dependencies]
 cc = "1.2"
 embed-resource = "3.0.11"
-epaint_default_fonts = { version = "=0.36.1", optional = true }
-flate2 = { version = "1.1.10", optional = true }
 sha1 = { version = "0.10.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]

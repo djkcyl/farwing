@@ -15,7 +15,7 @@ path = "src/main.rs"
 [features]
 default = ["controller"]
 device-center = []
-controller = ["device-center", "farwing-client-core/controller", "farwing-audio/controller", "dep:farwing-ui", "dep:egui", "dep:egui-winit", "dep:memmap2", "dep:flate2", "dep:epaint_default_fonts"]
+controller = ["device-center", "farwing-client-core/controller", "farwing-audio/controller", "dep:farwing-ui", "dep:egui", "dep:egui-winit", "dep:memmap2"]
 
 [dependencies]
 farwing-client-core = { path = "../../crates/client-core", default-features = false }
@@ -29,7 +29,6 @@ clap = { version = "4.6.7", features = ["derive"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dunce = "1.0"
 egui = { version = "0.36.1", optional = true, default-features = false, features = ["bytemuck"] }
-flate2 = { version = "1.1.10", optional = true }
 farwing-codec = { path = "../../crates/codec", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif", "webp"] }
 keyring = "4.1.6"
@@ -46,10 +45,6 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "../../vendor/webrtc" }
-
-[build-dependencies]
-epaint_default_fonts = { version = "=0.36.1", optional = true }
-flate2 = { version = "1.1.10", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.36.1", default-features = false, features = ["glow", "wayland", "x11"] }

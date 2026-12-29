@@ -1617,7 +1617,6 @@ dependencies = [
  "egui-directx11",
  "egui-winit",
  "embed-resource",
- "epaint_default_fonts",
  "farwing-amf-sys",
  "farwing-audio",
  "farwing-bootstrap",
@@ -1629,7 +1628,6 @@ dependencies = [
  "farwing-protocol",
  "farwing-ui",
  "farwing-vpl-sys",
- "flate2",
  "futures-util",
  "image",
  "keyring",
@@ -1854,6 +1852,8 @@ name = "farwing-ui"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "epaint_default_fonts",
+ "flate2",
 ]
 
 [[package]]

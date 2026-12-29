@@ -1669,7 +1669,6 @@ dependencies = [
  "eframe",
  "egui",
  "egui-winit",
- "epaint_default_fonts",
  "farwing-audio",
  "farwing-client-core",
  "farwing-codec",
@@ -1677,7 +1676,6 @@ dependencies = [
  "farwing-net",
  "farwing-protocol",
  "farwing-ui",
- "flate2",
  "fuser",
  "image",
  "keyring",
@@ -1863,6 +1861,8 @@ name = "farwing-ui"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "epaint_default_fonts",
+ "flate2",
 ]
 
 [[package]]
