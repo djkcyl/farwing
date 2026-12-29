@@ -47,20 +47,24 @@ uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "../../vendor/webrtc" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.36.1", default-features = false, features = ["glow", "wayland", "x11"] }
-egui-winit = { version = "0.36.1", optional = true, default-features = false }
+egui-winit = { version = "0.36.1", optional = true, default-features = false, features = ["clipboard", "wayland", "x11"] }
+egui_glow = "0.36.1"
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "wayland", "x11"] }
+glutin-winit = { version = "0.5.0", default-features = false, features = ["egl", "glx", "wayland", "x11"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "x11"] }
 memmap2 = { version = "0.9.11", optional = true }
 farwing-libva-sys = { path = "../../vendor/libva-sys" }
 fuser = { version = "0.15.1", default-features = false, features = ["abi-7-31"] }
 libc = "0.2"
-wayland-client = "0.31.15"
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+x11-dl = "2.21.0"
 wl-clipboard-rs = "0.9.4"
 x11rb = { version = "0.13.2", features = ["randr", "xfixes"] }
 yuv = "0.8.17"
 
 [patch.crates-io]
 dtls = { path = "../../vendor/dtls" }
-egui-winit = { path = "../../vendor/egui-winit" }
 interceptor = { path = "../../vendor/interceptor" }
 rtcp = { path = "../../vendor/rtcp" }
 turn = { path = "../../vendor/turn" }

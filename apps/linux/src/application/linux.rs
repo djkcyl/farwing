@@ -24,6 +24,8 @@ pub(crate) mod viewer;
 #[path = "linux/viewers.rs"]
 mod viewers;
 pub(crate) use crate::desktop::wallpaper;
+#[path = "linux/windows.rs"]
+mod windows;
 
 use crate::account::api::{DeviceInfo, DeviceList};
 use crate::account::client::{AuthenticatedClient, NoSavedSession};
@@ -32,7 +34,6 @@ use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::i18n::t;
 use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, local_display_or_default};
 use crate::session::controller::devices::{Command, Devices, Update};
-use crate::ui::{branding, fonts, theme};
 use anyhow::Result;
 use clap::Parser;
 use std::sync::{Arc, mpsc};
@@ -68,36 +69,15 @@ pub fn run() -> Result<()> {
     } else {
         None
     };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([720.0, 560.0])
-            .with_icon(branding::icon())
-            .with_app_id("farwing"),
-        ..Default::default()
-    };
     let _shortcuts = viewer_shortcuts::Watcher::new(&viewer_shortcuts::RUNTIME)
         .inspect_err(|error| tracing::warn!(%error, "shortcut settings watcher unavailable"))
         .ok();
     let entered = runtime.enter();
-    eframe::run_native(
-        &crate::product::display_name(),
-        options,
-        Box::new(|cc| {
-            fonts::install(&cc.egui_ctx);
-            theme::configure(&cc.egui_ctx);
-            Ok(Box::new(DeviceCenter::new(
-                runtime.handle().clone(),
-                cc.egui_ctx.clone(),
-                launch,
-            )))
-        }),
-    )
-    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let result = windows::run(launch);
     drop(entered);
     crate::features::clipboard::shutdown();
     runtime.block_on(crate::session::controller::shutdown_services());
-    Ok(())
+    result
 }
 
 enum Event {
@@ -366,8 +346,8 @@ impl Drop for DeviceCenter {
     }
 }
 
-impl eframe::App for DeviceCenter {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl DeviceCenter {
+    fn logic(&mut self) {
         self.wallpapers.poll(&self.ctx);
         self.updates.poll();
         while let Ok(event) = self.events.try_recv() {
@@ -420,7 +400,7 @@ impl eframe::App for DeviceCenter {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui) {
         if self.login_open {
             self.login_page(ui);
         } else {
