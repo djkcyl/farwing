@@ -19,11 +19,11 @@ impl Settings {
         self.save_to(&Self::path()?)
     }
     pub(super) fn load_from(path: &Path) -> Result<Self> {
-        Ok(crate::storage::read(path)
+        Ok(farwing_client_core::storage::read(path)
             .context(t().app.read_update_settings_failed)?
             .unwrap_or_default())
     }
     pub(super) fn save_to(self, path: &Path) -> Result<()> {
-        crate::storage::write(path, &self).context(t().app.save_update_settings_failed)
+        farwing_client_core::storage::write(path, &self).context(t().app.save_update_settings_failed)
     }
 }

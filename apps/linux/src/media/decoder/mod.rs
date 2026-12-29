@@ -5,6 +5,4 @@ pub(crate) use linux::{
     codec_preferences, detect_native_decoder_support,
 };
 
-#[path = "../../../../desktop/media/decoder_output.rs"]
-mod output;
-pub(crate) use output::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
+pub(crate) use crate::desktop::media::decoder_output::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};

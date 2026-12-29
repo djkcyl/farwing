@@ -14,9 +14,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use windows::core::PCWSTR;
 
-#[path = "../apps/desktop/product.rs"]
-mod desktop;
-pub use desktop::*;
+pub use crate::desktop::product::*;
 
 pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Windows;
 /// Whether this build can host, independently of the owner's access settings.
@@ -69,7 +67,7 @@ pub fn local_app_data() -> Result<PathBuf> {
 
 /// Device registration replaces the capabilities of an existing key. A
 /// controller-only login must never re-register the host's installation key.
-fn profile_scope() -> Option<String> {
+pub(crate) fn profile_scope() -> Option<String> {
     if !SUPPORTS_HOST {
         // A dot cannot occur in a user-selected profile name.
         Some(format!("controller.{}", profile()))

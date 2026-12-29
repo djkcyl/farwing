@@ -14,8 +14,7 @@ mod joins;
 mod login;
 #[path = "linux/settings.rs"]
 mod settings;
-#[path = "../../../desktop/updates/mod.rs"]
-mod updates;
+use crate::desktop::updates;
 #[path = "linux/updates.rs"]
 mod update_dialog;
 #[path = "viewer_shortcuts.rs"]

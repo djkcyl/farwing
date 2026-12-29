@@ -1,4 +1,4 @@
-use super::RenderSurface;
+use crate::media::decoder::RenderSurface;
 
 pub(crate) enum Picture {
     Surface(RenderSurface),

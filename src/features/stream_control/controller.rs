@@ -1,6 +1,4 @@
 //! Windows controller devices and drag channels.
-use crate::features::remote_input::RemoteInput;
-use crate::media::{audio::AudioPlayback, microphone::Microphone};
 pub(crate) use crate::platform::display_hdr::any_hdr;
 use anyhow::Result;
 use farwing_client_core::features::clipboard::Clipboard as ClipboardExchange;
@@ -8,33 +6,23 @@ use farwing_client_core::features::stream_control::controller::handle as shared;
 use farwing_client_core::session::controller::channels::ChannelFeatures;
 use std::sync::Arc;
 
-#[path = "../../../apps/desktop/controller/stream_control.rs"]
-mod controls;
-pub use controls::*;
+pub use crate::desktop::controller::stream_control::*;
 
 /// This application's devices of a session.
 #[derive(Clone)]
 pub(crate) struct NativeEndpoints {
-    pub microphone: Microphone,
-    pub clipboard: crate::features::clipboard::Clipboard,
-    drag_drop: Arc<crate::features::drag_drop::controller::Controller>,
-    pub files: Arc<crate::features::file_transfer::Transport>,
-    pub mouse: RemoteInput,
-    pub audio: AudioPlayback,
+    pub(crate) clipboard: crate::features::clipboard::Clipboard,
+    pub(crate) drag_drop: Arc<crate::features::drag_drop::controller::Controller>,
 }
 
 impl NativeEndpoints {
     pub(crate) fn native() -> Self {
         crate::features::remote_input::use_platform_timer();
         Self {
-            microphone: Microphone::new(),
             clipboard: crate::features::clipboard::Clipboard::new(),
             drag_drop: Arc::new(crate::features::drag_drop::controller::Controller::new(
                 crate::features::drag_drop::Windows,
             )),
-            files: Arc::default(),
-            mouse: RemoteInput::default(),
-            audio: AudioPlayback::new(),
         }
     }
 

@@ -1,5 +1,5 @@
 //! Profile selection, application identity and per-profile paths for both desktop clients.
-use super::{local_app_data, profile_scope};
+use crate::product::{local_app_data, profile_scope};
 
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;

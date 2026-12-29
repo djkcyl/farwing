@@ -1,5 +1,5 @@
 //! Per-process diagnostic files with shared, reloadable module filters.
-use super::native;
+use crate::diagnostics::native;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{

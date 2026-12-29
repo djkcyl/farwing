@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 mod channels;
 mod peer;
+pub(crate) mod stream_control;
 
 static SESSIONS: LazyLock<Connections<NativePeer>> = LazyLock::new(shared::Pool::default);
 

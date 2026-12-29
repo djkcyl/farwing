@@ -1,3 +1,2 @@
 //! Remote diagnostic downloads for the active profile.
-#[path = "../../../../desktop/diagnostics/remote.rs"]
-pub(crate) mod service;
+pub(crate) use crate::desktop::diagnostics::remote as service;

@@ -36,8 +36,7 @@ pub mod instance;
 pub(crate) mod maintenance;
 mod login_form;
 mod power;
-#[path = "../../../apps/desktop/updates/mod.rs"]
-mod updates;
+use crate::desktop::updates;
 mod view;
 
 const WORKER_TICK: Duration = Duration::from_millis(250);

@@ -1,5 +1,4 @@
 //! Resolve the active profile here. Record formats and atomic I/O are shared.
-pub(crate) use farwing_client_core::storage::{read, write};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 

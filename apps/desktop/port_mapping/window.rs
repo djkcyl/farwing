@@ -1,6 +1,6 @@
-use super::{
-    Rule,
-    service::{Command, Handle, new_id},
+use farwing_client_core::features::port_mapping::{
+    rules::{ProbeStatus, Protocol, Rule},
+    service::{self, Command, Handle, new_id},
 };
 use crate::account::{api::DeviceInfo, client::AuthenticatedClient};
 use crate::i18n::t;
@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use egui::{RichText, vec2};
 use std::sync::Arc;
 
-pub(super) fn viewport(alias: &str) -> egui::ViewportBuilder {
+pub(crate) fn viewport(alias: &str) -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
         .with_title(format!(
             "{} · {} · {}",
@@ -23,21 +23,21 @@ pub(super) fn viewport(alias: &str) -> egui::ViewportBuilder {
         .with_min_inner_size(theme::MAPPING_WINDOW_MIN)
 }
 
-pub(super) struct PortWindow {
-    pub(super) client: Arc<AuthenticatedClient>,
-    pub(super) alias: String,
+pub(crate) struct PortWindow {
+    pub(crate) client: Arc<AuthenticatedClient>,
+    pub(crate) alias: String,
     handle: Handle,
     editor: Editor,
 }
 
 impl PortWindow {
-    pub(super) fn new(
+    pub(crate) fn new(
         client: Arc<AuthenticatedClient>,
         device: DeviceInfo,
         options: ConnectionMediaOptions,
     ) -> Self {
         let alias = device.alias.clone();
-        let handle = super::service::start(Arc::clone(&client), device, options);
+        let handle = service::start(Arc::clone(&client), device, options);
         Self {
             client,
             alias,
@@ -46,7 +46,7 @@ impl PortWindow {
         }
     }
 
-    pub(super) fn draw(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -75,7 +75,7 @@ struct Form {
     target: String,
     remote: String,
     enabled: bool,
-    protocol: super::Protocol,
+    protocol: Protocol,
     new: bool,
 }
 impl From<&Rule> for Form {
@@ -149,7 +149,7 @@ impl Editor {
             target: "127.0.0.1".into(),
             remote: String::new(),
             enabled: true,
-            protocol: super::Protocol::Tcp,
+            protocol: Protocol::Tcp,
             new: true,
         });
         self.error = None;
@@ -257,7 +257,7 @@ impl Editor {
                                         (t().features.mapping_listen_error.into(), theme::RED)
                                     } else if !status.listening {
                                         (t().features.mapping_waiting.into(), theme::MUTED)
-                                    } else if rule.protocol == super::Protocol::Udp {
+                                    } else if rule.protocol == Protocol::Udp {
                                         (
                                             if status.error.is_some() {
                                                 t().features.mapping_udp_error
@@ -273,13 +273,13 @@ impl Editor {
                                         )
                                     } else {
                                         match &status.probe {
-                                            super::ProbeStatus::Unknown => {
+                                            ProbeStatus::Unknown => {
                                                 (t().features.mapping_probe_pending.into(), theme::MUTED)
                                             }
-                                            super::ProbeStatus::Reachable { millis, .. } => {
+                                            ProbeStatus::Reachable { millis, .. } => {
                                                 (format!("TCP {:.0} ms", millis), theme::GREEN)
                                             }
-                                            super::ProbeStatus::Unreachable(_) => {
+                                            ProbeStatus::Unreachable(_) => {
                                                 (t().features.mapping_tcp_unreachable.into(), theme::RED)
                                             }
                                         }
@@ -288,8 +288,8 @@ impl Editor {
                                         None
                                     } else {
                                         match status.probe {
-                                            super::ProbeStatus::Reachable { .. } => Some(true),
-                                            super::ProbeStatus::Unreachable(_) => Some(false),
+                                            ProbeStatus::Reachable { .. } => Some(true),
+                                            ProbeStatus::Unreachable(_) => Some(false),
                                             _ => None,
                                         }
                                     };
@@ -297,7 +297,7 @@ impl Editor {
                                         && status.listening
                                         && matches!(
                                             status.probe,
-                                            super::ProbeStatus::Reachable { http: true, .. }
+                                            ProbeStatus::Reachable { http: true, .. }
                                         );
                                     let url = http.then(|| {
                                         let address = if rule.local_addr.is_unspecified() {
@@ -319,11 +319,11 @@ impl Editor {
                                     } else {
                                         String::new()
                                     };
-                                    let hint = if rule.protocol == super::Protocol::Udp {
+                                    let hint = if rule.protocol == Protocol::Udp {
                                         status.error.as_deref().unwrap_or(t().features.mapping_udp_no_probe)
                                     } else {
                                         match &status.probe {
-                                            super::ProbeStatus::Unreachable(error) => {
+                                            ProbeStatus::Unreachable(error) => {
                                                 error.as_str()
                                             }
                                             _ => t().features.mapping_probe_interval,
@@ -357,7 +357,7 @@ impl Editor {
                                             reachable,
                                             url: url.as_deref(),
                                             probing: status.probing,
-                                            can_probe: rule.protocol == super::Protocol::Tcp,
+                                            can_probe: rule.protocol == Protocol::Tcp,
                                             enabled: rule.enabled,
                                             color,
                                         },
@@ -426,12 +426,12 @@ impl Editor {
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut form.protocol,
-                                    super::Protocol::Tcp,
+                                    Protocol::Tcp,
                                     "TCP",
                                 );
                                 ui.selectable_value(
                                     &mut form.protocol,
-                                    super::Protocol::Udp,
+                                    Protocol::Udp,
                                     "UDP",
                                 );
                             });

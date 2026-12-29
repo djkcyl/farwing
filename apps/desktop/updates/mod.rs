@@ -16,13 +16,13 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// The device center can track a changing server selection or let the worker
 /// resolve the profile when it starts a check.
 #[derive(Clone, PartialEq)]
-pub(super) enum ReleaseSource {
+pub(crate) enum ReleaseSource {
     Profile,
     Selected(Result<Option<ServerConfig>, String>),
 }
 
 #[derive(Debug)]
-pub(super) enum State {
+pub(crate) enum State {
     Checking,
     Current,
     Ahead,
@@ -39,7 +39,7 @@ pub(super) enum State {
     Failed(String),
 }
 
-pub(super) struct UpdateCheck {
+pub(crate) struct UpdateCheck {
     pub state: State,
     pub dialog_open: bool,
     notified_version: Option<String>,

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn directories() -> Result<(PathBuf, PathBuf)> {
     #[cfg(feature = "host")]
     if crate::platform::windows::host_service::vault::applies()? {
         let base = crate::platform::windows::host_service::vault::root()?;
@@ -18,7 +18,7 @@ pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
     }
 }
 
-pub(super) fn state_directory(directory: &Path) -> io::Result<PathBuf> {
+pub(crate) fn state_directory(directory: &Path) -> io::Result<PathBuf> {
     let state = directory.join(".state");
     fs::create_dir_all(&state)?;
 
@@ -35,7 +35,7 @@ pub(super) fn state_directory(directory: &Path) -> io::Result<PathBuf> {
     Ok(state)
 }
 
-pub(super) fn replace_config(temporary: &Path, path: &Path) -> Result<()> {
+pub(crate) fn replace_config(temporary: &Path, path: &Path) -> Result<()> {
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::{
@@ -57,7 +57,7 @@ pub(super) fn replace_config(temporary: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open_directory(directory: &Path) -> Result<()> {
+pub(crate) fn open_directory(directory: &Path) -> Result<()> {
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::{
@@ -87,13 +87,13 @@ pub(super) fn open_directory(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) const APP: &[&str] = &[
+pub(crate) const APP: &[&str] = &[
     "farwing::application::app",
     "farwing_client_core::session::controller",
     "farwing::session::controller",
     "farwing::desktop::controller",
 ];
-pub(super) const HOST: &[&str] = &[
+pub(crate) const HOST: &[&str] = &[
     "farwing::features::host",
     "farwing_codec::encoder",
     "farwing::platform::windows::software_encoder",
@@ -115,7 +115,7 @@ pub(super) const HOST: &[&str] = &[
     "farwing::platform::windows::cursor",
     "farwing::platform::windows::wol",
 ];
-pub(super) const DECODER: &[&str] = &[
+pub(crate) const DECODER: &[&str] = &[
     "farwing::media::decoder",
     "farwing_client_core::media::decoder",
     "farwing_client_core::media::decoder::pool",
@@ -128,7 +128,7 @@ pub(super) const DECODER: &[&str] = &[
     "farwing::platform::windows::decoder",
     "farwing::platform::windows::surface",
 ];
-pub(super) const VIEWER: &[&str] = &[
+pub(crate) const VIEWER: &[&str] = &[
     "farwing::application::viewer",
     "farwing::desktop::viewer",
     "farwing_client_core::media::present_queue",
@@ -137,7 +137,7 @@ pub(super) const VIEWER: &[&str] = &[
     "farwing::platform::windows::video_shader",
     "farwing::platform::windows::swapchain",
 ];
-pub(super) const AUDIO: &[&str] = &[
+pub(crate) const AUDIO: &[&str] = &[
     "farwing::media::audio",
     "farwing_client_core::media::audio",
     "farwing_client_core::features::voice",
@@ -146,18 +146,18 @@ pub(super) const AUDIO: &[&str] = &[
     "farwing::platform::windows::voice_video",
     "farwing::media::microphone",
 ];
-pub(super) const KEYBOARD: &[&str] = &["farwing::application::viewer::windows_keyboard"];
-pub(super) const MOUSE: &[&str] = &[
+pub(crate) const KEYBOARD: &[&str] = &["farwing::application::viewer::windows_keyboard"];
+pub(crate) const MOUSE: &[&str] = &[
     "farwing::application::viewer::windows_mouse",
     "farwing::application::viewer::windows_cursor",
     "farwing::features::remote_cursor",
     "farwing_client_core::features::remote_cursor",
 ];
-pub(super) const INPUT: &[&str] = &[
+pub(crate) const INPUT: &[&str] = &[
     "farwing::features::remote_input",
     "farwing::transport::rtc::input",
 ];
-pub(super) const PERFORMANCE: &[&str] = &[
+pub(crate) const PERFORMANCE: &[&str] = &[
     "farwing::diagnostics::performance",
     "farwing::features::network_control",
     "farwing_client_core::features::network_control",
@@ -166,7 +166,7 @@ pub(super) const PERFORMANCE: &[&str] = &[
     "farwing::transport::rtc::clock",
     "farwing_net::rtc::clock",
 ];
-pub(super) const UI: &[&str] = &[
+pub(crate) const UI: &[&str] = &[
     "farwing::ui",
     "farwing::ui_timing",
     "farwing::platform::windows::graphics",

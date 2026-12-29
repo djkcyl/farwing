@@ -1,5 +1,5 @@
 //! Bind the profile and native devices to one shared stream control handle.
-use super::NativeEndpoints;
+use crate::features::stream_control::{NativeEndpoints, any_hdr};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::media::ConnectionMediaProfile;
 use crate::media::audio::AudioPlayback;
@@ -15,7 +15,9 @@ pub use shared::*;
 #[derive(Clone)]
 pub struct StreamControlHandle {
     shared: shared::StreamControlHandle,
-    pub(super) endpoints: NativeEndpoints,
+    pub(crate) endpoints: NativeEndpoints,
+    audio: AudioPlayback,
+    microphone: Microphone,
 }
 
 impl std::ops::Deref for StreamControlHandle {
@@ -36,23 +38,29 @@ impl StreamControlHandle {
         mpsc::UnboundedReceiver<OutgoingControlMessage>,
         mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
+        let microphone = Microphone::new();
+        let audio = AudioPlayback::new();
         let (shared, outgoing, echo) = shared::StreamControlHandle::new(
             profile,
             performance,
             shared::ControlEndpoints {
-                microphone: Arc::new(endpoints.microphone.clone()),
+                microphone: Arc::new(microphone.clone()),
                 clipboard: Arc::new(endpoints.clipboard.clone()),
                 drag_drop: endpoints.drag_drop.clone(),
-                files: endpoints.files.clone(),
-                mouse: endpoints.mouse.clone(),
-                audio: Arc::new(endpoints.audio.clone()),
+                files: Arc::default(),
+                mouse: Default::default(),
+                audio: Arc::new(audio.clone()),
                 local: Arc::new(Local {
                     profile: Mutex::new(ProfileWatch::new()),
                 }),
             },
             local_hello,
         );
-        (Self { shared, endpoints }, outgoing, echo)
+        (
+            Self { shared, endpoints, audio, microphone },
+            outgoing,
+            echo,
+        )
     }
 
     pub(crate) fn clipboard(&self) -> &ClipboardExchange {
@@ -60,11 +68,11 @@ impl StreamControlHandle {
     }
 
     pub(crate) fn audio(&self) -> AudioPlayback {
-        self.endpoints.audio.clone()
+        self.audio.clone()
     }
 
     pub(crate) fn microphone(&self) -> &Microphone {
-        &self.endpoints.microphone
+        &self.microphone
     }
 }
 
@@ -79,7 +87,7 @@ struct Local {
 
 impl shared::endpoints::Local for Local {
     fn any_hdr(&self) -> bool {
-        super::any_hdr()
+        any_hdr()
     }
     fn codec_preference(&self) -> crate::media::CodecPreference {
         crate::media::preferences::load()

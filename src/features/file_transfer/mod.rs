@@ -19,7 +19,5 @@ mod window;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
 
-#[cfg(feature = "controller")]
-pub(crate) use farwing_client_core::features::file_transfer::controller::Transport;
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::features::file_transfer::lock;

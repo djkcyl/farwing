@@ -14,4 +14,4 @@ pub(crate) mod ui;
 #[path = "../../../../desktop/file_transfer/window/mod.rs"]
 mod window;
 
-pub(crate) use farwing_client_core::features::file_transfer::{controller::Transport, model, wire};
+pub(crate) use farwing_client_core::features::file_transfer::{model, wire};

@@ -2,9 +2,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-#[path = "../../desktop/product.rs"]
-mod desktop;
-pub use desktop::*;
+pub use crate::desktop::product::*;
 
 pub(crate) const PLATFORM: farwing_protocol::Platform = farwing_protocol::Platform::Linux;
 pub(crate) const SUPPORTS_HOST: bool = false;
@@ -23,7 +21,7 @@ pub fn local_app_data() -> Result<PathBuf> {
         .context(crate::i18n::t().system.local_app_data_unknown)
 }
 
-fn profile_scope() -> Option<String> {
+pub(crate) fn profile_scope() -> Option<String> {
     if is_default_profile() {
         None
     } else {

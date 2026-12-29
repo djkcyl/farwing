@@ -13,9 +13,7 @@ use farwing_protocol::session::Decoder;
 
 pub(crate) mod diagnostics;
 
-#[path = "../../../apps/desktop/media/decoder_output.rs"]
-mod output;
-pub(crate) use output::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
+pub(crate) use crate::desktop::media::decoder_output::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
 
 pub(crate) struct NativeVideoDecoder {
     decoder: Box<WindowsVideoDecoder>,
