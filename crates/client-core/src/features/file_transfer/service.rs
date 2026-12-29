@@ -657,8 +657,10 @@ async fn run<C: ServiceClient, F: LocalFiles>(
                     ) {
                         let cleanup: Result<()> = async {
                             if r.direction == Direction::Download {
-                                if let Some(root) = &r.local_root {
-                                    F::cleanup(root, &r.key, &r.partial)?;
+                                if let Some(selected) = &r.local_root
+                                    && let Some(root) = F::resume_root(r.destination.as_ref(), selected)?
+                                {
+                                    F::cleanup(&root, &r.key, &r.partial)?;
                                 }
                             } else if r.started {
                                 let w = wire
@@ -765,20 +767,22 @@ async fn manage<F: LocalFiles>(
         Command::Delete(r, p, recursive) => (r, p, Change::Delete { recursive }),
         _ => unreachable!(),
     };
-    if let Change::Create(name) | Change::Rename(name) = &action {
-        ensure!(
-            F::safe_relative(name)?.components().count() == 1,
-            "{}",
-            t().features.transfer_name_has_path
-        );
-    }
-    if !matches!(action, Change::Create(_)) {
-        let target = path.trim_end_matches(['\\', '/']);
-        ensure!(
-            !target.is_empty() && !target.ends_with(':'),
-            "{}",
-            t().features.transfer_cannot_change_drive_root
-        );
+    if remote || F::LOCAL_NAMES_USE_WIRE_RULES {
+        if let Change::Create(name) | Change::Rename(name) = &action {
+            ensure!(
+                F::safe_relative(name)?.components().count() == 1,
+                "{}",
+                t().features.transfer_name_has_path
+            );
+        }
+        if !matches!(action, Change::Create(_)) {
+            let target = path.trim_end_matches(['\\', '/']);
+            ensure!(
+                !target.is_empty() && !target.ends_with(':'),
+                "{}",
+                t().features.transfer_cannot_change_drive_root
+            );
+        }
     }
     if remote {
         let wire = wire.context(t().features.transfer_connection_not_ready)?;

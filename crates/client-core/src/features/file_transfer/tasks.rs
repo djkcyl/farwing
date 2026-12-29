@@ -595,18 +595,18 @@ async fn receive_items<F: LocalFiles>(
         r.total = total;
         r.initialized = true;
     }
-    if r.local_root.is_none() {
-        let dest = PathBuf::from(&r.destination);
+    let dest = PathBuf::from(&r.destination);
+    let root = if let Some(selected) = r.local_root.clone() {
+        tokio::task::spawn_blocking(move || F::resume_root(&dest, &selected))
+            .await??
+            .context(t().features.transfer_download_folder_invalid)?
+    } else {
         let folder = r.folder.clone();
         let policy = r.policy;
-        r.local_root = Some(
-            tokio::task::spawn_blocking(move || F::download_root(&dest, &folder, policy)).await??,
-        );
-    }
-    let root = r
-        .local_root
-        .clone()
-        .context(t().features.transfer_download_folder_invalid)?;
+        let root = tokio::task::spawn_blocking(move || F::download_root(&dest, &folder, policy)).await??;
+        r.local_root = Some(root.as_ref().to_owned());
+        root
+    };
     r.started = true;
     repo.save(r)?;
     // Offer what is already here: partial files with their tail digests.
@@ -739,7 +739,7 @@ async fn receive_items<F: LocalFiles>(
 async fn receiving_done<F: LocalFiles>(
     r: &mut Record,
     repo: &Repository,
-    root: &std::path::Path,
+    root: &F::DownloadRoot,
     mut receiving: F::Receiving,
     saver: &mut Saver,
 ) -> Result<()> {
