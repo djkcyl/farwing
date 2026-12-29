@@ -17,4 +17,4 @@ $binary = Join-Path $outputDir 'FarwingDisplay.dll'
 & (Join-Path $vcRoot 'bin/Hostx64/x64/link.exe') /nologo /dll /subsystem:windows /include:FxDriverEntryUm /machine:x64 /dynamicbase /nxcompat /release "/out:$binary" $object "/libpath:$vcRoot/lib/x64" "/libpath:$kitRoot/Lib/$sdkVersion/um/x64" "/libpath:$kitRoot/Lib/$sdkVersion/ucrt/x64" "/libpath:$kitRoot/Lib/wdf/umdf/x64/2.25" "/libpath:$kitRoot/Lib/$wdkVersion/um/x64/iddcx/1.10" WdfDriverStubUm.lib IddCxStub.lib ntdll.lib OneCoreUAP.lib d3d11.lib dxgi.lib avrt.lib
 if ($LASTEXITCODE) { throw 'Display driver linking failed.' }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'FarwingDisplay.inf') -Destination $outputDir -Force
-& (Join-Path $PSScriptRoot '../package.ps1') -Directory $outputDir -Name FarwingDisplay -Kind display -SigningThumbprint $SigningThumbprint -Stage:$Stage
+& (Join-Path $PSScriptRoot '../package.ps1') -Directory $outputDir -Name FarwingDisplay -Kind display @PSBoundParameters

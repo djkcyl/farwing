@@ -17,6 +17,7 @@
 
 #include <memory>
 #include <queue>
+#include <vector>
 #include <atomic>
 
 
@@ -65,7 +66,7 @@ namespace Microsoft
 		class SwapChainProcessor
 		{
 		public:
-			SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent);
+			SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent, IDDCX_MONITOR MonitorObject, HANDLE CursorEvent);
 			~SwapChainProcessor();
 
 		private:
@@ -73,10 +74,13 @@ namespace Microsoft
 
 			void Run();
 			void RunCore();
+			void DrainHardwareCursor(std::vector<BYTE>& shapeBuffer, DWORD& lastShapeId);
 
 			IDDCX_SWAPCHAIN m_hSwapChain;
 			std::shared_ptr<Direct3DDevice> m_Device;
 			HANDLE m_hAvailableBufferEvent;
+			IDDCX_MONITOR m_Monitor;
+			HANDLE m_hCursorEvent;
 			Microsoft::WRL::Wrappers::Thread m_hThread;
 			Microsoft::WRL::Wrappers::Event m_hTerminateEvent;
 		};
@@ -100,11 +104,13 @@ namespace Microsoft
 
 			void AssignSwapChain(const IDDCX_MONITOR& MonitorObject, const IDDCX_SWAPCHAIN& SwapChain, const LUID& RenderAdapter, const HANDLE& NewFrameEvent);
 			void UnassignSwapChain();
+			HANDLE EnsureHardwareCursor();
 
 			IDDCX_MONITOR GetMonitor() const;
 
 		private:
 			IDDCX_MONITOR m_Monitor;
+			Microsoft::WRL::Wrappers::Event m_hCursorEvent;
 			std::unique_ptr<SwapChainProcessor> m_ProcessingThread;
 		} ;
 
