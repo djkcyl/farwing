@@ -21,22 +21,6 @@ pub(crate) mod viewing;
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
     SESSIONS.get(&shared::key(controller, target)).is_some()
 }
-pub(crate) struct LocalConnectionActivity {
-    pub viewing: bool,
-    pub controlling: bool,
-}
-pub(crate) fn gui_connection_activity(
-    controller: &str,
-    target: &str,
-) -> Option<LocalConnectionActivity> {
-    SESSIONS
-        .get(&shared::key(controller, target))
-        .map(|session| LocalConnectionActivity {
-            viewing: session.is_viewing(),
-            controlling: session.peer.stream_control_handle().mouse().mode()
-                != crate::features::remote_input::MouseMode::View,
-        })
-}
 mod channels;
 pub(crate) mod direct;
 use farwing_client_core::session::controller::shared;

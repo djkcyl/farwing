@@ -1,9 +1,12 @@
 //! One device-state model for lists and details. Local ownership is session-based.
 use crate::account::api::DeviceInfo;
 use crate::i18n::t;
+use crate::transport::rtc::NativePeer;
 use crate::ui::theme;
 
 use farwing_client_core::account::device_status::{self, Activity, State};
+use farwing_client_core::features::remote_input::MouseMode;
+use farwing_client_core::session::controller::{connection::ConnectionPeer, shared};
 
 pub(crate) struct DeviceStatus {
     state: State,
@@ -51,13 +54,13 @@ pub(super) fn resolve(
     power_pending: bool,
 ) -> DeviceStatus {
     let activity = controller
-        .and_then(|id| crate::session::controller::gui_connection_activity(id, &device.device_id));
+        .and_then(|id| NativePeer::sessions().get(&shared::key(id, &device.device_id)))
+        .map(|session| Activity {
+            viewing: session.is_viewing(),
+            controlling: session.peer.stream_control_handle().mouse().mode() != MouseMode::View,
+        });
     let mapping = controller
         .and_then(|id| crate::features::port_mapping::service::status(id, &device.device_id));
-    let activity = activity.map(|s| Activity {
-        viewing: s.viewing,
-        controlling: s.controlling,
-    });
     let state = device_status::resolve(
         device,
         activity,
