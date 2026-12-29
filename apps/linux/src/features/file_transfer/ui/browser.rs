@@ -31,28 +31,7 @@ pub(super) struct Pane {
 }
 
 impl Pane {
-    pub fn new(path: String, _remote: bool) -> Self {
-        #[cfg(target_os = "linux")]
-        let places = Vec::new();
-        #[cfg(windows)]
-        let places = if _remote {
-            Vec::new()
-        } else {
-            use windows::Win32::UI::Shell::{
-                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
-            };
-            [
-                (Place::Desktop, FOLDERID_Desktop),
-                (Place::Downloads, FOLDERID_Downloads),
-                (Place::Documents, FOLDERID_Documents),
-            ]
-            .into_iter()
-            .filter_map(|(place, id)| {
-                crate::features::file_transfer::storage::known_folder(&id)
-                    .map(|p| (place, p.to_string_lossy().into_owned()))
-            })
-            .collect()
-        };
+    pub fn new(path: String) -> Self {
         Self {
             address: path.clone(),
             path,
@@ -69,7 +48,7 @@ impl Pane {
             anchor: None,
             cursor: None,
             scroll_to: None,
-            places,
+            places: Vec::new(),
             cache: Arc::default(),
             visible: Vec::new(),
             filter: String::new(),
@@ -260,18 +239,6 @@ pub(super) fn show(
     } else {
         t().features.transfer_local
     };
-    #[cfg(windows)]
-    let alias_offset = {
-        ui.painter().text(
-            title.left_center(),
-            egui::Align2::LEFT_CENTER,
-            side,
-            font,
-            theme::TEXT,
-        );
-        44.
-    };
-    #[cfg(target_os = "linux")]
     let alias_offset = {
         let side = ui.painter().layout_no_wrap(side.into(), font, theme::TEXT);
         let width = side.size().x;
@@ -483,7 +450,7 @@ pub(super) fn show(
         .iter()
         .find(|e| p.selection.contains(&e.full_path));
     let single = enabled
-        && (remote || cfg!(windows) || p.path != ":/")
+        && (remote || p.path != ":/")
         && p.selection.len() == 1
         && one.is_some_and(|e| e.entry_type != 3);
     let actions = row(100., theme::CONTROL_HEIGHT);
@@ -495,9 +462,6 @@ pub(super) fn show(
     } else {
         format!("{} →", t().features.transfer_upload)
     };
-    #[cfg(windows)]
-    let transfer_width = 78.;
-    #[cfg(target_os = "linux")]
     let transfer_width = ui
         .painter()
         .layout_no_wrap(
@@ -747,7 +711,6 @@ fn parent(path: &str) -> String {
     if path == ":/" || path == "/" {
         return ":/".into();
     }
-    #[cfg(target_os = "linux")]
     if path.starts_with('/') {
         let parent = path
             .trim_end_matches('/')
@@ -769,7 +732,6 @@ fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
     if path == ":/" {
         return result;
     }
-    #[cfg(target_os = "linux")]
     if path.starts_with('/') {
         let mut current = String::new();
         result.push(("/".into(), "/".into()));
@@ -826,7 +788,7 @@ fn display_name(e: &FileEntry) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

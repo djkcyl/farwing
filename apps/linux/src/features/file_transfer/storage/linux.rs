@@ -3,6 +3,7 @@
 use super::{Existing, safe_relative, temp_name, wire::conflict, wire_modified_ns};
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
+use farwing_client_core::features::file_transfer::storage::Change;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},
@@ -134,6 +135,12 @@ pub(in crate::features::file_transfer) struct Directory {
     fd: Arc<File>,
 }
 
+impl AsRef<Path> for Directory {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl Directory {
     pub(in crate::features::file_transfer) fn open(path: &Path) -> Result<Self> {
         let path = absolute(path)?;
@@ -180,10 +187,6 @@ impl Directory {
     pub(in crate::features::file_transfer) fn entries(&self) -> Result<ReadDir> {
         // Reopen the already checked directory; never resolve its old name.
         Ok(fs::read_dir(fd_path(&self.fd))?)
-    }
-
-    pub(in crate::features::file_transfer) fn path(&self) -> &Path {
-        &self.path
     }
 
     pub(in crate::features::file_transfer) fn local_metadata(&self, name: &OsStr) -> Result<Metadata> {
@@ -452,22 +455,23 @@ pub(super) fn cleanup_partial(root: &Directory, relative: &Path, key: &str) -> R
     Ok(())
 }
 
-pub(in crate::features::file_transfer) fn manage(path: &str, name: &str, kind: u8, stop: &CancellationToken) -> Result<()> {
+pub(in crate::features::file_transfer) fn manage(path: &str, action: Change, stop: &CancellationToken) -> Result<()> {
     let path = local_path(path)?;
     ensure!(!stop.is_cancelled(), "{}", t().features.transfer_cancelled);
-    if kind == 0 {
+    if let Change::Create(name) = &action {
         return Directory::open(&path)?.mkdir(OsStr::new(name));
     }
     check_unprotected(&path, true)?;
     let parent = path.parent().context(t().features.transfer_cannot_use_drive_root)?;
     let parent = Directory::open(parent)?;
     let current = leaf(&path);
-    match kind {
-        1 => parent.rename(current, OsStr::new(name), false).map_err(|e| {
+    match action {
+        Change::Create(_) => unreachable!(),
+        Change::Rename(name) => parent.rename(current, OsStr::new(&name), false).map_err(|e| {
             if exists_error(&e) { anyhow::anyhow!("{}", t().features.transfer_name_exists) } else { e }
         }),
-        2 => parent.unlink(current, false),
-        _ => remove_tree(&parent, current, stop),
+        Change::Delete { recursive: false } => parent.unlink(current, false),
+        Change::Delete { recursive: true } => remove_tree(&parent, current, stop),
     }
 }
 

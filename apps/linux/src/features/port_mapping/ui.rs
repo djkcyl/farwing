@@ -6,36 +6,9 @@ use crate::account::{api::DeviceInfo, client::AuthenticatedClient};
 use crate::i18n::t;
 use crate::media::ConnectionMediaOptions;
 use crate::ui::{controls, theme};
-#[cfg(windows)]
-use crate::ui::window_manager;
 use anyhow::{Context, Result};
 use egui::{RichText, vec2};
 use std::sync::Arc;
-
-#[cfg(windows)]
-pub(crate) fn open(
-    client: Arc<AuthenticatedClient>,
-    device: DeviceInfo,
-    options: ConnectionMediaOptions,
-) -> Result<()> {
-    crate::account::api::validate_device_id(&device.device_id)?;
-    let runtime = tokio::runtime::Handle::current();
-    let key = format!("ports:{}:{}", client.device_id(), device.device_id);
-    let viewport = viewport(&device.alias);
-    window_manager::send(window_manager::Request::Open {
-        key,
-        config: crate::ui::WindowConfig {
-            viewport,
-            centered: true,
-            notification: false,
-        },
-        factory: Box::new(move |ctx, _| {
-            theme::configure(ctx);
-            let _enter = runtime.enter();
-            Box::new(PortWindow::start(client, device, options))
-        }),
-    })
-}
 
 fn viewport(alias: &str) -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
@@ -51,7 +24,6 @@ fn viewport(alias: &str) -> egui::ViewportBuilder {
 }
 
 pub(crate) struct PortWindow {
-    #[cfg(target_os = "linux")]
     id: egui::ViewportId,
     client: Arc<AuthenticatedClient>,
     alias: String,
@@ -60,42 +32,28 @@ pub(crate) struct PortWindow {
 }
 
 impl PortWindow {
-    fn start(
-        client: Arc<AuthenticatedClient>,
-        device: DeviceInfo,
-        options: ConnectionMediaOptions,
-    ) -> Self {
-        #[cfg(target_os = "linux")]
-        let id = egui::ViewportId::from_hash_of(("ports", client.device_id(), &device.device_id));
-        let alias = device.alias.clone();
-        let handle = super::service::start(Arc::clone(&client), device, options);
-        Self {
-            #[cfg(target_os = "linux")]
-            id,
-            client,
-            alias,
-            handle,
-            editor: Editor::default(),
-        }
-    }
-
-    /// Call from the device center with its Tokio runtime entered.
-    #[cfg(target_os = "linux")]
     pub(crate) fn open(
         client: Arc<AuthenticatedClient>,
         device: DeviceInfo,
         options: ConnectionMediaOptions,
     ) -> Result<Self> {
         crate::account::api::validate_device_id(&device.device_id)?;
-        Ok(Self::start(client, device, options))
+        let id = egui::ViewportId::from_hash_of(("ports", client.device_id(), &device.device_id));
+        let alias = device.alias.clone();
+        let handle = super::service::start(Arc::clone(&client), device, options);
+        Ok(Self {
+            id,
+            client,
+            alias,
+            handle,
+            editor: Editor::default(),
+        })
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn focus(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Focus);
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn show(&mut self, ctx: &egui::Context) -> bool {
         if !self.client.is_active() {
             return false;
@@ -127,17 +85,6 @@ impl PortWindow {
             });
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(200));
-    }
-}
-
-#[cfg(windows)]
-impl crate::ui::App for PortWindow {
-    fn ui(&mut self, ui: &mut egui::Ui) {
-        if !self.client.is_active() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        self.draw(ui);
     }
 }
 

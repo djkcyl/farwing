@@ -2,8 +2,6 @@ use super::{model::FileEntry, service::*};
 use crate::account::{api::DeviceInfo, client::AuthenticatedClient};
 use crate::i18n::t;
 use crate::media::ConnectionMediaOptions;
-#[cfg(windows)]
-use crate::ui::window_manager;
 use crate::ui::{controls, theme};
 use anyhow::Result;
 use egui::{RichText, vec2};
@@ -12,31 +10,6 @@ mod browser;
 mod queue;
 use crate::ui::controls::files::{self, Icon};
 use browser::Pane;
-
-#[cfg(windows)]
-pub(crate) fn open(
-    client: Arc<AuthenticatedClient>,
-    device: DeviceInfo,
-    options: ConnectionMediaOptions,
-) -> Result<()> {
-    crate::account::api::validate_device_id(&device.device_id)?;
-    let runtime = tokio::runtime::Handle::current();
-    let key = format!("files:{}:{}", client.device_id(), device.device_id);
-    let viewport = viewport(&device.alias);
-    window_manager::send(window_manager::Request::Open {
-        key,
-        config: crate::ui::WindowConfig {
-            viewport,
-            centered: true,
-            notification: false,
-        },
-        factory: Box::new(move |ctx, _| {
-            theme::configure(ctx);
-            let _enter = runtime.enter();
-            Box::new(Window::start(client, device, options))
-        }),
-    })
-}
 
 fn viewport(alias: &str) -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
@@ -52,7 +25,6 @@ fn viewport(alias: &str) -> egui::ViewportBuilder {
 }
 
 pub(crate) struct Window {
-    #[cfg(target_os = "linux")]
     id: egui::ViewportId,
     client: Arc<AuthenticatedClient>,
     alias: String,
@@ -85,37 +57,20 @@ enum Action {
     Rename(FileEntry),
     Delete(FileEntry),
 }
-#[cfg(windows)]
-impl crate::ui::App for Window {
-    fn ui(&mut self, ui: &mut egui::Ui) {
-        if !self.client.is_active() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        self.draw(ui);
-    }
-}
-
 impl Window {
-    fn start(
+    pub(crate) fn open(
         client: Arc<AuthenticatedClient>,
         device: DeviceInfo,
         options: ConnectionMediaOptions,
-    ) -> Self {
-        #[cfg(target_os = "linux")]
+    ) -> Result<Self> {
+        crate::account::api::validate_device_id(&device.device_id)?;
         let id = egui::ViewportId::from_hash_of(("files", client.device_id(), &device.device_id));
         let alias = device.alias.clone();
         let handle = super::service::start(Arc::clone(&client), device, options);
         let previous = handle.snapshot();
-        #[cfg(windows)]
-        let default_local = super::storage::default_local_directory()
-            .map(|p| p.to_string_lossy().into_owned());
         let local = if !previous.local.path.is_empty() {
             previous.local.path.clone()
         } else {
-            #[cfg(windows)]
-            let default_local = default_local.filter(|p| std::path::Path::new(p).is_dir());
-            #[cfg(target_os = "linux")]
             let default_local = super::storage::default_local_directory()
                 .and_then(|p| p.into_os_string().into_string().ok());
             default_local.unwrap_or_else(|| ":/".into())
@@ -126,14 +81,13 @@ impl Window {
             previous.remote.path.clone()
         };
         let _ = handle.send(Command::Browse(false, local.clone()));
-        Self {
-            #[cfg(target_os = "linux")]
+        Ok(Self {
             id,
             client,
             alias,
             handle,
-            local: Pane::new(local, false),
-            remote: Pane::new(remote, true),
+            local: Pane::new(local),
+            remote: Pane::new(remote),
             ready: false,
             connection_generation: 0,
             dialog: None,
@@ -143,25 +97,13 @@ impl Window {
             split: 0.5,
             queue: queue::Queue::default(),
             active_remote: false,
-        }
+        })
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn open(
-        client: Arc<AuthenticatedClient>,
-        device: DeviceInfo,
-        options: ConnectionMediaOptions,
-    ) -> Result<Self> {
-        crate::account::api::validate_device_id(&device.device_id)?;
-        Ok(Self::start(client, device, options))
-    }
-
-    #[cfg(target_os = "linux")]
     pub(crate) fn focus(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Focus);
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn show(&mut self, ctx: &egui::Context) -> bool {
         if !self.client.is_active() {
             return false;

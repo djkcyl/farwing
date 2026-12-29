@@ -1,4 +1,4 @@
-//! Windows presentation of the host's upgrade announcement.
+//! Show progress while the remote host upgrades.
 use crate::i18n::t;
 use crate::ui::{controls, theme};
 use farwing_client_core::features::remote_upgrade::RemoteUpgrade;

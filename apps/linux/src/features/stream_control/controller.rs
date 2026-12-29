@@ -1,6 +1,4 @@
-//! This application's end of the stream controls: the shared state machine
-//! (`farwing_client_core`) drives the Windows devices through its endpoint
-//! interfaces; the interface code reaches the devices themselves here.
+//! Bind the shared stream controls to Linux playback, input and clipboard devices.
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::remote_input::RemoteInput;
 use crate::media::ConnectionMediaProfile;
@@ -19,10 +17,21 @@ pub use shared::*;
 pub(crate) struct NativeEndpoints {
     pub microphone: Microphone,
     pub clipboard: crate::features::clipboard::Clipboard,
-    pub drag_drop: crate::features::drag_drop::controller::Controller,
     pub files: Arc<crate::features::file_transfer::Transport>,
     pub mouse: RemoteInput,
     pub audio: AudioPlayback,
+}
+
+impl NativeEndpoints {
+    pub(crate) fn native() -> Self {
+        Self {
+            microphone: Microphone::new(),
+            clipboard: crate::features::clipboard::Clipboard::new(),
+            files: Arc::default(),
+            mouse: RemoteInput::default(),
+            audio: AudioPlayback::new(),
+        }
+    }
 }
 
 /// The shared stream controls together with this application's devices.
@@ -56,7 +65,7 @@ impl StreamControlHandle {
             shared::ControlEndpoints {
                 microphone: Arc::new(endpoints.microphone.clone()),
                 clipboard: Arc::new(endpoints.clipboard.clone()),
-                drag_drop: Arc::new(endpoints.drag_drop.clone()),
+                drag_drop: Arc::new(shared::endpoints::NoDevice),
                 files: endpoints.files.clone(),
                 mouse: endpoints.mouse.clone(),
                 audio: Arc::new(endpoints.audio.clone()),
@@ -71,10 +80,6 @@ impl StreamControlHandle {
 
     pub(crate) fn clipboard(&self) -> &crate::features::clipboard::Clipboard {
         &self.endpoints.clipboard
-    }
-
-    pub(crate) fn drag_drop(&self) -> &crate::features::drag_drop::controller::Controller {
-        &self.endpoints.drag_drop
     }
 
     pub(crate) fn audio(&self) -> AudioPlayback {
@@ -97,7 +102,7 @@ struct Local {
 
 impl shared::endpoints::Local for Local {
     fn any_hdr(&self) -> bool {
-        crate::platform::display_hdr::any_hdr()
+        false
     }
     fn codec_preference(&self) -> crate::media::CodecPreference {
         crate::media::preferences::load()
@@ -116,8 +121,7 @@ impl shared::endpoints::Local for Local {
 // compile here instead of calling itself.
 impl shared::endpoints::Clipboard for crate::features::clipboard::Clipboard {
     fn exchange(&self) -> Option<ClipboardExchange> {
-        // The headless CLI owns its in-memory exchange even when viewing is off.
-        Some(crate::features::clipboard::dev_exchange().unwrap_or_else(|| (**self).clone()))
+        Some((**self).clone())
     }
     fn set_enabled(&self, enabled: bool) -> Result<()> {
         ClipboardExchange::set_enabled(self, enabled)
