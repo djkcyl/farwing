@@ -15,8 +15,10 @@ mod joins;
 mod login;
 #[path = "linux/settings.rs"]
 mod settings;
-#[path = "app/updates.rs"]
+#[path = "../../../desktop/updates/mod.rs"]
 mod updates;
+#[path = "linux/updates.rs"]
+mod update_dialog;
 #[path = "viewer_shortcuts.rs"]
 pub(crate) mod viewer_shortcuts;
 #[path = "viewer/linux.rs"]
@@ -141,14 +143,15 @@ impl DeviceCenter {
         launch: Option<cli::Launch>,
     ) -> Self {
         let (sender, events) = mpsc::channel();
-        let (server, fingerprint, error) = match ServerConfig::load() {
+        let source = ServerConfig::load().map_err(|error| format!("{error:#}"));
+        let (server, fingerprint, error) = match &source {
             Ok(Some(config)) => (
                 config.origin().to_owned(),
                 config.pinned_fingerprint().unwrap_or_default(),
                 None,
             ),
             Ok(None) => (String::new(), String::new(), None),
-            Err(error) => (String::new(), String::new(), Some(format!("{error:#}"))),
+            Err(error) => (String::new(), String::new(), Some(error.clone())),
         };
         let mut settings = settings::SettingsUi::default();
         let media = crate::media::preferences::load().unwrap_or_else(|error| {
@@ -156,7 +159,7 @@ impl DeviceCenter {
             ConnectionMediaOptions::default()
         });
         let mut state = Self {
-            updates: updates::UpdateCheck::start(&ctx),
+            updates: updates::UpdateCheck::start(&ctx, updates::ReleaseSource::Selected(source)),
             ctx,
             runtime,
             sender,

@@ -1,4 +1,4 @@
-use super::{State, UpdateCheck};
+use super::updates::{State, UpdateCheck};
 use crate::i18n::t;
 use crate::ui::{controls, theme};
 use egui::RichText;
