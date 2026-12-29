@@ -54,7 +54,7 @@ impl AssistConnection {
         cancel: &CancellationToken,
         history: &impl HostHistory,
     ) -> Result<AssistJoined> {
-        let mut reply = if let Some(previous) = &self.room {
+        let resumed = if let Some(previous) = &self.room {
             report_progress(reporter, 3, t().session.progress_resuming, "");
             // Rebuilding keeps the verified target; only the single-use
             // realtime ticket of the same server session is renewed.
@@ -64,10 +64,14 @@ impl AssistConnection {
                 .clone()
                 .context(t().session.error_cannot_resume)?;
             match cancellable(cancel, client.assist_refetch(&session_id)).await {
-                Ok(ticket) => AssistJoined {
-                    ticket,
-                    ..previous.clone()
-                },
+                Ok(ticket) => {
+                    let resumed = AssistJoined {
+                        ticket,
+                        ..previous.clone()
+                    };
+                    validate_target(&self.request, &resumed, controller_id)?;
+                    Some(resumed)
+                }
                 // The server session ended with the host (restart, sleep):
                 // ask the same verified device again with this session's code.
                 Err(error) if session_ended(&error) => {
@@ -76,22 +80,28 @@ impl AssistConnection {
                     self.request
                         .expected_publisher_id
                         .get_or_insert_with(|| previous.host.device_id.clone());
-                    authorize(client, &self.request, visit, reporter, cancel, history).await?
+                    None
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            authorize(client, &self.request, visit, reporter, cancel, history).await?
+            None
         };
-        reply.validate(controller_id)?;
-        if self
-            .request
-            .expected_publisher_id
-            .as_ref()
-            .is_some_and(|id| id != &reply.host.device_id)
-        {
-            bail!("{}", t().session.error_entry_identity_changed);
-        }
+        let mut reply = match resumed {
+            Some(reply) => reply,
+            None => {
+                authorize(
+                    client,
+                    &self.request,
+                    controller_id,
+                    visit,
+                    reporter,
+                    cancel,
+                    history,
+                )
+                .await?
+            }
+        };
         if reply.host.alias.trim().is_empty() {
             reply.host.alias = target_label(&self.request.target);
         }
@@ -147,9 +157,31 @@ fn session_ended(error: &anyhow::Error) -> bool {
     })
 }
 
+fn validate_target(
+    request: &AssistRequest,
+    reply: &AssistJoined,
+    controller_id: &str,
+) -> Result<()> {
+    reply.validate(controller_id)?;
+    if !crate::account::assist::is_short_number(&request.target)
+        && request.target != reply.host.device_id
+    {
+        bail!("{}", t().session.error_entry_identity_changed);
+    }
+    if request
+        .expected_publisher_id
+        .as_ref()
+        .is_some_and(|id| id != &reply.host.device_id)
+    {
+        bail!("{}", t().session.error_entry_identity_changed);
+    }
+    Ok(())
+}
+
 async fn authorize<D: AccountDevice>(
     client: &AccountSession<D>,
     request: &AssistRequest,
+    controller_id: &str,
     visit: &str,
     reporter: Option<&ConnectionProgressReporter>,
     cancel: &CancellationToken,
@@ -239,6 +271,8 @@ async fn authorize<D: AccountDevice>(
         )
         .await?;
         check_key(&joined.host.device_id, &joined.host.public_key)?;
+        // Only the requested host may replace a pairing in the local history.
+        validate_target(request, &joined, controller_id)?;
         joined.pake_key = key;
         // Listed under "最近与收藏", and reached without a code next time
         // when the host trusts this device.
@@ -284,6 +318,47 @@ async fn authorize<D: AccountDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistance_binds_device_ids_and_previously_resolved_short_numbers() -> Result<()> {
+        use farwing_protocol::{
+            Platform,
+            api::{AssistHost, SessionTicket},
+        };
+
+        let public_key = crypto::DeviceKey::generate().public_key();
+        let id = crypto::local_device_id(&public_key).unwrap();
+        let reply = AssistJoined {
+            host: AssistHost {
+                device_id: id.clone(),
+                public_key,
+                platform: Platform::Windows,
+                ..Default::default()
+            },
+            ticket: SessionTicket {
+                session_id: "session".into(),
+                ticket: format!("fwt_{}", "A".repeat(43)),
+                endpoints: vec!["wss://example.test".into()],
+                connect_timeout_ms: 1000,
+                retry_delay_ms: 100,
+                target: Default::default(),
+            }
+            .into(),
+            pake_key: None,
+        };
+        let controller = "aaaaaaaaaaaaaaaa";
+        let other = "bbbbbbbbbbbbbbbb";
+        let direct = AssistRequest::new(&id, String::new())?;
+        validate_target(&direct, &reply, controller)?;
+        let different = AssistRequest::new(other, String::new())?;
+        assert!(validate_target(&different, &reply, controller).is_err());
+
+        let mut short = AssistRequest::new("123-456-789", String::new())?;
+        validate_target(&short, &reply, controller)?;
+        short.expected_publisher_id = Some(other.into());
+        assert!(validate_target(&short, &reply, controller).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_a_missing_session_requests_fresh_authorization() {
