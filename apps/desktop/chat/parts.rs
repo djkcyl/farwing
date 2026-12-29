@@ -8,15 +8,17 @@ use crate::ui::theme::{ACCENT, LINE, TEXT};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{ChatUser, GroupState, Id, Status};
 
-pub(super) use farwing_ui::chat::{Glyph, badge, card_frame, glyph_button, muted, paint_glyph};
+pub(crate) use farwing_ui::chat::{Glyph, badge, card_frame, glyph_button, muted, paint_glyph};
 
 /// The "live" pill's width.
-pub(super) fn live_width(p: &egui::Painter) -> f32 {
+#[cfg(windows)]
+pub(crate) fn live_width(p: &egui::Painter) -> f32 {
     p.layout_no_wrap(t().voice.live.to_owned(), egui::FontId::proportional(10.5), Color32::WHITE).size().x + 10.0
 }
 
 /// The red "live" pill after a name; its width.
-pub(super) fn paint_live(p: &egui::Painter, right_center: Pos2) -> f32 {
+#[cfg(windows)]
+pub(crate) fn paint_live(p: &egui::Painter, right_center: Pos2) -> f32 {
     let galley = p.layout_no_wrap(t().voice.live.to_owned(), egui::FontId::proportional(10.5), Color32::WHITE);
     let size = vec2(galley.size().x + 10.0, 16.0);
     let rect = Rect::from_min_size(Pos2::new(right_center.x - size.x, right_center.y - size.y / 2.0), size);
@@ -46,7 +48,7 @@ pub(super) fn status_text(status: Status) -> &'static str {
     }
 }
 
-pub(super) fn display_name(user: &ChatUser, nickname: &str) -> String {
+pub(crate) fn display_name(user: &ChatUser, nickname: &str) -> String {
     if user.gone && user.username.is_empty() {
         return t().chat.gone_user.to_owned();
     }
@@ -58,13 +60,13 @@ fn initial(name: &str) -> String {
 }
 
 /// A round avatar (the picture, or the name's first letter) with status.
-pub(super) fn avatar(ui: &mut egui::Ui, chat: &ChatService, user: &ChatUser, size: f32, status: Option<Status>) -> egui::Response {
+pub(crate) fn avatar(ui: &mut egui::Ui, chat: &ChatService, user: &ChatUser, size: f32, status: Option<Status>) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     paint_avatar(ui, chat, rect, user, status);
     response
 }
 
-pub(super) fn paint_avatar(ui: &egui::Ui, chat: &ChatService, rect: Rect, user: &ChatUser, status: Option<Status>) {
+pub(crate) fn paint_avatar(ui: &egui::Ui, chat: &ChatService, rect: Rect, user: &ChatUser, status: Option<Status>) {
     let p = ui.painter();
     let texture = (!user.avatar.is_empty())
         .then(|| chat.image(&ImageKey::Avatar(user.user_id.clone(), user.avatar.clone())))

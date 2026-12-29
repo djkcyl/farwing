@@ -8,7 +8,7 @@
 //! one starts without a gap. In a call everything the other device sends
 //! comes anyway. This device's own camera and share show as it sends them.
 
-use super::ChatUi;
+use super::VoiceUi;
 use super::parts::{self, Glyph};
 use crate::features::chat::ChatService;
 use crate::features::chat::state::ChatState;
@@ -194,7 +194,7 @@ pub(super) fn sources(chat: &ChatService, state: &ChatState, channel: Id) -> (Ve
 }
 
 /// The stage's height for `all` in a message area of `available` height.
-pub(super) fn height(chat_ui: &ChatUi, all: &[Source], width: f32, available: f32) -> f32 {
+pub(super) fn height(chat_ui: &VoiceUi, all: &[Source], width: f32, available: f32) -> f32 {
     if all.is_empty() {
         return 0.0;
     }
@@ -210,7 +210,7 @@ pub(super) fn height(chat_ui: &ChatUi, all: &[Source], width: f32, available: f3
 
 /// Keeps what this device receives from the forwarder in step with what
 /// it shows.
-fn watch(chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi, all: &[Source]) {
+fn watch(chat: &ChatService, state: &ChatState, chat_ui: &mut VoiceUi, all: &[Source]) {
     let me = state.my_voice.as_ref().map(|m| m.participant);
     let stage = &mut chat_ui.stage;
     let large = stage.large_one();
@@ -285,7 +285,7 @@ fn paint_picture(ui: &egui::Ui, chat: &ChatService, source: &Source, rect: Rect,
     Some(fitted)
 }
 
-pub(super) fn stage(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi, all: &[Source], call: bool) {
+pub(super) fn stage(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mut VoiceUi, all: &[Source], call: bool) {
     if chat_ui.stage.previous.is_some_and(|(_, until)| Instant::now() >= until) {
         chat_ui.stage.previous = None;
     }
@@ -340,7 +340,7 @@ pub(super) fn stage(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, ch
 
 /// The speaker's camera (`all[index]`) large, the other pictures in a row
 /// below.
-fn speaker(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, all: &[Source], index: usize, area: Rect, call: bool) {
+fn speaker(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut VoiceUi, all: &[Source], index: usize, area: Rect, call: bool) {
     let s = &all[index];
     let others: Vec<&Source> = all.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, s)| s).collect();
     let row = if others.is_empty() { 0.0 } else { SMALL.y + 8.0 };
@@ -364,7 +364,7 @@ fn speaker(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, all: &[S
 }
 
 /// One small picture; a click shows it large.
-fn tile(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, s: &Source, rect: Rect, call: bool) {
+fn tile(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut VoiceUi, s: &Source, rect: Rect, call: bool) {
     let response = ui.interact(rect, ui.id().with(("stage-tile", s.participant, s.kind, s.mine)), Sense::click());
     ui.painter().rect_filled(rect, 6.0, SURFACE);
     // A channel's screens come once opened; a call's come anyway.
@@ -412,7 +412,7 @@ fn name_line(ui: &egui::Ui, tile: Rect, name: &str, live: bool) {
 }
 
 /// The chosen picture, large, with its bar.
-fn large(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi, s: &Source, rect: Rect, call: bool) {
+fn large(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mut VoiceUi, s: &Source, rect: Rect, call: bool) {
     let v = &t().voice;
     let bar = Rect::from_min_size(egui::pos2(rect.left(), rect.bottom() - 44.0), vec2(rect.width(), 44.0));
     let picture_rect = Rect::from_min_max(rect.min, egui::pos2(rect.right(), bar.top()));
@@ -508,8 +508,8 @@ fn large(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mut
 }
 
 /// The chosen picture over the whole window (full screen).
-pub(super) fn theater(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi) {
-    let leave = |chat_ui: &mut ChatUi| {
+pub(super) fn theater(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &mut VoiceUi) {
+    let leave = |chat_ui: &mut VoiceUi| {
         chat_ui.stage.theater = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
     };

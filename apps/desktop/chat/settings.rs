@@ -1,6 +1,7 @@
 //! A group's settings (`docs/protocol/chat-design.md` §3, §5): overview,
 //! roles, channels with overwrites, members, invitations, bans, join
 //! requests and the audit log, each tab for those whose permissions allow it.
+use super::file_picker::FilePicker;
 use super::parts;
 use super::{ChatUi, Confirmed, Dialog};
 use crate::features::chat::ChatService;
@@ -41,8 +42,8 @@ pub(super) struct SettingsUi {
     member_query: String,
     ban: Option<(String, String, String, u32)>,
     transfer_to: Option<String>,
-    pub(super) avatar_pick: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
-    icon_pick: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
+    pub(super) avatar_pick: Option<FilePicker>,
+    icon_pick: Option<FilePicker>,
 }
 
 impl SettingsUi {
@@ -185,8 +186,8 @@ pub(super) fn show(ctx: &egui::Context, chat: &ChatService, state: &ChatState, c
     if close || response.should_close() {
         chat_ui.dialog = None;
     }
-    if let Some(rx) = &chat_ui.settings.icon_pick
-        && let Ok(paths) = rx.try_recv()
+    if let Some(picker) = &mut chat_ui.settings.icon_pick
+        && let Some(paths) = picker.poll(ctx)
     {
         chat_ui.settings.icon_pick = None;
         if let Some(path) = paths.into_iter().next()
@@ -208,7 +209,7 @@ fn overview(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
         if manage {
             ui.vertical(|ui| {
                 if ui.button(c.change_icon).clicked() && s.icon_pick.is_none() {
-                    s.icon_pick = Some(crate::platform::windows::file_dialog::pick_files(c.change_icon.into()));
+                    s.icon_pick = Some(FilePicker::open(c.change_icon));
                 }
                 if !g.group.icon.is_empty() && ui.button(c.remove_icon).clicked() {
                     chat.delete_group_icon(id);
