@@ -9,7 +9,7 @@ pub(super) const EDIT_ROOT_SHORTCUTS: bool = false;
 pub(super) const MEASURE_LABELS: bool = true;
 
 pub(super) fn default_directory() -> Option<String> {
-    super::storage::default_local_directory()?
+    super::native::default_local_directory()?
         .into_os_string()
         .into_string()
         .ok()

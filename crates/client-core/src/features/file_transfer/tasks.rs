@@ -312,7 +312,7 @@ async fn upload<F: LocalFiles>(
         let scan_stop = stop.clone();
         let (root, folder, files, total) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (root, folder, files) = F::scan(&source, &scan_stop)?;
-            let total = F::validate_manifest(&files)?;
+            let total = plan::validate_manifest(&files)?;
             Ok((root, folder, files, total))
         })
         .await??;
@@ -541,7 +541,7 @@ async fn download<F: LocalFiles>(
             .rsplit(['\\', '/'])
             .next()
             .context(t().features.transfer_remote_source_invalid)?;
-        let relative = F::safe_relative(name)?;
+        let relative = plan::safe_relative(name)?;
         if r.policy == conflict::SKIP {
             let dest = PathBuf::from(&r.destination);
             if tokio::task::spawn_blocking(move || F::download_exists(&dest, &relative)).await?? {
@@ -584,7 +584,7 @@ async fn receive_items<F: LocalFiles>(
         .iter()
         .map(FileInfo::from)
         .collect::<Vec<_>>();
-    let total = F::validate_manifest(&files)?;
+    let total = plan::validate_manifest(&files)?;
     if r.initialized {
         ensure!(
             r.folder == manifest.folder

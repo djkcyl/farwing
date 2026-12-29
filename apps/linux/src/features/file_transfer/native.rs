@@ -1,9 +1,16 @@
 //! Linux pathname operations. Remote names are walked relative to the open
 //! download directory; local names use POSIX rules, not FILE v2/Win32 rules.
-use super::{Existing, safe_relative, temp_name, wire::conflict, wire_modified_ns};
+use super::{
+    model::{FileEntry, entry},
+    storage::{push_entry, safe_relative, temp_name, wire_modified_ns},
+    wire::conflict,
+};
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
-use farwing_client_core::features::file_transfer::storage::Change;
+use farwing_client_core::features::file_transfer::{
+    plan::{Existing, numbered_names},
+    storage::Change,
+};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},
@@ -22,15 +29,72 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(in crate::features::file_transfer) fn home_directory() -> Option<PathBuf> {
+#[cfg(test)]
+mod tests;
+
+pub(super) type ReceiveRoot = Directory;
+pub(super) type ParentLease = Directory;
+
+fn home_directory() -> Option<PathBuf> {
     let path = std::env::home_dir()?;
     path.to_str()?;
     Directory::open(&path).ok().map(|dir| dir.path)
 }
 
-pub(in crate::features::file_transfer) fn local_path(value: &str) -> Result<PathBuf> {
+pub(super) fn default_local_directory() -> Option<PathBuf> {
+    let home = home_directory()?;
+    let downloads = home.join("Downloads");
+    Some(if Directory::open(&downloads).is_ok() {
+        downloads
+    } else {
+        home
+    })
+}
+
+pub(super) fn locations() -> Vec<FileEntry> {
+    let mut entries = vec![FileEntry {
+        entry_type: entry::DRIVE,
+        name: "/".into(),
+        full_path: "/".into(),
+        icon_type: "disk".into(),
+        ..Default::default()
+    }];
+    if let Some(home) = home_directory().filter(|p| p.as_path() != Path::new("/")) {
+        let full_path = home.to_str().expect("home directory validated");
+        entries.push(FileEntry {
+            entry_type: entry::DIRECTORY,
+            name: home.file_name().and_then(|n| n.to_str()).unwrap_or(full_path).to_owned(),
+            full_path: full_path.to_owned(),
+            icon_type: String::new(),
+            ..Default::default()
+        });
+    }
+    entries
+}
+
+pub(super) fn directory_entries(path: &str) -> Result<Vec<FileEntry>> {
+    let root = Directory::open(&local_path(path)?)?;
+    let mut entries = Vec::new();
+    for entry in root.entries()? {
+        let file_name = entry?.file_name();
+        // A lossy conversion could address another file with a similar name.
+        let Some(name) = file_name.to_str() else { continue };
+        let metadata = root.local_metadata(&file_name)?;
+        push_entry(
+            &mut entries,
+            &root.path.join(&file_name),
+            name.to_owned(),
+            &metadata,
+            metadata.is_symlink(),
+            name.starts_with('.'),
+        )?;
+    }
+    Ok(entries)
+}
+
+fn local_path(value: &str) -> Result<PathBuf> {
     if value == ":/Default" {
-        return super::default_local_directory().context(t().features.transfer_downloads_unavailable);
+        return default_local_directory().context(t().features.transfer_downloads_unavailable);
     }
     absolute(Path::new(value))
 }
@@ -130,7 +194,7 @@ fn open_at(parent: &File, name: &OsStr, flags: libc::c_int, mode: libc::mode_t, 
 }
 
 #[derive(Clone)]
-pub(in crate::features::file_transfer) struct Directory {
+pub(super) struct Directory {
     path: PathBuf,
     fd: Arc<File>,
 }
@@ -142,7 +206,7 @@ impl AsRef<Path> for Directory {
 }
 
 impl Directory {
-    pub(in crate::features::file_transfer) fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path) -> Result<Self> {
         let path = absolute(path)?;
         let mut fd = OpenOptions::new()
             .read(true)
@@ -184,29 +248,18 @@ impl Directory {
         Ok(parent)
     }
 
-    pub(in crate::features::file_transfer) fn entries(&self) -> Result<ReadDir> {
+    fn entries(&self) -> Result<ReadDir> {
         // Reopen the already checked directory; never resolve its old name.
         Ok(fs::read_dir(fd_path(&self.fd))?)
     }
 
-    pub(in crate::features::file_transfer) fn local_metadata(&self, name: &OsStr) -> Result<Metadata> {
+    fn local_metadata(&self, name: &OsStr) -> Result<Metadata> {
         Ok(open_at(&self.fd, name, libc::O_PATH, 0, false)?.metadata()?)
     }
 
     fn entry(&self, name: &OsStr) -> Result<Option<File>> {
         check_unprotected(&self.path.join(name), false)?;
         if_present(open_at(&self.fd, name, libc::O_PATH, 0, true))
-    }
-
-    pub(in crate::features::file_transfer) fn contains(&self, relative: &Path) -> Result<bool> {
-        Ok(self.find(relative)?.is_some())
-    }
-
-    fn find(&self, relative: &Path) -> Result<Option<File>> {
-        match if_present(self.parent(relative, false))? {
-            Some(parent) => parent.entry(leaf(relative)),
-            None => Ok(None),
-        }
     }
 
     fn mkdir(&self, name: &OsStr) -> Result<()> {
@@ -279,8 +332,21 @@ fn local_entry(path: &Path) -> Result<File> {
     }
 }
 
-pub(super) fn canonical_source(path: &Path) -> Result<PathBuf> {
-    absolute(path)
+pub(super) fn wire_path(path: &Path) -> Result<String> {
+    let name = path.to_str().context(t().features.transfer_file_name_invalid)?;
+    // Backslash is a literal POSIX filename character, not a separator.
+    ensure!(!name.contains('\\'), "{}", t().features.transfer_unsafe_path);
+    Ok(name.to_owned())
+}
+
+pub(super) fn canonical_source(path: &Path, metadata: &Metadata) -> Result<PathBuf> {
+    let path = absolute(path)?;
+    if metadata.is_dir() && let Some(folder) = path.file_name() {
+        let folder = folder.to_str().context(t().features.transfer_folder_name_invalid)?;
+        ensure!(!folder.contains('\\'), "{}", t().features.transfer_unsafe_path);
+        safe_relative(folder)?;
+    }
+    Ok(path)
 }
 
 pub(super) fn not_link(path: &Path) -> Result<Metadata> {
@@ -302,7 +368,22 @@ pub(super) fn open_source_file(root: &Path, relative: &Path) -> Result<File> {
     reopen_file(&entry, false)
 }
 
-pub(in crate::features::file_transfer) fn download_target(destination: &Path, folder: &str, policy: i32) -> Result<Directory> {
+pub(super) fn destination_key(path: &str) -> String {
+    Path::new(path).components().collect::<PathBuf>().to_string_lossy().into_owned()
+}
+
+pub(super) fn download_exists(dest: &Path, relative: &Path) -> Result<bool> {
+    contains(&Directory::open(dest)?, relative)
+}
+
+pub(super) fn contains(root: &Directory, relative: &Path) -> Result<bool> {
+    match if_present(root.parent(relative, false))? {
+        Some(parent) => Ok(parent.entry(leaf(relative))?.is_some()),
+        None => Ok(false),
+    }
+}
+
+pub(super) fn download_target(destination: &Path, folder: &str, policy: i32) -> Result<Directory> {
     let root = Directory::open(destination)?;
     if folder.is_empty() {
         return Ok(root);
@@ -324,7 +405,7 @@ pub(in crate::features::file_transfer) fn download_target(destination: &Path, fo
     anyhow::bail!("{}", t().features.transfer_target_folder_unavailable)
 }
 
-pub(in crate::features::file_transfer) fn resume_target(destination: &Path, selected: &Path) -> Result<Option<Directory>> {
+pub(super) fn resume_target(destination: &Path, selected: &Path) -> Result<Option<Directory>> {
     let destination = absolute(destination)?;
     let selected = absolute(selected)?;
     let relative = selected.strip_prefix(&destination).context(t().features.transfer_location_outside)?;
@@ -386,19 +467,6 @@ fn same_inode(left: &Metadata, right: &Metadata) -> bool {
     (left.dev(), left.ino()) == (right.dev(), right.ino())
 }
 
-fn numbered_names(relative: &Path) -> Result<impl Iterator<Item = String> + '_> {
-    let stem = relative
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .context(t().features.transfer_file_name_invalid)?;
-    let ext = relative
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| format!(".{s}"))
-        .unwrap_or_default();
-    Ok((1..10000).map(move |n| format!("{stem} ({n}){ext}")))
-}
-
 pub(super) fn save_partial(
     file: File,
     root: Directory,
@@ -455,7 +523,7 @@ pub(super) fn cleanup_partial(root: &Directory, relative: &Path, key: &str) -> R
     Ok(())
 }
 
-pub(in crate::features::file_transfer) fn manage(path: &str, action: Change, stop: &CancellationToken) -> Result<()> {
+pub(super) fn manage(path: &str, action: Change, stop: &CancellationToken) -> Result<()> {
     let path = local_path(path)?;
     ensure!(!stop.is_cancelled(), "{}", t().features.transfer_cancelled);
     if let Change::Create(name) = &action {

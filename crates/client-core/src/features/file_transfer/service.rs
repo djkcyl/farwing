@@ -365,7 +365,7 @@ async fn run<C: ServiceClient, F: LocalFiles>(
         .data_dir()
         .context(t().features.transfer_config_dir_unavailable)?;
     let store = Store::new(&dir, client.account().user_id(), &device.device_id)?;
-    let mut records = store.load::<F>()?;
+    let mut records = store.load()?;
     for r in &mut records {
         if matches!(r.state, TaskState::Running | TaskState::Queued) {
             r.state = TaskState::Paused;
@@ -839,24 +839,8 @@ async fn manage<F: LocalFiles>(
         Command::Delete(r, p, recursive) => (r, p, Change::Delete { recursive }),
         _ => unreachable!(),
     };
-    if remote || F::LOCAL_NAMES_USE_WIRE_RULES {
-        if let Change::Create(name) | Change::Rename(name) = &action {
-            ensure!(
-                F::safe_relative(name)?.components().count() == 1,
-                "{}",
-                t().features.transfer_name_has_path
-            );
-        }
-        if !matches!(action, Change::Create(_)) {
-            let target = path.trim_end_matches(['\\', '/']);
-            ensure!(
-                !target.is_empty() && !target.ends_with(':'),
-                "{}",
-                t().features.transfer_cannot_change_drive_root
-            );
-        }
-    }
     if remote {
+        action.validate_wire(&path)?;
         let wire = wire.context(t().features.transfer_connection_not_ready)?;
         return match action {
             Change::Create(name) => tasks::make_dir(wire, path, name, stop).await.map(drop),

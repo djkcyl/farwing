@@ -1,5 +1,5 @@
 use super::{
-    storage::known_folder,
+    native::known_folder,
     window::{self, Place, Window},
 };
 use crate::account::{api::DeviceInfo, client::AuthenticatedClient};

@@ -1,6 +1,6 @@
 //! Host-side resume records and the management requests (List, MakeDir,
 //! Rename, Remove, Exists). Runs in the user's executor only.
-use super::super::model::FileEntry;
+use super::super::{model::FileEntry, native};
 use super::*;
 use sha2::{Digest, Sha256};
 use shared::Record;
@@ -110,11 +110,11 @@ impl Store {
     }
 }
 pub(super) fn local_path(value: &str) -> Result<PathBuf> {
-    storage::local_path(value)
+    native::local_path(value)
 }
 
 pub(super) fn directory(value: &str) -> Result<PathBuf> {
-    storage::canonical_dir(&local_path(value)?)
+    native::canonical_dir(&local_path(value)?)
 }
 fn parent_locks(path: &Path) -> Result<Vec<File>> {
     let parent = path
@@ -130,13 +130,13 @@ fn parent_locks(path: &Path) -> Result<Vec<File>> {
         "{}",
         t().features.transfer_cannot_modify_drive_root
     );
-    storage::parents(&root, rel, false)
+    native::parents(&root, rel, false)
 }
 /// The directory an upload writes into: `destination`, or its top-level
 /// `folder` (a free "folder (n)" under the rename policy).
 pub(super) fn receiving_root(destination: &Path, folder: &str, policy: i32) -> Result<PathBuf> {
     if folder.is_empty() {
-        return storage::canonical_dir(destination);
+        return native::canonical_dir(destination);
     }
     let rel = storage::safe_relative(folder)?;
     ensure!(
@@ -144,7 +144,7 @@ pub(super) fn receiving_root(destination: &Path, folder: &str, policy: i32) -> R
         "{}",
         t().features.transfer_receive_folder_name_invalid
     );
-    let _locks = storage::parents(destination, &rel, false)?;
+    let _locks = native::parents(destination, &rel, false)?;
     let mut path = destination.join(&rel);
     if policy == wire::conflict::RENAME {
         for i in 0..10000 {
@@ -152,7 +152,7 @@ pub(super) fn receiving_root(destination: &Path, folder: &str, policy: i32) -> R
                 path = destination.join(format!("{folder} ({i})"));
             }
             match std::fs::create_dir(&path) {
-                Ok(()) => return storage::canonical_dir(&path),
+                Ok(()) => return native::canonical_dir(&path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
@@ -162,7 +162,7 @@ pub(super) fn receiving_root(destination: &Path, folder: &str, policy: i32) -> R
     if !path.exists() {
         std::fs::create_dir(&path)?;
     }
-    storage::canonical_dir(&path)
+    native::canonical_dir(&path)
 }
 /// Marks a path as in use by one file operation; nested paths conflict.
 pub(super) struct Reservation {
@@ -418,7 +418,7 @@ fn remove_tree(path: &Path, stop: &CancellationToken, depth: usize) -> Result<()
         "{}",
         t().features.transfer_delete_target_not_directory
     );
-    let held = storage::parents(path, Path::new(".farwing-directory-lock"), false)?;
+    let held = native::parents(path, Path::new(".farwing-directory-lock"), false)?;
     for child in std::fs::read_dir(path)? {
         let p = child?.path();
         let m = std::fs::symlink_metadata(&p)?;
