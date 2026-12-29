@@ -41,7 +41,6 @@ keyring = "4.1.6"
 keyring-core = "=1.0.0"
 opusic-c = "1.6.1"
 rand = "0.9"
-# Self-signed certificate of the direct endpoint (`docs/protocol/v2-design.md` §12).
 prost = "0.14"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -56,6 +55,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "../../vendor/webrtc" }
+
 [build-dependencies]
 epaint_default_fonts = { version = "=0.36.1", optional = true }
 flate2 = { version = "1.1.10", optional = true }

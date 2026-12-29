@@ -18,7 +18,9 @@ impl Picture {
             Self::Surface(surface) => return surface.luma_hash(width, height).ok(),
             Self::Cpu(frame) => frame,
         };
-        let (stride, _) = frame.format.layout(frame.coded_width as usize, frame.coded_height as usize)?;
+        let (stride, _) = frame
+            .format
+            .layout(frame.coded_width as usize, frame.coded_height as usize)?;
         let visible = width as usize * (stride / frame.coded_width as usize);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         for line in frame.data.chunks_exact(stride).take(height as usize) {
@@ -76,4 +78,3 @@ mod tests {
         assert_ne!(first, hash([1, 2, 0, 0, 3, 9, 0, 0, 0, 0, 0, 0]));
     }
 }
-

@@ -12,20 +12,6 @@ fn label(kbps: u32) -> &'static str {
     }
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) fn audio_quality(ui: &mut egui::Ui, quality: &mut Quality) -> bool {
-    let previous = *quality;
-    egui::ComboBox::from_id_salt("audio-quality")
-        .width(238.0)
-        .selected_text(label(quality.kbps))
-        .show_ui(ui, |ui| {
-            for kbps in Quality::RATES {
-                ui.selectable_value(&mut quality.kbps, kbps, label(kbps));
-            }
-        });
-    *quality != previous
-}
-
 pub(crate) fn audio_quality_segments(ui: &mut egui::Ui, quality: &mut Quality) -> bool {
     quality_segments(ui, quality, true)
 }

@@ -11,8 +11,6 @@ pub(crate) enum Icon {
     Edit,
     Logout,
     Logs,
-    #[cfg(all(windows, feature = "plugins"))]
-    Plugins,
     Keyboard,
     Diagnostics,
     Friends,
@@ -88,10 +86,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color:
                 s,
             ));
             p.add(egui::Shape::line(vec![q(4.0, 3.0), q(8.0, 3.5), q(10.0, 8.0)], s));
-        }
-        #[cfg(all(windows, feature = "plugins"))]
-        Icon::Plugins => {
-            crate::plugins::paint_plugin_icon(p, rect, color);
         }
         Icon::Logs => {
             p.rect_stroke(

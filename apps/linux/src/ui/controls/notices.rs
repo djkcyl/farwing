@@ -355,26 +355,6 @@ pub(crate) fn progress_notice(
     }
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) fn observe_form_notice(
-    ctx: &Context,
-    source: impl egui::AsId,
-    title: &str,
-    icon: DialogIcon,
-    message: Option<&str>,
-) {
-    observe(
-        ctx,
-        Id::new(source),
-        title,
-        icon,
-        message,
-        None,
-        false,
-        true,
-    );
-}
-
 // Header registration also sees newly opened forms in this frame; egui's
 // top_modal_layer reports only the previous frame.
 pub(super) fn register_dialog(ctx: &Context, layer: egui::LayerId) {

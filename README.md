@@ -11,7 +11,8 @@ Farwing 是可自建、可独立部署的远程控制与桌面串流软件，定
 
 | 组件 | 位置 | 说明 |
 | --- | --- | --- |
-| Farwing Client | 仓库根目录 | Windows 主控、被控及远程协助；Linux 主控预览 |
+| Farwing Client | 仓库根目录 | Windows 主控、被控及远程协助 |
+| Farwing Linux | [`apps/linux/`](apps/linux/) | Linux 主控预览 |
 | Farwing Server | [`server/`](server/README.md) | Rust 服务端：HTTPS 管理面、WSS 在线与会话协调、SQLite、TURN 凭据与可选内置 STUN/TURN；自带网页端（用户中心、管理后台、浏览器里的远程桌面） |
 | Farwing Protocol | [`docs/protocol/`](docs/protocol/farwing-protocol.md)、[`crates/protocol`](crates/protocol) | 客户端与服务端共享的协议规范与线上类型 |
 
@@ -73,6 +74,7 @@ cargo fast-test --lib          # 本地迭代的单元测试
 在 x86-64 Linux 上使用 Rust stable、C/C++ 工具链、CMake、NASM、`pkg-config` 和 ALSA 开发库构建：
 
 ```sh
+cd apps/linux
 cargo build --locked --release --bin Farwing
 ./target/release/Farwing
 ```

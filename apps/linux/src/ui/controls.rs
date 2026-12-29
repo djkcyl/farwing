@@ -3,18 +3,10 @@ use super::theme::{self, HOVER, LINE, MUTED, TEXT};
 use crate::i18n::t;
 use egui::{Color32, FontId, RichText, Sense, Stroke, vec2};
 mod audio_quality;
-#[cfg(all(windows, feature = "desktop"))]
-mod diagnostics;
 pub(crate) use audio_quality::{
     audio_quality_segments, remote_audio_quality, remote_audio_quality_inline,
 };
 mod dialogs;
-#[cfg(all(windows, feature = "desktop"))]
-pub(crate) use diagnostics::{
-    diagnostics_action, diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_table,
-};
-#[cfg(all(windows, feature = "desktop"))]
-mod host_notice;
 mod input_rate;
 #[cfg(windows)]
 pub(crate) use input_rate::input_rate_warning;
@@ -400,13 +392,10 @@ pub(crate) fn card() -> egui::Frame {
 }
 
 pub(crate) fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.into(),
-        FontId::proportional(theme::TINY),
-        color,
-    );
-    let (rect, response) =
-        ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.into(), FontId::proportional(theme::TINY), color);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
     ui.painter()
@@ -645,8 +634,3 @@ pub(crate) use annotation::{
     annotation_frame, annotation_header, annotation_tool_button, annotation_tool_frame,
     annotation_width,
 };
-
-#[cfg(all(windows, feature = "desktop"))]
-mod task_status;
-#[cfg(all(windows, feature = "desktop"))]
-pub(crate) use task_status::task_button_progress;

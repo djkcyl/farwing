@@ -9,13 +9,22 @@
 use serde::{Deserialize, Serialize};
 pub(crate) use farwing_client_core::i18n::{Language, language, set};
 
+// Both desktop clients use the same translation tables.
+#[path = "../../../../src/i18n/app.rs"]
 pub(crate) mod app;
+#[path = "../../../../src/i18n/center.rs"]
 pub(crate) mod center;
+#[path = "../../../../src/i18n/controls.rs"]
 pub(crate) mod controls;
+#[path = "../../../../src/i18n/notices.rs"]
 pub(crate) mod notices;
+#[path = "../../../../src/i18n/records.rs"]
 pub(crate) mod records;
+#[path = "../../../../src/i18n/settings.rs"]
 pub(crate) mod settings;
+#[path = "../../../../src/i18n/system.rs"]
 pub(crate) mod system;
+#[path = "../../../../src/i18n/viewer.rs"]
 pub(crate) mod viewer;
 
 /// Display label of a session capability.
@@ -40,7 +49,7 @@ pub(crate) fn cap_label(cap: &str) -> &'static str {
     }
 }
 
-/// What the user chose in Settings; `System` follows Windows.
+/// `System` follows the desktop locale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Choice {
@@ -62,20 +71,6 @@ impl Choice {
     }
 }
 
-/// Windows' display language: Chinese reads 简体中文, anything else English.
-#[cfg(windows)]
-pub(crate) fn system_language() -> Language {
-    // SAFETY: no arguments; returns the user's UI language ID.
-    let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    const LANG_CHINESE: u16 = 0x04;
-    if id & 0x3ff == LANG_CHINESE {
-        Language::ZhCn
-    } else {
-        Language::En
-    }
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn system_language() -> Language {
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()

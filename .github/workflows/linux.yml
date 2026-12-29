@@ -21,5 +21,5 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake libasound2-dev nasm pkg-config
           rustup toolchain install stable --profile minimal
-      - run: cargo +stable build --locked --bin Farwing
-      - run: cargo +stable test --locked --lib
+      - run: cargo +stable build --locked --manifest-path apps/linux/Cargo.toml --bin Farwing
+      - run: cargo +stable test --locked --manifest-path apps/linux/Cargo.toml --lib

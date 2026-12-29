@@ -9,7 +9,7 @@ pub(crate) fn label(key: u16, modifiers: u8) -> String {
     viewer_shortcuts::Binding { key, modifiers }.label("Win", None)
 }
 
-#[cfg(all(test, feature = "desktop"))]
+#[cfg(test)]
 #[test]
 fn egui_keys_keep_their_profile_numbers() {
     use egui::Key;

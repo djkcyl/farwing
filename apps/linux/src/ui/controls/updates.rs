@@ -1,6 +1,5 @@
 use super::*;
 
-
 pub(crate) fn update_actions(
     ui: &mut egui::Ui,
     primary_label: Option<&str>,
@@ -12,4 +11,3 @@ pub(crate) fn update_actions(
         secondary_label,
     )
 }
-
