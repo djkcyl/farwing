@@ -10,19 +10,6 @@ pub const MAX_FILE_MIB: u64 = 16;
 pub const MAX_TOTAL_MIB: u64 = 256;
 pub const RETENTION_DAYS: u64 = 14;
 
-pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
-    #[cfg(feature = "host")]
-    if crate::platform::windows::host_service::vault::applies()? {
-        let base = crate::platform::windows::host_service::vault::root()?;
-        return Ok((base.clone(), base.join("logs")));
-    }
-    {
-        let base = crate::product::local_data_dir()
-            .context("LOCALAPPDATA must be an absolute directory")?;
-        Ok((base.clone(), base.join("logs")))
-    }
-}
-
 fn create(path: &Path, append: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true);
@@ -44,23 +31,6 @@ fn open_lease(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn state_directory(directory: &Path) -> io::Result<PathBuf> {
-    let state = directory.join(".state");
-    fs::create_dir_all(&state)?;
-
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::{
-            Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW},
-            core::PCWSTR,
-        };
-        let path: Vec<u16> = state.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe { SetFileAttributesW(PCWSTR(path.as_ptr()), FILE_ATTRIBUTE_HIDDEN) }
-            .map_err(io::Error::other)?;
-    }
-    Ok(state)
-}
-
 fn rotation_lock(directory: &Path) -> io::Result<File> {
     let file = open_lease(&directory.join(".state/rotation.lock"))?;
     file.lock()?;
@@ -74,25 +44,7 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::{
-                Win32::Storage::FileSystem::{
-                    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-                },
-                core::PCWSTR,
-            };
-            let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(from.as_ptr()),
-                    PCWSTR(to.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }?;
-        }
+        native::replace_config(&temporary, path)?;
 
         Ok(())
     })();
@@ -102,35 +54,7 @@ pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
     result.context(crate::i18n::t().session.log_settings_save_failed)
 }
 
-pub(super) fn open_directory(directory: &Path) -> Result<()> {
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::{
-            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-            core::{PCWSTR, w},
-        };
-        // Runtime.directory has already been resolved to the physical directory.
-        let path: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(path.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            )
-        };
-        if result.0 as isize <= 32 {
-            bail!("{}", (crate::i18n::t().session.log_folder_open_failed)(result.0 as isize));
-        }
-    }
-
-    Ok(())
-}
-
 // Sync outside the producer and writer locks, at most once per watcher tick.
-// Windows directory enumeration can otherwise show stale size/time until close.
 struct PendingSync {
     file: File,
     written: AtomicU64,
@@ -168,7 +92,9 @@ pub(super) fn sync_pending(status: &Arc<Mutex<Status>>) {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, &pending))
         {
-            state.error = Some((crate::i18n::t().session.log_flush_failed)(&error.to_string()));
+            state.error = Some((crate::i18n::t().session.log_flush_failed)(
+                &error.to_string(),
+            ));
         }
     }
 }
@@ -200,7 +126,7 @@ impl Writer {
         status: Arc<Mutex<Status>>,
         launch_stem: &str,
     ) -> Result<Self> {
-        state_directory(directory)?;
+        native::state_directory(directory)?;
         let creation_lock = rotation_lock(directory)?;
         let stem = explicit.is_none().then(|| launch_stem.to_owned());
         let sequence = stem
@@ -214,7 +140,9 @@ impl Writer {
         let file = create(&path, true).context(crate::i18n::t().session.log_file_open_failed)?;
         let lease = if stem.is_some() {
             let lease = open_lease(&directory.join(".state").join(format!("{launch_stem}.lock")))?;
-            lease.lock_shared().context(crate::i18n::t().session.log_file_lock_failed)?;
+            lease
+                .lock_shared()
+                .context(crate::i18n::t().session.log_file_lock_failed)?;
             Some(lease)
         } else {
             None
@@ -254,7 +182,9 @@ impl Writer {
     fn prune(&self) {
         if let Err(e) = prune(&self.directory) {
             self.status.lock().unwrap_or_else(|e| e.into_inner()).error =
-                Some((crate::i18n::t().session.log_cleanup_failed)(&e.to_string()));
+                Some((crate::i18n::t().session.log_cleanup_failed)(
+                    &e.to_string(),
+                ));
         }
     }
     fn select_segment(&mut self, sequence: u32) -> io::Result<()> {
@@ -372,7 +302,9 @@ impl Drop for Writer {
     fn drop(&mut self) {
         if let Err(error) = self.pending.flush() {
             self.status.lock().unwrap_or_else(|e| e.into_inner()).error =
-                Some((crate::i18n::t().session.log_flush_failed)(&error.to_string()));
+                Some((crate::i18n::t().session.log_flush_failed)(
+                    &error.to_string(),
+                ));
         }
     }
 }

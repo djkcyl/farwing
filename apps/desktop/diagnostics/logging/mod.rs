@@ -1,4 +1,5 @@
 //! Per-process diagnostic files with shared, reloadable module filters.
+use super::native;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -105,39 +106,38 @@ impl std::fmt::Display for ModuleName {
     }
 }
 macro_rules! modules {
-    ($(($id:literal, $external:literal, [$($target:literal),+])),+ $(,)?) => {
-        pub const MODULES: &[Module] = &[$(Module {id: $id, name: ModuleName($id), external: $external, targets: &[$($target),+] }),+];
+    ($(($id:literal, $external:literal, $targets:expr)),+ $(,)?) => {
+        pub const MODULES: &[Module] = &[$(Module {id: $id, name: ModuleName($id), external: $external, targets: $targets }),+];
     };
 }
 modules! {
-    ("app", false, ["farwing::application", "farwing_client_core::session::controller", "farwing::session::controller", "farwing_client_core::features::chat", "farwing::features::chat", "farwing_net::chat"]),
-    ("auth", false, ["farwing::account::auth", "farwing_client_core::account::auth", "farwing_client_core::account::login", "farwing_client_core::account::session_restore", "farwing::account::login", "farwing::account::session_restore"]),
-    ("api", false, ["farwing::account::api", "farwing::account::client", "farwing_client_core::account::api", "farwing_client_core::account::client", "farwing_client_core::account::http", "farwing_client_core::account::assist", "farwing::account::nrd_http", "farwing::account::assist"]),
-    ("presence", false, ["farwing::session::presence", "farwing_client_core::session::presence", "farwing_client_core::account::registration", "farwing::session::device_session"]),
-    // Keep host and plugin IDs readable in previously saved log filters.
-    ("host", false, ["farwing::features::host", "farwing_client_core::features::host", "farwing_net::send"]),
-    ("signal", false, ["farwing::transport::signal", "farwing::session::host", "farwing_client_core::session::signal", "farwing_client_core::session::host", "farwing_client_core::transport::direct", "farwing_net::signal"]),
-    ("rtc", false, ["farwing::transport::rtc", "farwing::session::controller::forwarding", "farwing_net::rtc", "farwing_net::fct", "farwing_net::nat"]),
-    ("recovery", false, ["farwing_net::video_receiver", "farwing::nack_audit", "farwing_net::rsfec"]),
-    ("decoder", false, ["farwing::media::decoder", "farwing_client_core::media::decoder", "farwing::media::decoder_pool", "farwing::media::decoder_result", "farwing_net::codec_parameters", "farwing_codec::decoder", "farwing_h264", "farwing_av1::bitstream", "farwing_av1::decoder"]),
-    ("viewer", false, ["farwing::application::viewer", "farwing_client_core::media::present_queue", "farwing_net::video_color", "farwing_net::video_format"]),
-    ("audio", false, ["farwing::media::audio", "farwing_client_core::media::audio", "farwing_audio", "farwing::media::microphone"]),
-    ("control", false, ["farwing::features::stream_control", "farwing_client_core::features::stream_control", "farwing::features::viewing_settings"]),
-    ("keyboard", false, ["farwing::application::viewer_shortcuts"]),
-    ("mouse", false, ["farwing::features::remote_cursor", "farwing_client_core::features::remote_cursor"]),
-    ("input", false, ["farwing::features::remote_input", "farwing_client_core::features::remote_input", "farwing::transport::rtc::input"]),
-    ("performance", false, ["farwing::diagnostics::performance", "farwing_client_core::diagnostics::performance", "farwing::features::network_control", "farwing_client_core::features::network_control", "farwing_net::timing", "farwing_net::rtcp_timing", "farwing::transport::rtc::clock", "farwing_net::rtc::clock"]),
-    ("plugins", false, ["farwing::plugins"]),
-    ("ui", false, ["farwing::ui", "farwing_ui"]),
-    ("webrtc", true, ["webrtc", "webrtc_data", "webrtc_util", "interceptor"]),
-    ("kcp", true, ["kcp"]),
-    ("ice", true, ["webrtc_ice", "stun", "turn", "webrtc_mdns"]),
-    ("sctp", true, ["webrtc_sctp", "dtls", "webrtc_srtp"]),
-    ("http", true, ["reqwest", "hyper", "hyper_util", "rustls", "tokio_tungstenite", "tungstenite", "tower"]),
-    ("credentials", true, ["keyring_core"]),
-    ("runtime", true, ["tokio", "mio"]),
-    ("graphics", true, ["epaint", "glifo", "vello_common", "zune_core", "zune_jpeg", "fax"]),
-    ("native", true, ["winit", "egui", "cpal", "display_info", "arboard", "webbrowser"]),
+    ("app", false, native::APP),
+    ("auth", false, &["farwing::account::auth", "farwing_client_core::account::auth", "farwing_client_core::account::login", "farwing_client_core::account::session_restore", "farwing::account::login", "farwing::account::session_restore"]),
+    ("api", false, &["farwing::account::api", "farwing::account::client", "farwing_client_core::account::api", "farwing_client_core::account::client", "farwing_client_core::account::http", "farwing_client_core::account::assist", "farwing::account::nrd_http", "farwing::account::assist"]),
+    ("presence", false, &["farwing::session::presence", "farwing_client_core::session::presence", "farwing_client_core::account::registration", "farwing::session::device_session"]),
+    ("host", false, native::HOST),
+    ("signal", false, &["farwing::transport::signal", "farwing::session::host", "farwing_client_core::session::signal", "farwing_client_core::session::host", "farwing_client_core::transport::direct", "farwing_net::signal"]),
+    ("rtc", false, &["farwing::transport::rtc", "farwing::session::controller::forwarding", "farwing_net::rtc", "farwing_net::fct", "farwing_net::nat"]),
+    ("recovery", false, &["farwing_net::video_receiver", "farwing::nack_audit", "farwing_net::rsfec"]),
+    ("decoder", false, native::DECODER),
+    ("viewer", false, native::VIEWER),
+    ("audio", false, native::AUDIO),
+    ("control", false, &["farwing::features::stream_control", "farwing_client_core::features::stream_control", "farwing::features::viewing_settings"]),
+    ("keyboard", false, native::KEYBOARD),
+    ("mouse", false, native::MOUSE),
+    ("input", false, native::INPUT),
+    ("performance", false, native::PERFORMANCE),
+    ("plugins", false, &["farwing::plugins"]),
+    ("ui", false, native::UI),
+    ("webrtc", true, &["webrtc", "webrtc_data", "webrtc_util", "interceptor"]),
+    ("kcp", true, &["kcp"]),
+    ("ice", true, &["webrtc_ice", "stun", "turn", "webrtc_mdns"]),
+    ("sctp", true, &["webrtc_sctp", "dtls", "webrtc_srtp"]),
+    ("http", true, &["reqwest", "hyper", "hyper_util", "rustls", "tokio_tungstenite", "tungstenite", "tower"]),
+    ("credentials", true, &["keyring_core"]),
+    ("runtime", true, &["tokio", "mio"]),
+    ("graphics", true, &["epaint", "glifo", "vello_common", "zune_core", "zune_jpeg", "fax"]),
+    ("native", true, &["winit", "egui", "cpal", "display_info", "arboard", "webbrowser"]),
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -270,7 +270,7 @@ pub fn configure_child(command: &mut std::process::Command) {
     }
 }
 pub fn open_directory() -> Result<()> {
-    files::open_directory(&RUNTIME.get().context(crate::i18n::t().session.logging_not_ready)?.directory)
+    native::open_directory(&RUNTIME.get().context(crate::i18n::t().session.logging_not_ready)?.directory)
 }
 fn read_settings(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
@@ -294,7 +294,7 @@ fn decode_settings(bytes: Option<&[u8]>) -> Result<Settings> {
     Ok(settings)
 }
 pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
-    let (config_directory, default_directory) = files::directories()?;
+    let (config_directory, default_directory) = native::directories()?;
     std::fs::create_dir_all(&config_directory).context(crate::i18n::t().session.log_settings_folder_failed)?;
     let config = dunce::canonicalize(&config_directory)?.join("logging.json");
     let (observed, settings, error) = match read_settings(&config) {
@@ -452,7 +452,7 @@ where
 }
 
 pub(crate) fn open_folder(path: &Path) -> Result<()> {
-    files::open_directory(path)
+    native::open_directory(path)
 }
 
 // Export worker only: sync bytes already consumed by the nonblocking writer.
