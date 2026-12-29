@@ -158,18 +158,20 @@ async fn persist<S: Store>(store: &Arc<S>, record: &Record) -> Result<()> {
 
 /// An upload ready to receive: its record, per-item decisions and the
 /// locations it holds.
-struct Prepared<R> {
+struct Prepared<S: Store> {
     record: Record,
+    // The record persists the path; the live transfer retains the native directory.
+    root: <S::Local as LocalFiles>::DownloadRoot,
     items: Vec<FileInfo>,
     holdings: Vec<plan::Holding>,
-    _reservations: Vec<R>,
-    _record: R,
+    _reservations: Vec<S::Reservation>,
+    _record: S::Reservation,
 }
 
 fn prepare_upload<S: Store>(
     store: &Arc<S>,
     upload: &wire::Upload,
-) -> Result<Prepared<S::Reservation>> {
+) -> Result<Prepared<S>> {
     ensure!(
         matches!(upload.conflict, 1..=3),
         Failure::new(
@@ -181,28 +183,32 @@ fn prepare_upload<S: Store>(
     plan::validate_manifest(&items)?;
     let record_lock = store.reserve_record(&upload.key)?;
     let destination = S::directory(&upload.dir)?;
-    let mut record = match store.load(&upload.key)? {
-        // A resume continues in the same receiving folder.
-        Some(old) => {
+    let (mut record, root) = match store.load(&upload.key)? {
+        Some(mut record) => {
             ensure!(
-                old.destination == destination && old.folder == upload.folder,
+                record.destination == destination && record.folder == upload.folder,
                 Failure::new(code::CHANGED, t().features.transfer_resume_target_changed)
             );
-            Record {
-                policy: upload.conflict,
-                ..old
-            }
+            let root = S::Local::resume_root(&destination, &record.root)?.ok_or_else(|| {
+                Failure::new(code::CHANGED, t().features.transfer_resume_target_changed)
+            })?;
+            record.policy = upload.conflict;
+            (record, root)
         }
-        None => Record {
-            key: uuid::Uuid::new_v4().to_string(),
-            remote_key: upload.key.clone(),
-            root: S::receiving_root(&destination, &upload.folder, upload.conflict)?,
-            destination,
-            folder: upload.folder.clone(),
-            policy: upload.conflict,
-            files: Vec::new(),
-            partial: Vec::new(),
-        },
+        None => {
+            let root = S::Local::download_root(&destination, &upload.folder, upload.conflict)?;
+            let record = Record {
+                key: uuid::Uuid::new_v4().to_string(),
+                remote_key: upload.key.clone(),
+                root: root.as_ref().to_owned(),
+                destination,
+                folder: upload.folder.clone(),
+                policy: upload.conflict,
+                files: Vec::new(),
+                partial: Vec::new(),
+            };
+            (record, root)
+        }
     };
     for item in &items {
         match record.files.iter().find(|f| f.rel_path == item.rel_path) {
@@ -220,7 +226,7 @@ fn prepare_upload<S: Store>(
                 .partial
                 .iter()
                 .find(|p| p.info.rel_path == item.rel_path);
-            S::Local::plan(&record.root, &record.key, item, record.policy, old)
+            S::Local::plan(&root, &record.key, item, record.policy, old)
         })
         .collect::<Result<Vec<_>>>()?;
     for holding in &holdings {
@@ -241,6 +247,7 @@ fn prepare_upload<S: Store>(
     store.save(&record)?;
     Ok(Prepared {
         record,
+        root,
         items,
         holdings,
         _reservations: reservations,
@@ -340,7 +347,7 @@ async fn receive_items<S: Store>(
     run: &mut Run,
     output: &Output,
     store: &Arc<S>,
-    prepared: &mut Prepared<S::Reservation>,
+    prepared: &mut Prepared<S>,
     open: &mut Option<<S::Local as LocalFiles>::Receiving>,
     progress: &mut notices::Progress,
 ) -> Result<()> {
@@ -435,7 +442,7 @@ async fn receive_items<S: Store>(
                     t().features.transfer_directory_entry_has_data
                 )
             );
-            let (root, directory) = (record.root.clone(), item.clone());
+            let (root, directory) = (prepared.root.clone(), item.clone());
             tokio::task::spawn_blocking(move || S::Local::make_directory(&root, &directory))
                 .await??;
             upsert(
@@ -449,7 +456,7 @@ async fn receive_items<S: Store>(
             );
         } else {
             if open.is_none() {
-                let (root, key) = (record.root.clone(), record.key.clone());
+                let (root, key) = (prepared.root.clone(), record.key.clone());
                 let (partial, offset) = (holdings[index].partial.clone(), offsets[index]);
                 *open = Some(
                     tokio::task::spawn_blocking(move || {
@@ -486,7 +493,7 @@ async fn receive_items<S: Store>(
             let mut receiving = open.take().expect("opened above");
             S::Local::output(&mut receiving).0.flush().await?;
             let partial =
-                S::Local::finish(receiving, &record.root, &record.key, record.policy).await?;
+                S::Local::finish(receiving, &prepared.root, &record.key, record.policy).await?;
             upsert(record, partial);
         }
         if saved.elapsed() >= Duration::from_secs(1) {

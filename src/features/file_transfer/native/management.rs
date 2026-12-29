@@ -68,24 +68,25 @@ pub(in crate::features::file_transfer) fn download_target(
         "{}",
         t().features.transfer_remote_folder_has_path
     );
-    let mut target = root.join(relative);
-    if target.exists() && policy == wire::conflict::RENAME {
-        for i in 1..10000 {
-            target = root.join(format!("{folder} ({i})"));
-            if !target.exists() {
-                break;
+    let _locks = parents(&root, &relative, false)?;
+    let mut path = root.join(&relative);
+    if policy == wire::conflict::RENAME {
+        for i in 0..10000 {
+            if i > 0 {
+                path = root.join(format!("{folder} ({i})"));
+            }
+            match std::fs::create_dir(&path) {
+                Ok(()) => return canonical_dir(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
             }
         }
-        ensure!(
-            !target.exists(),
-            "{}",
-            t().features.transfer_target_folder_unavailable
-        );
+        anyhow::bail!("{}", t().features.transfer_receive_folder_unavailable)
     }
-    if !target.exists() {
-        std::fs::create_dir(&target)?;
+    if !path.exists() {
+        std::fs::create_dir(&path)?;
     }
-    canonical_dir(&target)
+    canonical_dir(&path)
 }
 
 pub(in crate::features::file_transfer) fn resume_target(

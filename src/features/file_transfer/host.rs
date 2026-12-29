@@ -2,7 +2,9 @@
 pub(crate) mod agent;
 mod filesystem;
 
-use super::{model::FileInfo, storage, wire::{self, Failure, code}};
+use super::{model::FileInfo, storage, wire::{Failure, code}};
+#[cfg(test)]
+use super::wire;
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use farwing_client_core::features::file_transfer::host as shared;
@@ -66,6 +68,20 @@ mod tests {
     }
 
     impl Controller {
+        fn new(base: &Path) -> Self {
+            let (tx, output) = mpsc::channel(64);
+            Self {
+                engine: Engine::new(
+                    filesystem::Store::at(base.join("records")),
+                    tx,
+                    notices::Journal::default(),
+                ),
+                output,
+                fragments: Default::default(),
+                requests: 0,
+            }
+        }
+
         async fn send(&mut self, frame: &[u8]) {
             self.engine.receive(frame).await.unwrap();
         }
@@ -125,6 +141,38 @@ mod tests {
         (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
     }
 
+    #[tokio::test]
+    async fn upload_resume_keeps_the_renamed_root_and_rejects_a_missing_one() -> Result<()> {
+        let base = scratch("resume");
+        let dest = base.join("dst");
+        std::fs::create_dir_all(dest.join("docs"))?;
+        let selected = dest.join("docs (1)");
+        let upload = wire::Upload {
+            transfer: 1,
+            dir: dest.to_string_lossy().into_owned(),
+            folder: "docs".into(),
+            items: vec![wire::Item::from(&FileInfo::file("file.txt".into(), 10, 0))],
+            conflict: wire::conflict::RENAME,
+            key: uuid::Uuid::new_v4().to_string(),
+        };
+        for _ in 0..2 {
+            let mut c = Controller::new(&base);
+            let id = c.request(Body::Upload(upload.clone())).await;
+            assert!(matches!(c.answer(id).await, Body::Plan(_)));
+            c.engine.close().await;
+            assert!(selected.is_dir());
+            assert!(!dest.join("docs (2)").exists());
+        }
+        std::fs::remove_dir(&selected)?;
+        let mut c = Controller::new(&base);
+        let id = c.request(Body::Upload(upload)).await;
+        assert_eq!(c.result(id).await.unwrap_err().code, code::CHANGED);
+        c.engine.close().await;
+        assert!(!selected.exists());
+        std::fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn upload_then_download_within_credit() {
         let base = scratch("round");
@@ -136,18 +184,7 @@ mod tests {
         std::fs::write(source.join("big.bin"), &big).unwrap();
         let destination = base.join("dst");
         std::fs::create_dir_all(&destination).unwrap();
-        let (tx, output) = mpsc::channel(64);
-        let engine = Engine::new(
-            filesystem::Store::at(base.join("records")),
-            tx,
-            notices::Journal::default(),
-        );
-        let mut c = Controller {
-            engine,
-            output,
-            fragments: Default::default(),
-            requests: 0,
-        };
+        let mut c = Controller::new(&base);
 
         // ----------------------------------------------------- upload
         let (_, folder, items) =

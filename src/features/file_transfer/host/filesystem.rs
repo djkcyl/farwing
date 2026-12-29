@@ -132,38 +132,6 @@ fn parent_locks(path: &Path) -> Result<Vec<File>> {
     );
     native::parents(&root, rel, false)
 }
-/// The directory an upload writes into: `destination`, or its top-level
-/// `folder` (a free "folder (n)" under the rename policy).
-pub(super) fn receiving_root(destination: &Path, folder: &str, policy: i32) -> Result<PathBuf> {
-    if folder.is_empty() {
-        return native::canonical_dir(destination);
-    }
-    let rel = storage::safe_relative(folder)?;
-    ensure!(
-        rel.components().count() == 1,
-        "{}",
-        t().features.transfer_receive_folder_name_invalid
-    );
-    let _locks = native::parents(destination, &rel, false)?;
-    let mut path = destination.join(&rel);
-    if policy == wire::conflict::RENAME {
-        for i in 0..10000 {
-            if i > 0 {
-                path = destination.join(format!("{folder} ({i})"));
-            }
-            match std::fs::create_dir(&path) {
-                Ok(()) => return native::canonical_dir(&path),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        anyhow::bail!("{}", t().features.transfer_receive_folder_unavailable)
-    }
-    if !path.exists() {
-        std::fs::create_dir(&path)?;
-    }
-    native::canonical_dir(&path)
-}
 /// Marks a path as in use by one file operation; nested paths conflict.
 pub(super) struct Reservation {
     store: Arc<Store>,
@@ -212,9 +180,6 @@ impl shared::Store for Store {
     }
     fn directory(path: &str) -> Result<PathBuf> {
         directory(path)
-    }
-    fn receiving_root(destination: &Path, folder: &str, policy: i32) -> Result<PathBuf> {
-        receiving_root(destination, folder, policy)
     }
     fn scan(path: &str, stop: &CancellationToken) -> Result<(PathBuf, String, Vec<FileInfo>)> {
         storage::scan(&local_path(path)?, stop)
@@ -294,7 +259,9 @@ impl shared::Store for Store {
     /// Delete the record of `key` and its partial files.
     fn clear(&self, key: &str) -> Result<()> {
         if let Some(r) = self.load(key)? {
-            storage::cleanup(&r.root, &r.key, &r.partial)?;
+            if let Some(root) = native::resume_target(&r.destination, &r.root)? {
+                storage::cleanup(&root, &r.key, &r.partial)?;
+            }
             std::fs::remove_file(self.path(key)?)?;
         }
         super::super::lock(&self.temporary).remove(key);
