@@ -56,16 +56,15 @@ def main():
     parser.add_argument('--out', default=str(root / 'temp/release'))
     out = Path(parser.parse_args().out)
     out.mkdir(parents=True, exist_ok=True)
-    if git('status', '--porcelain', '--', 'src', 'crates', 'server/src', 'server/web/src',
-           'vendor', 'Cargo.lock', 'server/Cargo.lock'):
+    client_src = ['src', 'apps/desktop', 'crates', 'vendor', 'Cargo.lock']
+    server_src = ['server/src', 'server/web/src', 'crates', 'vendor', 'server/Cargo.lock']
+    if git('status', '--porcelain', '--', *client_src, *server_src):
         raise SystemExit('uncommitted source changes')
     commit = git('rev-parse', '--short', 'HEAD')
     date = time.strftime('%Y-%m-%d')
     now = time.time()
 
-    client_src = ['src', 'crates', 'vendor', 'Cargo.lock', 'assets']
-    server_src = ['server/src', 'server/web/src', 'crates', 'vendor', 'server/Cargo.lock']
-    client = built(f'target/dist/Farwing-v{VERSION}-windows-x86_64.exe', client_src)
+    client = built(f'target/dist/Farwing-v{VERSION}-windows-x86_64.exe', [*client_src, 'assets'])
     windows = built('server/target-sig/release/farwing-server.exe', server_src)
     linux = {arch: built(f'server/target-linux/{arch}-unknown-linux-musl/release/farwing-server',
                          server_src)
