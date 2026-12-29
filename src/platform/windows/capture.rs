@@ -1,4 +1,5 @@
 //! Desktop Duplication ownership and top-down BGRA frames.
+use super::display::topology::Target;
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use windows::{
@@ -28,20 +29,21 @@ mod warmup;
 #[cfg(feature = "host")]
 pub(crate) use warmup::{keep_for_reconnect, warm_up};
 
-fn active_source_names(targets: Vec<super::display::topology::Target>) -> Option<Vec<String>> {
-    if targets
+fn active_targets(mut targets: Vec<Target>) -> Option<Vec<Target>> {
+    targets.retain(|t| t.active && t.available);
+    targets
         .iter()
-        .any(|t| t.active && t.available && t.source.is_empty())
-    {
-        return None;
-    }
-    Some(
-        targets
-            .into_iter()
-            .filter(|t| t.active && t.available)
-            .map(|t| t.source)
-            .collect(),
-    )
+        .all(|t| !t.source.is_empty())
+        .then_some(targets)
+}
+
+// Duplicated monitors share one DXGI output. Its first GDI monitor can be
+// the fallback even after a physical panel has resumed displaying the desktop.
+fn capture_target<'a>(targets: &'a [Target], source: &str) -> Option<&'a Target> {
+    targets
+        .iter()
+        .filter(|t| t.source.eq_ignore_ascii_case(source))
+        .min_by_key(|t| t.virtual_provider.is_some())
 }
 
 fn outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput1, Screen)>> {
@@ -54,7 +56,7 @@ fn outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput1, Screen)>> {
         // here stalls the capture thread on its once-per-second refresh.
         .and_then(|topology| topology.metadata())
         .ok()
-        .and_then(active_source_names);
+        .and_then(active_targets);
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut result = Vec::new();
@@ -92,14 +94,15 @@ fn outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput1, Screen)>> {
                     .position(|v| *v == 0)
                     .unwrap_or(desc.DeviceName.len());
                 let name = String::from_utf16_lossy(&desc.DeviceName[..length]);
-                if active_sources.as_ref().is_some_and(|sources| {
-                    !sources
-                        .iter()
-                        .any(|source| source.eq_ignore_ascii_case(&name))
-                }) {
-                    tracing::debug!(device=%name,"ignoring DXGI output without an active display target");
-                    continue;
-                }
+                let identity = if let Some(targets) = &active_sources {
+                    let Some(target) = capture_target(targets, &name) else {
+                        tracing::debug!(device=%name,"ignoring DXGI output without an active display target");
+                        continue;
+                    };
+                    Some(target.identity.clone())
+                } else {
+                    display_identities(&name).next()
+                };
                 let display = displays.iter().find(|d| d.name == name);
                 let display_name = display
                     .map(|d| d.friendly_name.trim().to_owned())
@@ -125,7 +128,6 @@ fn outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput1, Screen)>> {
                 } else {
                     60
                 };
-                let identity = display_identity(&name);
                 let adapter_luid = adapter.GetDesc1()?.AdapterLuid;
                 let adapter_key = (u64::from(adapter_luid.HighPart as u32) << 32)
                     | u64::from(adapter_luid.LowPart);
@@ -171,32 +173,41 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
         .collect())
 }
 
-pub(super) fn display_identity(name: &str) -> Option<String> {
+fn display_identities(name: &str) -> impl Iterator<Item = String> {
     const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
     let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
-    let mut device = DISPLAY_DEVICEW {
-        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    if !unsafe {
-        EnumDisplayDevicesW(
-            PCWSTR(name.as_ptr()),
-            0,
-            &mut device,
-            EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-    }
-    .as_bool()
-    {
-        return None;
-    }
-    let end = device
-        .DeviceID
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(device.DeviceID.len());
-    (end > 0).then(|| String::from_utf16_lossy(&device.DeviceID[..end]).to_ascii_lowercase())
+    (0..)
+        .map_while(move |index| {
+            let mut device = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !unsafe {
+                EnumDisplayDevicesW(
+                    PCWSTR(name.as_ptr()),
+                    index,
+                    &mut device,
+                    EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            }
+            .as_bool()
+            {
+                return None;
+            }
+            let end = device
+                .DeviceID
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(device.DeviceID.len());
+            Some(String::from_utf16_lossy(&device.DeviceID[..end]).to_ascii_lowercase())
+        })
+        .filter(|id| !id.is_empty())
 }
+
+pub(crate) fn display_matches(name: &str, identity: &str) -> bool {
+    display_identities(name).any(|id| id == identity)
+}
+
 pub(crate) fn refresh(selected: &Screen) -> Result<Screen> {
     Ok(selected.refreshed(screens()?)?)
 }
@@ -533,4 +544,60 @@ impl Desktop {
 struct RecoveryProbe {
     capture: Duplication,
     expires: std::time::Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::display::topology::VirtualProvider;
+    use super::{Target, active_targets, capture_target};
+
+    #[test]
+    fn a_cloned_desktop_uses_the_live_panel_in_either_monitor_order() {
+        let panel = Target {
+            identity: "panel".into(),
+            source: r"\\.\DISPLAY5".into(),
+            active: true,
+            available: true,
+            ..Default::default()
+        };
+        let fallback = Target {
+            identity: "fallback".into(),
+            virtual_provider: Some(VirtualProvider::Farwing),
+            ..panel.clone()
+        };
+        let shared = Target {
+            identity: "shared".into(),
+            source: r"\\.\DISPLAY6".into(),
+            virtual_provider: Some(VirtualProvider::OpenUuyc),
+            ..panel.clone()
+        };
+        let mut targets =
+            active_targets(vec![fallback.clone(), panel.clone(), shared.clone()]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(capture_target(&targets, r"\\.\display5"), Some(&panel));
+            assert_eq!(capture_target(&targets, &shared.source), Some(&shared));
+            assert!(capture_target(&targets, r"\\.\DISPLAY7").is_none());
+            targets.reverse();
+        }
+        for missing in [
+            Target {
+                active: false,
+                ..panel.clone()
+            },
+            Target {
+                available: false,
+                ..panel.clone()
+            },
+        ] {
+            let targets = active_targets(vec![missing, fallback.clone()]).unwrap();
+            assert_eq!(capture_target(&targets, &panel.source), Some(&fallback));
+        }
+        assert!(
+            active_targets(vec![Target {
+                source: String::new(),
+                ..panel
+            }])
+            .is_none()
+        );
+    }
 }

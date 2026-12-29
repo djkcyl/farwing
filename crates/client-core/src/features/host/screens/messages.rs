@@ -278,10 +278,11 @@ fn stream_request<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::host::displays::fallback::Role;
     use crate::features::stream_control::wire::DisplayKind;
 
     #[derive(Clone, PartialEq, Eq)]
-    struct Output;
+    struct Output(Role);
     impl Target for Output {
         fn source(&self) -> &str {
             "DISPLAY0"
@@ -295,8 +296,8 @@ mod tests {
         fn available(&self) -> bool {
             true
         }
-        fn foreign(&self) -> bool {
-            false
+        fn fallback_role(&self) -> Role {
+            self.0
         }
         fn modes(&self) -> impl Iterator<Item = (u32, u32)> {
             [(1280, 720), (2560, 1440)].into_iter()
@@ -335,11 +336,80 @@ mod tests {
     }
 
     #[test]
+    fn only_a_borrowed_desktop_without_a_panel_needs_a_handoff() {
+        let mut shared = ScreenInfo {
+            screen: screen(2, 1280, 720),
+            initial: None,
+            target: Some(Output(Role::SharedVirtual)),
+            kind: DisplayKind::Foreign,
+        };
+        shared.screen.identity = Some("shared".into());
+        let mut panel = ScreenInfo {
+            screen: screen(1, 1920, 1080),
+            initial: None,
+            target: Some(Output(Role::Physical)),
+            kind: DisplayKind::Physical,
+        };
+        panel.screen.identity = Some("monitor".into());
+        let mut state = super::super::headless::State::default();
+        state.watch_shared(0, &shared.screen, &[shared.clone(), panel]);
+        assert!(!state.owns_slot(0));
+        let mut other = shared.clone();
+        other.target = Some(Output(Role::Foreign));
+        state.watch_shared(0, &shared.screen, &[other]);
+        assert!(!state.owns_slot(0));
+        state.watch_shared(0, &shared.screen, std::slice::from_ref(&shared));
+        assert!(state.owns_slot(0) && state.knows_screen(2));
+    }
+
+    #[test]
+    fn detached_fallback_waits_for_a_stable_physical_picture() {
+        use crate::features::host::{displays::fallback::Maintenance, screens::Fallback};
+        use std::time::{Duration, Instant};
+        let mut watch = Maintenance::default();
+        let start = Instant::now();
+        let mut panel = screen(1, 1920, 1080);
+        panel.identity = Some("monitor".into());
+        let mut item = ScreenInfo {
+            screen: panel,
+            initial: None,
+            target: Some(Output(Role::Physical)),
+            kind: DisplayKind::Physical,
+        };
+        let mut candidate = |state: Fallback, item: &ScreenInfo<Output>, ready, ms| {
+            state
+                .unused_replacement(
+                    &mut watch,
+                    std::slice::from_ref(item),
+                    |_| ready,
+                    start + Duration::from_millis(ms),
+                )
+                .map(str::to_owned)
+        };
+        assert_eq!(candidate(Fallback::Detached, &item, false, 0), None);
+        assert_eq!(candidate(Fallback::Detached, &item, true, 1000), None);
+        assert_eq!(candidate(Fallback::Detached, &item, true, 2999), None);
+        assert_eq!(
+            candidate(Fallback::Detached, &item, true, 3000).as_deref(),
+            Some("monitor")
+        );
+        assert_eq!(candidate(Fallback::Absent, &item, true, 4000), None);
+        assert_eq!(
+            candidate(Fallback::Active(screen(2, 1280, 720)), &item, true, 5000),
+            None
+        );
+        item.kind = DisplayKind::Foreign;
+        assert_eq!(candidate(Fallback::Detached, &item, true, 7000), None);
+        item.kind = DisplayKind::Virtual;
+        assert_eq!(candidate(Fallback::Detached, &item, true, 9000), None);
+    }
+
+    #[test]
     fn a_target_supplies_scale_hdr_and_deduplicated_modes() {
         let screens = [ScreenInfo {
             screen: screen(0, 2560, 1440),
             initial: None,
-            target: Some(Output),
+            target: Some(Output(Role::Physical)),
             kind: DisplayKind::Physical,
         }];
         let displays = display_list(&screens, &BTreeMap::new(), 0, 5);

@@ -121,9 +121,9 @@ impl Capture {
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        if self.screen.identity.is_some() {
+        if let Some(identity) = &self.screen.identity {
             ensure!(
-                super::capture::display_identity(&self.screen.device_name) == self.screen.identity,
+                super::capture::display_matches(&self.screen.device_name, identity),
                 "{}",
                 t().system.gdi_screen_identity_changed
             );

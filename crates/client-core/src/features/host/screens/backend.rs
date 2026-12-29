@@ -26,7 +26,7 @@ pub trait Target: Clone + Eq + Send + Sync + 'static {
     fn source(&self) -> &str;
     fn identity(&self) -> &str;
     fn name(&self) -> &str;
-    fn foreign(&self) -> bool;
+    fn fallback_role(&self) -> crate::features::host::displays::fallback::Role;
     fn available(&self) -> bool;
     fn modes(&self) -> impl Iterator<Item = (u32, u32)>;
     fn preferred_mode(&self) -> Option<(u32, u32)>;
@@ -61,12 +61,19 @@ pub trait Access: channels::Access + media::Access {
     fn recovery_failed(&self, message: String);
 }
 
+/// A monitor can remain in the driver after it left the active desktop.
+pub enum Fallback {
+    Absent,
+    Detached,
+    Active(Screen),
+}
+
 pub trait Layout<L: Access, T: Target>: Send + Sync + 'static {
     fn annotate(&self, screen: &mut Screen, target: &mut Option<T>) -> Result<DisplayKind>;
     fn initial_size(&self, screen: &Screen) -> Option<(u32, u32)>;
     fn observe_layout(&self, layout: &SavedTopology) -> Result<()>;
     fn owns(&self, identity: &str) -> bool;
-    fn fallback_screen(&self) -> Result<Option<Screen>>;
+    fn fallback_screen(&self) -> Result<Fallback>;
     fn allows_fallback_retirement(&self) -> bool;
     fn prepare(&self, options: ConnectOptions) -> impl Future<Output = Result<Screen>> + Send;
     fn rollback_preparation(&self) -> impl Future<Output = Result<()>> + Send;

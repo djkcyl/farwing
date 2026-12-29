@@ -201,6 +201,11 @@ impl Journal {
     pub fn can_change_fallback(&self) -> bool {
         self.owned.is_empty() && self.super_baseline.is_none()
     }
+    /// Manual extensions can stay attached when a physical display returns.
+    /// Exclusive mode still owns the complete layout until it is restored.
+    pub fn can_retire_fallback(&self) -> bool {
+        self.super_baseline.is_none() && self.exclusive_outputs().next().is_none()
+    }
     pub fn recreated_layout(
         &mut self,
         before: &SavedTopology,

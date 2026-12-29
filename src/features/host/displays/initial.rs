@@ -55,15 +55,29 @@ impl State {
         let virtual_size = policy::fallback_size(options.display.map(|d| (d.width, d.height)));
         let mut automatic = None;
         let targets = Topology::query(true)?.metadata()?;
-        if policy::fallback::needed(fallback::outputs(&targets)) {
-            automatic = fallback::ensure(
-                self.fallback_driver()?,
-                virtual_size.0,
-                virtual_size.1,
-                &[],
-                true,
-            )?;
-            screens = capture::screens()?;
+        let outputs = fallback::outputs(&targets);
+        if policy::fallback::needed(outputs.clone().filter(|o| o.role != policy::fallback::Role::SharedVirtual)) {
+            if let Some(shared) = policy::fallback::shared_screen(&screens, outputs) {
+                match fallback::probe(shared, Duration::from_secs(2), || lease.requested()) {
+                    Ok(screen) if screen.identity == shared.identity => {
+                        tracing::info!("using an existing shared virtual desktop");
+                        automatic = Some(screen);
+                    }
+                    Ok(_) => tracing::debug!("shared virtual display changed during probe"),
+                    Err(error) => tracing::debug!(%error, "shared virtual display unavailable"),
+                }
+            }
+            if automatic.is_none() {
+                ensure!(lease.requested(), "{}", t().features.screen_operation_cancelled);
+                automatic = fallback::ensure(
+                    self.fallback_driver()?,
+                    virtual_size.0,
+                    virtual_size.1,
+                    &[],
+                    true,
+                )?;
+                screens = capture::screens()?;
+            }
         }
         let saved = self.preferences.reopen(screens.len(), || {
             crate::platform::desktop_state::desktop_available()

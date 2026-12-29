@@ -45,6 +45,8 @@ pub(crate) enum VirtualProvider {
     /// (`ROOT\` or `SWD\`, not a PCI, USB or VM device). Never owned,
     /// managed or counted as a display someone sees.
     Foreign,
+    /// Reuse an attached OpenUUYC desktop without claiming its outputs.
+    OpenUuyc,
     /// This client's own Farwing Display adapter.
     Farwing,
 }
@@ -53,8 +55,39 @@ impl VirtualProvider {
     fn from_adapter_name(name: &str) -> Option<Self> {
         match name {
             "Farwing Virtual Display Adapter" => Some(Self::Farwing),
+            "OpenUUYC Virtual Display Adapter" => Some(Self::OpenUuyc),
             _ => None,
         }
+    }
+
+    fn identify(
+        identity: &str,
+        adapter: &str,
+        source: Option<&Self>,
+        remote: bool,
+    ) -> Option<Self> {
+        // The monitor ID follows an indirect target even when Windows routes
+        // it through a physical render adapter or reuses a GDI source.
+        if identity.contains("#fwg0001#") {
+            return Some(Self::Farwing);
+        }
+        if identity.contains("#ouy0001#") {
+            return Some(Self::OpenUuyc);
+        }
+        if remote || remote_desktop_adapter(adapter) {
+            return None;
+        }
+        let instance = adapter.trim_start_matches(r"\\?\").trim_start_matches(r"\??\");
+        if instance.starts_with("root#openuuycdisplay#") {
+            return Some(Self::OpenUuyc);
+        }
+        if instance.starts_with("root#farwingdisplay#") {
+            return Some(Self::Farwing);
+        }
+        if adapter.is_empty() {
+            return source.cloned();
+        }
+        software_adapter(adapter).then(|| source.cloned().unwrap_or(Self::Foreign))
     }
 }
 
@@ -75,6 +108,7 @@ fn remote_desktop_adapter(path: &str) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Target {
     pub identity: String,
     pub name: String,
@@ -86,8 +120,7 @@ pub(crate) struct Target {
     pub source_id: u32,
     pub active: bool,
     pub available: bool,
-    /// Both providers use the same virtual-screen wire type. Native
-    /// operations and session cleanup still verify the actual driver/owner.
+    /// Native operations and session cleanup verify the actual driver/owner.
     pub virtual_provider: Option<VirtualProvider>,
     pub modes: Vec<Mode>,
     /// Driver-reported monitor preferred mode, oriented like the active desktop.
@@ -97,13 +130,6 @@ pub(crate) struct Target {
     /// Windows can show HDR on it (read for this client's own virtual
     /// screens, the only ones the host switches).
     pub hdr_supported: bool,
-}
-impl Target {
-    /// Another product's virtual display: shows nothing anyone sees, so it
-    /// neither replaces a lost monitor nor keeps the fallback away.
-    pub(crate) fn foreign(&self) -> bool {
-        self.virtual_provider == Some(VirtualProvider::Foreign)
-    }
 }
 pub(crate) struct Topology {
     pub paths: Vec<DISPLAYCONFIG_PATH_INFO>,
@@ -202,9 +228,6 @@ fn virtual_sources() -> Vec<(String, VirtualProvider)> {
     }
     sources
 }
-
-/// The monitor device path segment of the Farwing Display EDID (`FWG0001`).
-const FARWING_MONITOR: &str = "#fwg0001#";
 
 impl Topology {
     /// The monitor identity of a target the display driver reported. Windows
@@ -465,23 +488,12 @@ impl Topology {
             } else {
                 String::new()
             };
-            let virtual_provider = virtual_sources
-                .iter()
-                .find(|(name, _)| name == &source)
-                .map(|(_, provider)| provider.clone())
-                // Windows may present a Farwing monitor through its render
-                // adapter; its project-local EDID ID still names the driver.
-                .or_else(|| {
-                    identity
-                        .contains(FARWING_MONITOR)
-                        .then_some(VirtualProvider::Farwing)
-                })
-                .or_else(|| {
-                    (!remote
-                        && software_adapter(&adapter_path)
-                        && !remote_desktop_adapter(&adapter_path))
-                    .then_some(VirtualProvider::Foreign)
-                });
+            let virtual_provider = VirtualProvider::identify(
+                &identity,
+                &adapter_path,
+                virtual_sources.iter().find(|(name, _)| name == &source).map(|(_, p)| p),
+                remote,
+            );
             targets.push(Target {
                 identity,
                 name: text(&target.monitorFriendlyDeviceName),
@@ -1053,6 +1065,45 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn virtual_monitors_keep_their_owner_on_a_shared_render_adapter() {
+        use super::VirtualProvider::{self, Farwing, Foreign, OpenUuyc};
+        let pci = r"\\?\pci#ven_10de&dev_2d59#123";
+        let root = r"\\?\root#openuuycdisplay#0000#{5b45201d}";
+        let panel = r"\\?\display#panel#1";
+        let source = VirtualProvider::from_adapter_name("OpenUUYC Virtual Display Adapter");
+        assert_eq!(source, Some(OpenUuyc));
+        assert_eq!(
+            VirtualProvider::identify(r"\\?\display#ouy0001#1", pci, Some(&Farwing), false),
+            Some(OpenUuyc)
+        );
+        assert_eq!(
+            VirtualProvider::identify(r"\\?\display#fwg0001#1", pci, source.as_ref(), false),
+            Some(Farwing)
+        );
+        assert_eq!(
+            VirtualProvider::identify(panel, pci, source.as_ref(), false),
+            None
+        );
+        assert_eq!(
+            VirtualProvider::identify(panel, root, source.as_ref(), false),
+            Some(OpenUuyc)
+        );
+        assert_eq!(
+            VirtualProvider::identify(panel, root, None, false),
+            Some(OpenUuyc)
+        );
+        assert_eq!(
+            VirtualProvider::identify(panel, r"\\?\root#other#1", None, false),
+            Some(Foreign)
+        );
+        assert_eq!(VirtualProvider::identify(panel, root, None, true), None);
+        assert_eq!(
+            VirtualProvider::identify(panel, r"\\?\swd#remotedisplayenum#rdpidd", None, false),
+            None
+        );
+    }
+
     #[test]
     fn software_adapters_are_virtual_displays() {
         // Paths as DisplayConfigGetDeviceInfo reports them, lowercased.

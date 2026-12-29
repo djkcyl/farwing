@@ -170,6 +170,14 @@ impl<B: Backend> Screens<B> {
         slot.lease = Some(lease);
         slot.worker = Some(worker);
         if let Some(screen) = source.screen() {
+            if self
+                .initial
+                .as_ref()
+                .is_some_and(|s| headless::same_source(s, screen))
+            {
+                self.headless
+                    .watch_shared(index, screen, &lock(&self.reports.catalog));
+            }
             self.reports.current.store(screen.id, Ordering::Release);
         }
         slot.source = Some(source);

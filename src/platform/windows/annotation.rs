@@ -620,8 +620,8 @@ fn live_screens(screens: &[Screen]) -> Result<Vec<Screen>> {
         else {
             continue;
         };
-        if source.identity.is_some()
-            && super::capture::display_identity(&source.device_name) != source.identity
+        if let Some(identity) = &source.identity
+            && !super::capture::display_matches(&source.device_name, identity)
         {
             continue;
         }

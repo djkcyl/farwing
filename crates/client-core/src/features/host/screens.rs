@@ -19,7 +19,7 @@ use crate::session::host::peer::{
     media::{self, Access as _},
 };
 use anyhow::{Context, Result, ensure};
-pub use backend::{Access, Backend, Layout, Scale, Target};
+pub use backend::{Access, Backend, Fallback, Layout, Scale, Target};
 use farwing_net::send::{Timeline, Transport, VideoTrack};
 pub use inventory::Monitor;
 pub use messages::{display_list, receive_session};

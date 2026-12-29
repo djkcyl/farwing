@@ -1,6 +1,6 @@
 //! Windows devices and layout operations used by the shared screen pool.
 use crate::features::host::{
-    Lease, cameras, capture, desktop, displays::Session, encoder, forwarding, listen::Listen,
+    Lease, cameras, capture, desktop, displays::{Session, fallback}, forwarding, listen::Listen,
 };
 use crate::features::stream_control::{publisher, wire::DisplayKind};
 use crate::platform::display::topology::{self, SavedTopology, Target, Topology};
@@ -8,7 +8,7 @@ use anyhow::Result;
 use farwing_client_core::features::host::screens::{self, Inventory, Scale};
 use farwing_client_core::media::publish::{EncodingSettings, encoder::Prepared};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) struct Windows;
 
@@ -55,26 +55,7 @@ impl screens::Backend for Windows {
         capture::screens()
     }
     fn probe(screen: &capture::Screen, active: impl Fn() -> bool) -> Result<capture::Screen> {
-        let _runtime = encoder::Runtime::new()?;
-        let mut desktop = capture::Desktop::open_selected(screen)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while active() && Instant::now() < deadline {
-            if desktop
-                .next(
-                    20,
-                    crate::media::geometry::Tier::P720,
-                    false,
-                    false,
-                    (1280, 720),
-                )?
-                .is_some()
-                && desktop.available
-            {
-                return Ok(desktop.screen.clone());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        anyhow::bail!("原显示器尚未恢复可采集画面")
+        fallback::probe(screen, Duration::from_secs(2), active)
     }
     fn cameras() -> &'static Arc<farwing_client_core::features::host::cameras::Devices> {
         &cameras::DEVICES
@@ -163,8 +144,8 @@ impl screens::Target for Target {
     fn name(&self) -> &str {
         &self.name
     }
-    fn foreign(&self) -> bool {
-        self.foreign()
+    fn fallback_role(&self) -> farwing_client_core::features::host::displays::fallback::Role {
+        fallback::role(self)
     }
     fn available(&self) -> bool {
         self.active && self.available
@@ -204,7 +185,7 @@ impl screens::Layout<Lease, Target> for Session {
     fn owns(&self, identity: &str) -> bool {
         self.owns(identity)
     }
-    fn fallback_screen(&self) -> Result<Option<capture::Screen>> {
+    fn fallback_screen(&self) -> Result<screens::Fallback> {
         self.fallback_screen()
     }
     fn allows_fallback_retirement(&self) -> bool {

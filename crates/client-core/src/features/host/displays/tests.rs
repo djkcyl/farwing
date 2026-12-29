@@ -145,30 +145,33 @@ fn fallback_preserves_the_saved_mode_and_existing_outputs() -> Result<()> {
 
 #[test]
 fn only_a_stable_active_replacement_retires_the_persistent_output() {
-    use fallback::{Action, Maintenance, Output, needed, replacement};
+    use fallback::{Action, Maintenance, Output, Role, needed, replacement};
     use std::time::{Duration, Instant};
     let own = Output {
         identity: "fallback",
         active: true,
         available: true,
-        foreign: false,
+        role: Role::LocalVirtual,
     };
     let foreign = Output {
         identity: "foreign",
-        foreign: true,
+        role: Role::Foreign,
         ..own
     };
     let inactive = Output {
         identity: "inactive",
         active: false,
+        role: Role::Physical,
         ..own
     };
     let a = Output {
         identity: "a",
+        role: Role::Physical,
         ..own
     };
     let b = Output {
         identity: "b",
+        role: Role::Physical,
         ..own
     };
     assert!(needed([foreign].into_iter()));
@@ -215,6 +218,110 @@ fn only_a_stable_active_replacement_retires_the_persistent_output() {
 }
 
 #[test]
+fn a_visible_shared_screen_can_be_borrowed_but_cannot_retire_our_fallback() {
+    use fallback::{Action, Maintenance, Output, Role, needed, replacement, shared_screen};
+    use std::time::{Duration, Instant};
+    let own = Output {
+        identity: "target-1",
+        active: true,
+        available: true,
+        role: Role::LocalVirtual,
+    };
+    let shared = Output {
+        identity: "target-2",
+        role: Role::SharedVirtual,
+        ..own
+    };
+    let unrelated = Output {
+        identity: "target-3",
+        role: Role::Foreign,
+        ..own
+    };
+    let desktop = [screen(3, true), screen(2, false)];
+    assert_eq!(
+        shared_screen(&desktop, [unrelated, shared].into_iter()),
+        Some(&desktop[1])
+    );
+    assert!(shared_screen(&desktop[..1], [shared].into_iter()).is_none());
+    for unavailable in [
+        Output {
+            active: false,
+            ..shared
+        },
+        Output {
+            available: false,
+            ..shared
+        },
+        unrelated,
+    ] {
+        assert!(needed([unavailable].into_iter()));
+        assert!(shared_screen(&desktop, [unavailable].into_iter()).is_none());
+    }
+    let mut state = Maintenance::default();
+    let start = Instant::now();
+    assert_eq!(
+        state.observe(None, [shared].into_iter(), start),
+        Action::Keep
+    );
+    let id = Some(own.identity);
+    let manual = Output {
+        identity: "manual",
+        ..own
+    };
+    for sec in [0, 2, 6] {
+        let outputs = [shared, own, unrelated, manual];
+        assert_eq!(
+            state.observe(id, outputs.into_iter(), start + Duration::from_secs(sec)),
+            Action::Keep
+        );
+        assert_eq!(
+            replacement(outputs.into_iter(), id, &[], Some(shared.identity)),
+            None
+        );
+    }
+    assert_eq!(
+        state.observe(id, [unrelated].into_iter(), start + Duration::from_secs(7)),
+        Action::Ensure
+    );
+}
+
+#[test]
+fn physical_reconnection_survives_reordered_outputs_and_waits_after_unplug() {
+    use fallback::{Action, Maintenance, Output, Role};
+    use std::time::{Duration, Instant};
+    let mut state = Maintenance::default();
+    let own = Output {
+        identity: "fallback",
+        active: true,
+        available: true,
+        role: Role::LocalVirtual,
+    };
+    let a = Output {
+        identity: "a",
+        role: Role::Physical,
+        ..own
+    };
+    let b = Output { identity: "b", ..a };
+    let id = Some(own.identity);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    assert_eq!(state.observe(id, [own, a].into_iter(), at(0)), Action::Keep);
+    assert_eq!(state.observe(id, [own].into_iter(), at(1900)), Action::Keep);
+    assert_eq!(
+        state.observe(id, [own, a, b].into_iter(), at(2000)),
+        Action::Keep
+    );
+    assert_eq!(
+        state.observe(id, [b, a, own].into_iter(), at(3999)),
+        Action::Keep
+    );
+    assert_eq!(
+        state.observe(id, [b, a, own].into_iter(), at(4000)),
+        Action::Retire("a")
+    );
+}
+
+#[test]
 fn select_by_identity_and_only_restore_after_the_last_participant() -> Result<()> {
     let users = LayoutUsers::default();
     let screens = [screen(1, false), screen(2, true)];
@@ -254,6 +361,7 @@ fn only_manual_outputs_are_removable_and_placement_avoids_overlap() -> Result<()
     assert_eq!(manual.source_key(), new.source_key());
     assert!(new.identity.is_none() && new.modes.contains(&(800, 600)));
     j.owned.push(manual.clone());
+    assert!(j.can_retire_fallback());
     let mut exclusive = Virtual::exclusive((1920, 1080), 100);
     exclusive.identity = Some("super".into());
     assert_eq!(exclusive.kind(), DisplayKind::Exclusive);
@@ -262,6 +370,7 @@ fn only_manual_outputs_are_removable_and_placement_avoids_overlap() -> Result<()
     assert!(j.removable_index("super").is_err());
     assert!(j.removable_index("desk").is_err());
     assert!(!j.can_change_fallback());
+    assert!(!j.can_retire_fallback());
     j.owned.extend([manual.clone(), manual]);
     let err = j.manual_screen(&[], (800, 600), 100).unwrap_err();
     let reason = err.downcast_ref::<Refused>().unwrap();

@@ -9,12 +9,24 @@ use crate::platform::display::{
 use policy::fallback::{self as plan, Action, Mode as Record};
 use std::time::Instant;
 
+#[cfg(test)]
+mod tests;
+
+pub(crate) fn role(target: &Target) -> plan::Role {
+    match target.virtual_provider {
+        None => plan::Role::Physical,
+        Some(VirtualProvider::Farwing) => plan::Role::LocalVirtual,
+        Some(VirtualProvider::OpenUuyc) => plan::Role::SharedVirtual,
+        Some(VirtualProvider::Foreign) => plan::Role::Foreign,
+    }
+}
+
 pub(super) fn outputs(targets: &[Target]) -> impl Iterator<Item = plan::Output<'_>> + Clone {
     targets.iter().map(|t| plan::Output {
         identity: &t.identity,
         active: t.active,
         available: t.available,
-        foreign: t.foreign(),
+        role: role(t),
     })
 }
 
@@ -49,10 +61,16 @@ pub(crate) fn pin() -> Result<Option<Driver>> {
     driver.pin_fallback()?;
     Ok(Some(driver))
 }
+pub(super) fn identity(driver: &Driver) -> Result<Option<String>> {
+    Ok(driver.fallback()?.map(output_identity).transpose()?.flatten())
+}
 pub(super) fn screen(driver: &Driver) -> Result<Option<capture::Screen>> {
     let Some(output) = driver.fallback()? else {
         return Ok(None);
     };
+    screen_for(output)
+}
+pub(super) fn screen_for(output: Output) -> Result<Option<capture::Screen>> {
     let Some(identity) = output_identity(output)? else {
         return Ok(None);
     };
@@ -84,14 +102,14 @@ pub(super) fn ensure(
     let existing = driver.fallback()?;
     let existing_identity = existing.map(output_identity).transpose()?.flatten();
     let targets = Topology::query(true)?.metadata()?;
-    if plan::replacement(
-        outputs(&targets),
-        existing_identity.as_deref(),
-        ignore,
-        None,
-    )
-    .is_some()
-    {
+    if !plan::needed(outputs(&targets).filter(|o| {
+        Some(o.identity) != existing_identity.as_deref()
+            && !ignore.iter().any(|id| id == o.identity)
+            // A live handoff reaches this point only after the shared
+            // desktop was missing or failed its frame probe.
+            && (!verify_frame || o.role != plan::Role::SharedVirtual)
+            && o.active
+    })) {
         return screen(driver);
     }
     let record = Record::resolve(store::read::<Record>(&path()?)?, width, height)?;
@@ -150,12 +168,21 @@ pub(super) fn ensure(
     if !verify_frame {
         return Ok(Some(selected));
     }
-    // Prove an actual desktop frame; cleanup is its own autonomous
-    // action, so a failure never tears down the new sole target as a rollback.
+    probe(&selected, Duration::from_secs(3), || true)
+        .context(t().features.screen_persistent_no_frame)?;
+    tracing::info!(screen=%identity, "persistent headless display ready");
+    Ok(Some(selected))
+}
+
+pub(crate) fn probe(
+    selected: &capture::Screen,
+    timeout: Duration,
+    active: impl Fn() -> bool,
+) -> Result<capture::Screen> {
     let _runtime = crate::features::host::encoder::Runtime::new()?;
-    let mut desktop = capture::Desktop::open_selected(&selected)?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
+    let mut desktop = capture::Desktop::open_selected(selected)?;
+    let deadline = Instant::now() + timeout;
+    while active() && Instant::now() < deadline {
         if desktop
             .next(
                 20,
@@ -167,12 +194,11 @@ pub(super) fn ensure(
             .is_some()
             && desktop.available
         {
-            tracing::info!(screen=%identity,backend=desktop.backend_name(), "persistent headless display ready");
-            return Ok(Some(selected));
+            return Ok(desktop.screen.clone());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    anyhow::bail!("{}", t().features.screen_persistent_no_frame)
+    anyhow::bail!("{}", t().features.screen_requested_unavailable)
 }
 
 pub(super) fn retire(driver: &Driver, replacement_identity: Option<&str>) -> Result<bool> {
@@ -180,14 +206,14 @@ pub(super) fn retire(driver: &Driver, replacement_identity: Option<&str>) -> Res
     if users > u32::from(driver.owns_fallback_pin()) {
         return Ok(false);
     }
-    let Some(output) = output else {
-        clear_record()?;
-        return Ok(true);
-    };
-    let own = output_identity(output)?;
+    let own = output.map(output_identity).transpose()?.flatten();
     let targets = Topology::query(true)?.metadata()?;
     if plan::replacement(outputs(&targets), own.as_deref(), &[], replacement_identity).is_none() {
         return Ok(false);
+    }
+    if output.is_none() {
+        clear_record()?;
+        return Ok(true);
     }
     // The driver checks live per-handle pins atomically with removal. A second
     // connection appearing after this snapshot cannot lose its fallback.

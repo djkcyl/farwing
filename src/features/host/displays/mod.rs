@@ -187,7 +187,7 @@ impl Session {
         let Some(owned) = state.journal.owned_screen(screen) else {
             return Ok(match target.as_ref().and_then(|t| t.virtual_provider.as_ref()) {
                 None => DisplayKind::Physical,
-                Some(display::topology::VirtualProvider::Foreign) => DisplayKind::Foreign,
+                Some(display::topology::VirtualProvider::Foreign | display::topology::VirtualProvider::OpenUuyc) => DisplayKind::Foreign,
                 Some(display::topology::VirtualProvider::Farwing) => DisplayKind::Fallback,
             });
         };
@@ -295,7 +295,8 @@ impl Session {
         })
         .await
     }
-    pub(crate) fn fallback_screen(&self) -> Result<Option<capture::Screen>> {
+    pub(crate) fn fallback_screen(&self) -> Result<farwing_client_core::features::host::screens::Fallback> {
+        use farwing_client_core::features::host::screens::Fallback;
         let mut state = lock(&self.state);
         if state
             .fallback_pin
@@ -307,14 +308,20 @@ impl Session {
             state.fallback_pin.take();
             state.fallback_pin = fallback::pin()?;
         }
-        match &state.fallback_pin {
-            Some(driver) => fallback::screen(driver),
-            None => Ok(None),
-        }
+        let Some(driver) = state.fallback_pin.as_ref() else {
+            return Ok(Fallback::Absent);
+        };
+        let Some(output) = driver.fallback()? else {
+            return Ok(Fallback::Absent);
+        };
+        Ok(match fallback::screen_for(output)? {
+            Some(screen) => Fallback::Active(screen),
+            None => Fallback::Detached,
+        })
     }
     pub(crate) fn allows_fallback_retirement(&self) -> bool {
         let state = lock(&self.state);
-        state.journal.can_change_fallback()
+        state.journal.can_retire_fallback()
             && state.fallback_pin.as_ref().is_some_and(|driver| {
                 driver
                     .fallback_state()
@@ -323,10 +330,10 @@ impl Session {
     }
     pub(crate) async fn retire_fallback(&self, replacement: String) -> Result<bool> {
         self.run(move |state, _| {
-            if !state.journal.can_change_fallback() {
+            if !state.journal.can_retire_fallback() {
                 return Ok(false);
             }
-            let retiring = fallback::screen(state.fallback_driver()?)?.and_then(|s| s.identity);
+            let retiring = fallback::identity(state.fallback_driver()?)?;
             let removed = fallback::retire(state.fallback_driver()?, Some(&replacement))?;
             if removed {
                 let available = Topology::query(false)?.metadata()?;
