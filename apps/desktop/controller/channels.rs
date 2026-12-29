@@ -9,7 +9,6 @@ use farwing_client_core::session::controller::channels::{self, SessionChannels};
 use farwing_client_core::session::controller::peer::SessionPeer;
 use farwing_net::channel::Channel;
 use farwing_net::rtc::ConnectionCore;
-use std::sync::Arc;
 
 impl NativePeer {
     pub async fn new(ice_servers: Vec<IceServer>, transport: TransportChoice) -> Result<Self> {
@@ -72,15 +71,17 @@ fn bind(
     performance: PerformanceMonitor,
     profile: ConnectionMediaProfile,
 ) -> (SessionChannels, StreamControlHandle) {
+    let endpoints = NativeEndpoints::native();
+    let features = endpoints.channel_features();
     let (stream_control, control_messages, echo_responses) =
-        StreamControlHandle::new(profile, performance, NativeEndpoints::native(), controller_hello());
+        StreamControlHandle::new(profile, performance, endpoints, controller_hello());
     let bound = channels::bind(
         core,
         local_channels,
         (*stream_control).clone(),
         control_messages,
         echo_responses,
-        Arc::new(()),
+        features,
     );
     (bound, stream_control)
 }
@@ -96,6 +97,7 @@ mod tests {
     use farwing_client_core::features::file_transfer::{controller::Inbound, wire};
     use farwing_net::nat;
     use farwing_protocol::caps;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 

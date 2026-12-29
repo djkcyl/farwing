@@ -42,20 +42,8 @@ impl std::ops::DerefMut for SignalSession {
 }
 
 impl SignalSession {
-    #[cfg(feature = "controller")]
-    pub(crate) fn into_shared(self) -> Session {
-        self.0
-    }
-
     pub async fn connect(ticket: RealtimeTicket, role: SignalRole) -> Result<Self> {
-        Self::connect_cancellable(ticket, role, &tokio_util::sync::CancellationToken::new()).await
-    }
-
-    pub(crate) async fn connect_cancellable(
-        ticket: RealtimeTicket,
-        role: SignalRole,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Self> {
-        PROFILE.connect(ticket, role, cancel, None).await.map(Self)
+        let cancel = tokio_util::sync::CancellationToken::new();
+        PROFILE.connect(ticket, role, &cancel, None).await.map(Self)
     }
 }

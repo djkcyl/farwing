@@ -16,11 +16,14 @@ pub use connection::{connect_saved_alias, connect_saved_alias_with_progress};
 pub use direct::DirectRequest;
 
 mod connection;
+#[path = "../../../apps/desktop/controller/peer.rs"]
+mod peer;
 pub(crate) mod viewing;
 
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
     SESSIONS.get(&shared::key(controller, target)).is_some()
 }
+#[path = "../../../apps/desktop/controller/channels.rs"]
 mod channels;
 pub(crate) mod direct;
 use farwing_client_core::session::controller::shared;

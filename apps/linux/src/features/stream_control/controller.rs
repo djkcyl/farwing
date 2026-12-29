@@ -1,24 +1,24 @@
-//! Bind the shared stream controls to Linux playback, input and clipboard devices.
-use crate::diagnostics::performance::PerformanceMonitor;
+//! Linux session devices. File exchange uses the clipboard and file service;
+//! native desktop drag and drop and HDR are not advertised.
 use crate::features::remote_input::RemoteInput;
-use crate::media::ConnectionMediaProfile;
-use crate::media::audio::AudioPlayback;
-use crate::media::microphone::Microphone;
-use farwing_client_core::features::clipboard::Clipboard as ClipboardExchange;
-use farwing_client_core::features::stream_control::controller::handle as shared;
-use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use crate::media::{audio::AudioPlayback, microphone::Microphone};
+use farwing_client_core::features::clipboard::Clipboard;
+use farwing_client_core::features::stream_control::controller::handle::endpoints::NoDevice;
+use farwing_client_core::session::controller::channels::ChannelFeatures;
+use std::sync::Arc;
 
-pub use shared::*;
+#[path = "../../../../desktop/controller/stream_control.rs"]
+mod controls;
+pub use controls::*;
 
-/// This application's devices of a session.
 #[derive(Clone)]
 pub(crate) struct NativeEndpoints {
-    pub microphone: Microphone,
-    pub clipboard: ClipboardExchange,
-    pub files: Arc<crate::features::file_transfer::Transport>,
-    pub mouse: RemoteInput,
-    pub audio: AudioPlayback,
+    microphone: Microphone,
+    clipboard: Clipboard,
+    drag_drop: Arc<NoDevice>,
+    files: Arc<crate::features::file_transfer::Transport>,
+    mouse: RemoteInput,
+    audio: AudioPlayback,
 }
 
 impl NativeEndpoints {
@@ -26,124 +26,18 @@ impl NativeEndpoints {
         Self {
             microphone: Microphone::new(),
             clipboard: crate::features::clipboard::desktop(),
+            drag_drop: Arc::new(NoDevice),
             files: Arc::default(),
             mouse: RemoteInput::default(),
             audio: AudioPlayback::new(),
         }
     }
-}
 
-/// The shared stream controls together with this application's devices.
-#[derive(Clone)]
-pub struct StreamControlHandle {
-    shared: shared::StreamControlHandle,
-    endpoints: NativeEndpoints,
-}
-
-impl std::ops::Deref for StreamControlHandle {
-    type Target = shared::StreamControlHandle;
-    fn deref(&self) -> &Self::Target {
-        &self.shared
+    pub(crate) fn channel_features(&self) -> Arc<dyn ChannelFeatures> {
+        Arc::new(())
     }
 }
 
-impl StreamControlHandle {
-    pub(crate) fn new(
-        profile: ConnectionMediaProfile,
-        performance: PerformanceMonitor,
-        endpoints: NativeEndpoints,
-        local_hello: crate::protocol::peer::Hello,
-    ) -> (
-        Self,
-        mpsc::UnboundedReceiver<OutgoingControlMessage>,
-        mpsc::UnboundedReceiver<Vec<u8>>,
-    ) {
-        let (shared, outgoing, echo) = shared::StreamControlHandle::new(
-            profile,
-            performance,
-            shared::ControlEndpoints {
-                microphone: Arc::new(endpoints.microphone.clone()),
-                clipboard: Arc::new(endpoints.clipboard.clone()),
-                drag_drop: Arc::new(shared::endpoints::NoDevice),
-                files: endpoints.files.clone(),
-                mouse: endpoints.mouse.clone(),
-                audio: Arc::new(endpoints.audio.clone()),
-                local: Arc::new(Local {
-                    profile: Mutex::new(ProfileWatch::new()),
-                }),
-            },
-            local_hello,
-        );
-        (Self { shared, endpoints }, outgoing, echo)
-    }
-
-    pub(crate) fn clipboard(&self) -> &ClipboardExchange {
-        &self.endpoints.clipboard
-    }
-
-    pub(crate) fn audio(&self) -> AudioPlayback {
-        self.endpoints.audio.clone()
-    }
-
-    pub(crate) fn microphone(&self) -> &Microphone {
-        &self.endpoints.microphone
-    }
-}
-
-fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// What the shared controls ask of this computer.
-struct Local {
-    profile: Mutex<ProfileWatch>,
-}
-
-impl shared::endpoints::Local for Local {
-    fn any_hdr(&self) -> bool {
-        false
-    }
-    fn codec_preference(&self) -> crate::media::CodecPreference {
-        crate::media::preferences::load()
-            .map(|options| options.codec)
-            .unwrap_or_default()
-    }
-    fn capability_label(&self, capability: &str) -> &'static str {
-        crate::i18n::cap_label(capability)
-    }
-    fn pointer_color(&self) -> u32 {
-        lock(&self.profile).color()
-    }
-}
-
-/// The cursor colour setting during a session: a changed colour is sent as
-/// another `HELLO` request with the profile (the host applies the profile
-/// of any `HELLO`; 0 returns to the colour the host gave). The settings file
-/// is read again only when it changed.
-struct ProfileWatch {
-    modified: Option<std::time::SystemTime>,
-    color: u32,
-}
-
-impl ProfileWatch {
-    fn new() -> Self {
-        Self {
-            modified: crate::media::preferences::modified(),
-            color: crate::media::preferences::load()
-                .map(|options| options.pointer_color & 0x00FF_FFFF)
-                .unwrap_or(0),
-        }
-    }
-
-    /// The colour set now; a file that cannot be read keeps the last one.
-    fn color(&mut self) -> u32 {
-        let modified = crate::media::preferences::modified();
-        if modified != self.modified {
-            self.modified = modified;
-            if let Ok(options) = crate::media::preferences::load() {
-                self.color = options.pointer_color & 0x00FF_FFFF;
-            }
-        }
-        self.color
-    }
+pub(crate) fn any_hdr() -> bool {
+    false
 }

@@ -31,7 +31,7 @@ pub(crate) use farwing_client_core::media::{capture, encoding};
 pub(crate) use farwing_client_core::media::frame_crypto;
 pub(crate) use farwing_net::av1;
 #[cfg(feature = "controller")]
-pub(crate) use farwing_net::{frame_meta, video_format};
+pub(crate) use farwing_net::video_format;
 
 /// Probe the local decoders in the background, before a viewer connects
 /// with this decoding mode. `delay` lets a background start settle first.

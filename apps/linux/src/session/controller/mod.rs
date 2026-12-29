@@ -3,8 +3,10 @@ use crate::transport::rtc::NativePeer;
 use farwing_client_core::session::controller::{connection::Connections, shared};
 use std::sync::LazyLock;
 
+#[path = "../../../../desktop/controller/channels.rs"]
 mod channels;
-mod connection;
+#[path = "../../../../desktop/controller/peer.rs"]
+mod peer;
 pub(crate) mod devices;
 mod viewing;
 

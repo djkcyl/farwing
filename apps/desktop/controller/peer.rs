@@ -58,10 +58,10 @@ impl ConnectionPeer for NativePeer {
         channels::connect(servers, transport, profile).await
     }
 
-    fn media_support(profile: ConnectionMediaProfile, _hdr_requested: bool) -> Result<MediaSupport> {
+    fn media_support(profile: ConnectionMediaProfile, hdr_requested: bool) -> Result<MediaSupport> {
         Ok(MediaSupport {
             decoders: crate::media::decoder::detect_native_decoder_support(profile)?,
-            display_hdr: false,
+            display_hdr: hdr_requested && crate::features::stream_control::any_hdr(),
         })
     }
 }
