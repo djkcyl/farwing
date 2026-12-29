@@ -6,7 +6,7 @@ use crate::media::VideoCodec;
 use crate::media::decoder::{
     DecodedBatch, DecodedFrame, DecoderOutputIssue, NativeVideoDecoder, Picture, PlaybackTarget,
 };
-use crate::media::decoder_pool::DecoderPool;
+use farwing_client_core::media::decoder::pool::{DecoderBackend, DecoderPool};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::video_color::RenderColor;
 use crate::media::video_format::{VideoFormatSignature, parse_stream_format};
@@ -98,7 +98,7 @@ pub(super) fn decoder_manager(
     let mut active_codec = config.codec;
     // Open against real SPS/PPS/VPS and coded dimensions. The local display
     // is only a startup hint, not the compressed stream's allocation geometry.
-    let mut pool: Option<DecoderPool> = None;
+    let mut pool: Option<DecoderPool<NativeVideoDecoder>> = None;
     let first_open_attempt = std::time::Instant::now();
     let max_open_wait = std::time::Duration::from_secs(3);
     let notification = crate::media::decode_api::DecoderNotification::new(Arc::clone(&shutdown));
@@ -444,7 +444,7 @@ pub(super) fn video_format_label(codec: VideoCodec, format: VideoFormatSignature
 
 pub(super) fn process_decoded_batch(
     batch: DecodedBatch,
-    pool: &mut DecoderPool,
+    pool: &mut DecoderPool<NativeVideoDecoder>,
     timings: &mut VecDeque<FrameTiming>,
     mut context: DecodedForwardContext<'_>,
 ) -> Option<anyhow::Error> {
@@ -513,10 +513,7 @@ pub(super) fn forward_decoded_frames(
                 bytes: timing.bytes,
             });
         }
-        // Hidden tabs have no presentation queue. Keep decoder feedback alive
-        // during the short capture grace period, releasing surfaces.
-        #[cfg(windows)]
-        if !context.frame_wake.visible.load(Ordering::Acquire) {
+        if !context.frame_wake.accepts_frames() {
             continue;
         }
         let Picture::Surface(surface) = image.picture else {

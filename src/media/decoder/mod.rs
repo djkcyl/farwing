@@ -5,9 +5,10 @@ use crate::platform::decoder::playback::{probe_hardware_decoders, probe_software
 pub(crate) use crate::platform::decoder::playback::{PROBE_SIZES, PlaybackTarget, RenderSurface};
 pub(crate) use crate::platform::decoder::software_slot;
 use anyhow::{Context, Result, anyhow};
-use farwing_client_core::media::decoder::advertised;
-pub(super) use farwing_client_core::media::decoder::{DecoderCandidate, supports};
-use bytes::Bytes;
+use farwing_client_core::media::decoder::{
+    DecoderCandidate, advertised,
+    pool::{DecoderBackend, OpenRequest},
+};
 use farwing_protocol::session::Decoder;
 
 pub(crate) mod diagnostics;
@@ -24,70 +25,42 @@ pub(crate) struct NativeVideoDecoder {
     software_slot: Option<std::rc::Rc<software_slot::SoftwareSlot>>,
 }
 
-pub(super) fn preferred_candidates(
-    codec: VideoCodec,
-    preference: crate::media::selection::DecoderPreference,
-    target: &PlaybackTarget,
-) -> Vec<DecoderCandidate> {
-    let mut adapters = Vec::new();
-    let mut preferred = None;
-    if preference.mode.hardware() {
-        adapters.extend(target.adapter());
-        match PlaybackTarget::adapters() {
-            Ok(others) => adapters.extend(others),
-            Err(error) => tracing::warn!(%error, "decoder adapter enumeration failed"),
-        }
-        preferred = crate::media::selection::resolve_gpu(preference.gpu);
-    }
-    DecoderCandidate::preferred(codec, preference.mode, adapters, preferred)
-}
+impl DecoderBackend for NativeVideoDecoder {
+    type Candidate = DecoderCandidate;
+    type Target = PlaybackTarget;
+    type Lease = std::rc::Rc<software_slot::SoftwareSlot>;
 
-impl NativeVideoDecoder {
-    pub(crate) fn open(
+    fn preferred_candidates(
         codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
         preference: crate::media::selection::DecoderPreference,
-        extra_data: Bytes,
         target: &PlaybackTarget,
-    ) -> Result<Self> {
-        let mut last_error = None;
-        for candidate in preferred_candidates(codec, preference, target) {
-            match Self::open_candidate(
-                candidate,
-                codec,
-                width,
-                height,
-                frame_rate,
-                extra_data.clone(),
-                target.clone(),
-                None,
-            ) {
-                Ok(mut decoder) => {
-                    decoder.describe_selection(preference, last_error.is_some());
-                    return Ok(decoder);
-                }
-                Err(error) => {
-                    tracing::debug!(?candidate, %error, "native decoder candidate unavailable");
-                    last_error = Some(error);
-                }
+    ) -> Vec<DecoderCandidate> {
+        let mut adapters = Vec::new();
+        let mut preferred = None;
+        if preference.mode.hardware() {
+            adapters.extend(target.adapter());
+            match PlaybackTarget::adapters() {
+                Ok(others) => adapters.extend(others),
+                Err(error) => tracing::warn!(%error, "decoder adapter enumeration failed"),
             }
+            preferred = crate::media::selection::resolve_gpu(preference.gpu);
         }
-        Err(last_error.unwrap_or_else(|| DecodeError::NoBackend.into()))
+        DecoderCandidate::preferred(codec, preference.mode, adapters, preferred)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_candidate(
+    fn supports(
         candidate: DecoderCandidate,
         codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
-        extra_data: Bytes,
-        mut target: PlaybackTarget,
-        software_slot: Option<std::rc::Rc<software_slot::SoftwareSlot>>,
-    ) -> Result<Self> {
+        format: crate::media::video_format::VideoFormatSignature,
+    ) -> bool {
+        farwing_client_core::media::decoder::supports(candidate, codec, format)
+    }
+
+    fn open_candidate(request: OpenRequest<'_, Self>) -> Result<Self> {
+        let OpenRequest {
+            candidate, codec, width, height, frame_rate, extra_data, mut target,
+            lease, preference, recovered,
+        } = request;
         if width == 0 || height == 0 || frame_rate == 0 {
             return Err(DecodeError::InvalidInput.into());
         }
@@ -118,24 +91,56 @@ impl NativeVideoDecoder {
                 if !(farwing_codec::Format { codec, chroma, depth }).can_decode() {
                     return Err(DecodeError::Unsupported.into());
                 }
-                let slot = software_slot.map_or_else(software_slot::SoftwareSlot::acquire, Ok)?;
+                let slot = lease.cloned().map_or_else(software_slot::SoftwareSlot::acquire, Ok)?;
                 let decoder = target.open_software(&config)?;
                 (decoder, crate::i18n::t().session.decoder_software.to_owned(), Some(slot))
             }
         };
-        Ok(Self {
+        let mut opened = Self {
             decoder: Box::new(decoder),
             target,
             candidate,
             label,
             software_slot,
-        })
+        };
+        opened.describe_selection(preference, recovered);
+        Ok(opened)
     }
 
-    pub(crate) const fn candidate(&self) -> DecoderCandidate {
+    fn candidate(&self) -> DecoderCandidate {
         self.candidate
     }
-    pub(crate) fn describe_selection(
+
+    fn blocked_reason(error: &anyhow::Error) -> Option<String> {
+        error.is::<software_slot::SoftwarePlaybackBusy>().then(|| error.to_string())
+    }
+
+    fn is_software(&self) -> bool {
+        self.software_slot.is_some()
+    }
+
+    fn lease(&self) -> Option<Self::Lease> {
+        self.software_slot.clone()
+    }
+
+    fn target(&self) -> &PlaybackTarget {
+        &self.target
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn set_notification(
+        &mut self,
+        notification: crate::media::decode_api::DecoderNotification,
+    ) {
+        self.decoder.set_notification(notification);
+    }
+}
+
+impl NativeVideoDecoder {
+    fn describe_selection(
         &mut self,
         preference: crate::media::selection::DecoderPreference,
         recovered: bool,
@@ -160,29 +165,6 @@ impl NativeVideoDecoder {
             self.label.push_str(&(crate::i18n::t().session.decoder_note)(note));
         }
         tracing::info!(preference=?preference, actual=?self.candidate, reason=note.unwrap_or("selected"), "decoder preference resolved");
-    }
-
-    pub(crate) fn is_software(&self) -> bool {
-        self.software_slot.is_some()
-    }
-
-    pub(crate) fn software_slot(&self) -> Option<std::rc::Rc<software_slot::SoftwareSlot>> {
-        self.software_slot.clone()
-    }
-
-    pub(crate) fn target(&self) -> &PlaybackTarget {
-        &self.target
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub(crate) fn set_notification(
-        &mut self,
-        notification: crate::media::decode_api::DecoderNotification,
-    ) {
-        self.decoder.set_notification(notification);
     }
 
     pub(crate) fn reset_for_keyframe(&mut self) -> Result<()> {

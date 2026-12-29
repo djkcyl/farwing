@@ -1,60 +1,134 @@
-//! Decoder fallback/configuration owner, using this project's platform decoders.
-//! Fallback follows the decoder lifecycle, not a boolean HW->SW retry.
-
+//! Decoder configuration and failover. Native resources stay on the decoding thread.
+use super::{VideoCodec, VideoFormatSignature, same_configuration};
+use crate::media::{
+    decode_api::{DecodeError, DecoderNotification},
+    decoder_result::{VideoDecodeResult, should_fallback},
+    selection::DecoderPreference,
+};
+use anyhow::Result;
 use bytes::Bytes;
 
-use crate::media::VideoCodec;
-use crate::media::decoder::{
-    DecoderCandidate, NativeVideoDecoder, PlaybackTarget, preferred_candidates, supports,
-};
-use crate::media::decoder_result::VideoDecodeResult;
-use crate::media::video_format::VideoFormatSignature;
-use farwing_client_core::media::decoder::same_configuration;
+pub struct OpenRequest<'a, D: DecoderBackend> {
+    pub candidate: D::Candidate,
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: u32,
+    pub extra_data: Bytes,
+    pub target: D::Target,
+    pub preference: DecoderPreference,
+    pub recovered: bool,
+    pub lease: Option<&'a D::Lease>,
+}
 
-struct Candidate {
-    kind: DecoderCandidate,
+/// Only the native decoder knows the available devices and output surface.
+/// No Send bound: a decoder or its capacity lease may be thread-affine.
+pub trait DecoderBackend: Sized {
+    type Candidate: Copy + Eq + std::fmt::Debug;
+    type Target: Clone;
+    type Lease;
+
+    fn preferred_candidates(
+        codec: VideoCodec,
+        preference: DecoderPreference,
+        target: &Self::Target,
+    ) -> Vec<Self::Candidate>;
+    fn supports(
+        candidate: Self::Candidate,
+        codec: VideoCodec,
+        format: VideoFormatSignature,
+    ) -> bool;
+    fn open_candidate(request: OpenRequest<'_, Self>) -> Result<Self>;
+    fn candidate(&self) -> Self::Candidate;
+    fn target(&self) -> &Self::Target;
+    fn label(&self) -> &str;
+    fn is_software(&self) -> bool;
+    fn set_notification(&mut self, notification: DecoderNotification);
+
+    /// Retain a scarce slot while a replacement for the same stream is opened.
+    fn lease(&self) -> Option<Self::Lease> {
+        None
+    }
+    fn blocked_reason(_error: &anyhow::Error) -> Option<String> {
+        None
+    }
+
+    fn open(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        frame_rate: u32,
+        preference: DecoderPreference,
+        extra_data: Bytes,
+        target: &Self::Target,
+    ) -> Result<Self> {
+        let mut last_error = None;
+        for candidate in Self::preferred_candidates(codec, preference, target) {
+            match Self::open_candidate(OpenRequest {
+                candidate,
+                codec,
+                width,
+                height,
+                frame_rate,
+                extra_data: extra_data.clone(),
+                target: target.clone(),
+                preference,
+                recovered: last_error.is_some(),
+                lease: None,
+            }) {
+                Ok(decoder) => return Ok(decoder),
+                Err(error) => {
+                    tracing::debug!(?candidate, %error, "native decoder candidate unavailable");
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| DecodeError::NoBackend.into()))
+    }
+}
+
+struct Candidate<C> {
+    kind: C,
     enabled: bool,
 }
 
-pub(crate) struct DecoderPool {
-    decoder: Option<NativeVideoDecoder>,
-    candidates: Vec<Candidate>,
+pub struct DecoderPool<D: DecoderBackend> {
+    decoder: Option<D>,
+    candidates: Vec<Candidate<D::Candidate>>,
     active: usize,
     codec: VideoCodec,
     format: Option<VideoFormatSignature>,
     width: u32,
     height: u32,
     frame_rate: u32,
-    preference: crate::media::selection::DecoderPreference,
+    preference: DecoderPreference,
     extra_data: Bytes,
     error_count: u32,
-    notification: crate::media::decode_api::DecoderNotification,
+    notification: DecoderNotification,
     callback_result: Option<VideoDecodeResult>,
     blocked_reason: Option<String>,
-    // Keep the software lease across release and reconfiguration.
-    #[cfg(windows)]
-    software_slot: Option<std::rc::Rc<crate::media::decoder::software_slot::SoftwareSlot>>,
-    target: PlaybackTarget,
+    lease: Option<D::Lease>,
+    target: D::Target,
 }
 
-pub(crate) struct DecoderTransition {
+pub struct DecoderTransition {
     /// A replaced/released decoder invalidates its inflight generation even if
     /// its replacement fails to initialize.
     pub replaced: bool,
     pub result: Option<VideoDecodeResult>,
 }
 
-impl DecoderPool {
-    pub(crate) fn new(
-        decoder: NativeVideoDecoder,
+impl<D: DecoderBackend> DecoderPool<D> {
+    pub fn new(
+        decoder: D,
         codec: VideoCodec,
         width: u32,
         height: u32,
         frame_rate: u32,
-        preference: crate::media::selection::DecoderPreference,
+        preference: DecoderPreference,
         extra_data: Bytes,
     ) -> Self {
-        let candidates = preferred_candidates(codec, preference, decoder.target())
+        let candidates = D::preferred_candidates(codec, preference, decoder.target())
             .into_iter()
             .map(|kind| Candidate {
                 kind,
@@ -68,8 +142,7 @@ impl DecoderPool {
         Self {
             target: decoder.target().clone(),
             blocked_reason: None,
-            #[cfg(windows)]
-            software_slot: decoder.software_slot(),
+            lease: decoder.lease(),
             decoder: Some(decoder),
             candidates,
             active,
@@ -81,7 +154,7 @@ impl DecoderPool {
             preference,
             extra_data,
             error_count: 0,
-            notification: crate::media::decode_api::DecoderNotification::default(),
+            notification: DecoderNotification::default(),
             callback_result: None,
         }
     }
@@ -89,7 +162,7 @@ impl DecoderPool {
     /// The decoder opened on the first frame already has this configuration
     /// (its visible size, on a candidate that supports it): the first
     /// keyframe keeps it instead of replacing it with an identical one.
-    pub(crate) fn adopt_format(&mut self, format: Option<VideoFormatSignature>) {
+    pub fn adopt_format(&mut self, format: Option<VideoFormatSignature>) {
         let Some(format) = format else {
             return;
         };
@@ -98,53 +171,44 @@ impl DecoderPool {
             && self
                 .candidates
                 .get(self.active)
-                .is_some_and(|entry| supports(entry.kind, self.codec, format))
+                .is_some_and(|entry| D::supports(entry.kind, self.codec, format))
         {
             self.format = Some(format);
         }
     }
 
-    pub(crate) fn label(&self) -> &str {
-        self.decoder.as_ref().map_or(
-            crate::i18n::t().session.waiting_for_decoder,
-            NativeVideoDecoder::label,
-        )
+    pub fn label(&self) -> &str {
+        self.decoder
+            .as_ref()
+            .map_or(crate::i18n::t().session.waiting_for_decoder, D::label)
     }
 
-    pub(crate) fn decoder(&mut self) -> Option<&mut NativeVideoDecoder> {
+    pub fn decoder(&mut self) -> Option<&mut D> {
         self.decoder.as_mut()
     }
 
-    pub(crate) fn is_software(&self) -> bool {
-        self.decoder
-            .as_ref()
-            .is_some_and(NativeVideoDecoder::is_software)
+    pub fn is_software(&self) -> bool {
+        self.decoder.as_ref().is_some_and(D::is_software)
     }
 
-    pub(crate) fn blocked_reason(&self) -> Option<&str> {
+    pub fn blocked_reason(&self) -> Option<&str> {
         self.blocked_reason.as_deref()
     }
 
-    pub(crate) fn set_notification(
-        &mut self,
-        notification: crate::media::decode_api::DecoderNotification,
-    ) {
+    pub fn set_notification(&mut self, notification: DecoderNotification) {
         if let Some(decoder) = self.decoder.as_mut() {
             decoder.set_notification(notification.clone());
         }
         self.notification = notification;
     }
 
-    pub(crate) fn callback_failed(&mut self, error: &anyhow::Error) {
+    pub fn callback_failed(&mut self, error: &anyhow::Error) {
         // Output errors change adapter state; the next Decode consumes that
         // state. They do not immediately recreate a decoder or send a PLI.
         self.callback_result = Some(
             if matches!(
-                error.downcast_ref::<crate::media::decode_api::DecodeError>(),
-                Some(
-                    crate::media::decode_api::DecodeError::Unsupported
-                        | crate::media::decode_api::DecodeError::HardwareFailure
-                )
+                error.downcast_ref::<DecodeError>(),
+                Some(DecodeError::Unsupported | DecodeError::HardwareFailure)
             ) {
                 VideoDecodeResult::Fallback
             } else {
@@ -153,11 +217,11 @@ impl DecoderPool {
         );
     }
 
-    pub(crate) fn callback_result(&self) -> Option<VideoDecodeResult> {
+    pub fn callback_result(&self) -> Option<VideoDecodeResult> {
         self.callback_result
     }
 
-    pub(crate) fn prepare(
+    pub fn prepare(
         &mut self,
         codec: VideoCodec,
         format: Option<VideoFormatSignature>,
@@ -193,7 +257,7 @@ impl DecoderPool {
         }
         if codec_changed {
             self.codec = codec;
-            self.candidates = preferred_candidates(codec, self.preference, &self.target)
+            self.candidates = D::preferred_candidates(codec, self.preference, &self.target)
                 .into_iter()
                 .map(|kind| Candidate {
                     kind,
@@ -226,13 +290,13 @@ impl DecoderPool {
         }
     }
 
-    pub(crate) fn complete(
+    pub fn complete(
         &mut self,
         result: VideoDecodeResult,
         keyframe: bool,
         input_format: Option<VideoFormatSignature>,
     ) -> DecoderTransition {
-        if !crate::media::decoder_result::should_fallback(&mut self.error_count, result, keyframe) {
+        if !should_fallback(&mut self.error_count, result, keyframe) {
             return DecoderTransition {
                 replaced: false,
                 result: Some(result),
@@ -321,30 +385,24 @@ impl DecoderPool {
             // particular H264 4:4:4 belongs to the software candidate, rather
             // than losing its first keyframe to a predictable hardware error.
 
-            if format.is_some_and(|format| !supports(entry.kind, self.codec, format)) {
+            if format.is_some_and(|format| !D::supports(entry.kind, self.codec, format)) {
                 continue;
             }
 
-            match NativeVideoDecoder::open_candidate(
-                entry.kind,
-                self.codec,
+            match D::open_candidate(OpenRequest {
+                candidate: entry.kind,
+                codec: self.codec,
                 width,
                 height,
-                self.frame_rate,
-                self.extra_data.clone(),
-                self.target.clone(),
-                #[cfg(windows)]
-                self.software_slot.clone(),
-            ) {
+                frame_rate: self.frame_rate,
+                extra_data: self.extra_data.clone(),
+                target: self.target.clone(),
+                preference: self.preference,
+                recovered: self.candidates.iter().any(|c| !c.enabled),
+                lease: self.lease.as_ref(),
+            }) {
                 Ok(mut decoder) => {
-                    #[cfg(windows)]
-                    {
-                        decoder.describe_selection(
-                            self.preference,
-                            self.candidates.iter().any(|c| !c.enabled),
-                        );
-                        self.software_slot = decoder.software_slot();
-                    }
+                    self.lease = decoder.lease();
                     decoder.set_notification(self.notification.clone());
 
                     self.target = decoder.target().clone();
@@ -353,9 +411,8 @@ impl DecoderPool {
                     return true;
                 }
                 Err(error) => {
-                    #[cfg(windows)]
-                    if error.is::<crate::media::decoder::software_slot::SoftwarePlaybackBusy>() {
-                        self.blocked_reason = Some(error.to_string());
+                    if let Some(reason) = D::blocked_reason(&error) {
+                        self.blocked_reason = Some(reason);
                     }
                     tracing::warn!(candidate = ?entry.kind, %error,
                         width, height, "decoder candidate rejected current configuration");
@@ -363,10 +420,7 @@ impl DecoderPool {
             }
         }
 
-        #[cfg(windows)]
-        {
-            self.software_slot = None;
-        }
+        self.lease = None;
         false
     }
 }

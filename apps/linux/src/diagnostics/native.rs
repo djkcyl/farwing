@@ -46,7 +46,7 @@ pub(super) const HOST: &[&str] = &[
 pub(super) const DECODER: &[&str] = &[
     "farwing::media::decoder",
     "farwing_client_core::media::decoder",
-    "farwing::media::decoder_pool",
+    "farwing_client_core::media::decoder::pool",
     "farwing::media::decoder_result",
     "farwing_net::codec_parameters",
     "farwing_codec::decoder",

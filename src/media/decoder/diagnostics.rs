@@ -551,6 +551,10 @@ mod tests {
     use super::*;
     use crate::media::decoder::{NativeVideoDecoder, Picture, PlaybackTarget, detect_native_decoder_support};
     use crate::media::selection::DecoderPreference;
+    use farwing_client_core::media::{
+        decoder::pool::{DecoderBackend, DecoderPool},
+        decoder_result::VideoDecodeResult,
+    };
 
     #[test]
     fn headless_software_decodes_h264_to_cpu_without_a_surface_writer() -> Result<()> {
@@ -578,6 +582,22 @@ mod tests {
         assert!(matches!(frame.picture, Picture::Cpu(_)));
         assert!(frame.picture.luma_hash(frame.width, frame.height).is_some());
         assert_eq!(decoder.target().adapter(), None);
+
+        let slot = std::rc::Rc::downgrade(&decoder.lease().unwrap());
+        let mut pool = DecoderPool::new(
+            decoder, format.codec, size.0, size.1, 30, preference, Bytes::new(),
+        );
+        let transition = pool.complete(VideoDecodeResult::Fallback, true, None);
+        assert!(transition.replaced);
+        assert_eq!(transition.result, Some(VideoDecodeResult::RequestKeyframe));
+        assert!(slot.upgrade().is_some());
+        let reopened = pool.decoder().unwrap().push(&sample, 18);
+        assert!(reopened.input_error.is_none() && reopened.output_issues.is_empty());
+        assert_eq!(reopened.frames[0].pts, 18);
+        let hash = |picture: &Picture| picture.luma_hash(size.0, size.1);
+        assert_eq!(hash(&reopened.frames[0].picture), hash(&frame.picture));
+        drop(pool);
+        assert!(slot.upgrade().is_none());
         Ok(())
     }
 }

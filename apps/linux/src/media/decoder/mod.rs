@@ -1,8 +1,8 @@
 mod linux;
 
 pub(crate) use linux::{
-    CpuVideoFrame as RenderSurface, DecoderCandidate, NativeVideoDecoder, PlaybackTarget,
-    codec_preferences, detect_native_decoder_support, preferred_candidates, supports,
+    CpuVideoFrame as RenderSurface, NativeVideoDecoder, PlaybackTarget,
+    codec_preferences, detect_native_decoder_support,
 };
 
 #[path = "../../../../desktop/media/decoder_output.rs"]

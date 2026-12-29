@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use farwing_codec::PixelFormat;
 use farwing_codec::decoder::{Decoder, Error};
+use farwing_client_core::media::decoder::pool::{DecoderBackend, OpenRequest};
 use farwing_protocol::session;
 
 use super::{DecodedBatch, DecodedFrame, DecoderOutputIssue, Picture};
@@ -171,45 +172,6 @@ pub(crate) enum DecoderCandidate {
     Software,
 }
 
-pub(crate) fn preferred_candidates(
-    codec: VideoCodec,
-    preference: DecoderPreference,
-    _target: &PlaybackTarget,
-) -> Vec<DecoderCandidate> {
-    let mut choices = Vec::new();
-    if preference.mode.hardware() && codec == VideoCodec::H264 && vaapi::max_size().is_some() {
-        choices.push(DecoderCandidate::Vaapi);
-    }
-    if preference.mode.software() && supports_software_format(codec, 1, 8) {
-        choices.push(DecoderCandidate::Software);
-    }
-    choices
-}
-
-pub(crate) fn supports(
-    candidate: DecoderCandidate,
-    codec: VideoCodec,
-    format: VideoFormatSignature,
-) -> bool {
-    format.bit_depth_luma == format.bit_depth_chroma
-        && match candidate {
-            DecoderCandidate::Vaapi => {
-                codec == VideoCodec::H264
-                    && format.chroma_format_idc == 1
-                    && format.bit_depth_luma == 8
-                    && vaapi::max_size().is_some_and(|maximum| {
-                        crate::media::geometry::fits_within(
-                            (format.coded_width, format.coded_height),
-                            maximum,
-                        )
-                    })
-            }
-            DecoderCandidate::Software => {
-                supports_software_format(codec, format.chroma_format_idc, format.bit_depth_luma)
-            }
-        }
-}
-
 const SOFTWARE_CODECS: [(VideoCodec, session::Codec); 2] = [
     (VideoCodec::H264, session::Codec::H264),
     (VideoCodec::Av1, session::Codec::Av1),
@@ -255,54 +217,59 @@ pub(crate) struct NativeVideoDecoder {
     target: PlaybackTarget,
 }
 
-impl NativeVideoDecoder {
-    pub(crate) fn open(
+impl DecoderBackend for NativeVideoDecoder {
+    type Candidate = DecoderCandidate;
+    type Target = PlaybackTarget;
+    type Lease = ();
+
+    fn preferred_candidates(
         codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
         preference: DecoderPreference,
-        extra_data: Bytes,
-        target: &PlaybackTarget,
-    ) -> Result<Self> {
-        let mut choices = preferred_candidates(codec, preference, target)
-            .into_iter()
-            .peekable();
-        while let Some(candidate) = choices.next() {
-            match Self::open_candidate(
-                candidate,
-                codec,
-                width,
-                height,
-                frame_rate,
-                extra_data.clone(),
-                target.clone(),
-            ) {
-                Err(error) if choices.peek().is_some() => {
-                    tracing::warn!(?candidate, %error, "decoder candidate rejected current configuration");
-                }
-                result => return result,
-            }
+        _target: &PlaybackTarget,
+    ) -> Vec<DecoderCandidate> {
+        let mut choices = Vec::new();
+        if preference.mode.hardware() && codec == VideoCodec::H264 && vaapi::max_size().is_some() {
+            choices.push(DecoderCandidate::Vaapi);
         }
-        Err(DecodeError::NoBackend.into())
+        if preference.mode.software() && supports_software_format(codec, 1, 8) {
+            choices.push(DecoderCandidate::Software);
+        }
+        choices
     }
 
-    pub(crate) fn open_candidate(
+    fn supports(
         candidate: DecoderCandidate,
         codec: VideoCodec,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
-        extra_data: Bytes,
-        target: PlaybackTarget,
-    ) -> Result<Self> {
+        format: VideoFormatSignature,
+    ) -> bool {
+        format.bit_depth_luma == format.bit_depth_chroma
+            && match candidate {
+                DecoderCandidate::Vaapi => {
+                    codec == VideoCodec::H264
+                        && format.chroma_format_idc == 1
+                        && format.bit_depth_luma == 8
+                        && vaapi::max_size().is_some_and(|maximum| {
+                            crate::media::geometry::fits_within(
+                                (format.coded_width, format.coded_height),
+                                maximum,
+                            )
+                        })
+                }
+                DecoderCandidate::Software => {
+                    supports_software_format(codec, format.chroma_format_idc, format.bit_depth_luma)
+                }
+            }
+    }
+
+    fn open_candidate(request: OpenRequest<'_, Self>) -> Result<Self> {
+        let OpenRequest { candidate, codec, width, height, frame_rate, extra_data, target, .. } = request;
         ensure!(
             width != 0 && height != 0 && frame_rate != 0,
             DecodeError::InvalidInput
         );
         ensure!(
             parse_stream_format(codec, &extra_data)
-                .is_none_or(|format| supports(candidate, codec, format)),
+                .is_none_or(|format| Self::supports(candidate, codec, format)),
             DecodeError::Unsupported
         );
         let backend = match candidate {
@@ -321,29 +288,29 @@ impl NativeVideoDecoder {
         Ok(Self { backend, target })
     }
 
-    pub(crate) fn target(&self) -> &PlaybackTarget {
+    fn target(&self) -> &PlaybackTarget {
         &self.target
     }
 
-    pub(crate) const fn candidate(&self) -> DecoderCandidate {
+    fn candidate(&self) -> DecoderCandidate {
         match self.backend {
             Backend::Vaapi { .. } => DecoderCandidate::Vaapi,
             Backend::Software(_) => DecoderCandidate::Software,
         }
     }
 
-    pub(crate) fn label(&self) -> &str {
+    fn label(&self) -> &str {
         match self.candidate() {
             DecoderCandidate::Vaapi => crate::i18n::t().session.decoder_vaapi,
             DecoderCandidate::Software => crate::i18n::t().session.decoder_software,
         }
     }
 
-    pub(crate) const fn is_software(&self) -> bool {
+    fn is_software(&self) -> bool {
         matches!(self.backend, Backend::Software(_))
     }
 
-    pub(crate) fn set_notification(&mut self, notification: DecoderNotification) {
+    fn set_notification(&mut self, notification: DecoderNotification) {
         match &mut self.backend {
             Backend::Vaapi { notification: current, .. } => *current = notification,
             Backend::Software(decoder) => {
@@ -351,7 +318,9 @@ impl NativeVideoDecoder {
             }
         }
     }
+}
 
+impl NativeVideoDecoder {
     pub(crate) fn reset_for_keyframe(&mut self) -> Result<()> {
         match &mut self.backend {
             Backend::Vaapi { session, .. } => {
@@ -518,7 +487,7 @@ pub(crate) fn detect_native_decoder_support(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::decoder_pool::DecoderPool;
+    use farwing_client_core::media::decoder::pool::DecoderPool;
     use crate::media::decoder_result::{VideoDecodeResult, from_error};
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, selection::ProcessingMode};
     use std::sync::{

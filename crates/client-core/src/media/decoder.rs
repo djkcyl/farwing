@@ -5,6 +5,7 @@ use super::{ConnectionMediaProfile, VideoCodec};
 use anyhow::{Result, bail};
 use farwing_protocol::session::Decoder;
 
+pub mod pool;
 pub mod stream;
 
 /// Local implementation choices, never serialized as invented decoder IDs.

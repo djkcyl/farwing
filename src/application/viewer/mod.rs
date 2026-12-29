@@ -199,6 +199,11 @@ struct FrameWake {
 }
 
 impl FrameWake {
+    fn accepts_frames(&self) -> bool {
+        // Hidden tabs still need decoder feedback during the capture grace period.
+        self.visible.load(Ordering::Acquire)
+    }
+
     fn install_render_thread(&self, thread: std::thread::Thread) {
         *mutex_lock(&self.render_thread) = Some(thread);
         self.visible.store(true, Ordering::Release);

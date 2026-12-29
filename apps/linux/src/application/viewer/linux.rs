@@ -56,6 +56,11 @@ struct FrameWake {
 }
 
 impl FrameWake {
+    fn accepts_frames(&self) -> bool {
+        // The first image can arrive before the viewport is attached.
+        true
+    }
+
     fn notify(&self) {
         let viewport = *mutex_lock(&self.viewport);
         if let Some(viewport) = viewport {
