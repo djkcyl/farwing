@@ -4,6 +4,7 @@
 pub mod app;
 pub mod cli;
 #[cfg(feature = "controller")]
+#[path = "../../apps/desktop/device_status.rs"]
 mod device_status;
 #[cfg(feature = "controller")]
 pub(crate) mod dev_input;
