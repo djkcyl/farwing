@@ -340,7 +340,7 @@ impl VideoPicture {
             let control = control.clone();
             ui.painter().add(egui::PaintCallback {
                 rect,
-                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, _| {
+                callback: Arc::new(egui_glow::CallbackFn::new(move |_, _| {
                     performance.record_rendered_frame(RenderedFrameTiming {
                         local: received_at.elapsed(),
                         render_queue: timing.decoded_at.elapsed(),
