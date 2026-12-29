@@ -242,9 +242,9 @@ impl DeviceCenterApp {
                             tile: Tile::of(texture.as_ref(), device.platform),
                             status: (!*current).then(|| (status.label(), status.color())),
                             chips: &chips,
-                            extra_badges: None,
+                            grants: None,
                             detail: &detail,
-                            selected: Some(false),
+                            selected: false,
                         },
                         |ui| {
                             details = ui
@@ -307,9 +307,9 @@ fn own_row(
             },
             status: Some((entry.status.label(), entry.status.color())),
             chips: &chips,
-            extra_badges: None,
+            grants: None,
             detail: &detail,
-            selected: Some(selected),
+            selected,
         },
         |ui| {
             if entry.viewing {

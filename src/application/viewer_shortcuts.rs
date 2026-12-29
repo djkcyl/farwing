@@ -1,11 +1,5 @@
 //! Windows keyboard and file ownership for the shared shortcut profile.
 use crate::i18n::t;
-#[cfg(target_os = "linux")]
-#[path = "viewer_shortcuts/linux.rs"]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::WindowShortcuts;
-#[cfg_attr(target_os = "linux", path = "viewer_shortcuts/watcher.rs")]
 mod watcher;
 #[cfg(feature = "desktop")]
 use anyhow::bail;
@@ -25,12 +19,11 @@ use std::{
     },
 };
 pub(crate) use watcher::Watcher;
-#[cfg(windows)]
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
     WindowsAndMessaging::GetForegroundWindow,
 };
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
@@ -84,7 +77,6 @@ pub(crate) fn label(action: Action) -> String {
 pub(crate) fn bound(action: Action) -> Option<String> {
     runtime().binding(action).map(binding_label)
 }
-#[cfg(windows)]
 pub(crate) fn capture_active() -> bool {
     let owner = CAPTURE.load(Ordering::Acquire);
     owner != 0 && owner == unsafe { GetForegroundWindow().0 as u64 }
@@ -96,14 +88,12 @@ pub(crate) fn set_text_owner(owner: u64, active: bool) {
         let _ = TYPING.compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
-#[cfg(windows)]
 pub(crate) fn suspended() -> bool {
     capture_active() || {
         let owner = TYPING.load(Ordering::Acquire);
         owner != 0 && owner == unsafe { GetForegroundWindow().0 as u64 }
     }
 }
-#[cfg(windows)]
 pub(crate) fn physical_key(key: winit::keyboard::PhysicalKey) -> Option<u16> {
     use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -146,9 +136,9 @@ fn path() -> Result<PathBuf> {
 fn refresh() {
     runtime().refresh(path);
 }
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 struct FileGuard(HANDLE);
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 impl Drop for FileGuard {
     fn drop(&mut self) {
         unsafe {
@@ -234,8 +224,6 @@ impl Editor {
         self.error = snapshot.error;
     }
     pub fn draw(&mut self, ui: &mut egui::Ui) {
-        #[cfg(target_os = "linux")]
-        refresh();
         if self.recording.is_none()
             && self.draft.is_some()
             && self.draft == self.baseline
@@ -250,7 +238,6 @@ impl Editor {
             self.cancel_recording();
         }
         let was_recording = self.recording;
-        #[cfg(windows)]
         if was_recording.is_some() {
             for event in ui.input(|i| i.events.clone()) {
                 if let egui::Event::Key { key, pressed, .. } = &event {
@@ -353,7 +340,6 @@ impl Editor {
                 }
             }
         }
-        #[cfg(windows)]
         if self.recording.is_some() {
             use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
             let win = unsafe { GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0 };
@@ -373,17 +359,13 @@ impl Editor {
             self.finish_recording(released);
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
-        #[cfg(target_os = "linux")]
-        if was_recording.is_some() {
-            self.record_linux(ui);
-        }
         egui::Frame::new()
             .stroke(egui::Stroke::new(1.0, crate::ui::theme::LINE))
             .corner_radius(crate::ui::theme::PANEL_RADIUS)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.set_width(ui.available_width());
-                for (index, &action) in Action::ALL.iter().enumerate() {
+                for (index, action) in Action::ALL.into_iter().enumerate() {
                     let binding =
                         self.draft.as_ref().unwrap().bindings[action.index()].map(binding_label);
                     match crate::ui::controls::shortcut_row(

@@ -15,7 +15,7 @@ pub use farwing_client_core::session::signal::ControlSessionInfo;
 
 #[cfg(feature = "controller")]
 mod controller;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 pub(crate) use farwing_client_core::session::signal::SignalFailure;
 
 pub struct SignalSession(Session);

@@ -1,7 +1,6 @@
 //! The profile runtime owns registration, publication and local caches.
 //! Account state, requests and cancellation live in the shared session.
 
-#[cfg(windows)]
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -9,9 +8,9 @@ use farwing_client_core::account::client::{AccountClient, AccountDevice, Account
 use tokio_util::sync::CancellationToken;
 
 use crate::account::api::{DeviceList, DevicePolicy, ServerApi};
-#[cfg(windows)]
-use crate::account::auth::SessionStore;
-use crate::account::auth::{CredentialStores, KeyringSessionStore, LoginSession, NativeIdentity};
+use crate::account::auth::{
+    CredentialStores, KeyringSessionStore, LoginSession, NativeIdentity, SessionStore,
+};
 use crate::account::server::{ProfileServer, ServerConfig};
 use crate::account::session_restore::RestoreTrigger;
 use crate::i18n::t;
@@ -19,12 +18,10 @@ use crate::session::device_session::{DeviceHandle, DeviceRuntime};
 
 pub use farwing_client_core::account::client::{LogoutOutcome, NoSavedSession, RestorationStage};
 
-#[cfg(windows)]
 mod publication;
 
 pub struct ProfileDevice {
     device: DeviceHandle,
-    #[cfg(windows)]
     publication: Mutex<publication::Sync>,
 }
 
@@ -32,7 +29,6 @@ impl ProfileDevice {
     pub(super) fn new(device: DeviceHandle) -> Self {
         Self {
             device,
-            #[cfg(windows)]
             publication: Mutex::new(publication::Sync::default()),
         }
     }
@@ -69,14 +65,9 @@ impl AccountDevice for ProfileDevice {
         crate::transport::direct::store::save_device_list(user_id, list);
     }
 
-    #[cfg(windows)]
     fn publish(&self, session: &LoginSession, api: ServerApi, ended: CancellationToken) {
         self.schedule_publication(session, api, ended);
     }
-
-    // Linux registers its device facts but does not publish a desktop wallpaper.
-    #[cfg(target_os = "linux")]
-    fn publish(&self, _: &LoginSession, _: ServerApi, _: CancellationToken) {}
 
     #[cfg(feature = "controller")]
     type Codes = crate::account::auth::AssistCodeStore;
@@ -178,7 +169,7 @@ impl AuthenticatedClient {
 
     /// Cache the friends' devices that may control this one, for admitting
     /// them on direct connections (`docs/access-model.md` §2.2).
-    #[cfg(all(windows, feature = "host"))]
+    #[cfg(feature = "host")]
     pub(crate) async fn refresh_friend_access(&self) -> Result<()> {
         if self.is_guest() {
             anyhow::bail!("{}", t().common.signed_out);

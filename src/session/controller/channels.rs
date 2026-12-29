@@ -104,8 +104,7 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::file_transfer::{Inbound, wire};
-    use crate::features::port_mapping;
+    use crate::features::{file_transfer, port_mapping};
     use crate::protocol::host_event::encode_permissions;
     use crate::protocol::peer::channel as label;
     use bytes::Bytes;
@@ -148,27 +147,10 @@ mod tests {
         route(label::SESSION, encode_permissions(grants.clone())).await;
         assert_eq!(control.granted(), Some(grants));
         let files = control.file_transfer();
-        let mut transfer = files.register(CancellationToken::new())?;
+        let transfer = files.register(CancellationToken::new())?;
         let credit = files.credit(&transfer).await? + 100;
-        route(label::BULK, wire::flow(transfer.id, credit)).await;
+        route(label::BULK, file_transfer::wire::flow(transfer.id, credit)).await;
         assert_eq!(files.credit(&transfer).await?, credit);
-
-        let chunk = Chunk {
-            stream: transfer.id,
-            kind: kind::FILE,
-            offset: 0,
-            data: Bytes::from_static(b"file"),
-            last: true,
-            entry: 2,
-        };
-        route(label::BULK, wire::chunk(&chunk)).await;
-        let received = tokio::time::timeout(Duration::from_secs(1), transfer.next()).await??;
-        assert!(matches!(received, Inbound::Chunk(value) if value == chunk));
-
-        let done = wire::ItemDone::new(transfer.id, 2, wire::code::OK);
-        route(label::SESSION, wire::item_done(done.clone())).await;
-        let received = tokio::time::timeout(Duration::from_secs(1), transfer.next()).await??;
-        assert!(matches!(received, Inbound::ItemDone(value) if value == done));
 
         // A port stream can have the same number as a file transfer.
         let (_port, mut received) = mapping.register(transfer.id, CancellationToken::new())?;

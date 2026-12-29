@@ -8,7 +8,7 @@ pub(crate) mod decoder_pool;
 #[cfg(feature = "controller")]
 pub(crate) mod microphone;
 pub mod preferences;
-#[cfg(all(windows, feature = "publish"))]
+#[cfg(feature = "publish")]
 pub(crate) mod publish;
 pub mod selection;
 
@@ -31,14 +31,6 @@ pub(crate) use farwing_client_core::media::frame_crypto;
 pub(crate) use farwing_net::av1;
 #[cfg(feature = "controller")]
 pub(crate) use farwing_net::{frame_meta, video_format};
-
-#[cfg(all(target_os = "linux", feature = "controller"))]
-pub(crate) fn local_display_or_default() -> LocalDisplayInfo {
-    detect_local_display().unwrap_or_else(|error| {
-        tracing::warn!(error = %format!("{error:#}"), "local display not detected; using 1080p60");
-        LocalDisplayInfo::FALLBACK
-    })
-}
 
 /// Probe the local decoders in the background, before a viewer connects
 /// with this decoding mode. `delay` lets a background start settle first.

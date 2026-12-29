@@ -461,7 +461,6 @@ impl DeviceCenterApp {
             Vec::new()
         };
         let detail = super::devices::detail_line(device);
-        let grants = |ui: &mut egui::Ui| cards::caps_icons(ui, &device.granted, t().center.no_permissions);
         let row = device_list::Row {
             title: display_alias(device),
             tile: Tile::Wallpaper {
@@ -470,9 +469,9 @@ impl DeviceCenterApp {
             },
             status: Some((status.label(), status.color())),
             chips: &chips,
-            extra_badges: Some(&grants),
+            grants: Some(&device.granted),
             detail: &detail,
-            selected: Some(selected),
+            selected,
         };
         let mut action = None;
         let actions = |ui: &mut egui::Ui| {
@@ -633,9 +632,9 @@ impl DeviceCenterApp {
                             ),
                             status: Some((t().common.online, GREEN)),
                             chips: &chips,
-                            extra_badges: None,
+                            grants: None,
                             detail: &detail,
-                            selected: Some(false),
+                            selected: false,
                         },
                         |ui| {
                             if own_device || admits {
@@ -925,9 +924,9 @@ impl DeviceCenterApp {
                                 tile: Tile::known(pictures.get(&item.publisher_device_id), Tile::Generic),
                                 status: None,
                                 chips: &[],
-                                extra_badges: None,
+                                grants: None,
                                 detail: &detail,
-                                selected: Some(false),
+                                selected: false,
                             },
                             |ui| {
                                 if server_button(ui, blocker, available, primary(t().common.connect))
@@ -1032,9 +1031,9 @@ impl DeviceCenterApp {
                             ),
                             status: None,
                             chips: &chips,
-                            extra_badges: None,
+                            grants: None,
                             detail: &detail,
-                            selected: Some(false),
+                            selected: false,
                         },
                         |ui| {
                             if ui.add_enabled(available, primary(t().common.connect)).clicked() {

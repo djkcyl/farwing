@@ -26,7 +26,7 @@ pub(super) struct ViewState {
 
 impl DeviceCenterApp {
     pub(super) fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
-        self.center_ui.logs.export.show(ui);
+        self.diagnostic_export_status(ui);
         crate::ui::controls::page_scroll("center-diagnostics-scroll").show(ui, |ui| {
             self.diagnostics_panel(ui);
         });

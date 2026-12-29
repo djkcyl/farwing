@@ -53,22 +53,3 @@ pub(crate) fn screen_tab(
 pub(crate) fn screen_add(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     viewer::screen_add(ui, enabled, t().controls.add_virtual_screen)
 }
-
-fn paint_mouse(painter: &egui::Painter, center: egui::Pos2, stroke: egui::Stroke) {
-    let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));
-    painter.rect_stroke(body, 5.0, stroke, egui::StrokeKind::Inside);
-    painter.line_segment(
-        [
-            center + egui::vec2(0.0, -6.0),
-            center + egui::vec2(0.0, -2.0),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            center + egui::vec2(-4.5, -1.0),
-            center + egui::vec2(4.5, -1.0),
-        ],
-        stroke,
-    );
-}

@@ -74,7 +74,6 @@ impl ConnectionPeer for NativePeer {
     }
 }
 
-#[cfg(windows)]
 pub async fn connect_saved_alias(
     alias: &str,
     options: ConnectionMediaOptions,
@@ -82,7 +81,6 @@ pub async fn connect_saved_alias(
     connect_saved_alias_with_progress(alias, options, None).await
 }
 
-#[cfg(windows)]
 pub async fn connect_saved_alias_with_progress(
     alias: &str,
     options: ConnectionMediaOptions,

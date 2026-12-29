@@ -347,11 +347,9 @@ impl DeviceCenterApp {
                         tile: Tile::known(picture.as_ref(), Tile::Generic),
                         status: None,
                         chips: if paired { &paired_chip[..] } else { &[] },
-                        extra_badges: Some(&|ui| {
-                            cards::caps_icons(ui, &device.grants, text.no_permissions);
-                        }),
+                        grants: Some(&device.grants),
                         detail: &detail,
-                        selected: Some(false),
+                        selected: false,
                     },
                     |ui| {
                         edit = ui.add_enabled(!sending, primary(text.permissions)).clicked();

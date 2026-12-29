@@ -9,5 +9,5 @@ mod controller;
 #[cfg(feature = "controller")]
 pub use controller::*;
 
-#[cfg(all(windows, feature = "host"))]
+#[cfg(feature = "host")]
 pub(crate) mod publisher;

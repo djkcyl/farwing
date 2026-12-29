@@ -40,42 +40,41 @@ impl DeviceCenterApp {
             }
         }
     }
-}
 
-impl ExportUi {
     /// How the export goes, or how it went: nothing while there is none.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn diagnostic_export_status(&mut self, ui: &mut egui::Ui) {
         let text = &t().settings;
-        if let Some(task) = &self.task {
+        let state = &mut self.center_ui.logs.export;
+        if let Some(task) = &state.task {
             match task.receiver.try_recv() {
                 Ok(Ok(result)) => {
-                    self.result = Some(result);
-                    self.task = None;
+                    state.result = Some(result);
+                    state.task = None;
                 }
                 Ok(Err(error)) => {
-                    self.error = Some(error);
-                    self.task = None;
+                    state.error = Some(error);
+                    state.task = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.error = Some(text.export_interrupted.into());
-                    self.task = None;
+                    state.error = Some(text.export_interrupted.into());
+                    state.task = None;
                 }
                 Err(_) => {
                     ui.ctx().request_repaint_after(Duration::from_millis(200));
                 }
             }
         }
-        if let Some(result) = &self.result {
+        if let Some(result) = &state.result {
             let mut open = false;
             ui.horizontal(|ui| {
                 ui.label((text.exported)(result.logs, result.warnings > 0));
                 open = ui.link(t().app.open_folder).clicked();
             });
             if open && let Err(e) = crate::diagnostics::bundle::open_folder(&result.path) {
-                self.error = Some(format!("{e:#}"));
+                state.error = Some(format!("{e:#}"));
             }
         }
-        if let Some(task) = &self.task {
+        if let Some(task) = &state.task {
             let progress = task.progress();
             ui.add(
                 egui::ProgressBar::new(progress.fraction())
@@ -87,13 +86,10 @@ impl ExportUi {
                     }),
             );
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = &state.error {
             ui.colored_label(theme::RED, error);
         }
     }
-}
-
-impl DeviceCenterApp {
     fn diagnostic_bundle_input(&self) -> Input {
         use serde_json::json;
         let mut private_values = vec![self.account_name.clone()];

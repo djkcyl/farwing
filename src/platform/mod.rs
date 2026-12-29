@@ -1,10 +1,5 @@
 //! Native OS/driver implementations. Product policy belongs to sessions/features.
 //! Select the real backend here; no placeholder implementations for future OSes.
-#[cfg(target_os = "linux")]
-pub(crate) mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{credentials, device_profile, display, network};
-
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]
