@@ -14,6 +14,7 @@ pub(crate) const PROFILE: Profile = Profile {
 pub use farwing_client_core::session::signal::ControlSessionInfo;
 
 #[cfg(feature = "controller")]
+#[path = "../../../apps/desktop/transport/controller.rs"]
 mod controller;
 #[cfg(feature = "desktop")]
 pub(crate) use farwing_client_core::session::signal::SignalFailure;

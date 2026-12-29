@@ -1,10 +1,13 @@
-//! Keep the Windows network watcher alive while the shared NAT monitor runs.
+//! Keep the native network watcher alive while the shared NAT monitor runs.
 use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::platform::network;
-use crate::transport::NETWORK;
-use farwing_client_core::transport::nat::run_monitor;
+use farwing_client_core::transport::nat::{NetworkProfile, run_monitor};
 use farwing_net::nat::Config;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+pub(crate) static NETWORK: LazyLock<NetworkProfile> = LazyLock::new(|| {
+    NetworkProfile::new(crate::product::local_data_dir, network::current)
+});
 
 pub(crate) mod settings;
 

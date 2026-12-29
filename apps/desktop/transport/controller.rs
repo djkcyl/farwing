@@ -1,4 +1,4 @@
-//! Linux network notifications for the shared signalling driver.
+//! Native network notifications for the shared signalling driver.
 use crate::platform::network::{ConnectionEvents, Fingerprint};
 use farwing_client_core::session::signal::{driver::NetworkEvents, ice::NetworkEvent};
 
