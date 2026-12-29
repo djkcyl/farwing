@@ -25,22 +25,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Clone)]
-pub(crate) struct Clipboard(Exchange);
-
-impl std::ops::Deref for Clipboard {
-    type Target = Exchange;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Clipboard {
-    pub fn new() -> Self {
-        Self(Exchange::new(
-            linux::DesktopBackend::default(),
-            crate::transport::transfer::kind::CLIPBOARD,
-            None,
-        ))
-    }
+pub(crate) fn desktop() -> Exchange {
+    Exchange::new(
+        linux::DesktopBackend::default(),
+        crate::transport::transfer::kind::CLIPBOARD,
+        None,
+    )
 }

@@ -4,7 +4,6 @@ use crate::features::remote_input::RemoteInput;
 use crate::media::ConnectionMediaProfile;
 use crate::media::audio::AudioPlayback;
 use crate::media::microphone::Microphone;
-use anyhow::Result;
 use farwing_client_core::features::clipboard::Clipboard as ClipboardExchange;
 use farwing_client_core::features::stream_control::controller::handle as shared;
 use std::sync::{Arc, Mutex};
@@ -16,7 +15,7 @@ pub use shared::*;
 #[derive(Clone)]
 pub(crate) struct NativeEndpoints {
     pub microphone: Microphone,
-    pub clipboard: crate::features::clipboard::Clipboard,
+    pub clipboard: ClipboardExchange,
     pub files: Arc<crate::features::file_transfer::Transport>,
     pub mouse: RemoteInput,
     pub audio: AudioPlayback,
@@ -26,7 +25,7 @@ impl NativeEndpoints {
     pub(crate) fn native() -> Self {
         Self {
             microphone: Microphone::new(),
-            clipboard: crate::features::clipboard::Clipboard::new(),
+            clipboard: crate::features::clipboard::desktop(),
             files: Arc::default(),
             mouse: RemoteInput::default(),
             audio: AudioPlayback::new(),
@@ -78,7 +77,7 @@ impl StreamControlHandle {
         (Self { shared, endpoints }, outgoing, echo)
     }
 
-    pub(crate) fn clipboard(&self) -> &crate::features::clipboard::Clipboard {
+    pub(crate) fn clipboard(&self) -> &ClipboardExchange {
         &self.endpoints.clipboard
     }
 
@@ -114,29 +113,6 @@ impl shared::endpoints::Local for Local {
     }
     fn pointer_color(&self) -> u32 {
         lock(&self.profile).color()
-    }
-}
-
-// Each method names the device's own one, so that a missing one fails to
-// compile here instead of calling itself.
-impl shared::endpoints::Clipboard for crate::features::clipboard::Clipboard {
-    fn exchange(&self) -> Option<ClipboardExchange> {
-        Some((**self).clone())
-    }
-    fn set_enabled(&self, enabled: bool) -> Result<()> {
-        ClipboardExchange::set_enabled(self, enabled)
-    }
-    fn set_files(&self, enabled: bool) {
-        ClipboardExchange::set_files(self, enabled)
-    }
-    fn policy(&self, ready: bool, auto: bool, files: bool) {
-        ClipboardExchange::policy(self, ready, auto, files)
-    }
-    fn suspend(&self) {
-        ClipboardExchange::suspend(self)
-    }
-    fn protocol_error(&self, error: String) {
-        ClipboardExchange::protocol_error(self, error)
     }
 }
 

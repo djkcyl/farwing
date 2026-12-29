@@ -3,7 +3,7 @@ use super::local::NativeFiles;
 use crate::account::client::AuthenticatedClient;
 use farwing_client_core::features::file_transfer::service;
 pub(crate) use service::{
-    Command, Direction, Handle, Listing, Record, Snapshot, TaskState, is_transferring, shutdown_all,
+    Command, Direction, Handle, Listing, Record, Snapshot, TaskState, shutdown_all,
 };
 use std::sync::Arc;
 

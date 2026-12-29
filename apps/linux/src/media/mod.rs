@@ -20,7 +20,7 @@ pub(crate) use farwing_client_core::media::{
     ConnectionMediaProfile, camera, decode_api, decoder_result, desktop_tracks, geometry, video_color,
 };
 #[cfg(feature = "controller")]
-pub(crate) use farwing_net::{frame_meta, video_format};
+pub(crate) use farwing_net::video_format;
 
 #[cfg(feature = "controller")]
 pub(crate) fn local_display_or_default() -> LocalDisplayInfo {

@@ -3,7 +3,6 @@
 
 mod peer;
 
-pub(crate) use farwing_client_core::session::controller::tracks::VideoTrackSource;
 pub(crate) use farwing_net::rtc::{EncodedVideoFrame, FrameSenderTiming, VideoFrameSink};
 pub use farwing_protocol::realtime::IceServer;
 pub use peer::NativePeer;

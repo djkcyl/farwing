@@ -24,8 +24,7 @@ mod updates;
 mod viewer_caption;
 pub(crate) use farwing_ui::controls::*;
 pub(crate) use farwing_ui::viewer::{
-    AnnotationIcon, ViewerCaptionIcon, connection_detail_row, connection_indicator,
-    connection_stage_row, connection_wallpaper, device_menu_row, paint_annotation_icon,
+    AnnotationIcon, ViewerCaptionIcon, device_menu_row, paint_annotation_icon,
     viewer_fullscreen_handle, viewer_participants_button,
 };
 pub(crate) use mapping::{
@@ -37,7 +36,7 @@ pub(crate) use performance::{
 };
 pub(crate) use updates::update_actions;
 pub(crate) use viewer_caption::{
-    connection_details_header, device_menu_header, screen_add, screen_tab, viewer_caption_button,
+    device_menu_header, viewer_caption_button,
     viewer_device_button,
 };
 

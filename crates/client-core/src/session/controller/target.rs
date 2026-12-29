@@ -112,12 +112,12 @@ pub const UPDATE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// Prefer an observed unavailable -> ready transition. When a fast restart's
 /// offline interval was missed, confirm readiness across two spaced snapshots.
 #[derive(Default)]
-pub struct UpdateReadiness {
+struct UpdateReadiness {
     unavailable_seen: bool,
     ready_since: Option<Instant>,
 }
 impl UpdateReadiness {
-    pub fn observe(&mut self, ready: bool, now: Instant) -> bool {
+    fn observe(&mut self, ready: bool, now: Instant) -> bool {
         if !ready {
             self.unavailable_seen = true;
             self.ready_since = None;
