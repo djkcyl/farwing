@@ -1,7 +1,28 @@
-//! Shared, lifetime-owned settings IO. Rendering and keyboard hooks use memory.
+//! Desktop shortcut profile, notification and settings watcher.
+use super::{Action, bound, shortcuts};
+use crate::i18n::t;
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
+
+pub(super) fn path() -> Result<std::path::PathBuf> {
+    let base = crate::product::local_data_dir().context(t().viewer.no_local_settings_dir)?;
+    Ok(base.join(shortcuts::FILE_NAME))
+}
+
+pub(crate) fn fullscreen_hint() -> String {
+    let text = &t().viewer;
+    let mut hint = String::from(text.fullscreen_entered);
+    if let Some(key) = bound(Action::Fullscreen) {
+        hint.push('\n');
+        hint.push_str(&(text.fullscreen_exit_key)(&key));
+    }
+    if let Some(key) = bound(Action::ReleaseMouse) {
+        hint.push('\n');
+        hint.push_str(&(text.release_control_key)(&key));
+    }
+    hint
+}
 
 pub(crate) struct Watcher {
     _owner: Arc<Owner>,

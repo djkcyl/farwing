@@ -1,6 +1,6 @@
 //! Linux keyboard and file ownership for the shared shortcut profile.
 use crate::i18n::t;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use farwing_client_core::features::viewer_shortcuts::{self as shortcuts, Binding, Runtime, Settings};
 pub(crate) use shortcuts::Action;
 use std::{path::PathBuf, sync::LazyLock};
@@ -9,9 +9,10 @@ use std::{path::PathBuf, sync::LazyLock};
 mod linux;
 pub(crate) use linux::WindowShortcuts;
 use linux::label as binding_label;
-#[path = "viewer_shortcuts/watcher.rs"]
-mod watcher;
-use watcher::Watcher;
+#[path = "../../../desktop/viewer_shortcuts.rs"]
+mod profile;
+use profile::{Watcher, path};
+pub(crate) use profile::fullscreen_hint;
 
 fn check_platform(binding: Binding) -> Result<()> {
     ensure!(linux::supports(binding.key), t().features.shortcut_key_unsupported);
@@ -34,10 +35,6 @@ pub(crate) fn bound(action: Action) -> Option<String> {
     RUNTIME.binding(action).map(binding_label)
 }
 
-fn path() -> Result<PathBuf> {
-    let base = crate::product::local_data_dir().context(t().viewer.no_local_settings_dir)?;
-    Ok(base.join(shortcuts::FILE_NAME))
-}
 
 fn lock_file() -> Result<(PathBuf, std::fs::File)> {
     let path = path()?;

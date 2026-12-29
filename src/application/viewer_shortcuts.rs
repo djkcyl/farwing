@@ -1,9 +1,10 @@
 //! Windows keyboard and file ownership for the shared shortcut profile.
 use crate::i18n::t;
-mod watcher;
+#[path = "../../apps/desktop/viewer_shortcuts.rs"]
+mod profile;
 #[cfg(feature = "desktop")]
 use anyhow::bail;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use farwing_client_core::features::viewer_shortcuts as shortcuts;
 use shortcuts::Runtime;
 #[cfg(feature = "desktop")]
@@ -11,14 +12,14 @@ use shortcuts::Settings;
 pub(crate) use shortcuts::{Action, Binding};
 #[cfg(feature = "desktop")]
 use std::time::Duration;
-use std::{
-    path::PathBuf,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+#[cfg(feature = "desktop")]
+use std::path::PathBuf;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
 };
-pub(crate) use watcher::Watcher;
+pub(crate) use profile::{Watcher, fullscreen_hint};
+use profile::path;
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
     WindowsAndMessaging::GetForegroundWindow,
@@ -127,10 +128,6 @@ pub(crate) fn physical_key(key: winit::keyboard::PhysicalKey) -> Option<u16> {
 
 pub(crate) fn modifiers(m: winit::keyboard::ModifiersState) -> u8 {
     shortcuts::modifiers(m.control_key(), m.shift_key(), m.alt_key(), m.super_key())
-}
-fn path() -> Result<PathBuf> {
-    let base = crate::product::local_data_dir().context(t().viewer.no_local_settings_dir)?;
-    Ok(base.join(shortcuts::FILE_NAME))
 }
 
 fn refresh() {

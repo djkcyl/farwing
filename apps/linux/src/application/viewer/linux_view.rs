@@ -1,6 +1,6 @@
 use super::{
-    Decoder, LinuxDecoder, ScreenStreams, VideoPicture, annotation::AnnotationUi, audio_view::AudioView,
-    frames::mutex_lock, hud, key_usage, participants, stream_menu, waiting,
+    Decoder, LinuxDecoder, ScreenStreams, VideoPicture, annotation::AnnotationUi,
+    audio_view::AudioView, frames::mutex_lock, hud, key_usage, participants, stream_menu, waiting,
 };
 use crate::application::viewer_shortcuts::{self, Action, WindowShortcuts};
 use crate::features::stream_control::{
@@ -14,7 +14,10 @@ use egui::{
     Align, Event, Layout, MouseWheelUnit, PointerButton, Rect, RichText, Sense,
     ViewportCommand as WindowCommand, ViewportId, vec2,
 };
-use farwing_client_core::session::controller::progress::{ConnectionProgress, ConnectionProgressState};
+use farwing_client_core::session::controller::progress::{
+    ConnectionProgress, ConnectionProgressState,
+};
+use farwing_ui::viewer::fullscreen::{FullscreenChrome, Toolbar};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -60,9 +63,11 @@ pub(crate) struct ViewerWindow {
 impl ViewerWindow {
     pub(crate) fn is_presenting(&self) -> bool {
         match &self.playback {
-            Some(Playback::Video(screens)) => screens.main.picture.as_ref().is_some_and(|picture| {
-                picture.native_size(screens.streams.control()).is_some()
-            }),
+            Some(Playback::Video(screens)) => screens
+                .main
+                .picture
+                .as_ref()
+                .is_some_and(|picture| picture.native_size(screens.streams.control()).is_some()),
             Some(Playback::Audio(_)) => true,
             None => false,
         }
@@ -201,68 +206,63 @@ impl Screens {
         );
 
         let mut action = None;
-        let close = self
-            .main
-            .show(root, alias, &self.streams, |ui, pane| {
-                switcher(ui);
-                if displays.len() <= 1 && !snapshot.topology_support.create_visible {
-                    return;
-                }
-                let title = displays
-                    .iter()
-                    .find(|s| s.id == pane.screen)
-                    .map(|s| s.label(displays))
-                    .unwrap_or_else(|| t().viewer.display.to_owned());
-                ui.menu_button(title, |ui| {
-                    for screen in displays {
-                        ui.push_id(screen.id, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        pane.screen == screen.id,
-                                        screen.label(displays),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some((screen.id, false));
-                                    ui.close();
-                                }
-                                if pane.screen != screen.id
-                                    && ui.small_button(t().viewer.open_in_window).clicked()
-                                {
-                                    action = Some((screen.id, true));
-                                    ui.close();
-                                }
-                            });
+        let close = self.main.show(root, alias, &self.streams, |ui, selected| {
+            switcher(ui);
+            if displays.len() <= 1 && !snapshot.topology_support.create_visible {
+                return;
+            }
+            let title = displays
+                .iter()
+                .find(|s| s.id == selected)
+                .map(|s| s.label(displays))
+                .unwrap_or_else(|| t().viewer.display.to_owned());
+            ui.menu_button(title, |ui| {
+                for screen in displays {
+                    ui.push_id(screen.id, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(selected == screen.id, screen.label(displays))
+                                .clicked()
+                            {
+                                action = Some((screen.id, false));
+                                ui.close();
+                            }
+                            if selected != screen.id
+                                && ui.small_button(t().viewer.open_in_window).clicked()
+                            {
+                                action = Some((screen.id, true));
+                                ui.close();
+                            }
                         });
+                    });
+                }
+                if snapshot.topology_support.create_visible {
+                    let enabled =
+                        snapshot.ready && !topology.pending && snapshot.topology_support.create;
+                    let add = ui.add_enabled(
+                        enabled,
+                        egui::Button::new(t().features.stream_add_virtual_screen),
+                    );
+                    if let Some(reason) = snapshot.topology_support.create_unavailable {
+                        add.clone().on_disabled_hover_text(reason);
                     }
-                    if snapshot.topology_support.create_visible {
-                        let enabled =
-                            snapshot.ready && !topology.pending && snapshot.topology_support.create;
-                        let add = ui.add_enabled(
-                            enabled,
-                            egui::Button::new(t().features.stream_add_virtual_screen),
+                    if add.clicked() {
+                        let (width, height, _) = stream_menu::topology_menu::local_parameters(
+                            &ctx,
+                            self.streams.control(),
+                            local_monitor_size(&ctx),
                         );
-                        if let Some(reason) = snapshot.topology_support.create_unavailable {
-                            add.clone().on_disabled_hover_text(reason);
-                        }
-                        if add.clicked() {
-                            let (width, height, _) = stream_menu::topology_menu::local_parameters(
-                                &ctx,
-                                self.streams.control(),
-                                local_monitor_size(&ctx),
-                            );
-                            stream_menu::topology_menu::request(
-                                &ctx,
-                                self.streams.control(),
-                                pane.screen,
-                                DisplayTopologyAction::Create { width, height },
-                            );
-                            ui.close();
-                        }
+                        stream_menu::topology_menu::request(
+                            &ctx,
+                            self.streams.control(),
+                            selected,
+                            DisplayTopologyAction::Create { width, height },
+                        );
+                        ui.close();
                     }
-                });
+                }
             });
+        });
         for (id, pane) in &self.extras {
             let pane = Arc::clone(pane);
             let viewport = mutex_lock(&pane).viewport;
@@ -338,11 +338,6 @@ fn isolate_remote_keyboard(ctx: &egui::Context, region: Option<Rect>) {
 }
 
 fn caption(root: &mut egui::Ui, title: &str, toolbar: impl FnOnce(&mut egui::Ui)) -> bool {
-    let ctx = root.ctx().clone();
-    let expanded = ctx.input(|i| i.viewport().maximized == Some(true));
-    let fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
-    let text = t();
-    let mut close = false;
     egui::Panel::top("viewer-caption")
         .resizable(false)
         .frame(
@@ -350,66 +345,70 @@ fn caption(root: &mut egui::Ui, title: &str, toolbar: impl FnOnce(&mut egui::Ui)
                 .fill(theme::SIDEBAR)
                 .inner_margin(theme::WINDOW_TITLE_MARGIN),
         )
-        .show(root, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.set_height(theme::WINDOW_TITLE_CONTENT_HEIGHT);
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::Vec2::splat(theme::WINDOW_LOGO_SIZE),
-                    Sense::hover(),
-                );
-                branding::paint(ui.painter(), rect, branding::Art::App, egui::Color32::WHITE);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = button(ui, Icon::Close, false, text.common.disconnect).clicked();
-                    if button(
-                        ui,
-                        if expanded || fullscreen {
-                            Icon::Restore
-                        } else {
-                            Icon::Maximize
-                        },
-                        false,
-                        if expanded || fullscreen {
-                            text.controls.restore
-                        } else {
-                            text.controls.maximize
-                        },
-                    )
-                    .clicked()
-                    {
-                        ctx.send_viewport_cmd(if fullscreen {
-                            WindowCommand::Fullscreen(false)
-                        } else {
-                            WindowCommand::Maximized(!expanded)
-                        });
-                    }
-                    if !fullscreen
-                        && button(ui, Icon::Minimize, false, text.controls.minimize).clicked()
-                    {
-                        ctx.send_viewport_cmd(WindowCommand::Minimized(true));
-                    }
-                    toolbar(ui);
-                    let (rect, drag) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), theme::WINDOW_TITLE_CONTENT_HEIGHT),
-                        Sense::click_and_drag(),
-                    );
-                    ui.place(
-                        rect,
-                        egui::Label::new(RichText::new(title).strong())
-                            .halign(Align::Min)
-                            .truncate()
-                            .sense(Sense::hover()),
-                    );
-                    if !fullscreen && drag.double_clicked() {
-                        ctx.send_viewport_cmd(WindowCommand::Maximized(!expanded));
-                    } else if !fullscreen
-                        && drag.is_pointer_button_down_on()
-                        && ui.input(|i| i.pointer.primary_pressed())
-                    {
-                        ctx.send_viewport_cmd(WindowCommand::StartDrag);
-                    }
+        .show(root, |ui| caption_contents(ui, title, toolbar))
+        .inner
+}
+
+fn caption_contents(ui: &mut egui::Ui, title: &str, toolbar: impl FnOnce(&mut egui::Ui)) -> bool {
+    let ctx = ui.ctx().clone();
+    let expanded = ctx.input(|i| i.viewport().maximized == Some(true));
+    let fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
+    let text = t();
+    let mut close = false;
+    ui.set_height(theme::WINDOW_TITLE_CONTENT_HEIGHT);
+    ui.horizontal_centered(|ui| {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::Vec2::splat(theme::WINDOW_LOGO_SIZE), Sense::hover());
+        branding::paint(ui.painter(), rect, branding::Art::App, egui::Color32::WHITE);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            close = button(ui, Icon::Close, false, text.common.disconnect).clicked();
+            if button(
+                ui,
+                if expanded || fullscreen {
+                    Icon::Restore
+                } else {
+                    Icon::Maximize
+                },
+                false,
+                if expanded || fullscreen {
+                    text.controls.restore
+                } else {
+                    text.controls.maximize
+                },
+            )
+            .clicked()
+            {
+                ctx.send_viewport_cmd(if fullscreen {
+                    WindowCommand::Fullscreen(false)
+                } else {
+                    WindowCommand::Maximized(!expanded)
                 });
-            });
+            }
+            if !fullscreen && button(ui, Icon::Minimize, false, text.controls.minimize).clicked() {
+                ctx.send_viewport_cmd(WindowCommand::Minimized(true));
+            }
+            toolbar(ui);
+            let (rect, drag) = ui.allocate_exact_size(
+                vec2(ui.available_width(), theme::WINDOW_TITLE_CONTENT_HEIGHT),
+                Sense::click_and_drag(),
+            );
+            ui.place(
+                rect,
+                egui::Label::new(RichText::new(title).strong())
+                    .halign(Align::Min)
+                    .truncate()
+                    .sense(Sense::hover()),
+            );
+            if !fullscreen && drag.double_clicked() {
+                ctx.send_viewport_cmd(WindowCommand::Maximized(!expanded));
+            } else if !fullscreen
+                && drag.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.primary_pressed())
+            {
+                ctx.send_viewport_cmd(WindowCommand::StartDrag);
+            }
         });
+    });
     if close {
         tracing::info!(
             viewport = ?ctx.viewport_id(),
@@ -453,6 +452,7 @@ struct Pane {
     error: Option<String>,
     closed: bool,
     menu: stream_menu::StreamControlUi,
+    fullscreen: FullscreenChrome,
     annotation: AnnotationUi,
     control: StreamControlHandle,
     remote_input_region: Arc<Mutex<Option<egui_winit::RemoteInputRegion>>>,
@@ -484,6 +484,7 @@ impl Pane {
             control: control.clone(),
             remote_input_region: egui_winit::remote_input_region(ctx, viewport),
             menu: Default::default(),
+            fullscreen: FullscreenChrome::default(),
             annotation: AnnotationUi::new(control.clone(), owner),
             annotating: false,
             presence: participants::Presence::new(control, ctx),
@@ -516,16 +517,27 @@ impl Pane {
                 maximized: viewport.maximized == Some(true),
                 fullscreen: viewport.fullscreen == Some(true),
             };
-            (normal, viewport.monitor_size.map_or(400.0, |s| s.x / 4.0).max(240.0))
+            (
+                normal,
+                viewport
+                    .monitor_size
+                    .map_or(400.0, |s| s.x / 4.0)
+                    .max(240.0),
+            )
         });
         self.mini = Some(normal);
-        let (w, h) = self.picture.as_ref()
+        let (w, h) = self
+            .picture
+            .as_ref()
             .and_then(|picture| picture.native_size(&self.control))
             .unwrap_or((16, 9));
         ctx.send_viewport_cmd(WindowCommand::Fullscreen(false));
         ctx.send_viewport_cmd(WindowCommand::Maximized(false));
         ctx.send_viewport_cmd(WindowCommand::MinInnerSize(vec2(240.0, 135.0)));
-        ctx.send_viewport_cmd(WindowCommand::InnerSize(vec2(width, width * h as f32 / w as f32)));
+        ctx.send_viewport_cmd(WindowCommand::InnerSize(vec2(
+            width,
+            width * h as f32 / w as f32,
+        )));
         ctx.send_viewport_cmd(WindowCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
     }
 
@@ -542,7 +554,11 @@ impl Pane {
                 if let Some(error) = &self.error {
                     ui.colored_label(theme::RED, error);
                 }
-                let drag = ui.interact(ui.max_rect(), ui.id().with("mini-drag"), Sense::click_and_drag());
+                let drag = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("mini-drag"),
+                    Sense::click_and_drag(),
+                );
                 if drag.double_clicked() {
                     self.mini = None;
                 } else if drag.drag_started() {
@@ -557,7 +573,9 @@ impl Pane {
                 .show(&ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if button(ui, Icon::Restore, false, t().viewer.exit_mini_window).clicked() {
+                            if button(ui, Icon::Restore, false, t().viewer.exit_mini_window)
+                                .clicked()
+                            {
                                 self.mini = None;
                             }
                             close = button(ui, Icon::Close, false, t().common.disconnect).clicked();
@@ -614,7 +632,8 @@ impl Pane {
             }
         }
         if self.picture.as_ref().is_some_and(|p| {
-            screen.is_none_or(|s| p.decoder.track != s.video_track_index || p.binding != s.binding())
+            screen
+                .is_none_or(|s| p.decoder.track != s.video_track_index || p.binding != s.binding())
         }) {
             self.reset_picture();
         }
@@ -632,15 +651,19 @@ impl Pane {
         root: &mut egui::Ui,
         title: &str,
         streams: &ScreenStreams,
-        selectors: impl FnOnce(&mut egui::Ui, &Self),
+        selectors: impl FnOnce(&mut egui::Ui, i32),
     ) -> bool {
         let ctx = root.ctx().clone();
         let control = streams.control();
         let text = t();
         let focused = ctx.input(|i| i.focused);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
-        let region = *mutex_lock(&self.remote_input_region);
-        isolate_remote_keyboard(&ctx, region.map(|r| r.rect));
+        self.fullscreen.sync(fullscreen);
+        let relative_mouse = control.mouse().relative_mode();
+        if !self.fullscreen.owns_pointer(&ctx, relative_mouse) {
+            let region = *mutex_lock(&self.remote_input_region);
+            isolate_remote_keyboard(&ctx, region.map(|r| r.rect));
+        }
         let mut toggle_performance = false;
         for action in self.shortcuts.take(&ctx) {
             match action {
@@ -682,130 +705,136 @@ impl Pane {
         }
         let state = control.snapshot();
         let preferences = control.device_preferences();
-        let mut show_caption = !fullscreen || self.menu.open;
-        if fullscreen && !show_caption {
-            let (handle, _) = controls::viewer_fullscreen_handle(root, text.controls.show_fullscreen_toolbar);
-            show_caption = handle.hovered()
-                || ctx.input(|i| {
-                    i.pointer
-                        .hover_pos()
-                        .is_some_and(|p| p.y < theme::WINDOW_TITLE_CONTENT_HEIGHT)
-                });
-        }
+        let toolbar = Toolbar {
+            relative_mouse,
+            menu_open: self.menu.open,
+            pending: state.topology.pending,
+            handle_label: text.controls.show_fullscreen_toolbar,
+        };
         let size = self
             .picture
             .as_ref()
             .and_then(|picture| picture.native_size(control));
-        let close = show_caption
-            && caption(root, title, |ui| {
-                if button(
-                    ui,
-                    Icon::Quality,
-                    self.menu.open,
-                    text.viewer.quality_and_stream_settings,
-                )
-                .clicked()
-                {
-                    self.menu.open = !self.menu.open;
-                }
-                if button(ui, Icon::MiniWindow, false, text.viewer.mini_window).clicked() {
-                    self.toggle_mini(&ctx);
-                }
-                if let Some(size) = size
-                    && button(ui, Icon::OneToOne, false, text.viewer.one_to_one).clicked()
-                {
-                    let pixels = ctx.pixels_per_point();
-                    ctx.send_viewport_cmd(WindowCommand::Fullscreen(false));
-                    ctx.send_viewport_cmd(WindowCommand::Maximized(false));
-                    ctx.send_viewport_cmd(WindowCommand::InnerSize(vec2(
-                        size.0 as f32 / pixels,
-                        size.1 as f32 / pixels
-                            + theme::WINDOW_TITLE_CONTENT_HEIGHT
-                            + 2.0 * f32::from(theme::WINDOW_TITLE_MARGIN.top),
-                    )));
-                }
-                if !camera {
-                    let annotation = control.annotation_snapshot();
-                    if ui
-                        .add_enabled_ui(annotation.supported || annotation.enabled, |ui| {
-                            button(
-                                ui,
-                                Icon::Annotation,
-                                self.annotating,
-                                text.controls.annotation,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.annotation.toggle();
-                        self.annotating = !self.annotating;
-                    }
-                    let active = state.mouse_mode != MouseMode::View;
-                    let hint = if active {
-                        viewer_shortcuts::bound(Action::ReleaseMouse).map_or_else(
-                            || Action::ReleaseMouse.label().to_owned(),
-                            |key| format!("{} ({key})", Action::ReleaseMouse.label()),
+        let mut toggle_mini = false;
+        let actions = |ui: &mut egui::Ui| {
+            if button(
+                ui,
+                Icon::Quality,
+                self.menu.open,
+                text.viewer.quality_and_stream_settings,
+            )
+            .clicked()
+            {
+                self.menu.open = !self.menu.open;
+            }
+            toggle_mini = button(ui, Icon::MiniWindow, false, text.viewer.mini_window).clicked();
+            if let Some(size) = size
+                && button(ui, Icon::OneToOne, false, text.viewer.one_to_one).clicked()
+            {
+                let pixels = ctx.pixels_per_point();
+                ctx.send_viewport_cmd(WindowCommand::Fullscreen(false));
+                ctx.send_viewport_cmd(WindowCommand::Maximized(false));
+                ctx.send_viewport_cmd(WindowCommand::InnerSize(vec2(
+                    size.0 as f32 / pixels,
+                    size.1 as f32 / pixels
+                        + theme::WINDOW_TITLE_CONTENT_HEIGHT
+                        + 2.0 * f32::from(theme::WINDOW_TITLE_MARGIN.top),
+                )));
+            }
+            if !camera {
+                let annotation = control.annotation_snapshot();
+                if ui
+                    .add_enabled_ui(annotation.supported || annotation.enabled, |ui| {
+                        button(
+                            ui,
+                            Icon::Annotation,
+                            self.annotating,
+                            text.controls.annotation,
                         )
-                    } else if control.mouse().keyboard_supported() {
-                        text.viewer.control_keyboard_mouse.to_owned()
-                    } else {
-                        text.viewer.control_mouse.to_owned()
-                    };
-                    if ui
-                        .add_enabled_ui(size.is_some() && !state.mouse_pending, |ui| {
-                            button(ui, Icon::Mouse, active, &hint)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.annotation.toggle();
+                    self.annotating = !self.annotating;
+                }
+                let active = state.mouse_mode != MouseMode::View;
+                let hint = if active {
+                    viewer_shortcuts::bound(Action::ReleaseMouse).map_or_else(
+                        || Action::ReleaseMouse.label().to_owned(),
+                        |key| format!("{} ({key})", Action::ReleaseMouse.label()),
+                    )
+                } else if control.mouse().keyboard_supported() {
+                    text.viewer.control_keyboard_mouse.to_owned()
+                } else {
+                    text.viewer.control_mouse.to_owned()
+                };
+                if ui
+                    .add_enabled_ui(size.is_some() && !state.mouse_pending, |ui| {
+                        button(ui, Icon::Mouse, active, &hint)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.menu.local_error = control
+                        .set_mouse_mode(if active {
+                            MouseMode::View
+                        } else {
+                            MouseMode::Local
                         })
-                        .inner
-                        .clicked()
-                    {
-                        self.menu.local_error = control
-                            .set_mouse_mode(if active {
-                                MouseMode::View
-                            } else {
-                                MouseMode::Local
-                            })
-                            .err()
-                            .map(|e| format!("{e:#}"));
-                    } else if !active
-                        && state.remote_notice.as_ref().is_some_and(|(_, _, ask)| *ask)
-                        && ui.small_button(text.viewer.ask_control).clicked()
-                    {
-                        self.menu.local_error =
-                            control.ask_control().err().map(|e| format!("{e:#}"));
-                    }
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                } else if !active
+                    && state.remote_notice.as_ref().is_some_and(|(_, _, ask)| *ask)
+                    && ui.small_button(text.viewer.ask_control).clicked()
+                {
+                    self.menu.local_error = control.ask_control().err().map(|e| format!("{e:#}"));
                 }
-                let audio = control.audio();
-                let mut settings = audio.settings();
-                let mute = farwing_ui::controls::audio_output_button(
-                    ui,
-                    if settings.muted { text.viewer.unmute } else { text.viewer.mute },
-                    farwing_ui::theme::VIEWER_CAPTION_BUTTON,
-                );
+            }
+            let audio = control.audio();
+            let mut settings = audio.settings();
+            let mute = farwing_ui::controls::audio_output_button(
+                ui,
                 if settings.muted {
-                    let center = mute.rect.center();
-                    let slash = vec2(8.0, 8.0);
-                    ui.painter().line_segment(
-                        [center - slash, center + slash],
-                        egui::Stroke::new(theme::ICON_STROKE, theme::ACCENT),
-                    );
-                }
-                if mute.clicked() {
-                    settings.muted = !settings.muted;
-                    audio.set_settings(settings);
-                }
-                let members = control.participants().members();
-                if !members.is_empty() {
-                    let response = controls::viewer_participants_button(
-                        ui,
-                        members.len(),
-                        &participants::button_hint(&members),
-                    );
-                    participants::menu(&response, &members, control.forwarded_e2ee());
-                }
-                selectors(ui, self);
-            });
-        if self.mini.is_some() {
+                    text.viewer.unmute
+                } else {
+                    text.viewer.mute
+                },
+                farwing_ui::theme::VIEWER_CAPTION_BUTTON,
+            );
+            if settings.muted {
+                let center = mute.rect.center();
+                let slash = vec2(8.0, 8.0);
+                ui.painter().line_segment(
+                    [center - slash, center + slash],
+                    egui::Stroke::new(theme::ICON_STROKE, theme::ACCENT),
+                );
+            }
+            if mute.clicked() {
+                settings.muted = !settings.muted;
+                audio.set_settings(settings);
+            }
+            let members = control.participants().members();
+            if !members.is_empty() {
+                let response = controls::viewer_participants_button(
+                    ui,
+                    members.len(),
+                    &participants::button_hint(&members),
+                );
+                participants::menu(&response, &members, control.forwarded_e2ee());
+            }
+            selectors(ui, self.screen);
+        };
+        let close = if fullscreen {
+            self.fullscreen
+                .show(&ctx, toolbar, viewer_shortcuts::fullscreen_hint, |ui| {
+                    caption_contents(ui, title, actions)
+                })
+        } else {
+            caption(root, title, actions)
+        };
+        if toggle_mini {
+            self.toggle_mini(&ctx);
             return close;
         }
         let mut options = stream_menu::LocalViewSettings {
@@ -822,7 +851,10 @@ impl Pane {
             &mut options,
             self.screen,
             local_size,
-            vec2(-12.0, theme::WINDOW_TITLE_CONTENT_HEIGHT + 8.0),
+            vec2(
+                -12.0 - self.fullscreen.menu_inset(&ctx),
+                theme::WINDOW_TITLE_CONTENT_HEIGHT + 8.0,
+            ),
         );
         if options.intercept_shortcuts != preferences.intercept_shortcuts {
             control.set_intercept_shortcuts(options.intercept_shortcuts);
@@ -891,6 +923,7 @@ impl Pane {
                     }
                 }
                 let overlay = self.menu.open
+                    || self.fullscreen.owns_pointer(&ctx, relative_mouse)
                     || stream_menu::topology_menu::owns_input(&ctx)
                     || ctx.any_popup_open()
                     || ctx.memory(|memory| memory.top_modal_layer().is_some());
@@ -1063,7 +1096,11 @@ impl Pane {
         let Some(cursor) = control.remote_cursor() else {
             return;
         };
-        if self.cursor.as_ref().is_none_or(|(image, _)| !Arc::ptr_eq(image, &cursor.image)) {
+        if self
+            .cursor
+            .as_ref()
+            .is_none_or(|(image, _)| !Arc::ptr_eq(image, &cursor.image))
+        {
             let texture = load_cursor_texture(ctx, &cursor.image)
                 .inspect_err(|error| tracing::warn!(%error, "remote cursor image unavailable"))
                 .ok()
@@ -1116,10 +1153,8 @@ fn load_cursor_texture(
     if cursor.png.is_empty() {
         return Ok(None);
     }
-    let mut reader = image::ImageReader::with_format(
-        std::io::Cursor::new(&cursor.png),
-        image::ImageFormat::Png,
-    );
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(&cursor.png), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(cursor.width);
     limits.max_image_height = Some(cursor.height);
