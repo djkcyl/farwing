@@ -7,9 +7,7 @@
 //! server. [`lan`] finds hosts on the local network; [`store`] keeps paired
 //! devices, the account's device list and the pairing code.
 
-#[path = "../../../apps/desktop/transport/direct/mod.rs"]
-mod profile;
-pub(crate) use profile::*;
+pub(crate) use crate::desktop::transport::direct::*;
 #[cfg(feature = "host")]
 pub(crate) mod host;
 #[cfg(feature = "host")]

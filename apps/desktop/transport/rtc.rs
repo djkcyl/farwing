@@ -1,4 +1,7 @@
+//! Native endpoints attached to a session managed by client-core.
 use crate::features::stream_control::StreamControlHandle;
+pub(crate) use farwing_net::rtc::{EncodedVideoFrame, FrameSenderTiming, VideoFrameSink};
+pub use farwing_protocol::realtime::IceServer;
 use farwing_client_core::session::controller::peer::SessionPeer;
 
 /// The shared connection of a session together with this application's

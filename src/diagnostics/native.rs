@@ -91,6 +91,7 @@ pub(super) const APP: &[&str] = &[
     "farwing::application::app",
     "farwing_client_core::session::controller",
     "farwing::session::controller",
+    "farwing::desktop::controller",
 ];
 pub(super) const HOST: &[&str] = &[
     "farwing::features::host",

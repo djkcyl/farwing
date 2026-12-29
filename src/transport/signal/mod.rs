@@ -1,21 +1,14 @@
 //! Native client assembly for signalling. Socket and request state live in the core.
 use crate::account::api::RealtimeTicket;
 use anyhow::Result;
-use farwing_client_core::session::presence::Profile;
 pub use farwing_client_core::session::signal::SignalRole;
 pub(crate) use farwing_client_core::session::signal::SignalSession as Session;
 #[cfg(feature = "host")]
 pub(crate) use farwing_client_core::session::signal::router;
-pub(crate) const PROFILE: Profile = Profile {
-    server: crate::account::server::UPDATES,
-    start_network: crate::transport::nat::start,
-};
+pub(crate) use crate::desktop::transport::signal::PROFILE;
 #[cfg(feature = "controller")]
 pub use farwing_client_core::session::signal::ControlSessionInfo;
 
-#[cfg(feature = "controller")]
-#[path = "../../../apps/desktop/transport/controller.rs"]
-mod controller;
 #[cfg(feature = "desktop")]
 pub(crate) use farwing_client_core::session::signal::SignalFailure;
 

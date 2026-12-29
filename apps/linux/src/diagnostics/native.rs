@@ -34,6 +34,7 @@ pub(super) const APP: &[&str] = &[
     "farwing::application",
     "farwing_client_core::session::controller",
     "farwing::session::controller",
+    "farwing::desktop::controller",
     "farwing_client_core::features::chat",
     "farwing::features::chat",
     "farwing_net::chat",

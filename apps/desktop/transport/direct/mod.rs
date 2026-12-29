@@ -3,6 +3,7 @@
 pub(crate) mod client;
 #[cfg(feature = "controller")]
 pub(crate) mod lan;
+pub(crate) mod store;
 pub(crate) use farwing_client_core::transport::direct::LocalDevice;
 #[cfg(feature = "controller")]
 pub(crate) use farwing_client_core::transport::direct::Target;

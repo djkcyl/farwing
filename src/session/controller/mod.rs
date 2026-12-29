@@ -5,7 +5,8 @@ use crate::transport::rtc::NativePeer;
 use anyhow::Result;
 pub(crate) use farwing_client_core::session::controller::assist::target_label as assist_target_label;
 pub use farwing_client_core::session::controller::connection::{ConnectionSummary, VideoInput};
-use farwing_client_core::session::controller::connection::{Connections, deliver_local_wake};
+use farwing_client_core::session::controller::connection::{ConnectionPeer, deliver_local_wake};
+pub(crate) use crate::desktop::controller::shutdown_services;
 pub use farwing_client_core::session::controller::progress::ConnectionProgressReporter;
 pub(crate) use farwing_client_core::session::controller::{
     cancellable, room_released, room_replaced,
@@ -16,22 +17,16 @@ pub use connection::{connect_saved_alias, connect_saved_alias_with_progress};
 pub use direct::DirectRequest;
 
 mod connection;
-#[path = "../../../apps/desktop/controller/peer.rs"]
-mod peer;
 pub(crate) mod viewing;
 
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
-    SESSIONS.get(&shared::key(controller, target)).is_some()
+    NativePeer::sessions().get(&shared::key(controller, target)).is_some()
 }
-#[path = "../../../apps/desktop/controller/channels.rs"]
-mod channels;
 pub(crate) mod direct;
 use farwing_client_core::session::controller::shared;
-static SESSIONS: std::sync::LazyLock<Connections<NativePeer>> =
-    std::sync::LazyLock::new(shared::Pool::default);
 
 pub(crate) fn request_audio_only(controller: &str, target: &str, enabled: bool) {
-    if let Some(session) = SESSIONS.get(&shared::key(controller, target)) {
+    if let Some(session) = NativePeer::sessions().get(&shared::key(controller, target)) {
         session
             .peer
             .stream_control_handle()
@@ -82,11 +77,4 @@ async fn local_wake_requires_server_confirmation_and_preserves_the_receipt_on_fa
     .await;
     assert_eq!(receipt.local_packets, Some(0));
     assert_eq!(receipt.assist_count, Some(2));
-}
-
-pub(crate) async fn shutdown_services() {
-    crate::features::port_mapping::service::shutdown_all().await;
-    crate::features::file_transfer::service::shutdown_all().await;
-    crate::diagnostics::remote::service::shutdown_all().await;
-    SESSIONS.shutdown_all().await;
 }

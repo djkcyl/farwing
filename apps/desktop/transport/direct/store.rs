@@ -1,12 +1,13 @@
 //! Direct and account device history for the active profile.
 use crate::account::api::DeviceList;
 use crate::transport::NETWORK;
-pub(crate) use farwing_client_core::transport::direct::store::KnownHost;
+use farwing_client_core::transport::direct::store::KnownHost;
 
 pub(crate) fn known_hosts() -> Vec<KnownHost> {
     NETWORK.records.known_hosts()
 }
 
+#[cfg(feature = "controller")]
 pub(crate) fn known_host(device_id: &str) -> Option<KnownHost> {
     NETWORK.records.known_host(device_id)
 }

@@ -37,7 +37,7 @@ pub mod media;
 pub use farwing_client_core::protocol;
 pub mod session;
 pub(crate) mod storage;
-pub mod transport;
+pub use desktop::transport;
 
 mod ui;
 

@@ -112,12 +112,12 @@ macro_rules! modules {
 }
 modules! {
     ("app", false, native::APP),
-    ("auth", false, &["farwing::account::auth", "farwing_client_core::account::auth", "farwing_client_core::account::login", "farwing_client_core::account::session_restore", "farwing::account::login", "farwing::account::session_restore"]),
-    ("api", false, &["farwing::account::api", "farwing::account::client", "farwing_client_core::account::api", "farwing_client_core::account::client", "farwing_client_core::account::http", "farwing_client_core::account::assist", "farwing::account::nrd_http", "farwing::account::assist"]),
-    ("presence", false, &["farwing::session::presence", "farwing_client_core::session::presence", "farwing_client_core::account::registration", "farwing::session::device_session"]),
+    ("auth", false, &["farwing::desktop::account::auth", "farwing_client_core::account::auth", "farwing_client_core::account::login", "farwing_client_core::account::session_restore", "farwing::desktop::account::login", "farwing::account::session_restore"]),
+    ("api", false, &["farwing::account::api", "farwing::desktop::account::client", "farwing_client_core::account::api", "farwing_client_core::account::client", "farwing_client_core::account::http", "farwing_client_core::account::assist", "farwing::account::nrd_http", "farwing::account::assist"]),
+    ("presence", false, &["farwing::session::presence", "farwing_client_core::session::presence", "farwing_client_core::account::registration", "farwing::session::device_session", "farwing::desktop::account::device"]),
     ("host", false, native::HOST),
-    ("signal", false, &["farwing::transport::signal", "farwing::session::host", "farwing_client_core::session::signal", "farwing_client_core::session::host", "farwing_client_core::transport::direct", "farwing_net::signal"]),
-    ("rtc", false, &["farwing::transport::rtc", "farwing::session::controller::forwarding", "farwing_net::rtc", "farwing_net::fct", "farwing_net::nat"]),
+    ("signal", false, &["farwing::transport::signal", "farwing::desktop::transport::signal", "farwing::desktop::transport::direct", "farwing::session::host", "farwing_client_core::session::signal", "farwing_client_core::session::host", "farwing_client_core::transport::direct", "farwing_net::signal"]),
+    ("rtc", false, &["farwing::transport::rtc", "farwing::desktop::transport::rtc", "farwing::desktop::transport::nat", "farwing::session::controller::forwarding", "farwing_net::rtc", "farwing_net::fct", "farwing_net::nat"]),
     ("recovery", false, &["farwing_net::video_receiver", "farwing::nack_audit", "farwing_net::rsfec"]),
     ("decoder", false, native::DECODER),
     ("viewer", false, native::VIEWER),
