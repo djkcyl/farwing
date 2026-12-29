@@ -542,9 +542,12 @@ async fn download<F: LocalFiles>(
             .next()
             .context(t().features.transfer_remote_source_invalid)?;
         let relative = F::safe_relative(name)?;
-        if r.policy == conflict::SKIP && PathBuf::from(&r.destination).join(relative).exists() {
-            r.state = TaskState::Skipped;
-            return Ok(());
+        if r.policy == conflict::SKIP {
+            let dest = PathBuf::from(&r.destination);
+            if tokio::task::spawn_blocking(move || F::download_exists(&dest, &relative)).await?? {
+                r.state = TaskState::Skipped;
+                return Ok(());
+            }
         }
     }
     let mut transfer = wire.register(stop.clone())?;

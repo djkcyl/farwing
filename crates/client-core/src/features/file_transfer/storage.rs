@@ -37,6 +37,9 @@ pub trait LocalFiles: 'static {
     fn scan(source: &Path, stop: &CancellationToken) -> Result<(PathBuf, String, Vec<FileInfo>)>;
     fn open_source(root: &Path, item: &FileInfo) -> Result<File>;
 
+    fn download_exists(dest: &Path, relative: &Path) -> Result<bool> {
+        Ok(dest.join(relative).exists())
+    }
     fn download_root(dest: &Path, folder: &str, policy: i32) -> Result<Self::DownloadRoot>;
     /// Reopen a saved selection under its destination. Missing roots need no cleanup.
     fn resume_root(dest: &Path, selected: &Path) -> Result<Option<Self::DownloadRoot>>;
