@@ -18,7 +18,7 @@ pub(in crate::application) struct Friends {
 }
 
 pub(in crate::application) enum Update {
-    Data(Friends, DeviceList),
+    Data(Friends),
     Grants(String, Grants),
     Saved,
     Changed(String),
@@ -71,32 +71,20 @@ fn capabilities(ui: &mut egui::Ui, list: &mut Vec<String>) {
 
 impl DeviceCenter {
     pub(super) fn refresh_friends(&mut self) {
+        self.device_command(Command::Refresh);
         self.request_center(|client| async move {
-            let (friends, requests, mut devices) = tokio::try_join!(
-                client.friends(),
-                client.friend_requests(),
-                client.list_devices()
-            )?;
-            devices.sort();
-            Ok(super::Update::Friends(Update::Data(
-                Friends {
-                    friends: friends.friends,
-                    incoming: requests.incoming,
-                    outgoing: requests.outgoing,
-                },
-                devices,
-            )))
+            let (friends, requests) = tokio::try_join!(client.friends(), client.friend_requests())?;
+            Ok(super::Update::Friends(Update::Data(Friends {
+                friends: friends.friends,
+                incoming: requests.incoming,
+                outgoing: requests.outgoing,
+            })))
         });
     }
 
     pub(super) fn finish_friends(&mut self, update: Update) {
         match update {
-            Update::Data(data, devices) => {
-                self.center.friends.data = Some(data);
-                if let Some((_, list)) = &mut self.account {
-                    *list = devices;
-                }
-            }
+            Update::Data(data) => self.center.friends.data = Some(data),
             Update::Grants(id, grants) => {
                 if let Some(super::Dialog::Friend(Dialog::Grants(user, loaded))) =
                     &mut self.center.dialog
@@ -367,7 +355,7 @@ impl DeviceCenter {
                         egui::ScrollArea::vertical()
                             .max_height(260.0)
                             .show(ui, |ui| {
-                                let groups = DeviceGroups::from_list(devices);
+                                let groups = groups(self.center.catalog.as_deref(), devices);
                                 if groups.desktop_devices.is_empty() {
                                     ui.label(text.no_other_devices);
                                 }

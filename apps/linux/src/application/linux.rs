@@ -5,6 +5,8 @@ mod center;
 mod cli;
 #[path = "linux/chat.rs"]
 mod chat;
+#[path = "../../../desktop/device_status.rs"]
+mod device_status;
 #[path = "linux/device_switch.rs"]
 mod device_switch;
 #[path = "linux/joins.rs"]
@@ -30,6 +32,7 @@ use crate::account::login::{self as account_login, Credentials};
 use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::i18n::t;
 use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, local_display_or_default};
+use crate::session::controller::devices::{Command, Devices, Update};
 use crate::ui::{branding, fonts, theme};
 use anyhow::Result;
 use clap::Parser;
@@ -81,15 +84,11 @@ pub fn run() -> Result<()> {
         Box::new(|cc| {
             fonts::install(&cc.egui_ctx);
             theme::configure(&cc.egui_ctx);
-            let mut center = DeviceCenter::new(runtime.handle().clone(), cc.egui_ctx.clone());
-            match launch {
-                Some(cli::Launch::Join { request, options }) => center.open_join_media(request, options),
-                Some(cli::Launch::Account { client, device, options }) => {
-                    center.connect_media(client, device, options);
-                }
-                None => {}
-            }
-            Ok(Box::new(center))
+            Ok(Box::new(DeviceCenter::new(
+                runtime.handle().clone(),
+                cc.egui_ctx.clone(),
+                launch,
+            )))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -100,15 +99,14 @@ pub fn run() -> Result<()> {
 }
 
 enum Event {
-    Account(Result<Option<(Arc<AuthenticatedClient>, DeviceList)>>),
-    LoginProgress(account_login::LoginProgress),
+    Account(u64, Result<Option<Arc<AuthenticatedClient>>>),
+    LoginProgress(u64, account_login::LoginProgress),
     ServerChecked(ServerConfig, Result<crate::account::compat::ServerCheck, crate::account::compat::CheckError>),
-    Devices(Result<DeviceList>),
-    RefreshDevices,
-    SwitchDevice { source: egui::ViewportId, device_id: String },
-    SignedOut(Option<String>),
-    Center(Result<center::Update>),
-    NoticeCount(Arc<AuthenticatedClient>, Result<u32>),
+    Devices(u64, Update),
+    RefreshDevices(u64),
+    SignedOut(u64, Option<String>),
+    Center(u64, Result<center::Update>),
+    NoticeCount(u64, Result<u32>),
 }
 
 struct DeviceCenter {
@@ -119,7 +117,11 @@ struct DeviceCenter {
     sign_in: login::LoginScreen,
     login_open: bool,
     login_status: Option<&'static str>,
-    account: Option<(Arc<AuthenticatedClient>, DeviceList)>,
+    generation: u64,
+    account: Option<(Arc<AuthenticatedClient>, Arc<DeviceList>)>,
+    devices: Option<Devices>,
+    logout: Option<tokio::task::JoinHandle<()>>,
+    pending_join: Option<(joins::JoinRequest, ConnectionMediaOptions)>,
     center: center::State,
     wallpapers: wallpaper::Wallpapers,
     viewers: viewers::Windows,
@@ -133,7 +135,11 @@ struct DeviceCenter {
 }
 
 impl DeviceCenter {
-    fn new(runtime: tokio::runtime::Handle, ctx: egui::Context) -> Self {
+    fn new(
+        runtime: tokio::runtime::Handle,
+        ctx: egui::Context,
+        launch: Option<cli::Launch>,
+    ) -> Self {
         let (sender, events) = mpsc::channel();
         let (server, fingerprint, error) = match ServerConfig::load() {
             Ok(Some(config)) => (
@@ -158,7 +164,11 @@ impl DeviceCenter {
             sign_in: login::LoginScreen::new(server, fingerprint),
             login_open: false,
             login_status: None,
+            generation: 0,
             account: None,
+            devices: None,
+            logout: None,
+            pending_join: None,
             center: center::State::default(),
             wallpapers: wallpaper::Wallpapers::default(),
             viewers: viewers::Windows::default(),
@@ -169,13 +179,27 @@ impl DeviceCenter {
             busy: false,
             error,
         };
-        if !state.sign_in.server().is_empty() {
-            state.account(None);
+        if let Some(cli::Launch::Account { client, device, options }) = launch {
+            state.start_account(client.clone());
+            state.connect_media(client, device, options);
+        } else {
+            if !state.sign_in.server().is_empty() {
+                state.account(None);
+            }
+            if let Some(cli::Launch::Join { request, options }) = launch {
+                if state.busy && request.uses_saved_account() {
+                    state.pending_join = Some((request, options));
+                } else {
+                    state.open_join_media(request, options);
+                }
+            }
         }
         state
     }
 
     fn account(&mut self, login: Option<Credentials>) {
+        self.generation += 1;
+        let generation = self.generation;
         self.busy = true;
         self.error = None;
         self.login_status = Some(if login.is_some() {
@@ -189,7 +213,7 @@ impl DeviceCenter {
             let result = async {
                 if let Some(credentials) = login {
                     account_login::login_with_progress(credentials, |stage| {
-                        let _ = sender.send(Event::LoginProgress(stage));
+                        let _ = sender.send(Event::LoginProgress(generation, stage));
                         ctx.request_repaint();
                     })
                     .await?;
@@ -199,29 +223,46 @@ impl DeviceCenter {
                     Err(error) if error.is::<NoSavedSession>() => return Ok(None),
                     Err(error) => return Err(error),
                 };
-                let mut devices = client.list_devices().await?;
-                devices.sort();
-                Ok(Some((client, devices)))
+                Ok(Some(client))
             }
             .await;
-            let _ = sender.send(Event::Account(result));
+            let _ = sender.send(Event::Account(generation, result));
             ctx.request_repaint();
         });
     }
 
-    fn refresh(&mut self, client: Arc<AuthenticatedClient>) {
-        self.busy = true;
-        self.error = None;
+    fn start_account(&mut self, client: Arc<AuthenticatedClient>) {
+        let id = client.device_id();
+        let mut list = crate::transport::NETWORK.records.device_list(client.user_id())
+            .filter(|list| list.current_device.device_id == id)
+            .unwrap_or_else(|| DeviceList {
+                current_device: DeviceInfo {
+                    device_id: id,
+                    alias: client.suggested_device_name(),
+                    platform: crate::product::PLATFORM,
+                    version_name: crate::product::VERSION.into(),
+                    ..Default::default()
+                },
+                devices: Vec::new(),
+                shared: Vec::new(),
+            });
+        list.sort();
+        let generation = self.generation;
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
-        self.runtime.spawn(async move {
-            let result = client.list_devices().await.map(|mut list| {
-                list.sort();
-                list
-            });
-            let _ = sender.send(Event::Devices(result));
+        self.devices = Some(Devices::start(client.clone(), move |update| {
+            let _ = sender.send(Event::Devices(generation, update));
             ctx.request_repaint();
-        });
+        }));
+        self.login_open = false;
+        self.start_chat(&client);
+        self.account = Some((client, Arc::new(list)));
+    }
+
+    fn device_command(&self, command: Command) {
+        if let Some(devices) = &self.devices {
+            devices.send(command);
+        }
     }
 
     fn connect(&mut self, client: Arc<AuthenticatedClient>, device: DeviceInfo) {
@@ -244,7 +285,7 @@ impl DeviceCenter {
     }
 
     fn show_join(&mut self, ui: &mut egui::Ui) {
-        match self.joins.show(ui, &self.runtime, self.account.as_ref().map(|(_, devices)| devices)) {
+        match self.joins.show(ui, &self.runtime, self.account.as_ref().map(|(_, list)| list.as_ref())) {
             Some(joins::JoinAction::Account(device)) => {
                 if let Some((client, _)) = &self.account {
                     self.connect(Arc::clone(client), device);
@@ -265,19 +306,60 @@ impl DeviceCenter {
     }
 
     fn signed_out(&mut self, client: Arc<AuthenticatedClient>) {
-        self.viewers.close_all("sign_out");
+        self.end_account(client, None);
+    }
+
+    fn end_account(&mut self, client: Arc<AuthenticatedClient>, reason: Option<String>) {
+        self.generation += 1;
+        let generation = self.generation;
+        let devices = self.devices.take();
+        let mut viewers = std::mem::take(&mut self.viewers);
+        viewers.close_all("sign_out");
+        self.account = None;
+        self.center = center::State::default();
+        self.wallpapers.clear();
+        self.joins = joins::JoinUi::default();
         self.busy = true;
+        self.login_status = Some(t().app.signing_out);
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
-        self.runtime.spawn(async move {
-            let result = client.logout().await;
-            let _ = sender.send(Event::SignedOut(result.local_error.or(result.remote_error)));
+        self.logout = Some(self.runtime.spawn(async move {
+            if let Some(devices) = devices {
+                devices.close().await;
+            }
+            viewers.shutdown().await;
+            let error = if let Some(reason) = reason {
+                client.close().await;
+                Some(reason)
+            } else {
+                let result = client.logout().await;
+                result.local_error.or(result.remote_error)
+            };
+            let _ = sender.send(Event::SignedOut(generation, error));
             ctx.request_repaint();
-        });
+        }));
     }
 
     fn show_error(&mut self, error: anyhow::Error) {
         self.error = Some(format!("{error:#}"));
+    }
+}
+
+impl Drop for DeviceCenter {
+    fn drop(&mut self) {
+        self.viewers.close_all("device_center_dropped");
+        self.runtime.block_on(async {
+            self.viewers.shutdown().await;
+            if let Some(devices) = self.devices.take() {
+                devices.close().await;
+            }
+            if let Some((client, _)) = self.account.take() {
+                client.close().await;
+            }
+            if let Some(task) = self.logout.take() {
+                let _ = task.await;
+            }
+        });
     }
 }
 
@@ -287,22 +369,32 @@ impl eframe::App for DeviceCenter {
         self.updates.poll();
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Account(result) => {
+                Event::Account(generation, _)
+                | Event::LoginProgress(generation, _)
+                | Event::Devices(generation, _)
+                | Event::RefreshDevices(generation)
+                | Event::NoticeCount(generation, _)
+                | Event::SignedOut(generation, _)
+                | Event::Center(generation, _) if generation != self.generation => continue,
+                Event::Account(_, result) => {
                     self.busy = false;
                     self.login_status = None;
                     self.finish_account_check(&result);
+                    let pending = self.pending_join.take();
                     match result {
-                        Ok(Some(account)) => {
-                            self.login_open = false;
-                            self.start_chat(&account.0);
-                            self.account = Some(account);
+                        Ok(client) => {
+                            if let Some(client) = client {
+                                self.start_account(client);
+                            }
+                            if let Some((request, options)) = pending {
+                                self.open_join_media(request, options);
+                            }
                         }
-                        Ok(None) => {}
                         Err(error) => self.show_error(error),
                     }
                 }
                 Event::ServerChecked(config, check) => self.server_checked(config, check),
-                Event::LoginProgress(stage) => {
+                Event::LoginProgress(_, stage) => {
                     use account_login::LoginProgress::*;
                     self.login_status = Some(match stage {
                         ValidatingSavedSession => t().app.restoring_sign_in,
@@ -311,55 +403,17 @@ impl eframe::App for DeviceCenter {
                         SubmittingCredentials => t().app.signing_in,
                     });
                 }
-                Event::Devices(result) => {
-                    self.busy = false;
-                    self.finish_server_check(result.is_ok());
-                    match result {
-                        Ok(devices) => {
-                            if let Some((_, list)) = &mut self.account {
-                                *list = devices;
-                            }
-                        }
-                        Err(error) => self.show_error(error),
-                    }
-                }
-                Event::RefreshDevices => {
-                    if !self.busy && let Some((client, _)) = &self.account {
-                        self.refresh(Arc::clone(client));
-                    }
-                }
-                Event::SwitchDevice { source, device_id } => {
-                    if self.viewers.contains(source)
-                        && let Some((client, list)) = &self.account
-                        && let Ok(device) = list.with_capability(&device_id, farwing_protocol::caps::VIEW)
-                    {
-                        let target = self.connect_media(Arc::clone(client), device.clone(), self.media);
-                        self.viewers.switch_when_ready(source, target);
-                    }
-                }
-                Event::SignedOut(error) => {
-                    self.account = None;
-                    self.center = center::State::default();
-                    self.wallpapers.clear();
+                Event::Devices(_, update) => self.update_devices(update),
+                Event::RefreshDevices(_) => self.device_command(Command::Refresh),
+                Event::SignedOut(_, error) => {
+                    self.logout = None;
+                    self.login_status = None;
                     self.busy = false;
                     self.error = error;
                 }
-                Event::Center(result) => self.finish_center(result),
-                Event::NoticeCount(client, result) => self.finish_notice_count(&client, result),
+                Event::Center(_, result) => self.finish_center(result),
+                Event::NoticeCount(_, result) => self.finish_notice_count(result),
             }
-        }
-        if !self.busy
-            && self
-                .account
-                .as_ref()
-                .is_some_and(|(client, _)| !client.is_active())
-        {
-            self.viewers.close_all("account_session_ended");
-            self.account = None;
-            self.center = center::State::default();
-            self.wallpapers.clear();
-            self.error
-                .get_or_insert_with(|| t().app.account_session_ended.into());
         }
     }
 
@@ -372,9 +426,12 @@ impl eframe::App for DeviceCenter {
         self.show_center_tools(ui.ctx());
         self.viewers.show(
             ui.ctx(),
-            self.account.as_ref().map(|(_, devices)| devices),
+            &self.runtime,
+            self.account.as_ref(),
             &self.sender,
-            self.busy,
+            self.generation,
+            self.media,
+            self.center.refreshing,
         );
         crate::ui::controls::show_notices(ui.ctx());
     }

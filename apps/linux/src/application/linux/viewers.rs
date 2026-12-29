@@ -7,39 +7,61 @@ use crate::features::remote_upgrade::progress_prompt;
 use crate::i18n::t;
 use crate::media::ConnectionMediaOptions;
 use crate::transport::rtc::NativePeer;
+use crate::ui::controls;
 use anyhow::Result;
 use egui::{ViewportCommand, ViewportId};
 use farwing_client_core::session::controller::{
     connection::VideoInput,
     progress::{ConnectionProgress, ConnectionProgressReporter, ConnectionProgressState},
-    viewing::{Presentation, SwitchRequest},
+    viewing::{Presentation, SwitchRequest, ViewerTarget},
 };
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, mpsc},
     time::Duration,
 };
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(super) struct Windows {
-    windows: HashMap<ViewportId, Arc<Mutex<ViewerWindow>>>,
+    windows: HashMap<ViewportId, Arc<Mutex<Window>>>,
     switches: HashMap<ViewportId, ViewportId>,
+    owners: tokio::task::JoinSet<()>,
     next: u64,
 }
 
-fn window(state: &Mutex<ViewerWindow>) -> MutexGuard<'_, ViewerWindow> {
+struct Window {
+    viewer: ViewerWindow,
+    account_view: bool,
+    picker: device_switch::Picker,
+    target: watch::Receiver<Option<ViewerTarget>>,
+}
+
+impl Window {
+    fn targets(&self, id: &str) -> bool {
+        self.picker.current == id
+            || self
+                .target
+                .borrow()
+                .as_ref()
+                .is_some_and(|target| target.device_id == id)
+    }
+
+    fn active(&self) -> bool {
+        !self.viewer.cancel.is_cancelled()
+            && !matches!(self.viewer.progress.state, ConnectionProgressState::Failed)
+    }
+}
+
+fn window(state: &Mutex<Window>) -> MutexGuard<'_, Window> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn account_viewport(target: &str) -> ViewportId {
-    ViewportId::from_hash_of(("account-viewer", target))
-}
-
 struct ViewerOutput {
-    state: Arc<Mutex<ViewerWindow>>,
+    state: Arc<Mutex<Window>>,
     ctx: egui::Context,
     viewport: ViewportId,
 }
@@ -47,10 +69,18 @@ struct ViewerOutput {
 impl ViewerOutput {
     fn present(&self, playback: Playback) {
         let mut state = window(&self.state);
-        state.playback = Some(playback);
-        state.progress = ConnectionProgress::ready("");
+        if state.viewer.cancel.is_cancelled() {
+            return;
+        }
+        if state.picker.requests.is_none() {
+            let id = state.target.borrow().as_ref().map(|t| t.device_id.clone());
+            state.picker.current = id.unwrap_or_default();
+        }
+        state.viewer.playback = Some(playback);
+        state.viewer.progress = ConnectionProgress::ready("");
         drop(state);
         self.ctx.request_repaint_of(self.viewport);
+        self.ctx.request_repaint_of(ViewportId::ROOT);
     }
 }
 
@@ -59,18 +89,30 @@ impl Presentation for ViewerOutput {
     type Display = ();
     type Video = LinuxVideo;
 
-    // Linux opens a second viewport and keeps the original until it presents.
     fn enable_switching(
         &mut self,
         _: Arc<Self::Client>,
-        _: String,
-        _: tokio::sync::mpsc::Sender<SwitchRequest>,
+        current: String,
+        requests: tokio::sync::mpsc::Sender<SwitchRequest>,
         _: CancellationToken,
     ) {
+        let mut state = window(&self.state);
+        state.picker.current = current;
+        state.picker.requests = Some(requests);
+    }
+
+    fn open_switch_window(&self, target: &ViewerTarget) -> bool {
+        window(&self.state).picker.open = Some(target.clone());
+        self.ctx.request_repaint_of(ViewportId::ROOT);
+        true
     }
 
     fn switch_failed(&self, message: String) {
-        tracing::warn!(%message, "viewer device switch failed");
+        let mut state = window(&self.state);
+        state.picker.switching = false;
+        state.picker.error = Some(message);
+        drop(state);
+        self.ctx.request_repaint_of(self.viewport);
     }
 
     async fn replace_room(
@@ -84,8 +126,8 @@ impl Presentation for ViewerOutput {
     ) -> Result<()> {
         {
             let mut state = window(&self.state);
-            state.playback = None;
-            state.alias = alias.to_owned();
+            state.viewer.playback = None;
+            state.viewer.alias = alias.to_owned();
         }
         reporter(progress);
         Ok(())
@@ -97,7 +139,7 @@ impl Presentation for ViewerOutput {
         alias: &str,
         error: Option<String>,
     ) -> Result<()> {
-        window(&self.state).alias = alias.to_owned();
+        window(&self.state).viewer.alias = alias.to_owned();
         self.present(Playback::audio(peer.stream_control_handle(), error));
         Ok(())
     }
@@ -109,7 +151,7 @@ impl Presentation for ViewerOutput {
         alias: &str,
         _: (),
     ) -> Result<LinuxVideo> {
-        window(&self.state).alias = alias.to_owned();
+        window(&self.state).viewer.alias = alias.to_owned();
         LinuxVideo::launch(peer, input, self.ctx.clone(), self.viewport).await
     }
 
@@ -119,7 +161,7 @@ impl Presentation for ViewerOutput {
     }
 
     fn close_video(&mut self) {
-        window(&self.state).playback = None;
+        window(&self.state).viewer.playback = None;
     }
 }
 
@@ -132,128 +174,235 @@ impl Windows {
         request: JoinRequest,
         options: ConnectionMediaOptions,
     ) -> ViewportId {
-        let viewport = if let Some(target) = request.account_target() {
-            account_viewport(target)
-        } else {
-            self.next += 1;
-            ViewportId::from_hash_of(("viewer", self.next))
-        };
-        if self.windows.get(&viewport).is_some_and(|state| {
-            let state = window(state);
-            !state.cancel.is_cancelled()
-                && !matches!(state.progress.state, ConnectionProgressState::Failed)
-        }) {
+        let initial = request.account_target().map(|id| ViewerTarget {
+            device_id: id.to_owned(),
+            alias: request.title(),
+        });
+        if let Some(target) = &initial
+            && let Some((&viewport, _)) = self.windows.iter().find(|(_, state)| {
+                let state = window(state);
+                state.account_view && state.active() && state.targets(&target.device_id)
+            })
+        {
             ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
             return viewport;
         }
+        // A reopened device must not inherit the old window's pending switch.
+        self.next += 1;
+        let viewport = ViewportId::from_hash_of(("viewer", self.next));
         let cancel = CancellationToken::new();
-        let state = Arc::new(Mutex::new(ViewerWindow {
-            alias: request.title(),
-            cancel: cancel.clone(),
-            playback: None,
-            progress: ConnectionProgress::working(
-                1,
-                t().viewer.preparing_connection,
-                t().viewer.reading_local_settings,
-            ),
+        let account_view = initial.is_some();
+        let (target, receiver) = watch::channel(initial);
+        let state = Arc::new(Mutex::new(Window {
+            account_view,
+            viewer: ViewerWindow {
+                alias: request.title(),
+                cancel: cancel.clone(),
+                playback: None,
+                progress: ConnectionProgress::working(
+                    1,
+                    t().viewer.preparing_connection,
+                    t().viewer.reading_local_settings,
+                ),
+            },
+            picker: device_switch::Picker::default(),
+            target: receiver,
         }));
         self.windows.insert(viewport, Arc::clone(&state));
         let ctx = ctx.clone();
-        runtime.spawn(async move {
-            let mut progress: ConnectionProgressReporter = {
-                let ctx = ctx.clone();
-                let state = Arc::clone(&state);
-                Arc::new(move |progress| {
-                    let mut state = window(&state);
-                    // Keep one update prompt through the new room's handshake and media startup.
-                    if matches!(state.progress.state, ConnectionProgressState::Updating(_))
-                        && !matches!(progress.state, ConnectionProgressState::Updating(_))
-                    {
-                        return;
-                    }
-                    state.progress = progress;
-                    drop(state);
-                    ctx.request_repaint_of(viewport);
-                })
-            };
-            let output = ViewerOutput {
-                state: Arc::clone(&state),
-                ctx: ctx.clone(),
-                viewport,
-            };
-            let result = request.run(client, options, output, &mut progress, &cancel).await;
-            if !cancel.is_cancelled() {
-                let mut state = window(&state);
-                state.playback = None;
-                state.progress = match result {
-                    Ok(()) => ConnectionProgress::ended(t().session.connection_ended),
-                    Err(error) => ConnectionProgress::from_error(&error),
+        self.owners.spawn_on(
+            async move {
+                let mut progress: ConnectionProgressReporter = {
+                    let ctx = ctx.clone();
+                    let state = Arc::clone(&state);
+                    Arc::new(move |progress| {
+                        let mut state = window(&state);
+                        // Keep one update prompt through the new room's handshake and media startup.
+                        if matches!(
+                            state.viewer.progress.state,
+                            ConnectionProgressState::Updating(_)
+                        ) && !matches!(progress.state, ConnectionProgressState::Updating(_))
+                        {
+                            return;
+                        }
+                        state.viewer.progress = progress;
+                        drop(state);
+                        ctx.request_repaint_of(viewport);
+                    })
                 };
+                let output = ViewerOutput {
+                    state: Arc::clone(&state),
+                    ctx: ctx.clone(),
+                    viewport,
+                };
+                let result = request
+                    .run(client, options, output, target, &mut progress, &cancel)
+                    .await;
+                if !cancel.is_cancelled() {
+                    let mut state = window(&state);
+                    state.viewer.playback = None;
+                    state.viewer.progress = match result {
+                        Ok(()) => ConnectionProgress::ended(t().session.connection_ended),
+                        Err(error) => ConnectionProgress::from_error(&error),
+                    };
+                }
                 ctx.request_repaint_of(viewport);
                 ctx.request_repaint_of(ViewportId::ROOT);
-            }
-        });
+            },
+            runtime,
+        );
         viewport
     }
 
-    pub(super) fn contains(&self, viewport: ViewportId) -> bool {
-        self.windows.get(&viewport).is_some_and(|state| !window(state).cancel.is_cancelled())
+    pub(super) fn activity(&self, id: &str) -> Option<(bool, bool)> {
+        self.windows.values().find_map(|state| {
+            let state = window(state);
+            let viewer = &state.viewer;
+            if state.targets(id)
+                && !matches!(viewer.progress.state, ConnectionProgressState::Failed)
+            {
+                Some((viewer.is_presenting(), viewer.cancel.is_cancelled()))
+            } else {
+                None
+            }
+        })
     }
 
-    pub(super) fn switch_when_ready(&mut self, from: ViewportId, to: ViewportId) {
-        if from != to {
-            self.switches.insert(from, to);
+    fn handoffs(
+        &mut self,
+        ctx: &egui::Context,
+        runtime: &tokio::runtime::Handle,
+        client: &Arc<AuthenticatedClient>,
+        list: &DeviceList,
+        options: ConnectionMediaOptions,
+    ) {
+        let mut requests = Vec::new();
+        for (&id, state) in &self.windows {
+            let mut state = window(state);
+            if state.active()
+                && let Some(target) = state.picker.open.take()
+            {
+                match farwing_client_core::session::controller::target::resolve(
+                    list,
+                    &target.alias,
+                    Some(&target.device_id),
+                    None,
+                ) {
+                    Ok(device) => requests.push((id, device.clone())),
+                    Err(error) => {
+                        state.picker.switching = false;
+                        state.picker.error = Some(error.to_string());
+                        ctx.request_repaint_of(id);
+                    }
+                }
+            }
         }
+        for (source, device) in requests {
+            let target = self.open(
+                ctx,
+                runtime,
+                Some(client.clone()),
+                JoinRequest::account(device),
+                options,
+            );
+            if source != target {
+                self.switches.insert(source, target);
+            }
+        }
+    }
+
+    fn finish_handoffs(&mut self, ctx: &egui::Context) {
+        self.switches.retain(|from, to| {
+            let Some(source) = self.windows.get(from) else {
+                return false;
+            };
+            let mut source = window(source);
+            if !source.active() {
+                return false;
+            }
+            let destination = self.windows.get(to).map(|state| window(state));
+            let Some(destination) = destination.filter(|state| state.active()) else {
+                source.picker.switching = false;
+                ctx.request_repaint_of(*from);
+                return false;
+            };
+            if destination.viewer.is_presenting() {
+                tracing::info!(
+                    viewport = ?from,
+                    replacement = ?to,
+                    reason = "device_switch",
+                    "Linux viewer close requested"
+                );
+                source.viewer.cancel.cancel();
+                source.viewer.playback = None;
+                ctx.send_viewport_cmd_to(*to, ViewportCommand::Focus);
+                return false;
+            }
+            true
+        });
     }
 
     pub(super) fn show(
         &mut self,
         ctx: &egui::Context,
-        devices: Option<&DeviceList>,
+        runtime: &tokio::runtime::Handle,
+        account: Option<&(Arc<AuthenticatedClient>, Arc<DeviceList>)>,
         events: &mpsc::Sender<Event>,
-        busy: bool,
+        generation: u64,
+        options: ConnectionMediaOptions,
+        refreshing: bool,
     ) {
         let parent = ctx.viewport_id();
-        self.switches.retain(|from, to| {
-            let Some(destination) = self.windows.get(to) else { return false };
-            let destination = window(destination);
-            if destination.cancel.is_cancelled()
-                || matches!(destination.progress.state, ConnectionProgressState::Failed)
-            {
-                return false;
+        while let Some(result) = self.owners.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!(%error, "viewer owner stopped unexpectedly");
             }
-            if destination.is_presenting() {
-                if let Some(source) = self.windows.get(from) {
-                    tracing::info!(
-                        viewport = ?from,
-                        replacement = ?to,
-                        reason = "device_switch",
-                        "Linux viewer close requested"
-                    );
-                    window(source).cancel.cancel();
-                }
-                ctx.send_viewport_cmd_to(*to, ViewportCommand::Focus);
-                return false;
-            }
-            self.windows.get(from).is_some_and(|source| !window(source).cancel.is_cancelled())
+        }
+        if let Some((client, list)) = account {
+            self.handoffs(ctx, runtime, client, list, options);
+            self.finish_handoffs(ctx);
+        }
+        // The owner drops its target sender after closing the room. Keep a
+        // closing entry for status, but no longer draw its viewport.
+        self.windows.retain(|_, state| {
+            let state = window(state);
+            !state.viewer.cancel.is_cancelled() || state.target.has_changed().is_ok()
         });
-        self.windows
-            .retain(|_, state| !window(state).cancel.is_cancelled());
-        let devices = devices.cloned().map(Arc::new);
         for (&id, state) in &self.windows {
-            let title = format!("{}{}", crate::VIEWER_TITLE_PREFIX, window(state).alias);
+            let title = {
+                let state = window(state);
+                if state.viewer.cancel.is_cancelled() {
+                    continue;
+                }
+                format!("{}{}", crate::VIEWER_TITLE_PREFIX, state.viewer.alias)
+            };
             let state = Arc::clone(state);
-            let devices = devices.clone();
+            let devices = account.map(|(_, list)| list.clone());
             let events = events.clone();
             ctx.show_viewport_deferred(id, viewport_builder(title), move |ui, _| {
                 let mut state = window(&state);
-                state.show(ui, parent, |ui| {
-                    if let Some(devices) = &devices {
-                        device_switch::show(ui, devices, &events, parent, id, busy);
+                let Window { viewer, picker, .. } = &mut *state;
+                if let Some(error) = picker.error.take() {
+                    controls::notice(
+                        ui.ctx(),
+                        "device-switch",
+                        t().viewer.switch_device_failed,
+                        controls::DialogIcon::Error,
+                        error,
+                    );
+                }
+                let playing = viewer.playback.is_some();
+                viewer.show(ui, parent, |ui| {
+                    if playing && let Some(devices) = &devices {
+                        let ctx = ui.ctx().clone();
+                        device_switch::show(ui, devices, picker, refreshing, || {
+                            let _ = events.send(Event::RefreshDevices(generation));
+                            ctx.request_repaint_of(parent);
+                        });
                     }
                 });
-                if !state.cancel.is_cancelled()
-                    && let ConnectionProgressState::Updating(started) = state.progress.state
+                if !viewer.cancel.is_cancelled()
+                    && let ConnectionProgressState::Updating(started) = viewer.progress.state
                 {
                     let ctx = ui.ctx();
                     if progress_prompt(ctx, started) {
@@ -262,7 +411,7 @@ impl Windows {
                             reason = "update_prompt",
                             "Linux viewer close requested"
                         );
-                        state.cancel.cancel();
+                        viewer.cancel.cancel();
                         ctx.request_repaint_of(parent);
                     } else {
                         ctx.request_repaint_after(Duration::from_millis(200));
@@ -276,13 +425,81 @@ impl Windows {
         self.switches.clear();
         for (viewport, state) in self.windows.drain() {
             tracing::info!(?viewport, reason, "Linux viewer close requested");
-            window(&state).cancel.cancel();
+            let mut state = window(&state);
+            state.viewer.cancel.cancel();
+            state.viewer.playback = None;
+        }
+    }
+
+    pub(super) async fn shutdown(&mut self) {
+        while let Some(result) = self.owners.join_next().await {
+            if let Err(error) = result {
+                tracing::warn!(%error, "viewer owner stopped unexpectedly");
+            }
         }
     }
 }
 
-impl Drop for Windows {
-    fn drop(&mut self) {
-        self.close_all("device_center_dropped");
+#[tokio::test]
+async fn handoff_waits_for_playback_and_only_closes_the_source() {
+    use crate::diagnostics::performance::PerformanceMonitor;
+    use crate::features::stream_control::{NativeEndpoints, StreamControlHandle};
+    use crate::media::LocalDisplayInfo;
+
+    let ctx = egui::Context::default();
+    let mut windows = Windows::default();
+    let [source, destination, other] = [1, 2, 3].map(ViewportId::from_hash_of);
+    for id in [source, destination, other] {
+        windows.windows.insert(
+            id,
+            Arc::new(Mutex::new(Window {
+                account_view: true,
+                viewer: ViewerWindow {
+                    alias: String::new(),
+                    cancel: CancellationToken::new(),
+                    playback: None,
+                    progress: ConnectionProgress::ready(""),
+                },
+                picker: device_switch::Picker::default(),
+                target: watch::channel(None).1,
+            })),
+        );
     }
+    let original = windows.windows[&source].clone();
+    let replacement = windows.windows[&destination].clone();
+    window(&original).picker.switching = true;
+    windows.switches.insert(source, destination);
+
+    // Ready is reported before the window has a player.
+    windows.finish_handoffs(&ctx);
+    assert!(window(&original).active());
+    window(&replacement).viewer.progress = ConnectionProgress::failed("cannot connect");
+    windows.finish_handoffs(&ctx);
+    assert!(window(&original).active());
+    assert!(!window(&original).picker.switching);
+
+    let (control, _outgoing, _echo) = StreamControlHandle::new(
+        ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap(),
+        PerformanceMonitor::new(""),
+        NativeEndpoints::native(),
+        crate::protocol::peer::hello(&[]),
+    );
+    let output = ViewerOutput {
+        state: replacement.clone(),
+        ctx: ctx.clone(),
+        viewport: destination,
+    };
+    output.present(Playback::audio(control, None));
+    windows.finish_handoffs(&ctx);
+    assert!(
+        window(&original).active(),
+        "a failed switch must not be resumed"
+    );
+    windows.switches.insert(source, destination);
+    windows.finish_handoffs(&ctx);
+    assert!(window(&original).viewer.cancel.is_cancelled());
+    assert!(window(&replacement).active());
+    assert!(window(&windows.windows[&other]).active());
 }

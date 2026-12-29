@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use farwing_client_core::session::controller::{
     direct::DirectRequest,
     progress::ConnectionProgressReporter,
-    viewing::{Presentation, ViewingRequest, run_viewer_connection_owner},
+    viewing::{Presentation, ViewerTarget, ViewingRequest, run_viewer_connection_owner},
 };
 use std::sync::Arc;
 use tokio::sync::{oneshot, watch};
@@ -76,6 +76,10 @@ impl JoinRequest {
         })
     }
 
+    pub(super) fn uses_saved_account(&self) -> bool {
+        matches!(self.0, Destination::Assist(_, AssistAccount::SavedOrGuest))
+    }
+
     pub(super) fn account_target(&self) -> Option<&str> {
         match &self.0 {
             Destination::Account { id, .. } => Some(id),
@@ -129,6 +133,7 @@ impl JoinRequest {
         client: Option<Arc<AuthenticatedClient>>,
         options: ConnectionMediaOptions,
         output: impl Presentation<Client = AuthenticatedClient, Display = ()>,
+        target: watch::Sender<Option<ViewerTarget>>,
         reporter: &mut ConnectionProgressReporter,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -142,7 +147,7 @@ impl JoinRequest {
             client: None,
             owns_presence: false,
             monitor: watch::channel(None).0,
-            target: watch::channel(None).0,
+            target,
             target_id: None,
             direct: None,
             assist: None,
@@ -160,7 +165,10 @@ impl JoinRequest {
                     AssistAccount::SignedIn => {
                         request.client = Some(client.context(t().session.account_session_ended)?);
                     }
-                    AssistAccount::SavedOrGuest => request.owns_presence = true,
+                    AssistAccount::SavedOrGuest => {
+                        request.client = client;
+                        request.owns_presence = request.client.is_none();
+                    }
                     AssistAccount::Guest(server) => {
                         if let Some(server) = server {
                             configure_guest_server(server, cancel).await?;

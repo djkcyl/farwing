@@ -8,18 +8,19 @@ mod device_details;
 mod friends;
 
 use self::connections::DeviceTab;
-use super::{DeviceCenter, Event};
-use crate::account::api::{
-    DeviceDetail, DeviceGroups, DeviceInfo, DeviceList, device_id_text, platform_label,
-};
+use super::{Command, DeviceCenter, Event, device_status};
+use crate::account::api::{DeviceGroups, DeviceInfo, DeviceList, device_id_text, platform_label};
 use crate::account::client::AuthenticatedClient;
 use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::i18n::t;
+use crate::session::controller::devices::Update as DeviceUpdate;
 use crate::ui::center_icon::{Icon, paint_icon};
 use crate::ui::controls::{self, DialogAction, DialogIcon};
 use crate::ui::{branding, device_list, theme};
 use anyhow::Result;
 use egui::{Align, Layout, RichText, Sense, vec2};
+use farwing_client_core::account::device_sync::{Event as SyncEvent, catalog::Catalog};
+use farwing_client_core::session::presence::PresenceState;
 use farwing_protocol::api::{AuthSession, Me};
 use std::{
     future::Future,
@@ -61,7 +62,13 @@ pub(super) struct State {
     connections: connections::State,
     server_origin: Option<(Instant, Option<String>)>,
     restore_unreachable: bool,
-    reconnecting: bool,
+    presence: Option<PresenceState>,
+    presence_error: Option<String>,
+    pub(super) refreshing: bool,
+    catalog: Option<Arc<Catalog>>,
+    catalog_error: Option<String>,
+    list_error: Option<String>,
+    power_pending: Option<String>,
     search: String,
     detail: Option<device_details::Details>,
     friends: friends::State,
@@ -77,7 +84,6 @@ pub(super) struct State {
 }
 
 pub(super) enum Update {
-    Detail(String, DeviceDetail, DeviceList),
     Friends(friends::Update),
     Activity(activity::Update),
     Account(Me, Vec<AuthSession>),
@@ -98,6 +104,15 @@ enum Dialog {
     Rename(DeviceInfo, String),
     Friend(friends::Dialog),
     Power(DeviceInfo, crate::account::power::PowerAction),
+}
+
+fn groups<'a>(catalog: Option<&'a Catalog>, devices: &DeviceList) -> std::borrow::Cow<'a, DeviceGroups> {
+    use std::borrow::Cow;
+    match catalog {
+        Some(catalog) => Cow::Borrowed(&catalog.groups),
+        // The profile's cached list can precede the first server response.
+        None => Cow::Owned(DeviceGroups::from_list(devices)),
+    }
 }
 
 pub(super) fn alias(device: &DeviceInfo) -> &str {
@@ -162,13 +177,14 @@ impl DeviceCenter {
             return;
         }
         let client = client.clone();
+        let generation = self.generation;
         self.busy = true;
         self.error = None;
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
         self.runtime.spawn(async move {
             let result = request(client).await;
-            let _ = sender.send(Event::Center(result));
+            let _ = sender.send(Event::Center(generation, result));
             ctx.request_repaint();
         });
     }
@@ -176,15 +192,10 @@ impl DeviceCenter {
     pub(super) fn finish_center(&mut self, result: Result<Update>) {
         use crate::account::device_change::DeviceChange;
         self.busy = false;
+        if self.center.power_pending.take().is_some() {
+            self.device_command(Command::RefreshStatus);
+        }
         match result {
-            Ok(Update::Detail(id, device, devices)) => {
-                if let Some((_, list)) = &mut self.account {
-                    *list = devices;
-                }
-                if let Some(detail) = self.center.detail.as_mut().filter(|detail| detail.id == id) {
-                    detail.data = Some(device);
-                }
-            }
             Ok(Update::Friends(update)) => self.finish_friends(update),
             Ok(Update::Activity(update)) => {
                 if matches!(&update, activity::Update::Notices(None, ..)) {
@@ -201,20 +212,11 @@ impl DeviceCenter {
                 }
             }
             Ok(Update::Renamed(id, alias, message)) => {
-                if let Some((_, list)) = &mut self.account {
-                    DeviceChange::renamed(id.clone(), alias).apply_list(list);
-                    list.sort();
-                }
-                if let Some(detail) = &mut self.center.detail {
-                    detail.data = None;
-                    self.center.load = true;
-                }
+                self.device_command(Command::Change(DeviceChange::renamed(id, alias)));
                 self.center.message = Some(message);
             }
             Ok(Update::Removed(id, message)) => {
-                if let Some((_, list)) = &mut self.account {
-                    DeviceChange::removed(id).apply_list(list);
-                }
+                self.device_command(Command::Change(DeviceChange::removed(id)));
                 self.center.detail = None;
                 self.center.message = Some(message);
             }
@@ -226,17 +228,8 @@ impl DeviceCenter {
         }
     }
 
-    pub(super) fn finish_notice_count(
-        &mut self,
-        client: &Arc<AuthenticatedClient>,
-        result: Result<u32>,
-    ) {
-        if self.center.page != Page::Notices
-            && self
-                .account
-                .as_ref()
-                .is_some_and(|(active, _)| Arc::ptr_eq(client, active))
-            && let Ok(unread) = result
+    pub(super) fn finish_notice_count(&mut self, result: Result<u32>) {
+        if self.center.page != Page::Notices && let Ok(unread) = result
         {
             self.center.unread = unread;
         }
@@ -253,12 +246,13 @@ impl DeviceCenter {
         if remaining.is_zero() && self.center.page != Page::Notices {
             self.center.notice_checked = Some(std::time::Instant::now());
             let (client, sender, ctx) = (client.clone(), self.sender.clone(), self.ctx.clone());
+            let generation = self.generation;
             self.runtime.spawn(async move {
                 let result = client
                     .request(|api| async move { api.notices(None, 0).await })
                     .await
                     .map(|list| list.unread);
-                let _ = sender.send(Event::NoticeCount(client, result));
+                let _ = sender.send(Event::NoticeCount(generation, result));
                 ctx.request_repaint();
             });
             self.ctx.request_repaint_after(interval);
@@ -296,21 +290,22 @@ impl DeviceCenter {
         self.center.detail = Some(device_details::Details {
             id: device.device_id.clone(),
             data: None,
+            pending: false,
         });
-        self.center.load = true;
+        self.center.load = !self.center.catalog.as_ref().is_some_and(|catalog| {
+            catalog.details.get(&device.device_id).is_some_and(|d| d.value.is_ok())
+        });
         self.center.message = None;
         self.error = None;
     }
 
     fn refresh_page(&mut self) {
-        if let Some(id) = self.center.detail.as_ref().map(|d| d.id.clone()) {
+        if let Some(detail) = &mut self.center.detail {
+            let id = detail.id.clone();
+            detail.pending = true;
             self.wallpapers.refresh(&id);
-            self.request_center(move |client| async move {
-                let (details, mut devices) =
-                    tokio::try_join!(client.device_detail(&id), client.list_devices())?;
-                devices.sort();
-                Ok(Update::Detail(id, details, devices))
-            });
+            self.device_command(Command::Detail(id));
+            self.device_command(Command::Refresh);
             return;
         }
         match self.center.page {
@@ -340,11 +335,7 @@ impl DeviceCenter {
                 DeviceTab::Nearby => self.joins.refresh_nearby(),
                 DeviceTab::Recent if client.is_some() => self.refresh_saved(),
                 DeviceTab::Recent => {}
-                DeviceTab::Mine => {
-                    if let Some(client) = client {
-                        self.refresh(client.clone());
-                    }
-                }
+                DeviceTab::Mine => self.device_command(Command::Refresh),
             }
         } else if client.is_some() {
             self.refresh_page();
@@ -353,7 +344,7 @@ impl DeviceCenter {
 
     pub(super) fn finish_account_check(
         &mut self,
-        result: &Result<Option<(Arc<AuthenticatedClient>, DeviceList)>>,
+        result: &Result<Option<Arc<AuthenticatedClient>>>,
     ) {
         self.center.server_origin = None;
         self.center.restore_unreachable = !self.login_open
@@ -368,11 +359,73 @@ impl DeviceCenter {
         }
     }
 
-    pub(super) fn finish_server_check(&mut self, connected: bool) {
-        self.center.reconnecting = false;
-        if connected {
-            self.center.restore_unreachable = false;
+    pub(super) fn update_devices(&mut self, update: DeviceUpdate) {
+        let Some((client, list)) = &mut self.account else {
+            return;
+        };
+        match update {
+            DeviceUpdate::Sync(SyncEvent::Refreshing) => self.center.refreshing = true,
+            DeviceUpdate::Sync(SyncEvent::Devices(mut devices)) => {
+                devices.sort();
+                if let Some(detail) = &mut self.center.detail
+                    && !devices.all().any(|d| d.device_id == detail.id)
+                {
+                    detail.pending = false;
+                    detail.data = None;
+                }
+                *list = Arc::new(devices);
+                self.center.refreshing = false;
+                self.center.list_error = None;
+            }
+            DeviceUpdate::Sync(SyncEvent::Catalog(Ok(catalog))) => {
+                if let Some(detail) = &mut self.center.detail
+                    && catalog.groups.entries().any(|(_, d)| d.device_id == detail.id)
+                {
+                    detail.data = None;
+                    if !detail.pending && !catalog.details.contains_key(&detail.id) {
+                        self.center.load = true;
+                    }
+                }
+                self.center.catalog = Some(Arc::new(catalog));
+                self.center.catalog_error = None;
+            }
+            DeviceUpdate::Sync(SyncEvent::Catalog(Err(error))) => {
+                self.center.catalog_error = Some(error);
+            }
+            DeviceUpdate::Sync(SyncEvent::Detail(id, result)) => {
+                if let Some(detail) = self.center.detail.as_mut().filter(|d| d.id == id) {
+                    detail.pending = false;
+                    // Friends' devices aren't members of the account catalog.
+                    detail.data = Some(result);
+                }
+            }
+            DeviceUpdate::ListFailed(error) => {
+                self.center.refreshing = false;
+                self.center.list_error = Some(error);
+            }
+            DeviceUpdate::Presence(state) => {
+                if matches!(state, PresenceState::Online) {
+                    self.center.presence_error = None;
+                }
+                self.center.presence = Some(state);
+            }
+            DeviceUpdate::Warning(message) => self.center.presence_error = Some(message),
+            DeviceUpdate::Ended(message) => {
+                let client = client.clone();
+                self.end_account(client, Some(message));
+            }
         }
+    }
+
+    fn device_status(&self, device: &DeviceInfo) -> device_status::DeviceStatus {
+        let viewer = self.viewers.activity(&device.device_id);
+        device_status::resolve(
+            device,
+            self.account.as_ref().map(|(_, list)| list.current_device.device_id.as_str()),
+            viewer.map(|(playing, _)| playing),
+            viewer.is_some_and(|(_, closing)| closing),
+            self.center.power_pending.as_ref() == Some(&device.device_id),
+        )
     }
 
     fn status_bar(&mut self, root: &mut egui::Ui, client: Option<&Arc<AuthenticatedClient>>) {
@@ -394,14 +447,20 @@ impl DeviceCenter {
         let unreachable = client.map_or(self.center.restore_unreachable, |client| {
             client.server_unreachable()
         });
-        let checking = self.center.reconnecting || self.login_status.is_some();
+        let checking = self.login_status.is_some()
+            || (client.is_some() && !unreachable && matches!(
+                self.center.presence,
+                None | Some(PresenceState::Connecting | PresenceState::Reconnecting)
+            ));
         let text = &t().center;
         let (label, color) = if checking {
             (text.status_connecting, theme::ACCENT)
         } else if unreachable {
             (text.status_unreachable, theme::AMBER)
-        } else if client.is_some_and(|client| client.is_active()) {
+        } else if matches!(self.center.presence, Some(PresenceState::Online)) {
             (text.status_online, theme::GREEN)
+        } else if client.is_some() {
+            (t().common.offline, theme::MUTED)
         } else if origin.is_some() {
             (t().common.signed_out, theme::MUTED)
         } else {
@@ -424,9 +483,9 @@ impl DeviceCenter {
                             .add_enabled(!self.busy, egui::Link::new(text.reconnect_now))
                             .clicked()
                         {
-                            if let Some(client) = client {
-                                self.center.reconnecting = true;
-                                self.refresh(client.clone());
+                            if client.is_some() {
+                                farwing_client_core::session::reconnect::now();
+                                self.device_command(Command::Refresh);
                             } else {
                                 self.account(None);
                             }
@@ -470,6 +529,10 @@ impl DeviceCenter {
         let client = account.as_ref().map(|(client, _)| client);
         if let Some(client) = client {
             self.check_notices(client);
+            // Input ownership and background transfers can change without a device push.
+            if matches!(self.center.page, Page::Devices | Page::Friends) || self.center.detail.is_some() {
+                root.ctx().request_repaint_after(Duration::from_millis(250));
+            }
         }
         let text = t();
         self.status_bar(root, client);
@@ -525,7 +588,7 @@ impl DeviceCenter {
                         self.center.page.title()
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.busy {
+                        if self.busy || self.center.refreshing || self.center.detail.as_ref().is_some_and(|d| d.pending) {
                             ui.spinner();
                         }
                         let local_refresh = !is_details
@@ -565,6 +628,12 @@ impl DeviceCenter {
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(theme::RED, error);
+                }
+                if let Some(error) = self.center.list_error.as_ref()
+                    .or(self.center.catalog_error.as_ref())
+                    .or(self.center.presence_error.as_ref())
+                {
+                    ui.colored_label(theme::AMBER, error);
                 }
                 if let Some(message) = &self.center.message {
                     ui.colored_label(theme::GREEN, message);
@@ -783,7 +852,8 @@ impl DeviceCenter {
     ) {
         device_list::toolbar(ui, &mut self.center.search, |_| {});
         let query = self.center.search.trim().to_lowercase();
-        let groups = DeviceGroups::from_list(devices);
+        let catalog = self.center.catalog.clone();
+        let groups = groups(catalog.as_deref(), devices);
         let current = &devices.current_device;
         let mut any = false;
         for (title, rows, exclude_current) in [
@@ -864,14 +934,8 @@ impl DeviceCenter {
                     title: alias(device),
                     tile: device_list::Tile::of(texture.as_ref(), device.platform),
                     status: (!local).then(|| {
-                        (
-                            device.status_label(),
-                            if device.is_connected() {
-                                theme::GREEN
-                            } else {
-                                theme::MUTED
-                            },
-                        )
+                        let status = self.device_status(device);
+                        (status.label(), status.color())
                     }),
                     chips: &[],
                     extra_badges: None,

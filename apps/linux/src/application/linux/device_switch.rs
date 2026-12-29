@@ -1,27 +1,55 @@
-use super::{Event, viewers::account_viewport};
-use crate::account::api::{DeviceList, device_id_text};
+use super::{center, device_status};
+use crate::account::api::{DeviceInfo, DeviceList, device_id_text};
 use crate::i18n::t;
 use crate::ui::{controls, theme};
-use egui::ViewportId;
-use std::sync::mpsc;
+use farwing_client_core::session::controller::viewing::{SwitchRequest, ViewerTarget};
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+pub(super) struct Picker {
+    pub current: String,
+    pub requests: Option<mpsc::Sender<SwitchRequest>>,
+    pub open: Option<ViewerTarget>,
+    pub switching: bool,
+    pub error: Option<String>,
+}
+
+impl Picker {
+    fn select(&mut self, device: &DeviceInfo) {
+        self.switching = true;
+        let target = ViewerTarget {
+            device_id: device.device_id.clone(),
+            alias: device.alias.clone(),
+        };
+        if let Some(requests) = &self.requests {
+            let request = SwitchRequest {
+                from: self.current.clone(),
+                target,
+            };
+            if requests.try_send(request).is_err() {
+                self.switching = false;
+                self.error = Some(t().session.connection_ended.into());
+            }
+        } else {
+            // A direct owner has no server account. Only the signed-in center
+            // can open an account window alongside that direct connection.
+            self.open = Some(target);
+        }
+    }
+}
 
 pub(super) fn show(
     ui: &mut egui::Ui,
     devices: &DeviceList,
-    events: &mpsc::Sender<Event>,
-    parent: ViewportId,
-    source: ViewportId,
-    busy: bool,
+    picker: &mut Picker,
+    refreshing: bool,
+    refresh: impl Fn(),
 ) {
     let ctx = ui.ctx().clone();
-    let send = |event| {
-        if events.send(event).is_ok() {
-            ctx.request_repaint_of(parent);
-        }
-    };
+    let busy = refreshing || picker.switching;
     let button = controls::viewer_device_button(ui, t().controls.switch_device);
     if button.clicked() && !busy {
-        send(Event::RefreshDevices);
+        refresh();
     }
     egui::Popup::menu(&button)
         .width(theme::DEVICE_MENU_WIDTH)
@@ -29,16 +57,18 @@ pub(super) fn show(
         .show(|ui| {
             ui.set_width(theme::DEVICE_MENU_WIDTH);
             if controls::device_menu_header(ui, busy) {
-                send(Event::RefreshDevices);
+                refresh();
             }
-            let online = devices.devices.iter().chain(&devices.shared).filter(|device| {
-                device.device_id != devices.current_device.device_id
-                    && device.is_connected()
-                    && device.controlled_support
-                    && device.controllable
-                    && device.platform.is_desktop()
-                    && devices.with_capability(&device.device_id, farwing_protocol::caps::VIEW).is_ok()
-            });
+            let controller = &devices.current_device.device_id;
+            let online = devices
+                .devices
+                .iter()
+                .chain(&devices.shared)
+                .filter(|device| {
+                    &device.device_id != controller
+                        && device.is_connected()
+                        && center::can_view(device)
+                });
             let height = theme::DEVICE_MENU_ROW_HEIGHT;
             let gap = theme::DEVICE_MENU_ROW_GAP;
             let rows = online.clone().count();
@@ -58,15 +88,24 @@ pub(super) fn show(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = gap;
                     for device in online {
-                        let current = account_viewport(&device.device_id) == source;
-                        let response = ui.push_id(&device.device_id, |ui| {
-                            controls::device_menu_row(
-                                ui, super::center::alias(device), &device_id_text(&device.device_id),
-                                device.status_label(), theme::GREEN, current, !busy && !current,
-                            )
-                        }).inner;
+                        let current = device.device_id == picker.current;
+                        let status = device_status::connection_status(device, controller);
+                        let response = ui
+                            .push_id(&device.device_id, |ui| {
+                                controls::device_menu_row(
+                                    ui,
+                                    center::alias(device),
+                                    &device_id_text(&device.device_id),
+                                    status.label(),
+                                    status.color(),
+                                    current,
+                                    !busy && !current,
+                                )
+                            })
+                            .inner;
                         if response.clicked() {
-                            send(Event::SwitchDevice { source, device_id: device.device_id.clone() });
+                            picker.select(device);
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
                             ui.close();
                         }
                     }

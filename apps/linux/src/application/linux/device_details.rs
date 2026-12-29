@@ -1,11 +1,15 @@
 use super::*;
-use crate::account::{api::DetailRow, power::PowerAction};
+use crate::account::{
+    api::{DetailRow, DeviceDetail},
+    power::PowerAction,
+};
 use crate::media::ConnectionMediaOptions;
 use farwing_protocol::caps;
 
 pub(super) struct Details {
     pub id: String,
-    pub data: Option<DeviceDetail>,
+    pub data: Option<Result<DeviceDetail, String>>,
+    pub pending: bool,
 }
 
 impl DeviceCenter {
@@ -22,6 +26,9 @@ impl DeviceCenter {
             device_list::empty(ui, &(t().center.device_not_found)(&detail.id));
             return;
         };
+        let status = self.device_status(device);
+        let cached = self.center.catalog.as_ref().and_then(|c| c.details.get(&detail.id));
+        let data = cached.map(|d| &d.value).or(detail.data.as_ref());
         let current = device.device_id == devices.current_device.device_id;
         let owned = !device.is_shared();
         let text = t();
@@ -33,11 +40,8 @@ impl DeviceCenter {
             ui.set_width(ui.available_width());
             ui.heading(alias(device));
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{} · {}",
-                    platform_label(device.platform),
-                    device.status_label()
-                ));
+                ui.label(platform_label(device.platform));
+                ui.colored_label(status.color(), status.label());
                 if ui
                     .add(controls::secondary(text.center.copy_device_id))
                     .clicked()
@@ -140,24 +144,30 @@ impl DeviceCenter {
         device_list::heading(ui, text.center.device_info, None, true, |_| {});
         controls::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(data) = &detail.data {
+            if let Some(error) = cached.and_then(|d| d.refresh_error.as_ref()) {
+                ui.colored_label(theme::AMBER, error);
+            }
+            if let Some(Ok(data)) = data {
                 egui::Grid::new("linux-device-specs")
                     .num_columns(2)
                     .striped(true)
                     .show(ui, |ui| {
                         for (key, value) in &data.details {
                             ui.label(RichText::new(key.label()).color(theme::MUTED));
-                            if *key == DetailRow::DeviceId {
-                                ui.monospace(device_id_text(value));
-                            } else {
-                                ui.add(egui::Label::new(value).wrap().selectable(true));
-                            }
+                            match key {
+                                DetailRow::DeviceId => ui.monospace(device_id_text(value)),
+                                DetailRow::Status => ui.colored_label(status.color(), status.label()),
+                                DetailRow::Name => ui.label(alias(device)),
+                                _ => ui.add(egui::Label::new(value).wrap().selectable(true)),
+                            };
                             ui.end_row();
                         }
                     });
             } else {
                 ui.label(device_id_text(&device.device_id));
-                if self.busy {
+                if let Some(Err(error)) = data {
+                    ui.colored_label(theme::AMBER, error);
+                } else if detail.pending {
                     ui.label(text.center.refreshing);
                 }
             }
@@ -296,7 +306,10 @@ impl DeviceCenter {
                             .hint_text(text.center.device_name),
                     );
                     if device.device_id == devices.current_device.device_id {
-                        let suggested = client.suggested_device_name();
+                        let suggested = self.center.catalog.as_ref().map_or_else(
+                            || client.suggested_device_name(),
+                            |catalog| catalog.suggested_name.clone(),
+                        );
                         if !suggested.is_empty()
                             && ui
                                 .add(controls::secondary(&(text.center.use_short_name)(
@@ -352,7 +365,7 @@ impl DeviceCenter {
                     ui.label(format!(
                         "{} · {}",
                         device.platform_label(),
-                        device.status_label()
+                        self.device_status(device).label()
                     ));
                     if *action != PowerAction::Wake {
                         ui.colored_label(theme::AMBER, text.settings.power_warning);
@@ -418,6 +431,7 @@ impl DeviceCenter {
                 })
             }
             (Some(true), Dialog::Power(device, action)) => {
+                self.center.power_pending = Some(device.device_id.clone());
                 self.request_center(move |client| async move {
                     let mut receipt = client.power_owned_device(&device, action, || {}).await?;
                     // The server can route Wake-on-LAN through helpers. This build
