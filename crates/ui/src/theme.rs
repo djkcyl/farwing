@@ -2,6 +2,8 @@
 //! Layout is page-specific; palette, typography and control density live here.
 use egui::{Color32, FontId, Stroke};
 
+pub mod device_center;
+
 pub const BG: Color32 = Color32::from_rgb(22, 26, 33);
 pub const SIDEBAR: Color32 = Color32::from_rgb(16, 20, 26);
 pub const SURFACE: Color32 = Color32::from_rgb(31, 37, 47);

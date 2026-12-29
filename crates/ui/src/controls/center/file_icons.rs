@@ -60,7 +60,7 @@ fn kind(name: &str, entry_type: i32, marker: &str) -> Kind {
     }
 }
 
-pub(crate) fn paint(p: &Painter, rect: Rect, name: &str, entry_type: i32, marker: &str) {
+pub fn paint(p: &Painter, rect: Rect, name: &str, entry_type: i32, marker: &str) {
     let kind = kind(name, entry_type, marker);
     let c = rect.center();
     let color = match kind {

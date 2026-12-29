@@ -25,11 +25,13 @@ pub(crate) fn device_menu_header(ui: &mut egui::Ui, busy: bool) -> bool {
     viewer::device_menu_header(ui, busy, text.switch_device, text.refresh_devices)
 }
 
+#[cfg(windows)]
 pub(crate) fn connection_details_header(ui: &mut egui::Ui, elapsed: &str) -> bool {
     let text = &t().controls;
     viewer::connection_details_header(ui, elapsed, text.connection_details, text.hide_details)
 }
 
+#[cfg(windows)]
 pub(crate) fn screen_tab(
     ui: &mut egui::Ui,
     label: &str,
@@ -50,6 +52,7 @@ pub(crate) fn screen_tab(
     )
 }
 
+#[cfg(windows)]
 pub(crate) fn screen_add(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     viewer::screen_add(ui, enabled, t().controls.add_virtual_screen)
 }

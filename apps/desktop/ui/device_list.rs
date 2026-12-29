@@ -45,7 +45,7 @@ pub(crate) fn known_picture(
 }
 
 /// Computers show their desktop; browsers and phones their system.
-fn has_desktop(platform: farwing_protocol::Platform) -> bool {
+pub(crate) fn has_desktop(platform: farwing_protocol::Platform) -> bool {
     use farwing_protocol::Platform;
     matches!(platform, Platform::Windows | Platform::Macos | Platform::Linux)
 }

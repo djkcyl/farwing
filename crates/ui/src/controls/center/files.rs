@@ -1,9 +1,9 @@
 //! File browser and transfer table primitives share the application's visual language.
-use super::theme;
+use crate::theme::{self, device_center};
 use egui::{Align2, Color32, FontId, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Icon {
+pub enum Icon {
     Back,
     Forward,
     Up,
@@ -19,7 +19,7 @@ pub(crate) enum Icon {
 
 // Fixed slots deliberately do not advance the parent's cursor. A breadcrumb's
 // child layout must never move the adjacent search/refresh buttons.
-pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled: bool) -> Response {
+pub fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled: bool) -> Response {
     let response = ui.interact(
         rect,
         ui.id().with(label),
@@ -50,13 +50,13 @@ pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled:
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ButtonStyle {
+pub enum ButtonStyle {
     Quiet,
     Secondary,
     Primary,
 }
 
-pub(crate) fn button_at(
+pub fn button_at(
     ui: &mut Ui,
     rect: Rect,
     label: &str,
@@ -118,7 +118,7 @@ pub(crate) fn button_at(
     response
 }
 
-pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
+pub fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
     let response = ui.add_enabled(
         enabled,
         egui::Button::new("")
@@ -141,7 +141,7 @@ pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Respo
     response.on_hover_text(label)
 }
 
-pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let c = rect.center();
     let s = Stroke::new(theme::ICON_STROKE, color);
     let line = |a: egui::Vec2, b: egui::Vec2| {
@@ -184,7 +184,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
                 s,
             ));
         }
-        Icon::Close => super::paint_close(p, rect.shrink(6.), color),
+        Icon::Close => crate::controls::paint_close(p, rect.shrink(6.), color),
         Icon::Collapse | Icon::Expand => {
             let d = if matches!(icon, Icon::Collapse) {
                 1.
@@ -207,7 +207,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
     }
 }
 
-pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool) {
+pub fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool) {
     let mut job = egui::text::LayoutJob::simple_singleline(
         value.into(),
         FontId::proportional(theme::SMALL),
@@ -231,7 +231,7 @@ pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool
         );
 }
 
-pub(crate) fn panel(ui: &Ui, rect: Rect, active: bool) {
+pub fn panel(ui: &Ui, rect: Rect, active: bool) {
     ui.painter().rect(
         rect,
         theme::CONTROL_RADIUS,
@@ -248,7 +248,7 @@ pub(crate) fn panel(ui: &Ui, rect: Rect, active: bool) {
     );
 }
 
-pub(crate) fn divider(ui: &mut Ui, rect: Rect, id: egui::Id, vertical: bool) -> Response {
+pub fn divider(ui: &mut Ui, rect: Rect, id: egui::Id, vertical: bool) -> Response {
     let response = ui
         .interact(rect, id, Sense::drag())
         .on_hover_cursor(if vertical {
@@ -268,9 +268,9 @@ pub(crate) fn divider(ui: &mut Ui, rect: Rect, id: egui::Id, vertical: bool) -> 
     response
 }
 
-pub(crate) fn file_columns(rect: Rect) -> [Rect; 3] {
-    let size_x = rect.right() - theme::FILES_SIZE_WIDTH;
-    let date_x = size_x - theme::FILES_DATE_WIDTH;
+pub fn file_columns(rect: Rect) -> [Rect; 3] {
+    let size_x = rect.right() - device_center::FILES_SIZE_WIDTH;
+    let date_x = size_x - device_center::FILES_DATE_WIDTH;
     [
         Rect::from_min_max(rect.min, pos2(date_x, rect.bottom())),
         Rect::from_min_max(pos2(date_x, rect.top()), pos2(size_x, rect.bottom())),
@@ -278,7 +278,7 @@ pub(crate) fn file_columns(rect: Rect) -> [Rect; 3] {
     ]
 }
 
-pub(crate) fn file_row(
+pub fn file_row(
     ui: &mut Ui,
     name: &str,
     modified: &str,
@@ -288,7 +288,7 @@ pub(crate) fn file_row(
     selected: bool,
 ) -> Response {
     let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::FILES_ROW_HEIGHT),
+        vec2(ui.available_width(), device_center::FILES_ROW_HEIGHT),
         Sense::click(),
     );
     if selected || response.hovered() {
@@ -320,12 +320,12 @@ pub(crate) fn file_row(
     response
 }
 
-pub(crate) fn table_heading(ui: &mut Ui, rect: Rect, label: &str, right: bool) -> Response {
+pub fn table_heading(ui: &mut Ui, rect: Rect, label: &str, right: bool) -> Response {
     text(ui, rect.shrink2(vec2(8., 0.)), label, theme::MUTED, right);
     ui.interact(rect, ui.id().with(label), Sense::click())
 }
 
-pub(crate) fn empty(ui: &Ui, rect: Rect, message: &str) {
+pub fn empty(ui: &Ui, rect: Rect, message: &str) {
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
