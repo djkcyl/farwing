@@ -1,7 +1,7 @@
 // The message box (`docs/protocol/chat-design.md` §4.1, §12.1): several
 // lines, @ / : / # completion, emoji, files (picked, pasted, dropped),
 // replying and editing, the length limit.
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useT } from '../../i18n/react';
 import { call, errorText } from '../../lib/api';
 import { sitePath } from '../../lib/base';
@@ -22,8 +22,10 @@ import { dateTime } from '../../lib/format';
 import { Icon } from '../../ui/icons';
 import { IconButton } from '../../ui/kit';
 import { useOverlay } from '../../ui/overlay';
-import { Avatar, displayName } from './parts';
+import { displayName } from '../../lib/chat/presentation';
+import { Avatar } from './parts';
 import { EmojiPicker } from './EmojiPicker';
+import { useExpiryTime } from './useExpiryTime';
 
 interface Upload {
   key: number;
@@ -46,7 +48,8 @@ const drafts = new Map<string, string>();
 
 export interface ComposerHandle {
   addFiles(files: File[]): void;
-  focus(): void;
+  replyTo(message: Message): void;
+  edit(message: Message): void;
 }
 
 function uploadBytes(path: string, file: File, onProgress: (p: number) => void): Promise<Attachment> {
@@ -69,19 +72,17 @@ export const Composer = forwardRef<
     channel: Channel;
     group?: GroupState;
     dm?: Dm;
-    reply?: Message;
-    editing?: Message;
-    onCancel(): void;
-    onEditLast(): void;
   }
->(function Composer({ channel, group, dm, reply, editing, onCancel, onEditLast }, ref) {
+>(function Composer({ channel, group, dm }, ref) {
   const t = useT();
   const state = useChat();
   const { toast } = useOverlay();
   const limits = state.snap?.limits;
   const max = limits?.max_content_chars ?? 4000;
-  const [text, setText] = useState(drafts.get(channel.id) ?? '');
-  const [shownFor, setShownFor] = useState(channel.id);
+  const [draft, setDraft] = useState(() => drafts.get(channel.id) ?? '');
+  const [reply, setReply] = useState<Message>();
+  const [editing, setEditing] = useState<Pick<Message, 'id' | 'content'>>();
+  const text = editing?.content ?? draft;
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [mentionReply, setMentionReply] = useState(true);
   const [picker, setPicker] = useState(false);
@@ -91,29 +92,41 @@ export const Composer = forwardRef<
   const files = useRef<HTMLInputElement>(null);
   const uploadKey = useRef(1);
 
-  // Switching channels keeps each channel's draft.
-  if (shownFor !== channel.id) {
-    drafts.set(shownFor, text);
-    setShownFor(channel.id);
-    setText(drafts.get(channel.id) ?? '');
-    setUploads([]);
+  // Editing a previous message never replaces the unsent channel draft.
+  const setText = (value: string) => {
+    if (editing) {
+      setEditing({ ...editing, content: value });
+      return;
+    }
+    setDraft(value);
+    if (value) drafts.set(channel.id, value);
+    else drafts.delete(channel.id);
+  };
+
+  const cancel = () => {
+    setEditing(undefined);
+    setReply(undefined);
     setSuggest(undefined);
-  }
+  };
+
+  const edit = (message: Message) => {
+    setReply(undefined);
+    setSuggest(undefined);
+    setEditing({ id: message.id, content: message.content });
+    area.current?.focus();
+  };
+
+  const editLast = () => {
+    const me = state.snap?.me.user_id;
+    const last = [...chat.messagesOf(channel.id).list]
+      .reverse()
+      .find((m) => m.author.user_id === me && !m.deleted && !m.sending);
+    if (last) edit(last);
+  };
 
   useEffect(() => {
     void emojiIndex().then(setEmoji);
   }, []);
-
-  useEffect(() => {
-    if (editing) {
-      setText(editing.content);
-      area.current?.focus();
-    }
-  }, [editing]);
-
-  useEffect(() => {
-    if (reply) area.current?.focus();
-  }, [reply]);
 
   // Grow with the text, up to half the window.
   useEffect(() => {
@@ -126,7 +139,9 @@ export const Composer = forwardRef<
   const canSend = has(channel.permissions, PERM.SEND);
   const canAttach = has(channel.permissions, PERM.ATTACH);
   const mentionAll = has(channel.permissions, PERM.MENTION_ALL);
-  const muted = group?.me.muted_until && group.me.muted_until * 1000 > Date.now() ? group.me.muted_until : null;
+  const until = group?.me.muted_until;
+  const now = useExpiryTime([until]);
+  const muted = until && until * 1000 > now ? until : null;
   const chars = Array.from(text).length;
   const uploading = uploads.some((u) => !u.done && !u.error);
 
@@ -160,7 +175,16 @@ export const Composer = forwardRef<
     }
   };
 
-  useImperativeHandle(ref, () => ({ addFiles, focus: () => area.current?.focus() }));
+  useImperativeHandle(ref, () => ({
+    addFiles,
+    edit,
+    replyTo(message) {
+      setEditing(undefined);
+      setSuggest(undefined);
+      setReply(message);
+      area.current?.focus();
+    },
+  }));
 
   const members = group ? state.members[group.group.id] : undefined;
 
@@ -250,8 +274,7 @@ export const Composer = forwardRef<
       if (!content || chars > max) return;
       try {
         await call('PATCH', `/api/v2/chat/messages/${editing.id}`, { content });
-        setText('');
-        onCancel();
+        setEditing(undefined);
       } catch (e) {
         toast(errorText(e), 'red');
       }
@@ -260,10 +283,9 @@ export const Composer = forwardRef<
     const attachments = uploads.filter((u) => u.done).map((u) => u.done!.id);
     if ((!content && !attachments.length) || chars > max) return;
     setText('');
-    drafts.delete(channel.id);
     setUploads([]);
     const replyTo = reply;
-    onCancel();
+    cancel();
     try {
       await chat.send(channel.id, content, { reply: replyTo, mentionReply, attachments });
     } catch (e) {
@@ -313,14 +335,7 @@ export const Composer = forwardRef<
               @ {t.chat.composer.mention}
             </button>
           )}
-          <IconButton
-            icon="close"
-            label={t.common.cancel}
-            onClick={() => {
-              if (editing) setText('');
-              onCancel();
-            }}
-          />
+          <IconButton icon="close" label={t.common.cancel} onClick={cancel} />
         </div>
       )}
       {uploads.length > 0 && (
@@ -400,10 +415,9 @@ export const Composer = forwardRef<
               e.preventDefault();
               void submit();
             } else if (e.key === 'Escape' && (reply || editing)) {
-              if (editing) setText('');
-              onCancel();
+              cancel();
             } else if (e.key === 'ArrowUp' && !text && !editing) {
-              onEditLast();
+              editLast();
             }
           }}
         />
@@ -463,12 +477,9 @@ export const Composer = forwardRef<
 function Typing({ channel }: { channel: string }) {
   const t = useT();
   const state = useChat();
-  const names = useMemo(() => {
-    const users = Object.keys(state.typing[channel] ?? {}).filter((u) => u !== state.snap?.me.user_id);
-    const where = chat.channel(channel);
-    const n = chat.names(where?.group);
-    return users.map((u) => n.user(u));
-  }, [state.typing, channel, state.snap?.me.user_id]);
+  const users = Object.keys(state.typing[channel] ?? {}).filter((u) => u !== state.snap?.me.user_id);
+  const namesForChannel = chat.names(chat.channel(channel)?.group);
+  const names = users.map((u) => namesForChannel.user(u));
   const text =
     names.length === 0
       ? ''

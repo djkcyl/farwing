@@ -2,8 +2,9 @@
 // inviting, the user's chat settings, the image viewer, pins and search.
 import { useEffect, useState } from 'react';
 import { useT } from '../../i18n/react';
-import { call, errorText, signedRaw } from '../../lib/api';
+import { call, errorText, uploadSigned } from '../../lib/api';
 import { navigate } from '../../lib/router';
+import { useApi } from '../../lib/useApi';
 import { chat, useChat } from '../../lib/chat/store';
 import type {
   Attachment,
@@ -23,7 +24,8 @@ type FriendList = { friends: Friend[] };
 import { Icon } from '../../ui/icons';
 import { Button, Checkbox, Copy, Empty, Field, IconButton, Input, Loading, Select, Switch, Tabs } from '../../ui/kit';
 import { Dialog, useOverlay } from '../../ui/overlay';
-import { Avatar, displayName, GroupIcon, Rich, timeText } from './parts';
+import { displayName, inviteLink, timeText } from '../../lib/chat/presentation';
+import { Avatar, GroupIcon, Rich } from './parts';
 import { VoiceSettingsPanel } from './Voice';
 
 export function CreateGroup({ open, onClose }: { open: boolean; onClose(): void }) {
@@ -83,7 +85,7 @@ export function CreateGroup({ open, onClose }: { open: boolean; onClose(): void 
 }
 
 /// The code in an invite link (`…/chat/invite/<code>`) or the code itself.
-export function inviteCode(text: string): string {
+function inviteCode(text: string): string {
   const v = text.trim();
   const m = v.match(/\/chat\/invite\/([A-Za-z0-9]+)/);
   return m ? m[1] : v;
@@ -103,33 +105,20 @@ async function joined(
   }
 }
 
-export function JoinGroup({ open, onClose, initial }: { open: boolean; onClose(): void; initial?: string }) {
+export function JoinGroup({ onClose, initial }: { onClose(): void; initial?: string }) {
   const t = useT();
   const { toast } = useOverlay();
   const [text, setText] = useState(initial ?? '');
-  const [preview, setPreview] = useState<InvitePreview>();
   const [busy, setBusy] = useState(false);
   const code = inviteCode(text);
-  useEffect(() => {
-    if (initial) setText(initial);
-  }, [initial]);
-  useEffect(() => {
-    setPreview(undefined);
-    if (!/^[A-Za-z0-9]{10}$/.test(code)) return;
-    let stale = false;
-    call<InvitePreview>('GET', `/api/v2/chat/invites/${code}`)
-      .then((p) => !stale && setPreview(p))
-      .catch(() => undefined);
-    return () => {
-      stale = true;
-    };
-  }, [code]);
+  const { data: preview } = useApi<InvitePreview>(
+    /^[A-Za-z0-9]{10}$/.test(code) ? `/api/v2/chat/invites/${code}` : null,
+  );
   const submit = async () => {
     setBusy(true);
     try {
       await joined(await call<JoinOutcome>('POST', `/api/v2/chat/invites/${code}/join`), toast, t.chat.join.pending);
       onClose();
-      setText('');
     } catch (e) {
       toast(errorText(e), 'red');
     } finally {
@@ -138,7 +127,7 @@ export function JoinGroup({ open, onClose, initial }: { open: boolean; onClose()
   };
   return (
     <Dialog
-      open={open}
+      open
       title={t.chat.join.title}
       onClose={onClose}
       footer={
@@ -270,27 +259,18 @@ const DURATIONS: [string, number | null][] = [
   ['never', null],
 ];
 
-export function inviteLink(code: string): string {
-  return `${location.origin}${new URL(document.baseURI).pathname.replace(/\/$/, '')}/chat/invite/${code}`;
-}
-
-export function InviteDialog({ group, open, onClose }: { group: GroupState; open: boolean; onClose(): void }) {
+export function InviteDialog({ group, onClose }: { group: GroupState; onClose(): void }) {
   const t = useT();
   const { toast } = useOverlay();
   const [uses, setUses] = useState<number>(0);
   const [expires, setExpires] = useState<string>('d7');
   const [made, setMade] = useState<Invite>();
-  const [friends, setFriends] = useState<FriendList>();
+  const { data: friends } = useApi<FriendList>('/api/v2/friends');
   const [sent, setSent] = useState<Set<string>>(new Set());
   const members = useChat().members[group.group.id];
   useEffect(() => {
-    if (!open) return;
-    setMade(undefined);
-    call<FriendList>('GET', '/api/v2/friends')
-      .then(setFriends)
-      .catch(() => undefined);
     if (!members) void chat.loadMembers(group.group.id);
-  }, [open, group.group.id, members]);
+  }, [group.group.id, members]);
   const create = async () => {
     try {
       const seconds = DURATIONS.find(([k]) => k === expires)?.[1] ?? null;
@@ -306,7 +286,7 @@ export function InviteDialog({ group, open, onClose }: { group: GroupState; open
   };
   const inGroup = new Set(members?.map((m) => m.user.user_id));
   return (
-    <Dialog open={open} title={`${t.chat.invite.title} · ${group.group.name}`} onClose={onClose}>
+    <Dialog open title={`${t.chat.invite.title} · ${group.group.name}`} onClose={onClose}>
       <div className="stack">
         <div className="row gap wrap">
           <Field label={t.chat.invite.maxUses}>
@@ -370,31 +350,31 @@ export function InviteDialog({ group, open, onClose }: { group: GroupState; open
   );
 }
 
-export function ChatSettings({ open, onClose }: { open: boolean; onClose(): void }) {
+export function ChatSettings({ onClose }: { onClose(): void }) {
   const t = useT();
   const state = useChat();
   const { toast } = useOverlay();
-  const [prefs, setPrefs] = useState<Prefs>();
+  const [pending, setPending] = useState<Prefs>();
   const [permission, setPermission] = useState(
     typeof Notification === 'undefined' ? 'denied' : Notification.permission,
   );
   const [tab, setTab] = useState<'chat' | 'voice'>('chat');
-  useEffect(() => {
-    if (open && state.snap) setPrefs(state.snap.prefs);
-  }, [open, state.snap]);
-  if (!state.snap || !prefs) return null;
+  if (!state.snap) return null;
+  const prefs = pending ?? state.snap.prefs;
   const save = async (next: Prefs) => {
-    setPrefs(next);
+    setPending(next);
     try {
       await chat.savePrefs(next);
     } catch (e) {
       toast(errorText(e), 'red');
+    } finally {
+      setPending((current) => (current === next ? undefined : current));
     }
   };
   const status = state.snap.status;
   const me = state.snap.me;
   return (
-    <Dialog open={open} title={t.chat.me.title} onClose={onClose}>
+    <Dialog open title={t.chat.me.title} onClose={onClose}>
       <Tabs<'chat' | 'voice'>
         items={[
           { id: 'chat', label: t.chat.me.title },
@@ -492,22 +472,14 @@ export function ChatSettings({ open, onClose }: { open: boolean; onClose(): void
   );
 }
 
-/// A signed upload of raw bytes (an avatar or a group icon).
-export async function uploadSigned(path: string, file: File) {
-  await signedRaw('PUT', path, new Uint8Array(await file.arrayBuffer()));
-}
-
-export function ImageViewer({ a, onClose }: { a?: Attachment; onClose(): void }) {
+export function ImageViewer({ a, onClose }: { a: Attachment; onClose(): void }) {
   const t = useT();
   const [zoom, setZoom] = useState(1);
   useEffect(() => {
-    setZoom(1);
-    if (!a) return;
     const key = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [a, onClose]);
-  if (!a) return null;
+  }, [onClose]);
   const full = chat.media(`/media/attachments/${a.id}/${encodeURIComponent(a.name)}`);
   const download = chat.media(`/media/attachments/${a.id}/${encodeURIComponent(a.name)}?download=1`);
   return (

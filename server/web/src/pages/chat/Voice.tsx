@@ -22,7 +22,8 @@ import { Mic, testMicrophone, useVoice, voice, type TrackRef, type VoiceSettings
 import { Icon } from '../../ui/icons';
 import { Button, Field, IconButton, Loading, Segmented, Select, Slider, Switch } from '../../ui/kit';
 import { useOverlay } from '../../ui/overlay';
-import { Avatar, displayName } from './parts';
+import { displayName } from '../../lib/chat/presentation';
+import { Avatar } from './parts';
 
 /// The people in voice channel `channel`; those this browser hears light up.
 export function VoicePeople({
@@ -170,9 +171,15 @@ export function CallButton({ dm }: { dm: Dm }) {
   return <IconButton icon="phone" label={t.chat.voice.call} onClick={() => void voice.startCall(dm.channel.id)} />;
 }
 
-function clock(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+function CallDuration({ start }: { start: number | null }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (start === null) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [start]);
+  const seconds = Math.max(0, Math.floor((now - (start ?? now)) / 1000));
+  return String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
 }
 
 /// Under a direct message's header while it has a call.
@@ -180,14 +187,8 @@ export function CallBar({ dm }: { dm: Dm }) {
   const t = useT();
   const state = useChat();
   const v = useVoice();
-  const [, tick] = useState(0);
   const c = callOf(dm.channel.id, state.snap?.calls);
   const here = !!c && v.my?.call === c.id;
-  useEffect(() => {
-    if (!here) return;
-    const timer = window.setInterval(() => tick((n) => n + 1), 1000);
-    return () => window.clearInterval(timer);
-  }, [here]);
   if (!c) return null;
   const me = state.snap?.me.user_id;
   const calling = c.state === 'ringing' && c.caller.user_id === me;
@@ -197,12 +198,20 @@ export function CallBar({ dm }: { dm: Dm }) {
     : ringing
       ? [t.chat.voice.incoming(displayName(c.caller)), 'amber']
       : here
-        ? [`${t.chat.voice.inCall} · ${clock(Date.now() - (c.answered_at ?? Date.now()))}`, 'green']
+        ? [t.chat.voice.inCall, 'green']
         : [t.chat.voice.elsewhere, 'muted'];
   return (
     <div className="chat-callbar">
       <Icon name="phone" size={16} className={tone} />
-      <b className={tone}>{text}</b>
+      <b className={tone}>
+        {text}
+        {here && c.state !== 'ringing' && (
+          <>
+            {' '}
+            · <CallDuration key={c.id} start={c.answered_at} />
+          </>
+        )}
+      </b>
       <span className="grow" />
       {here || calling ? (
         <>

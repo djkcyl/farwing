@@ -14,7 +14,6 @@ import {
   type Dm,
   type GroupState,
   type JoinOutcome,
-  type Message,
 } from '../../lib/chat/types';
 import type { DeviceList } from '../../lib/types';
 import { useApi } from '../../lib/useApi';
@@ -33,10 +32,11 @@ import {
   PinsPanel,
   SearchPanel,
 } from './Dialogs';
-import { GroupSettings, NotifyMenu, orderChannels } from './GroupSettings';
+import { GroupSettings, NotifyMenu } from './GroupSettings';
 import { MemberList, UserCard } from './Members';
 import { MessageList } from './Messages';
-import { Avatar, displayName, GroupIcon, LinkGuard } from './parts';
+import { displayName, orderChannels } from '../../lib/chat/presentation';
+import { Avatar, GroupIcon, LinkGuard } from './parts';
 import {
   CallBar,
   CallButton,
@@ -70,11 +70,9 @@ export default function ChatPage({ params }: { params: Record<string, string> })
   const t = useT();
   const state = useChat();
   const snap = state.snap;
-  const [dialog, setDialog] = useState<'create' | 'join' | 'discover' | 'me' | 'settings' | 'invite'>();
+  const [selectedDialog, setDialog] = useState<'create' | 'join' | 'discover' | 'me' | 'settings' | 'invite'>();
   const [panel, setPanel] = useState<'search' | 'pins'>();
   const [members, setMembers] = useState(() => localStorage.getItem('farwing.chat.members') !== '0');
-  const [reply, setReply] = useState<Message>();
-  const [editing, setEditing] = useState<Message>();
   const [card, setCard] = useState<{
     user: string;
     anchor: HTMLElement;
@@ -85,6 +83,7 @@ export default function ChatPage({ params }: { params: Record<string, string> })
   const [notifyOpen, setNotifyOpen] = useState(false);
   const composer = useRef<ComposerHandle>(null);
   const inviteCode = params.code;
+  const dialog = inviteCode ? 'join' : selectedDialog;
   const { path } = useLocation();
   const dmView = params.group === undefined;
 
@@ -111,17 +110,13 @@ export default function ChatPage({ params }: { params: Record<string, string> })
     }
   }, [snap, path, params.group, params.channel, group, inviteCode]);
 
+  const groupId = group?.group.id;
+  const channelId = channel?.id;
   useEffect(() => {
-    if (group && channel) remember(group.group.id, channel.id);
-    chat.setFocus(channel?.id);
-    setReply(undefined);
-    setEditing(undefined);
+    if (groupId && channelId) remember(groupId, channelId);
+    chat.setFocus(channelId);
     return () => chat.setFocus(undefined);
-  }, [group, channel]);
-
-  useEffect(() => {
-    if (inviteCode) setDialog('join');
-  }, [inviteCode]);
+  }, [groupId, channelId]);
 
   // Jumps from replies (inside the list) and from search results.
   useEffect(() => {
@@ -145,15 +140,6 @@ export default function ChatPage({ params }: { params: Record<string, string> })
   }, [toast, t]);
 
   const onUser = useCallback((user: string, anchor: HTMLElement) => setCard({ user, anchor }), []);
-
-  const editLast = () => {
-    if (!channel) return;
-    const me = snap?.me.user_id;
-    const last = [...chat.messagesOf(channel.id).list]
-      .reverse()
-      .find((m) => m.author.user_id === me && !m.deleted && !m.sending);
-    if (last) setEditing(last);
-  };
 
   const onDrop = (e: DragEvent) => {
     if (!e.dataTransfer.files.length) return;
@@ -277,21 +263,12 @@ export default function ChatPage({ params }: { params: Record<string, string> })
                   group={group}
                   dm={dm}
                   jumpTo={jumpTo}
-                  onReply={(m) => (setEditing(undefined), setReply(m))}
-                  onEdit={(m) => (setReply(undefined), setEditing(m))}
+                  onReply={(m) => composer.current?.replyTo(m)}
+                  onEdit={(m) => composer.current?.edit(m)}
                   onUser={onUser}
                   onImage={setImage}
                 />
-                <Composer
-                  ref={composer}
-                  channel={channel}
-                  group={group}
-                  dm={dm}
-                  reply={reply}
-                  editing={editing}
-                  onCancel={() => (setReply(undefined), setEditing(undefined))}
-                  onEditLast={editLast}
-                />
+                <Composer key={channel.id} ref={composer} channel={channel} group={group} dm={dm} />
               </div>
               {panel === 'pins' && (
                 <PinsPanel
@@ -329,18 +306,22 @@ export default function ChatPage({ params }: { params: Record<string, string> })
         )}
       </main>
       <CreateGroup open={dialog === 'create'} onClose={() => setDialog(undefined)} />
-      <JoinGroup
-        open={dialog === 'join'}
-        initial={inviteCode}
-        onClose={() => {
-          setDialog(undefined);
-          if (inviteCode) navigate('/chat', true);
-        }}
-      />
+      {dialog === 'join' && (
+        <JoinGroup
+          key={inviteCode}
+          initial={inviteCode}
+          onClose={() => {
+            setDialog(undefined);
+            if (inviteCode) navigate('/chat', true);
+          }}
+        />
+      )}
       <Discover open={dialog === 'discover'} onClose={() => setDialog(undefined)} />
-      <ChatSettings open={dialog === 'me'} onClose={() => setDialog(undefined)} />
+      {dialog === 'me' && <ChatSettings onClose={() => setDialog(undefined)} />}
       {group && <GroupSettings group={group} open={dialog === 'settings'} onClose={() => setDialog(undefined)} />}
-      {group && <InviteDialog group={group} open={dialog === 'invite'} onClose={() => setDialog(undefined)} />}
+      {group && dialog === 'invite' && (
+        <InviteDialog key={group.group.id} group={group} onClose={() => setDialog(undefined)} />
+      )}
       {card && (
         <UserCard userId={card.user} anchor={card.anchor} group={group} onClose={() => setCard(undefined)}>
           {card.voice && (
@@ -352,7 +333,7 @@ export default function ChatPage({ params }: { params: Record<string, string> })
           )}
         </UserCard>
       )}
-      <ImageViewer a={image} onClose={() => setImage(undefined)} />
+      {image && <ImageViewer key={image.id} a={image} onClose={() => setImage(undefined)} />}
       <LinkGuard />
     </div>
   );

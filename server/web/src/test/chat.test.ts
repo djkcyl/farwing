@@ -1,7 +1,45 @@
 import { describe, expect, it } from 'vitest';
 import { emojiKey, onlyEmoji, pieces, searchEmoji, withTone, type EmojiEntry } from '../lib/chat/emoji';
 import { parse, parseInline } from '../lib/chat/markdown';
-import { idAfter, idCmp } from '../lib/chat/types';
+import { displayName, orderChannels } from '../lib/chat/presentation';
+import { idAfter, idCmp, type Channel } from '../lib/chat/types';
+
+describe('chat presentation', () => {
+  it('keeps uncategorized and hidden-parent channels when grouping the sidebar', () => {
+    const base: Channel = {
+      id: '1',
+      group_id: 'g',
+      name: 'general',
+      kind: 'text',
+      parent_id: null,
+      topic: '',
+      position: 1,
+      slow_mode_s: 0,
+      voice_bitrate: 0,
+      voice_limit: 0,
+      voice_compat: false,
+      overwrites: [],
+      permissions: 0,
+      last_message_id: null,
+    };
+    const channels: Channel[] = [
+      { ...base, id: '5', parent_id: 'hidden' },
+      { ...base, id: '4', parent_id: '2', position: 2 },
+      { ...base, id: '2', kind: 'category' },
+      { ...base, id: '3', parent_id: '2' },
+      base,
+    ];
+    expect(orderChannels(channels).map((c) => c.id)).toEqual(['1', '2', '3', '4', '5']);
+    expect(channels[0].id).toBe('5');
+  });
+
+  it('uses a member nickname before the account name', () => {
+    const user = { user_id: '1', username: 'account', nickname: 'personal', gone: false, avatar: '' };
+    expect(displayName(user, 'member')).toBe('member');
+    expect(displayName(user)).toBe('personal');
+    expect(displayName({ ...user, nickname: '' })).toBe('account');
+  });
+});
 
 describe('chat markdown', () => {
   it('reads the inline subset', () => {

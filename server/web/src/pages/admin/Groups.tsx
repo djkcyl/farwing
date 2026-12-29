@@ -10,7 +10,8 @@ import type { AccountSummary } from '../../lib/types';
 import { useApi } from '../../lib/useApi';
 import { Alert, Badge, Button, Card, Empty, Field, Input, Loading, PageHeader, SearchBox, Select } from '../../ui/kit';
 import { Dialog, useOverlay } from '../../ui/overlay';
-import { displayName, GroupIcon } from '../chat/parts';
+import { displayName } from '../../lib/chat/presentation';
+import { GroupIcon } from '../chat/parts';
 import { AuditList } from '../chat/GroupSettings';
 
 interface AdminGroup {

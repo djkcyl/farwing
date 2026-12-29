@@ -4,7 +4,7 @@
 // host events and automatic recovery; within the granted capabilities,
 // keyboard and mouse control (special keys, pointer lock, touch), the text
 // clipboard, files and the microphone.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { t as messagesNow, type Messages } from '../i18n';
 import { useT } from '../i18n/react';
 import { argbCss, type AnnotationState } from '../lib/annotation';
@@ -38,7 +38,7 @@ import {
   WIRE_CODEC,
 } from '../lib/viewer';
 import { FilesPanel, TransferList } from './FilesPanel';
-import { CameraMenu, orientationStyle } from './CameraMenu';
+import { CameraMenu } from './CameraMenu';
 import { Menu, MenuItem } from './ViewerMenu';
 import { Icon, type IconName } from './icons';
 import { Button, Spinner } from './kit';
@@ -172,6 +172,23 @@ function hostEventText(e: HostEvent): string {
     default:
       return m.changed;
   }
+}
+
+/// How a camera's picture is turned: mirrored, then rotated clockwise. A
+/// quarter turn swaps the element's sides within its container (which is a
+/// size container: `cqw`, `cqh`).
+function orientationStyle(mirror: boolean, quarterTurns: number): CSSProperties | undefined {
+  if (!mirror && !quarterTurns) return undefined;
+  const turn = `rotate(${quarterTurns * 90}deg)${mirror ? ' scaleX(-1)' : ''}`;
+  if (quarterTurns % 2 === 0) return { transform: turn };
+  return {
+    position: 'absolute',
+    left: '50%',
+    top: '50%',
+    width: '100cqh',
+    height: '100cqw',
+    transform: `translate(-50%, -50%) ${turn}`,
+  };
 }
 
 /// The picture's box inside the <video> element.

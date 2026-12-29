@@ -20,7 +20,8 @@ import {
 import { Icon } from '../../ui/icons';
 import { IconButton, Spinner } from '../../ui/kit';
 import { useOverlay } from '../../ui/overlay';
-import { Avatar, dayText, displayName, EmojiText, fullTime, Rich, roleColor, timeText } from './parts';
+import { dayText, displayName, fullTime, roleColor, timeText } from '../../lib/chat/presentation';
+import { Avatar, EmojiText, Rich } from './parts';
 import { parse, plain } from '../../lib/chat/markdown';
 
 /// Messages of one author within this many ms read as one block.

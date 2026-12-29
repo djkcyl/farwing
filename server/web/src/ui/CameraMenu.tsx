@@ -1,7 +1,6 @@
 // A camera's menu in the viewer (`docs/protocol/camera-design.md` §6.2):
 // picture in picture, the parameters (the owner's or this browser's own) and
 // the picture adjustments. Changes apply at once.
-import type { CSSProperties } from 'react';
 import { useT } from '../i18n/react';
 import type { CameraInfo, CameraMode, CameraParams } from '../lib/fpp';
 import type { Viewer } from '../lib/viewer';
@@ -38,23 +37,6 @@ function defaultKbps(mode: CameraMode): number {
   if (lines <= 720) return high ? 4500 : 3000;
   if (lines <= 1080) return high ? 8000 : 5000;
   return high ? 12000 : 8000;
-}
-
-/// How a camera's picture is turned: mirrored, then rotated clockwise. A
-/// quarter turn swaps the element's sides within its container (which is a
-/// size container: `cqw`, `cqh`).
-export function orientationStyle(mirror: boolean, quarterTurns: number): CSSProperties | undefined {
-  if (!mirror && !quarterTurns) return undefined;
-  const turn = `rotate(${quarterTurns * 90}deg)${mirror ? ' scaleX(-1)' : ''}`;
-  if (quarterTurns % 2 === 0) return { transform: turn };
-  return {
-    position: 'absolute',
-    left: '50%',
-    top: '50%',
-    width: '100cqh',
-    height: '100cqw',
-    transform: `translate(-50%, -50%) ${turn}`,
-  };
 }
 
 export function CameraMenu({

@@ -9,7 +9,8 @@ import { type Dm, type GroupState, type Member } from '../../lib/chat/types';
 import { Button } from '../../ui/kit';
 import { useOverlay } from '../../ui/overlay';
 import { useDismiss } from '../../ui/dismiss';
-import { Avatar, displayName, roleColor } from './parts';
+import { displayName, roleColor } from '../../lib/chat/presentation';
+import { Avatar } from './parts';
 
 export function MemberList({ group, onUser }: { group: GroupState; onUser(id: string, anchor: HTMLElement): void }) {
   const t = useT();

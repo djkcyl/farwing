@@ -3,7 +3,7 @@
 // requests and the audit log; each tab for those whose permissions allow it.
 import { useEffect, useMemo, useState } from 'react';
 import { useT } from '../../i18n/react';
-import { call, errorText } from '../../lib/api';
+import { call, errorText, uploadSigned } from '../../lib/api';
 import { navigate } from '../../lib/router';
 import { chat, useChat } from '../../lib/chat/store';
 import {
@@ -26,8 +26,10 @@ import { dateTime } from '../../lib/format';
 import { Icon } from '../../ui/icons';
 import { Button, Checkbox, Empty, Field, Input, Loading, Segmented, Select, Switch, Tabs } from '../../ui/kit';
 import { Dialog, useOverlay } from '../../ui/overlay';
-import { Avatar, displayName, GroupIcon } from './parts';
-import { InviteDialog, inviteLink, uploadSigned } from './Dialogs';
+import { displayName, inviteLink, orderChannels } from '../../lib/chat/presentation';
+import { Avatar, GroupIcon } from './parts';
+import { InviteDialog } from './Dialogs';
+import { useExpiryTime } from './useExpiryTime';
 
 type Tab = 'overview' | 'roles' | 'channels' | 'members' | 'invites' | 'bans' | 'requests' | 'audit';
 
@@ -289,17 +291,31 @@ function PermList({
   );
 }
 
+// Only edits to the current server revision belong to the selected item.
+function useSelectedDraft<T extends { id: string }>(items: T[], fallback?: T) {
+  const [id, select] = useState(fallback?.id);
+  const [edit, setEdit] = useState<{ source: T; draft: T }>();
+  const current = items.find((item) => item.id === id) ?? fallback;
+  const draft = edit && edit.source === current ? edit.draft : current;
+  const setSelected = (next: string | undefined) => {
+    if (next === current?.id) return;
+    select(next);
+    setEdit(undefined);
+  };
+  const setDraft = (value: T) => {
+    if (current) setEdit({ source: current, draft: value });
+  };
+  return { draft, setSelected, setDraft };
+}
+
 function Roles({ group }: { group: GroupState }) {
   const t = useT();
   const act = useAct();
   const { confirm } = useOverlay();
   const g = group.group;
   const roles = useMemo(() => [...group.roles].sort((a, b) => b.position - a.position), [group.roles]);
-  const [selected, setSelected] = useState(roles[0]?.id);
-  const role = roles.find((r) => r.id === selected) ?? roles[0];
-  const [draft, setDraft] = useState<Role | undefined>(role);
-  useEffect(() => setDraft(role), [role]);
-  const everyone = role?.id === g.id;
+  const { draft, setSelected, setDraft } = useSelectedDraft(roles, roles[0]);
+  const everyone = draft?.id === g.id;
   const others = roles.filter((r) => r.id !== g.id);
   const move = (r: Role, up: boolean) => {
     // Lowest first, without @everyone.
@@ -332,7 +348,7 @@ function Roles({ group }: { group: GroupState }) {
           <button
             key={r.id}
             type="button"
-            className={`chat-settings-item ${r.id === role?.id ? 'active' : ''}`}
+            className={`chat-settings-item ${r.id === draft?.id ? 'active' : ''}`}
             onClick={() => setSelected(r.id)}
           >
             <span className="dot" style={{ background: r.color ? hex(r.color) : 'var(--faint)' }} />
@@ -443,10 +459,7 @@ function Channels({ group }: { group: GroupState }) {
   const { confirm } = useOverlay();
   const g = group.group;
   const ordered = useMemo(() => orderChannels(group.channels), [group.channels]);
-  const [selected, setSelected] = useState<string>();
-  const ch = group.channels.find((c) => c.id === selected);
-  const [draft, setDraft] = useState<Channel>();
-  useEffect(() => setDraft(ch), [ch]);
+  const { draft, setSelected, setDraft } = useSelectedDraft(group.channels);
   const [creating, setCreating] = useState<{ kind: ChannelKind; name: string; parent: string }>();
   const [owRole, setOwRole] = useState(g.id);
   const categories = group.channels.filter((c) => c.kind === 'category');
@@ -494,7 +507,7 @@ function Channels({ group }: { group: GroupState }) {
           <button
             key={c.id}
             type="button"
-            className={`chat-settings-item ${c.id === selected ? 'active' : ''} ${c.parent_id ? 'indent' : ''}`}
+            className={`chat-settings-item ${c.id === draft?.id ? 'active' : ''} ${c.parent_id ? 'indent' : ''}`}
             onClick={() => setSelected(c.id)}
           >
             <Icon
@@ -723,21 +736,6 @@ function Channels({ group }: { group: GroupState }) {
   );
 }
 
-/// Channels in display order: outside any category first, then each
-/// category followed by its channels.
-export function orderChannels(channels: Channel[]): Channel[] {
-  const by = (a: Channel, b: Channel) => a.position - b.position || (a.id < b.id ? -1 : 1);
-  const top = channels.filter((c) => !c.parent_id && c.kind !== 'category').sort(by);
-  const cats = channels.filter((c) => c.kind === 'category').sort(by);
-  const out = [...top];
-  for (const cat of cats) {
-    out.push(cat, ...channels.filter((c) => c.parent_id === cat.id).sort(by));
-  }
-  // Channels whose category is not visible.
-  for (const c of channels) if (!out.includes(c)) out.push(c);
-  return out;
-}
-
 const MUTES: [string, number][] = [
   ['m10', 600],
   ['h1', 3600],
@@ -758,6 +756,7 @@ function Members({ group }: { group: GroupState }) {
   const [reason, setReason] = useState('');
   const [hours, setHours] = useState(0);
   const members = state.members[g.id];
+  const now = useExpiryTime(members?.map((m) => m.muted_until) ?? []);
   useEffect(() => {
     if (!members) void chat.loadMembers(g.id);
   }, [members, g.id]);
@@ -773,7 +772,7 @@ function Members({ group }: { group: GroupState }) {
         {shown.map((m) => {
           const owner = m.user.user_id === g.owner_id;
           const self = m.user.user_id === me;
-          const muted = m.muted_until && m.muted_until * 1000 > Date.now();
+          const muted = m.muted_until && m.muted_until * 1000 > now;
           return (
             <div key={m.user.user_id} className="chat-settings-member">
               <Avatar user={m.user} size={32} />
@@ -961,6 +960,7 @@ function Invites({ group }: { group: GroupState }) {
   const act = useAct();
   const [list, reload] = useList<Invite>(`/api/v2/chat/groups/${group.group.id}/invites`, 'invites');
   const [creating, setCreating] = useState(false);
+  const now = useExpiryTime(list?.map((i) => i.expires_at) ?? []);
   return (
     <div className="stack">
       <div>
@@ -974,7 +974,7 @@ function Invites({ group }: { group: GroupState }) {
         list.map((i) => {
           const dead =
             i.revoked ||
-            (i.expires_at !== null && i.expires_at * 1000 < Date.now()) ||
+            (i.expires_at !== null && i.expires_at * 1000 <= now) ||
             (i.max_uses !== null && i.uses >= i.max_uses);
           return (
             <div key={i.code} className={`chat-settings-member ${dead ? 'away' : ''}`}>
@@ -997,14 +997,16 @@ function Invites({ group }: { group: GroupState }) {
           );
         })
       )}
-      <InviteDialog
-        group={group}
-        open={creating}
-        onClose={() => {
-          setCreating(false);
-          reload();
-        }}
-      />
+      {creating && (
+        <InviteDialog
+          key={group.group.id}
+          group={group}
+          onClose={() => {
+            setCreating(false);
+            reload();
+          }}
+        />
+      )}
     </div>
   );
 }
