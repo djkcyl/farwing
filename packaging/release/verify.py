@@ -25,6 +25,12 @@ def check_windows(data):
         raise ValueError('expected a Windows x86_64 executable')
 
 
+def check_windows_client(data, version):
+    check_windows(data)
+    if f'"version":"{version}"'.encode() not in data:
+        raise ValueError('launcher manifest version mismatch')
+
+
 def check_elf(data, machine):
     if data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', data, 18)[0] != machine:
         raise ValueError('unexpected Linux executable architecture')
@@ -84,8 +90,13 @@ def check_web(servers, version, web):
 
 
 def verify(path, version, web):
+    client_exe = f'Farwing-v{version}-windows-x86_64.exe'
     client_dir = f'Farwing-v{version}-linux-x86_64'
     server_dir = f'farwing-server-{version}-linux'
+    if path.name == client_exe:
+        check_windows_client(path.read_bytes(), version)
+        print(f'{path.name} verified: Windows x64 desktop client')
+        return
     if path.name == f'{client_dir}.tar.gz':
         files = read_archive(path.read_bytes(), client_dir)
         check_files(files, ['Farwing', 'README.md', 'LICENSE', 'licenses/openh264-algorithms.txt'])
@@ -104,7 +115,7 @@ def verify(path, version, web):
         return
 
     top = f'Farwing-{version}/'
-    client = f'client/Farwing-v{version}-windows-x86_64.exe'
+    client = f'client/{client_exe}'
     windows = 'server/windows/farwing-server.exe'
     archive = f'server/{server_dir}.tar.gz'
     with zipfile.ZipFile(path) as package:
@@ -113,11 +124,12 @@ def verify(path, version, web):
             raise ValueError('duplicate or misplaced ZIP entries')
     check_files(files, [client, windows, archive, 'client/收集日志.ps1', 'docs/client-usage.md',
                         'README.md', 'GUIDE.md', '测试清单.md'])
-    check_windows(files[client])
+    check_windows_client(files[client], version)
     check_windows(files[windows])
-    if f'"version":"{version}"'.encode() not in files[client]:
-        raise ValueError('launcher manifest version mismatch')
-    if files[archive] != path.with_name(f'{server_dir}.tar.gz').read_bytes():
+    # A bundle-only download has no sibling. Always verify the embedded
+    # archive below, and compare both copies when distributed together.
+    sibling = path.with_name(f'{server_dir}.tar.gz')
+    if sibling.exists() and files[archive] != sibling.read_bytes():
         raise ValueError('standalone and embedded Linux archives differ')
 
     servers = linux_servers(files[archive], server_dir)

@@ -51,7 +51,7 @@ Farwing 是可自建、可独立部署的远程控制与桌面串流软件，定
 - 端口转发（TCP/UDP）、远程电源操作与网络唤醒、无人值守、后台服务、安装与更新
 - 服务端网页端：用户中心、管理后台（账号、邀请码、设备、会话、更新公告、在线设置、审计日志、管理员二次验证），以及浏览器远程桌面（账号设备、好友共享设备、短号 + 访问码的访客；观看，按授权的键鼠、剪贴板、文件与麦克风），见 [docs/web-console.md](docs/web-console.md)
 
-虚拟显示、输入和音频驱动是可选组件，仓库不附带预编译驱动包，见下文“驱动”。
+虚拟显示、输入和音频驱动是可选组件。Windows 客户端内嵌签名驱动包，安装时需要单独授权，详见下文“驱动”。
 
 ## 构建客户端
 
@@ -110,11 +110,11 @@ Linux 主控的剪贴板支持纯文本、HTML、RTF、图片和文件。自动�
 
 选择单项只构建该项所需的组件。Linux 主控独立下载，完整 ZIP 保持原布局。需要服务端时，所有服务端共用同一次 Web 构建。下载任务摘要中的文件，产物保留 14 天。`build-` 开头的中间文件保留 1 天。工作流不创建标签或发布 Release。
 
-本地已有编译产物时可运行 `python packaging/release/build.py` 生成完整 ZIP 和 Linux 服务端包。加 `--target linux-client` 或 `--target linux-server` 可单独生成对应的压缩包。用 `python packaging/release/verify.py <文件路径>` 校验，完整 ZIP 及其配套的 Linux 服务端包应放在同一目录下。
+本地已有编译产物时可运行 `python packaging/release/build.py` 生成完整 ZIP 和 Linux 服务端包。加 `--target linux-client` 或 `--target linux-server` 可单独生成对应的压缩包。五种产物都可以用 `python packaging/release/verify.py <文件路径>` 单独校验。完整 ZIP 会校验内含的 Linux 服务端包。同目录下还有同版本的 Linux 服务端包时，脚本也会检查两份文件是否完全一致。
 
 ## 驱动
 
-虚拟显示、输入与虚拟声卡驱动的源码在 [`drivers/`](drivers/README.md)，其硬件 ID、设备名与接口 GUID 见 [docs/dev/identity.md](docs/dev/identity.md)。驱动需要 WDK 构建，并使用你自己的代码签名证书签名；把签名后的驱动包放入 `assets/drivers/` 后重新构建客户端即可嵌入。未嵌入驱动包的构建中，相关安装入口会提示该构建未包含驱动，其余功能不受影响。
+虚拟显示、输入与虚拟声卡驱动的源码在 [`drivers/`](drivers/README.md)，其硬件 ID、设备名与接口 GUID 见 [docs/dev/identity.md](docs/dev/identity.md)。`next` 分支的 [assets/drivers/](assets/drivers/) 提供项目自签名驱动包和公钥证书。Actions 使用这些文件构建 Windows 客户端。自行修改驱动时，按驱动说明用 WDK 构建并重新签名。未嵌入驱动包的构建中，相关安装入口会提示该构建未包含驱动，其余功能不受影响。
 
 ## 文档
 
