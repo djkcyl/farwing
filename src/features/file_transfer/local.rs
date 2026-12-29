@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct NativeFiles;
 
 impl LocalFiles for NativeFiles {
+    type DownloadRoot = PathBuf;
     type Receiving = storage::Receiving;
 
     fn list(path: &str) -> Result<Vec<FileEntry>> {
@@ -104,8 +105,11 @@ impl LocalFiles for NativeFiles {
         }
         storage::canonical_dir(&target)
     }
+    fn resume_root(_dest: &Path, selected: &Path) -> Result<Option<Self::DownloadRoot>> {
+        Ok(Some(selected.to_owned()))
+    }
     fn plan(
-        root: &Path,
+        root: &Self::DownloadRoot,
         key: &str,
         item: &FileInfo,
         policy: i32,
@@ -113,10 +117,10 @@ impl LocalFiles for NativeFiles {
     ) -> Result<Holding> {
         storage::plan(root, key, item, policy, old)
     }
-    fn make_directory(root: &Path, item: &FileInfo) -> Result<()> {
+    fn make_directory(root: &Self::DownloadRoot, item: &FileInfo) -> Result<()> {
         storage::make_directory(root, item)
     }
-    fn open(root: &Path, key: &str, partial: &PartialFile, offset: u64) -> Result<Self::Receiving> {
+    fn open(root: &Self::DownloadRoot, key: &str, partial: &PartialFile, offset: u64) -> Result<Self::Receiving> {
         storage::open(root, key, partial, offset)
     }
     fn output(receiving: &mut Self::Receiving) -> (&mut tokio::fs::File, &mut u64) {
@@ -124,13 +128,13 @@ impl LocalFiles for NativeFiles {
     }
     async fn finish(
         receiving: Self::Receiving,
-        root: &Path,
+        root: &Self::DownloadRoot,
         key: &str,
         policy: i32,
     ) -> Result<PartialFile> {
         storage::finish(receiving, root, key, policy).await
     }
-    fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<()> {
+    fn cleanup(root: &Self::DownloadRoot, key: &str, items: &[PartialFile]) -> Result<()> {
         storage::cleanup(root, key, items)
     }
 }

@@ -197,7 +197,7 @@ pub struct Record {
 /// belongs to one controller scope. Reservations protect records and
 /// destinations, including while partial data is being flushed.
 pub trait Store: Sized + Send + Sync + 'static {
-    type Local: LocalFiles;
+    type Local: LocalFiles<DownloadRoot = PathBuf>;
     type Reservation: Send + 'static;
 
     fn failure(error: &anyhow::Error) -> Failure;
