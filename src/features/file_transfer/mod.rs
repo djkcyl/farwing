@@ -8,7 +8,11 @@ mod storage;
 #[cfg(any(feature = "controller", feature = "host"))]
 mod local;
 #[cfg(feature = "controller")]
+#[path = "../../../apps/desktop/file_transfer/service.rs"]
 pub(crate) mod service;
+#[cfg(feature = "desktop")]
+#[path = "../../../apps/desktop/file_transfer/window/mod.rs"]
+mod window;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
 

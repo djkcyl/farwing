@@ -1,10 +1,8 @@
-//! Profile entry point for the shared controller file service.
+//! Bind the controller service to this application's filesystem backend.
 use super::local::NativeFiles;
 use crate::account::client::AuthenticatedClient;
 use farwing_client_core::features::file_transfer::service;
-pub(crate) use service::{Command, Direction, Handle, Record, Snapshot, TaskState, shutdown_all};
-#[cfg(feature = "desktop")]
-pub(crate) use service::{Listing, is_transferring};
+pub(crate) use service::*;
 use std::sync::Arc;
 
 pub(crate) fn start(

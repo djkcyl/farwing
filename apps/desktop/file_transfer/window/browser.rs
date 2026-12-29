@@ -1,3 +1,4 @@
+use super::super::ui::{EDIT_ROOT_SHORTCUTS, MEASURE_LABELS};
 use super::{Action, FileEntry, Listing, controls, theme};
 use crate::ui::controls::files::{self, Icon};
 use crate::i18n::t;
@@ -31,7 +32,7 @@ pub(super) struct Pane {
 }
 
 impl Pane {
-    pub fn new(path: String) -> Self {
+    pub fn new(path: String, places: Vec<(Place, String)>) -> Self {
         Self {
             address: path.clone(),
             path,
@@ -48,7 +49,7 @@ impl Pane {
             anchor: None,
             cursor: None,
             scroll_to: None,
-            places: Vec::new(),
+            places,
             cache: Arc::default(),
             visible: Vec::new(),
             filter: String::new(),
@@ -239,7 +240,7 @@ pub(super) fn show(
     } else {
         t().features.transfer_local
     };
-    let alias_offset = {
+    let alias_offset = if MEASURE_LABELS {
         let side = ui.painter().layout_no_wrap(side.into(), font, theme::TEXT);
         let width = side.size().x;
         ui.painter().galley(
@@ -248,6 +249,15 @@ pub(super) fn show(
             theme::TEXT,
         );
         width + 8.
+    } else {
+        ui.painter().text(
+            title.left_center(),
+            egui::Align2::LEFT_CENTER,
+            side,
+            font,
+            theme::TEXT,
+        );
+        44.
     };
     files::text(
         ui,
@@ -450,7 +460,7 @@ pub(super) fn show(
         .iter()
         .find(|e| p.selection.contains(&e.full_path));
     let single = enabled
-        && (remote || p.path != ":/")
+        && (remote || p.path != ":/" || EDIT_ROOT_SHORTCUTS)
         && p.selection.len() == 1
         && one.is_some_and(|e| e.entry_type != 3);
     let actions = row(100., theme::CONTROL_HEIGHT);
@@ -462,15 +472,18 @@ pub(super) fn show(
     } else {
         format!("{} →", t().features.transfer_upload)
     };
-    let transfer_width = ui
-        .painter()
-        .layout_no_wrap(
-            transfer_label.clone(),
-            egui::FontId::proportional(theme::COMPACT_TEXT),
-            theme::TEXT,
-        )
-        .size()
-        .x + 16.;
+    let transfer_width = if MEASURE_LABELS {
+        ui.painter()
+            .layout_no_wrap(
+                transfer_label.clone(),
+                egui::FontId::proportional(theme::COMPACT_TEXT),
+                theme::TEXT,
+            )
+            .size()
+            .x + 16.
+    } else {
+        78.
+    };
     let transfer = Rect::from_min_max(actions.right_top() - vec2(transfer_width, 0.), actions.max);
     if files::button_at(
         ui,
@@ -691,7 +704,7 @@ pub(super) fn show(
 
 /// A common location in the place bar.
 #[derive(Clone, Copy)]
-enum Place {
+pub(in crate::features::file_transfer) enum Place {
     Desktop,
     Downloads,
     Documents,
@@ -720,7 +733,6 @@ fn parent(path: &str) -> String {
     }
     let path = path.trim_end_matches(['\\', '/']);
     match path.rfind(['\\', '/']) {
-        Some(0) if path.starts_with('/') => "/".into(),
         Some(i) if i == 2 && path.as_bytes().get(1) == Some(&b':') => path[..=i].into(),
         Some(i) if i > 1 => path[..i].into(),
         _ => ":/".into(),
@@ -745,14 +757,9 @@ fn breadcrumbs(path: &str, root: &str) -> Vec<(String, String)> {
     let sep = if path.contains('\\') { '\\' } else { '/' };
     let mut current = if path.starts_with("\\\\") {
         "\\\\".to_string()
-    } else if path.starts_with('/') {
-        "/".to_string()
     } else {
         String::new()
     };
-    if path == "/" {
-        result.push(("/".into(), "/".into()));
-    }
     for segment in path.split(['\\', '/']).filter(|s| !s.is_empty()) {
         if !current.is_empty() && !current.ends_with(['\\', '/']) {
             current.push(sep);

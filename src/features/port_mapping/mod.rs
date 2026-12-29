@@ -3,6 +3,9 @@
 pub(crate) mod host;
 #[cfg(feature = "desktop")]
 pub(crate) mod ui;
+#[cfg(feature = "desktop")]
+#[path = "../../../apps/desktop/port_mapping/window.rs"]
+mod window;
 
 #[cfg(feature = "desktop")]
 pub(crate) use farwing_client_core::features::port_mapping::rules::ProbeStatus;
