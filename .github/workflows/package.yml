@@ -1,0 +1,162 @@
+name: Package Farwing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.95.0"
+
+jobs:
+  client:
+    name: Windows client
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP nasm.zip
+          Invoke-WebRequest -Uri https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip -OutFile $zip -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '3EE4782247BCB874378D02F7EAB4E294A84D3D15F3F6EE2DE2F47A46AA7226E6') {
+            throw 'Unexpected NASM archive checksum'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP nasm-2.16.03 | Add-Content -LiteralPath $env:GITHUB_PATH
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Build and verify the single-file client
+        run: cargo dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-client
+          path: target/dist/Farwing-v*-windows-x86_64.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  web:
+    name: Web console
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: sh server/build-web.sh --skip-cargo
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-web
+          path: server/web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  server:
+    name: Server (${{ matrix.name }})
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            runner: windows-2025
+            binary: server/target-sig/release/farwing-server.exe
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            binary: server/target-linux/x86_64-unknown-linux-musl/release/farwing-server
+          - name: linux-aarch64
+            runner: ubuntu-24.04
+            target: aarch64-unknown-linux-musl
+            binary: server/target-linux/aarch64-unknown-linux-musl/release/farwing-server
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-web
+          path: server/web/dist
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
+      - name: Build Windows server
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=farwing"
+          cargo build --release --locked --manifest-path server/Cargo.toml --target-dir server/target-sig
+      - name: Build static Linux server
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$TARGET"
+          python3 -m venv "$RUNNER_TEMP/zig"
+          source "$RUNNER_TEMP/zig/bin/activate"
+          python -m pip install --only-binary=:all: cargo-zigbuild==0.21.4 ziglang==0.15.2
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=farwing"
+          cargo zigbuild --release --locked --manifest-path server/Cargo.toml --target "$TARGET" --target-dir server/target-linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-server-${{ matrix.name }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Assemble and verify distribution
+    needs: [client, server]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: artifacts
+      - name: Assemble the same files as a local build
+        env:
+          TZ: Asia/Shanghai
+        run: |
+          mkdir -p target/dist
+          cp artifacts/build-client/*.exe target/dist/
+          install -D artifacts/build-server-windows-x86_64/farwing-server.exe server/target-sig/release/farwing-server.exe
+          for arch in x86_64 aarch64; do
+            install -D "artifacts/build-server-linux-$arch/farwing-server" "server/target-linux/$arch-unknown-linux-musl/release/farwing-server"
+          done
+          python3 packaging/release/build.py
+          python3 packaging/release/verify.py temp/release/*.zip --web artifacts/build-web
+      - name: Upload full ZIP
+        id: zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: temp/release/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+      - name: Upload Linux server archive
+        id: linux
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: temp/release/*.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+      - name: Show downloads and checksums
+        run: |
+          cd temp/release
+          {
+            echo '[完整 ZIP](${{ steps.zip.outputs.artifact-url }}) · [Linux 服务端](${{ steps.linux.outputs.artifact-url }})'
+            echo
+            sha256sum *.zip *.tar.gz | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"

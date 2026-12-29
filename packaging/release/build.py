@@ -60,7 +60,7 @@ def main():
     server_src = ['server/src', 'server/web/src', 'crates', 'vendor', 'server/Cargo.lock']
     if git('status', '--porcelain', '--', *client_src, *server_src):
         raise SystemExit('uncommitted source changes')
-    commit = git('rev-parse', '--short', 'HEAD')
+    commit = git('rev-parse', '--short=8', 'HEAD')
     date = time.strftime('%Y-%m-%d')
     now = time.time()
 

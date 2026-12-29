@@ -93,6 +93,12 @@ Linux 主控的剪贴板支持纯文本、HTML、RTF、图片和文件。自动�
 
 服务端是独立的 Cargo 工作区，构建方法见 [server/README.md](server/README.md)。
 
+## 用 GitHub Actions 打包
+
+在仓库的 [Package Farwing](https://github.com/djkcyl/farwing/actions/workflows/package.yml) 页面选择 **Run workflow**，选中 `next` 后运行。完成后从任务摘要下载完整 ZIP 或单独的 Linux 服务端包。两个文件保留 14 天，流程不会创建标签或发布 GitHub Release。
+
+完整 ZIP 沿用 [本地打包脚本](packaging/release/build.py) 的布局，包含 Windows x64 单文件客户端、Windows x64 服务端、Linux x64 和 ARM64 静态服务端、说明文档与校验清单。三份服务端使用同一次 Web 构建。Linux 主控预览按上节说明单独构建。
+
 ## 驱动
 
 虚拟显示、输入与虚拟声卡驱动的源码在 [`drivers/`](drivers/README.md)，其硬件 ID、设备名与接口 GUID 见 [docs/dev/identity.md](docs/dev/identity.md)。驱动需要 WDK 构建，并使用你自己的代码签名证书签名；把签名后的驱动包放入 `assets/drivers/` 后重新构建客户端即可嵌入。未嵌入驱动包的构建中，相关安装入口会提示该构建未包含驱动，其余功能不受影响。
