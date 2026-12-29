@@ -1,18 +1,18 @@
 //! Decoder generation, format changes, completion feedback and frame delivery.
-use super::{DecodedVideoFrame, FrameQueue, FrameWake, mutex_lock};
+use super::{DecodedVideoFrame, FrameQueue, mutex_lock};
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::i18n::t;
 use crate::media::VideoCodec;
 use crate::media::decoder::{
     DecodedBatch, DecodedFrame, DecoderOutputIssue, NativeVideoDecoder, Picture, PlaybackTarget,
 };
-use farwing_client_core::media::decoder::pool::{DecoderBackend, DecoderPool};
 use crate::media::decoder_result::VideoDecodeResult;
 use crate::media::video_color::RenderColor;
 use crate::media::video_format::{VideoFormatSignature, parse_stream_format};
 use crate::transport::rtc::{EncodedVideoFrame, FrameSenderTiming};
 use anyhow::Result;
 use bytes::Bytes;
+use farwing_client_core::media::decoder::pool::{DecoderBackend, DecoderPool};
 use farwing_client_core::media::decoder::stream::{
     DecoderCutoverState, extract_parameter_sets, initial_geometry,
 };
@@ -22,17 +22,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
-pub(super) struct FrameTiming {
-    pub(super) is_new_picture: Option<bool>,
-    pub(super) color: RenderColor,
-    pub(super) rtp_timestamp: u32,
-    pub(super) received_at: Instant,
-    pub(super) assembled_at: Instant,
-    pub(super) timer: farwing_net::rtc::DecodeTimer,
-    pub(super) keyframe: bool,
-    pub(super) sender_timing: FrameSenderTiming,
-    pub(super) frame_meta: Option<farwing_net::frame_meta::FrameMeta>,
-    pub(super) bytes: usize,
+struct FrameTiming {
+    is_new_picture: Option<bool>,
+    color: RenderColor,
+    rtp_timestamp: u32,
+    received_at: Instant,
+    assembled_at: Instant,
+    timer: farwing_net::rtc::DecodeTimer,
+    keyframe: bool,
+    sender_timing: FrameSenderTiming,
+    frame_meta: Option<farwing_net::frame_meta::FrameMeta>,
+    bytes: usize,
 }
 
 /// One decoded frame, for `dev video`.
@@ -48,43 +48,50 @@ pub(crate) struct DecodedObservation {
     pub picture: Option<u64>,
 }
 
-pub(super) struct DecodedForwardContext<'a> {
-    pub(super) frame_queue: &'a Mutex<super::PresentQueue>,
-    pub(super) frame_wake: &'a FrameWake,
-    pub(super) performance: &'a PerformanceMonitor,
-    pub(super) inflight: &'a mut HashMap<i64, u32>,
-    pub(super) observer: Option<&'a std::sync::mpsc::Sender<DecodedObservation>>,
+pub(crate) trait FrameNotifier {
+    fn accepts_frames(&self) -> bool {
+        true
+    }
+    fn notify(&self);
 }
 
-pub(super) struct DecodeActivity {
-    pub(super) software: Arc<AtomicBool>,
-    pub(super) enabled: Arc<AtomicBool>,
-    pub(super) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
-    pub(super) idle: tokio::sync::watch::Receiver<u64>,
+struct DecodedForwardContext<'a, N: FrameNotifier> {
+    frame_queue: &'a Mutex<super::PresentQueue>,
+    frame_wake: &'a N,
+    performance: &'a PerformanceMonitor,
+    inflight: &'a mut HashMap<i64, u32>,
+    observer: Option<&'a std::sync::mpsc::Sender<DecodedObservation>>,
+}
+
+pub(crate) struct DecodeActivity {
+    pub(crate) software: Arc<AtomicBool>,
+    pub(crate) enabled: Arc<AtomicBool>,
+    pub(crate) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) idle: tokio::sync::watch::Receiver<u64>,
 }
 
 #[derive(Clone)]
-pub(super) struct DecoderConfig {
-    pub(super) codec: VideoCodec,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) frame_rate: u32,
-    pub(super) decoder: crate::media::selection::DecoderPreference,
-    pub(super) software_decode: Arc<AtomicBool>,
-    pub(super) decode_enabled: Arc<AtomicBool>,
-    pub(super) decode_idle: tokio::sync::watch::Sender<u64>,
-    pub(super) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
+pub(crate) struct DecoderConfig {
+    pub(crate) codec: VideoCodec,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) frame_rate: u32,
+    pub(crate) decoder: crate::media::selection::DecoderPreference,
+    pub(crate) software_decode: Arc<AtomicBool>,
+    pub(crate) decode_enabled: Arc<AtomicBool>,
+    pub(crate) decode_idle: tokio::sync::watch::Sender<u64>,
+    pub(crate) pause_epoch: Arc<std::sync::atomic::AtomicU64>,
 
-    pub(super) target: PlaybackTarget,
-    pub(super) observer: Option<std::sync::mpsc::Sender<DecodedObservation>>,
+    pub(crate) target: PlaybackTarget,
+    pub(crate) observer: Option<std::sync::mpsc::Sender<DecodedObservation>>,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decoder_manager(
+pub(crate) fn decoder_manager(
     config: DecoderConfig,
     mut video_source: mpsc::UnboundedReceiver<EncodedVideoFrame>,
     frame_queue: FrameQueue,
-    frame_wake: FrameWake,
+    frame_wake: impl FrameNotifier,
     performance: PerformanceMonitor,
     shutdown: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
@@ -413,7 +420,7 @@ pub(super) fn decoder_manager(
     performance.set_decoder_queue_frames(0);
 }
 
-pub(super) fn video_format_label(codec: VideoCodec, format: VideoFormatSignature) -> String {
+fn video_format_label(codec: VideoCodec, format: VideoFormatSignature) -> String {
     let codec = match codec {
         VideoCodec::H264 => "H.264/AVC",
         VideoCodec::H265 => "H.265/HEVC",
@@ -442,11 +449,11 @@ pub(super) fn video_format_label(codec: VideoCodec, format: VideoFormatSignature
     )
 }
 
-pub(super) fn process_decoded_batch(
+fn process_decoded_batch(
     batch: DecodedBatch,
     pool: &mut DecoderPool<NativeVideoDecoder>,
     timings: &mut VecDeque<FrameTiming>,
-    mut context: DecodedForwardContext<'_>,
+    mut context: DecodedForwardContext<'_, impl FrameNotifier>,
 ) -> Option<anyhow::Error> {
     // A later callback failure never rolls back successful earlier output.
     forward_decoded_frames(batch.frames, timings, &mut context);
@@ -472,10 +479,10 @@ pub(super) fn process_decoded_batch(
     batch.input_error
 }
 
-pub(super) fn forward_decoded_frames(
+fn forward_decoded_frames(
     decoded: Vec<DecodedFrame>,
     timings: &mut VecDeque<FrameTiming>,
-    context: &mut DecodedForwardContext<'_>,
+    context: &mut DecodedForwardContext<'_, impl FrameNotifier>,
 ) {
     for image in decoded {
         let Some(timestamp) = context.inflight.remove(&image.pts) else {
@@ -549,7 +556,7 @@ pub(super) fn forward_decoded_frames(
     }
 }
 
-pub(super) fn timing_for_timestamp(
+fn timing_for_timestamp(
     timings: &mut VecDeque<FrameTiming>,
     timestamp: u32,
 ) -> Option<FrameTiming> {

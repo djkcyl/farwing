@@ -2,9 +2,9 @@
 use super::DecodedVideoFrame;
 use farwing_client_core::media::present_queue::{self, Picture};
 
-pub(super) type PresentQueue = present_queue::PresentQueue<DecodedVideoFrame>;
+pub(crate) type PresentQueue = present_queue::PresentQueue<DecodedVideoFrame>;
 
-pub(super) fn new() -> PresentQueue {
+pub(crate) fn new() -> PresentQueue {
     PresentQueue::new(catch_up_override().unwrap_or(true))
 }
 
@@ -16,7 +16,7 @@ impl Picture for DecodedVideoFrame {
 
 /// `FARWING_VIEWER_CATCHUP`: `Some(true)` / `Some(false)` forces catch-up
 /// on / off; `None` follows the playback mode.
-pub(super) fn catch_up_override() -> Option<bool> {
+pub(crate) fn catch_up_override() -> Option<bool> {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ON.get_or_init(
         || match std::env::var("FARWING_VIEWER_CATCHUP").as_deref() {

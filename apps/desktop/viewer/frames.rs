@@ -6,19 +6,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
-pub(super) struct DecodedVideoFrame {
-    pub(super) is_new_picture: Option<bool>,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) surface: RenderSurface,
-    pub(super) color: RenderColor,
-    pub(super) received_at: Instant,
-    pub(super) decoded_at: Instant,
-    pub(super) assembly_delay: Duration,
-    pub(super) input_queue_delay: Duration,
-    pub(super) decode_pipeline_delay: Duration,
-    pub(super) sender_timing: FrameSenderTiming,
-    pub(super) rtp_timestamp: u32,
+pub(crate) struct DecodedVideoFrame {
+    pub(crate) is_new_picture: Option<bool>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) surface: RenderSurface,
+    pub(crate) color: RenderColor,
+    pub(crate) received_at: Instant,
+    pub(crate) decoded_at: Instant,
+    pub(crate) assembly_delay: Duration,
+    pub(crate) input_queue_delay: Duration,
+    pub(crate) decode_pipeline_delay: Duration,
+    pub(crate) sender_timing: FrameSenderTiming,
+    pub(crate) rtp_timestamp: u32,
 }
 
 use super::PresentQueue;
@@ -26,10 +26,10 @@ use super::PresentQueue;
 // Presentation owns the pending decoded pictures (normally one; see
 // `present_queue`). Replacing a picture releases its display lease; the
 // decoder retains its own references.
-pub(super) type FrameQueue = Arc<Mutex<PresentQueue>>;
+pub(crate) type FrameQueue = Arc<Mutex<PresentQueue>>;
 
 /// The presentation clock must not throttle decoding of reference pictures.
-pub(super) fn take_next_frame(
+pub(crate) fn take_next_frame(
     queue: &mut PresentQueue,
     performance: &PerformanceMonitor,
 ) -> Option<DecodedVideoFrame> {
@@ -38,7 +38,7 @@ pub(super) fn take_next_frame(
     frame
 }
 
-pub(super) fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

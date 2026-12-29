@@ -1,5 +1,4 @@
 //! Viewer-only stream settings UI. Protocol decisions stay in stream_control.
-use super::stream_options;
 use crate::features::viewing_settings::PerformancePanelMode;
 use crate::i18n::t;
 use egui::{Align, FontId, RichText, Sense, Stroke, vec2};
@@ -14,9 +13,9 @@ mod camera_menu;
 #[path = "stream_menu/display_menu.rs"]
 mod display_menu;
 #[path = "stream_menu/topology_menu.rs"]
-pub(super) mod topology_menu;
+pub(crate) mod topology_menu;
 
-pub(super) fn tab_display_menu(
+pub(crate) fn tab_display_menu(
     ui: &mut egui::Ui,
     handle: &StreamControlHandle,
     screen_id: i32,
@@ -68,13 +67,13 @@ impl Page {
 }
 
 #[derive(Default)]
-pub(super) struct StreamControlUi {
-    pub(super) open: bool,
+pub(crate) struct StreamControlUi {
+    pub(crate) open: bool,
     page: Page,
     settings: Option<StreamControlSettings>,
     dirty: bool,
     display: display_menu::DisplayMenu,
-    pub(super) local_error: Option<String>,
+    pub(crate) local_error: Option<String>,
     format_confirm: Option<(i32, StreamControlSettings)>,
     remote_notice_shown: Option<u64>,
     /// A running "Get remote clipboard": the number of formats or the error.
@@ -82,7 +81,7 @@ pub(super) struct StreamControlUi {
 }
 
 impl StreamControlUi {
-    pub(super) fn reset_for_screen(&mut self) {
+    pub(crate) fn reset_for_screen(&mut self) {
         // A tab change keeps the window and the session's notice sequence.
         *self = Self {
             remote_notice_shown: self.remote_notice_shown,
@@ -91,7 +90,7 @@ impl StreamControlUi {
     }
 }
 
-pub(super) struct LocalViewSettings {
+pub(crate) struct LocalViewSettings {
     pub performance_mode: PerformancePanelMode,
     pub performance_always_visible: bool,
     pub intercept_shortcuts: bool,
@@ -151,12 +150,12 @@ use crate::ui::controls::menu_row;
 
 /// Whether the host granted `cap` to this participant (until it says,
 /// everything is offered).
-pub(in crate::application::viewer) fn granted(handle: &StreamControlHandle, cap: &str) -> bool {
+pub(crate) fn granted(handle: &StreamControlHandle, cap: &str) -> bool {
     handle.granted().is_none_or(|grants| grants.iter().any(|c| c == cap))
 }
 
 /// The first of `caps` the host did not grant.
-pub(in crate::application::viewer) fn lacking(
+fn lacking(
     handle: &StreamControlHandle,
     caps: &[&'static str],
 ) -> Option<&'static str> {
@@ -164,7 +163,7 @@ pub(in crate::application::viewer) fn lacking(
 }
 
 /// Why something is unavailable: its permission was not granted.
-pub(in crate::application::viewer) fn missing(cap: &str) -> String {
+pub(crate) fn missing(cap: &str) -> String {
     (t().viewer.permission_missing)(crate::i18n::cap_label(cap))
 }
 
@@ -598,7 +597,7 @@ fn bitrate_editor(ui: &mut egui::Ui, value: &mut u32, multi_screen: bool, limit:
     changed
 }
 
-pub(super) fn menu_style(ui: &mut egui::Ui) {
+pub(crate) fn menu_style(ui: &mut egui::Ui) {
     let style = ui.style_mut();
     style.override_text_style = Some(egui::TextStyle::Body);
     style.spacing.item_spacing = vec2(6.0, ROW_GAP);
@@ -606,7 +605,14 @@ pub(super) fn menu_style(ui: &mut egui::Ui) {
     style.interaction.selectable_labels = false;
 }
 
-pub(super) fn show_stream_control_window(
+pub(crate) trait MenuOptions {
+    const MOUSE_MODE_MENU: bool;
+    const MICROPHONE_TOGGLE_IN_MENU: bool;
+    const CLOSE_ON_AUDIO_ONLY_REQUEST: bool;
+    fn codec_preferences() -> impl Iterator<Item = crate::media::CodecPreference>;
+}
+
+pub(crate) fn show_stream_control_window<M: MenuOptions>(
     ctx: &egui::Context,
     handle: &StreamControlHandle,
     state: &mut StreamControlUi,
@@ -1114,7 +1120,7 @@ pub(super) fn show_stream_control_window(
                     Page::Codec => {
                         let codec = handle.device_preferences().codec;
                         for value in std::iter::once(None)
-                            .chain(stream_options::codec_preferences().map(Some))
+                            .chain(M::codec_preferences().map(Some))
                         {
                             if menu_row(ui, value.map_or(t().viewer.follow_global, |value| value.label()), "", Some(codec == value), true, false).clicked()
                                 && codec != value
@@ -1185,7 +1191,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                 }
                                 if menu_row(ui, t().viewer.audio_only_mode, "", None, true, false).clicked() {
                                     handle.request_audio_only(true);
-                                    close |= stream_options::CLOSE_ON_AUDIO_ONLY_REQUEST;
+                                    close |= M::CLOSE_ON_AUDIO_ONLY_REQUEST;
                                 }
                                 section_separator(ui);
                                 let mut relay = snapshot.network.relay_enabled;
@@ -1221,7 +1227,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                         }
                                     }
                                 });
-                                if stream_options::MOUSE_MODE_MENU {
+                                if M::MOUSE_MODE_MENU {
                                     let mode_label = match snapshot.mouse_preference {
                                         MouseMode::Smart | MouseMode::View => {
                                             t().viewer.mouse_smart
@@ -1247,7 +1253,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                     t().viewer.intercept_shortcuts,
                                     &mut view.intercept_shortcuts,
                                 );
-                                if !stream_options::MOUSE_MODE_MENU {
+                                if !M::MOUSE_MODE_MENU {
                                     draw_mouse_throttle(ui, handle, &mut state.local_error);
                                 }
                                 // Pointing while not controlling: shown to the host and the others.
@@ -1405,7 +1411,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                         }
                     }
                     Page::Microphone => {
-                        if stream_options::MICROPHONE_TOGGLE_IN_MENU {
+                        if M::MICROPHONE_TOGGLE_IN_MENU {
                             let granted = granted(handle, farwing_protocol::caps::MICROPHONE);
                             let mut enabled = mic.enabled;
                             let available = enabled

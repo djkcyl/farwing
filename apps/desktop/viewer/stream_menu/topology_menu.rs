@@ -21,7 +21,7 @@ fn local_error_id(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::new((viewport, "display-topology-local-error"))
 }
 
-pub(in crate::application::viewer) fn owns_input(ctx: &egui::Context) -> bool {
+pub(crate) fn owns_input(ctx: &egui::Context) -> bool {
     let viewport = ctx.viewport_id();
     ctx.data(|d| {
         d.get_temp::<Confirmation>(confirmation_id(viewport)).is_some()
@@ -30,7 +30,7 @@ pub(in crate::application::viewer) fn owns_input(ctx: &egui::Context) -> bool {
     })
 }
 
-pub(in crate::application::viewer) fn request(
+pub(crate) fn request(
     ctx: &egui::Context,
     handle: &StreamControlHandle,
     origin: i32,
@@ -59,7 +59,7 @@ pub(in crate::application::viewer) fn request(
     }
 }
 
-pub(in crate::application::viewer) fn local_parameters(
+pub(crate) fn local_parameters(
     ctx: &egui::Context,
     handle: &StreamControlHandle,
     size: Option<(u32, u32)>,

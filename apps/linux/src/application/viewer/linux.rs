@@ -1,10 +1,4 @@
 //! Linux controller playback: the shared receive/decode loop and an egui presenter.
-#[path = "../../../../desktop/viewer/decode_pipeline.rs"]
-mod decode_pipeline;
-#[path = "../../../../desktop/viewer/frames.rs"]
-mod frames;
-#[path = "../../../../desktop/viewer/present_queue.rs"]
-mod present_queue;
 
 use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
 use crate::features::stream_control::{RemoteScreen, StreamControlHandle};
@@ -13,11 +7,13 @@ use crate::media::{ConnectionMediaProfile, VideoCodec};
 use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use crate::ui::{branding, theme};
 use anyhow::{Context, Result, anyhow, ensure};
-use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
+use crate::desktop::viewer::{
+    annotation, audio_view, decode_pipeline, frames, hud, participants, present_queue, stream_menu,
+};
+use decode_pipeline::{DecodeActivity, DecoderConfig, FrameNotifier, decoder_manager};
 use farwing_client_core::session::controller::{screens::Decoder, viewing::VideoPlayer};
 use egui::{ColorImage, Key, Rect, TextureHandle};
 use frames::*;
-use present_queue::PresentQueue;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -32,20 +28,6 @@ pub(crate) use linux_view::{Playback, ViewerWindow, viewport_builder};
 mod linux_screens;
 pub(crate) use linux_screens::LinuxVideo;
 use linux_screens::ScreenStreams;
-#[path = "../../../../desktop/viewer/annotation.rs"]
-mod annotation;
-#[path = "../../../../desktop/viewer/audio_view.rs"]
-mod audio_view;
-#[path = "../../../../desktop/viewer/hud.rs"]
-mod hud;
-#[path = "../../../../desktop/viewer/participants.rs"]
-mod participants;
-#[path = "../../../../desktop/viewer/performance_alerts.rs"]
-mod performance_alerts;
-#[path = "../../../../desktop/viewer/performance_panel.rs"]
-mod performance_panel;
-#[path = "../../../../desktop/viewer/stream_menu.rs"]
-mod stream_menu;
 #[path = "stream_options.rs"]
 mod stream_options;
 
@@ -55,18 +37,24 @@ struct FrameWake {
     viewport: Arc<Mutex<Option<egui::ViewportId>>>,
 }
 
-impl FrameWake {
-    fn accepts_frames(&self) -> bool {
-        // The first image can arrive before the viewport is attached.
-        true
-    }
-
+// Keep frames that arrive before the viewport has been attached.
+impl FrameNotifier for FrameWake {
     fn notify(&self) {
         let viewport = *mutex_lock(&self.viewport);
         if let Some(viewport) = viewport {
             self.context.request_repaint_of(viewport);
         }
     }
+}
+
+#[test]
+fn opening_a_viewer_accepts_frames_before_viewport_attachment() {
+    let wake = FrameWake {
+        context: egui::Context::default(),
+        viewport: Arc::new(Mutex::new(None)),
+    };
+    assert!(wake.accepts_frames());
+    wake.notify();
 }
 
 struct LinuxDecoder {

@@ -34,7 +34,7 @@ const LOCAL_TAG_REST: std::time::Duration = std::time::Duration::from_millis(150
 
 /// This participant's pointer over one playback window, and the repaint
 /// wake-up for the others' pointers.
-pub(super) struct Presence {
+pub(crate) struct Presence {
     /// The pointer was over this window's picture when last reported.
     inside: bool,
     /// Buttons pressed over the picture whose release is still owed.
@@ -43,7 +43,7 @@ pub(super) struct Presence {
 }
 
 impl Presence {
-    pub(super) fn new(control: &StreamControlHandle, context: &egui::Context) -> Self {
+    pub(crate) fn new(control: &StreamControlHandle, context: &egui::Context) -> Self {
         let ctx = context.clone();
         Self {
             inside: false,
@@ -59,7 +59,7 @@ impl Presence {
     /// unfocused or minimized, a transition covers the picture, or a locked
     /// game cursor no longer follows the local pointer. Turned off, the
     /// pointer is hidden once.
-    pub(super) fn share(
+    pub(crate) fn share(
         &mut self,
         ctx: &egui::Context,
         control: &StreamControlHandle,
@@ -127,7 +127,7 @@ impl Presence {
 /// `picture`: the others', and this participant's own name tag and clicks
 /// while its pointer is shown to them. Paint only: no area, response or hit
 /// region.
-pub(super) fn paint_pointers(
+pub(crate) fn paint_pointers(
     ctx: &egui::Context,
     control: &StreamControlHandle,
     screen: i32,
@@ -165,7 +165,7 @@ pub(super) fn paint_pointers(
 /// While another participant holds the control token, tell this one that its
 /// own input is not applied (only briefly, until the token moves here or
 /// control turns off). Paint only, under the toolbar.
-pub(super) fn paint_turn_hint(ctx: &egui::Context, control: &StreamControlHandle, picture: Rect) {
+pub(crate) fn paint_turn_hint(ctx: &egui::Context, control: &StreamControlHandle, picture: Rect) {
     if control.mouse().mode() == MouseMode::View {
         return;
     }
@@ -196,7 +196,7 @@ pub(super) fn paint_turn_hint(ctx: &egui::Context, control: &StreamControlHandle
 }
 
 /// Toolbar hint for the participants button.
-pub(super) fn button_hint(members: &[Member]) -> String {
+pub(crate) fn button_hint(members: &[Member]) -> String {
     if members.len() > 1 {
         (t().viewer.participants_count)(members.len())
     } else {
@@ -207,7 +207,7 @@ pub(super) fn button_hint(members: &[Member]) -> String {
 /// The participants list opened from the toolbar button.
 /// `forwarded`: the picture comes through the server's forwarder, end-to-end
 /// encrypted or not.
-pub(super) fn menu(response: &egui::Response, members: &[Member], forwarded: Option<bool>) {
+pub(crate) fn menu(response: &egui::Response, members: &[Member], forwarded: Option<bool>) {
     egui::Popup::menu(response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .gap(6.0)

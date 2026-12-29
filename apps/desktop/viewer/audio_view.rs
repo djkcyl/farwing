@@ -73,11 +73,11 @@ impl AudioView {
         self.updated = Some(now);
     }
 
-    pub(super) fn take_layout_change(&mut self) -> Option<bool> {
+    pub(crate) fn take_layout_change(&mut self) -> Option<bool> {
         self.layout_change.take()
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> bool {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
         let audio = self.control.audio();
         let status = audio.snapshot();

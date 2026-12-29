@@ -12,4 +12,6 @@ pub mod transport;
 #[cfg(feature = "controller")]
 pub(crate) mod ui;
 #[cfg(feature = "controller")]
+pub(crate) mod viewer;
+#[cfg(feature = "controller")]
 pub(crate) mod wallpaper;

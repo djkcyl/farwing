@@ -130,6 +130,7 @@ pub(super) const DECODER: &[&str] = &[
 ];
 pub(super) const VIEWER: &[&str] = &[
     "farwing::application::viewer",
+    "farwing::desktop::viewer",
     "farwing_client_core::media::present_queue",
     "farwing_net::video_color",
     "farwing_net::video_format",

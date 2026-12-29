@@ -844,7 +844,7 @@ impl Pane {
             system_command: None,
         };
         let local_size = local_monitor_size(&ctx);
-        stream_menu::show_stream_control_window(
+        stream_menu::show_stream_control_window::<crate::application::viewer::stream_options::Options>(
             &ctx,
             control,
             &mut self.menu,

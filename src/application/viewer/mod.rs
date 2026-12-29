@@ -4,7 +4,10 @@ use crate::i18n::t;
 use crate::media::VideoCodec;
 use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use anyhow::{Context, Result, anyhow, bail};
-use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
+use crate::desktop::viewer::{
+    annotation, audio_view, decode_pipeline, frames, hud, participants, present_queue, stream_menu,
+};
+use decode_pipeline::{DecodeActivity, DecoderConfig, FrameNotifier, decoder_manager};
 pub(super) use hud::{PerformancePanelMode, show_performance_overlay};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -13,29 +16,17 @@ use std::time::{Duration, Instant};
 use stream_menu::{StreamControlUi, show_stream_control_window};
 use tokio::sync::{mpsc, oneshot};
 
-#[path = "../../../apps/desktop/viewer/audio_view.rs"]
-mod audio_view;
 pub(crate) mod window;
 pub use window::{
     run_assist_viewer_window, run_direct_viewer_window, run_native_viewer_session,
     run_saved_viewer_window,
 };
 pub(crate) mod device_switch;
-#[path = "../../../apps/desktop/viewer/performance_alerts.rs"]
-mod performance_alerts;
-#[path = "../../../apps/desktop/viewer/performance_panel.rs"]
-mod performance_panel;
 pub(crate) use audio_view::AudioView;
 mod screens;
-#[path = "../../../apps/desktop/viewer/stream_menu.rs"]
-mod stream_menu;
 mod stream_options;
 
-#[path = "../../../apps/desktop/viewer/annotation.rs"]
-mod annotation;
 mod display_transition;
-#[path = "../../../apps/desktop/viewer/participants.rs"]
-mod participants;
 mod polling_warning;
 pub(crate) mod room_notices;
 
@@ -184,29 +175,43 @@ impl ConnectionProgressApp {
 
 mod connection_progress;
 
-#[path = "../../../apps/desktop/viewer/frames.rs"]
-mod frames;
 use frames::{DecodedVideoFrame, FrameQueue, mutex_lock, take_next_frame};
-#[path = "../../../apps/desktop/viewer/present_queue.rs"]
-mod present_queue;
-use present_queue::{PresentQueue, catch_up_override};
+use present_queue::catch_up_override;
 
 #[derive(Clone, Default)]
 struct FrameWake {
     visible: Arc<AtomicBool>,
-
     render_thread: Arc<Mutex<Option<std::thread::Thread>>>,
 }
 
 impl FrameWake {
-    fn accepts_frames(&self) -> bool {
-        // Hidden tabs still need decoder feedback during the capture grace period.
-        self.visible.load(Ordering::Acquire)
-    }
-
     fn install_render_thread(&self, thread: std::thread::Thread) {
         *mutex_lock(&self.render_thread) = Some(thread);
         self.visible.store(true, Ordering::Release);
+    }
+
+    fn detach_render_thread(&self) {
+        self.visible.store(false, Ordering::Release);
+        *mutex_lock(&self.render_thread) = None;
+    }
+}
+
+#[test]
+fn decoder_only_queues_frames_while_a_presenter_is_attached() {
+    let presenter = FrameWake::default();
+    let decoder = presenter.clone();
+    assert!(!decoder.accepts_frames());
+    presenter.install_render_thread(std::thread::current());
+    assert!(decoder.accepts_frames());
+    presenter.detach_render_thread();
+    assert!(!decoder.accepts_frames());
+    assert!(mutex_lock(&decoder.render_thread).is_none());
+}
+
+impl FrameNotifier for FrameWake {
+    fn accepts_frames(&self) -> bool {
+        // Hidden tabs still need decoder feedback during the capture grace period.
+        self.visible.load(Ordering::Acquire)
     }
 
     fn notify(&self) {
@@ -564,8 +569,4 @@ impl Drop for NativeViewerSession {
     }
 }
 
-#[path = "../../../apps/desktop/viewer/decode_pipeline.rs"]
-mod decode_pipeline;
 pub(crate) mod dev_video;
-#[path = "../../../apps/desktop/viewer/hud.rs"]
-mod hud;

@@ -610,7 +610,7 @@ impl ThreadedWindowsApp {
             self.room_notices
                 .show(&ctx, &self.stream_control, &self.performance, picture_area);
             let menu_inset = self.fullscreen_chrome.menu_inset(&ctx);
-            show_stream_control_window(
+            show_stream_control_window::<crate::application::viewer::stream_options::Options>(
                 &ctx,
                 &self.stream_control,
                 &mut self.stream_control_ui,

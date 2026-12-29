@@ -22,7 +22,7 @@ struct Gesture {
 
 /// The shortest pen move sent (points).
 const PEN_STEP: f32 = 2.0;
-pub(super) struct AnnotationUi {
+pub(crate) struct AnnotationUi {
     control: StreamControlHandle,
     owner: u64,
     open: bool,

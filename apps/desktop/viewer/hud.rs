@@ -6,7 +6,7 @@ use crate::i18n::t;
 use farwing_ui::hud;
 use std::time::Duration;
 
-pub(in crate::application) fn show_performance_overlay(
+pub(crate) fn show_performance_overlay(
     ctx: &egui::Context,
     performance: &PerformanceMonitor,
     audio: &crate::media::audio::AudioPlayback,
@@ -30,7 +30,7 @@ pub(in crate::application) fn show_performance_overlay(
     }
 }
 
-pub(in crate::application) use crate::features::viewing_settings::PerformancePanelMode;
+pub(crate) use crate::features::viewing_settings::PerformancePanelMode;
 
 fn show_compact_performance(
     ctx: &egui::Context,
