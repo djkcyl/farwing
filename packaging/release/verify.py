@@ -1,4 +1,4 @@
-"""Check a Farwing distribution and its companion Linux archive without extracting them."""
+"""Verify release files, including archive checksums, without extracting them."""
 import argparse
 import hashlib
 import io
@@ -25,9 +25,13 @@ def check_windows(data):
         raise ValueError('expected a Windows x86_64 executable')
 
 
-def check_linux(data, machine):
+def check_elf(data, machine):
     if data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', data, 18)[0] != machine:
         raise ValueError('unexpected Linux executable architecture')
+
+
+def check_linux(data, machine):
+    check_elf(data, machine)
     offset = struct.unpack_from('<Q', data, 32)[0]
     size, count = struct.unpack_from('<HH', data, 54)
     for i in range(count):
@@ -42,42 +46,31 @@ def check_linux(data, machine):
                     raise ValueError('Linux server requires shared libraries')
 
 
-def verify(path, version, web):
-    top = f'Farwing-{version}/'
-    client = f'client/Farwing-v{version}-windows-x86_64.exe'
-    windows = 'server/windows/farwing-server.exe'
-    folder = f'farwing-server-{version}-linux'
-    archive = f'server/{folder}.tar.gz'
-    with zipfile.ZipFile(path) as package:
-        files = {item.filename.removeprefix(top): package.read(item) for item in package.infolist()}
-        if len(files) != len(package.infolist()) or any(not n.startswith(top) for n in package.namelist()):
-            raise ValueError('duplicate or misplaced ZIP entries')
-    check_files(files, [client, windows, archive, 'client/收集日志.ps1', 'docs/client-usage.md',
-                        'README.md', 'GUIDE.md', '测试清单.md'])
-    check_windows(files[client])
-    check_windows(files[windows])
-    if f'"version":"{version}"'.encode() not in files[client]:
-        raise ValueError('launcher manifest version mismatch')
-    if files[archive] != path.with_name(f'{folder}.tar.gz').read_bytes():
-        raise ValueError('standalone and embedded Linux archives differ')
-
-    linux = {}
-    with tarfile.open(fileobj=io.BytesIO(files[archive]), mode='r:gz') as tar:
+def read_archive(data, folder):
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
         for item in tar:
             if item.isdir():
                 continue
             name = item.name.removeprefix(folder + '/')
-            if not item.isfile() or name == item.name or name in linux:
+            if not item.isfile() or name == item.name or name in files:
                 raise ValueError(f'unexpected TAR entry: {item.name}')
-            if (name == 'install.sh' or name.endswith('/farwing-server')) and item.mode != 0o755:
+            if (name in ('Farwing', 'install.sh') or name.endswith('/farwing-server')) and item.mode != 0o755:
                 raise ValueError(f'invalid executable mode: {name}')
-            linux[name] = tar.extractfile(item).read()
+            files[name] = tar.extractfile(item).read()
+    return files
+
+
+def linux_servers(data, folder):
+    linux = read_archive(data, folder)
     x64, arm = 'x86_64/farwing-server', 'aarch64/farwing-server'
     check_files(linux, [x64, arm, 'install.sh', 'farwing-server.service', 'README.md'])
     check_linux(linux[x64], 62)
     check_linux(linux[arm], 183)
+    return linux[x64], linux[arm]
 
-    servers = (files[windows], linux[x64], linux[arm])
+
+def check_web(servers, version, web):
     if any(f'web-{version}'.encode() not in binary for binary in servers):
         raise ValueError('server missing the matching web client')
     if web:
@@ -88,6 +81,47 @@ def verify(path, version, web):
             data = asset.read_bytes()
             if not data or any(data not in binary for binary in servers):
                 raise ValueError(f'server missing {asset.name}')
+
+
+def verify(path, version, web):
+    client_dir = f'Farwing-v{version}-linux-x86_64'
+    server_dir = f'farwing-server-{version}-linux'
+    if path.name == f'{client_dir}.tar.gz':
+        files = read_archive(path.read_bytes(), client_dir)
+        check_files(files, ['Farwing', 'README.md', 'LICENSE', 'licenses/openh264-algorithms.txt'])
+        check_elf(files['Farwing'], 62)
+        print(f'{path.name} verified: Linux x86_64 desktop client')
+        return
+    if path.name == f'{server_dir}.tar.gz':
+        check_web(linux_servers(path.read_bytes(), server_dir), version, web)
+        print(f'{path.name} verified: Linux x86_64 and arm64 servers')
+        return
+    if path.name == 'farwing-server.exe':
+        data = path.read_bytes()
+        check_windows(data)
+        check_web([data], version, web)
+        print(f'{path.name} verified: Windows x64 server')
+        return
+
+    top = f'Farwing-{version}/'
+    client = f'client/Farwing-v{version}-windows-x86_64.exe'
+    windows = 'server/windows/farwing-server.exe'
+    archive = f'server/{server_dir}.tar.gz'
+    with zipfile.ZipFile(path) as package:
+        files = {item.filename.removeprefix(top): package.read(item) for item in package.infolist()}
+        if len(files) != len(package.infolist()) or any(not n.startswith(top) for n in package.namelist()):
+            raise ValueError('duplicate or misplaced ZIP entries')
+    check_files(files, [client, windows, archive, 'client/收集日志.ps1', 'docs/client-usage.md',
+                        'README.md', 'GUIDE.md', '测试清单.md'])
+    check_windows(files[client])
+    check_windows(files[windows])
+    if f'"version":"{version}"'.encode() not in files[client]:
+        raise ValueError('launcher manifest version mismatch')
+    if files[archive] != path.with_name(f'{server_dir}.tar.gz').read_bytes():
+        raise ValueError('standalone and embedded Linux archives differ')
+
+    servers = linux_servers(files[archive], server_dir)
+    check_web([files[windows], *servers], version, web)
     print(f'{path.name} verified: Windows x64, Linux x64 and arm64, web console and both SHA-256 lists')
 
 

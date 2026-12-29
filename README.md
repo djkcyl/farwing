@@ -71,6 +71,8 @@ cargo fast-test --lib          # 本地迭代的单元测试
 
 ### Linux 主控预览
 
+在 [Package Farwing](https://github.com/djkcyl/farwing/actions/workflows/package.yml) 中选 `linux-client` 可直接下载 Linux x86_64 主控压缩包。解压后进入目录，运行 `sha256sum -c SHA256SUMS.txt` 校验文件，再运行 `./Farwing`。发布包在 Ubuntu 24.04 构建。
+
 在 x86-64 Linux 上使用 Rust stable、C/C++ 工具链、CMake、NASM、`pkg-config` 和 ALSA 开发库构建：
 
 ```sh
@@ -95,9 +97,20 @@ Linux 主控的剪贴板支持纯文本、HTML、RTF、图片和文件。自动�
 
 ## 用 GitHub Actions 打包
 
-在仓库的 [Package Farwing](https://github.com/djkcyl/farwing/actions/workflows/package.yml) 页面选择 **Run workflow**，选中 `next` 后运行。完成后从任务摘要下载完整 ZIP 或单独的 Linux 服务端包。两个文件保留 14 天，流程不会创建标签或发布 GitHub Release。
+打开 [Package Farwing](https://github.com/djkcyl/farwing/actions/workflows/package.yml)，点击 **Run workflow**，选择 `next` 分支，再从 **打包内容 / Package** 下拉框选择目标。
 
-完整 ZIP 沿用 [本地打包脚本](packaging/release/build.py) 的布局，包含 Windows x64 单文件客户端、Windows x64 服务端、Linux x64 和 ARM64 静态服务端、说明文档与校验清单。三份服务端使用同一次 Web 构建。Linux 主控预览按上节说明单独构建。
+| 选项 | 下载内容 |
+| --- | --- |
+| `all`（默认） | 以下全部五项产物 |
+| `bundle` | 沿用原目录结构的完整 ZIP，内含 Windows 客户端、Windows 服务端、双架构 Linux 服务端包、文档和校验清单 |
+| `windows-client` | Windows x64 单文件客户端 |
+| `linux-client` | Linux x86_64 主控预览包，含程序、使用说明、许可证和 SHA-256 清单 |
+| `windows-server` | 内嵌 Web 控制台的 Windows x64 服务端 |
+| `linux-server` | Linux x86_64 与 ARM64 静态服务端、内嵌 Web 控制台和安装脚本 |
+
+选择单项只构建该项所需的组件。Linux 主控独立下载，完整 ZIP 保持原布局。需要服务端时，所有服务端共用同一次 Web 构建。下载任务摘要中的文件，产物保留 14 天。`build-` 开头的中间文件保留 1 天。工作流不创建标签或发布 Release。
+
+本地已有编译产物时可运行 `python packaging/release/build.py` 生成完整 ZIP 和 Linux 服务端包。加 `--target linux-client` 或 `--target linux-server` 可单独生成对应的压缩包。用 `python packaging/release/verify.py <文件路径>` 校验，完整 ZIP 及其配套的 Linux 服务端包应放在同一目录下。
 
 ## 驱动
 

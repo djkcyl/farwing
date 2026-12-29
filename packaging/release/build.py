@@ -1,8 +1,9 @@
-"""Assemble the full release package from finished builds.
+"""Assemble the bundle or one Linux archive from finished builds.
 
-    python packaging/release/build.py [--out DIR]
+    python packaging/release/build.py [--out DIR] [--target bundle|linux-client|linux-server]
 
 Inputs (built beforehand, newer than the last source commit):
+  apps/linux/target/release/Farwing                     Linux client (linux-client only)
   target/dist/Farwing-v<version>-windows-x86_64.exe      client (packaging)
   server/target-sig/release/farwing-server.exe           Windows server
   server/target-linux/<arch>-unknown-linux-musl/release/farwing-server
@@ -51,21 +52,58 @@ def sums(files):
     return ''.join(f'{hashlib.sha256(d).hexdigest()}  {n}\n' for n, d, *_ in files).encode()
 
 
+def write_archive(out, folder, files):
+    now = int(time.time())
+    files = [*files, ('SHA256SUMS.txt', sums(files), 0o644)]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=9) as tar:
+        for directory in dict.fromkeys(name.rsplit('/', 1)[0] for name, _, _ in files if '/' in name):
+            info = tarfile.TarInfo(f'{folder}/{directory}')
+            info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o755, now
+            tar.addfile(info)
+        for name, data, mode in files:
+            info = tarfile.TarInfo(f'{folder}/{name}')
+            info.size, info.mode, info.mtime = len(data), mode, now
+            tar.addfile(info, io.BytesIO(data))
+    archive = buf.getvalue()
+    path = out / f'{folder}.tar.gz'
+    path.write_bytes(archive)
+    print(path)
+    return archive
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--out', default=str(root / 'temp/release'))
-    out = Path(parser.parse_args().out)
+    parser.add_argument('--out', type=Path, default=root / 'temp/release')
+    parser.add_argument('--target', choices=['bundle', 'linux-client', 'linux-server'], default='bundle')
+    args = parser.parse_args()
+    out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    client_src = ['src', 'apps/desktop', 'crates', 'vendor', 'Cargo.lock']
-    server_src = ['server/src', 'server/web/src', 'crates', 'vendor', 'server/Cargo.lock']
-    if git('status', '--porcelain', '--', *client_src, *server_src):
+    shared = ['crates', 'vendor']
+    client_src = [*shared, 'src', 'apps/desktop', 'Cargo.toml', 'Cargo.lock', 'build.rs']
+    linux_client_src = [*shared, 'apps/desktop', 'apps/linux', 'assets/brand', 'assets/icon-256.png']
+    server_src = [*shared, 'server/src', 'server/web/src', 'server/web/package-lock.json',
+                  'server/Cargo.toml', 'server/Cargo.lock', 'server/build.rs', 'server/emoji/emoji.pack']
+    sources = {'bundle': [*client_src, *server_src], 'linux-server': server_src, 'linux-client': linux_client_src}
+    if git('status', '--porcelain', '--', *sources[args.target]):
         raise SystemExit('uncommitted source changes')
     commit = git('rev-parse', '--short=8', 'HEAD')
     date = time.strftime('%Y-%m-%d')
-    now = time.time()
 
-    client = built(f'target/dist/Farwing-v{VERSION}-windows-x86_64.exe', [*client_src, 'assets'])
-    windows = built('server/target-sig/release/farwing-server.exe', server_src)
+    if args.target == 'linux-client':
+        folder = f'Farwing-v{VERSION}-linux-x86_64'
+        client = built('apps/linux/target/release/Farwing', linux_client_src)
+        write_archive(out, folder, [
+            ('Farwing', client, 0o755),
+            ('README.md', text('linux-client-README.md', version=VERSION, commit=commit), 0o644),
+            ('LICENSE', (root / 'LICENSE').read_bytes(), 0o644),
+            ('licenses/openh264-algorithms.txt', (root / 'licenses/openh264-algorithms.txt').read_bytes(), 0o644),
+        ])
+        return
+
+    if args.target == 'bundle':
+        client = built(f'target/dist/Farwing-v{VERSION}-windows-x86_64.exe', [*client_src, 'assets'])
+        windows = built('server/target-sig/release/farwing-server.exe', server_src)
     linux = {arch: built(f'server/target-linux/{arch}-unknown-linux-musl/release/farwing-server',
                          server_src)
              for arch in ('x86_64', 'aarch64')}
@@ -76,19 +114,9 @@ def main():
              ('farwing-server.service', (root / 'server/deploy/farwing-server.service').read_bytes(), 0o644),
              ('README.md', text('linux-README.md', commit=commit), 0o644)]
     files += [(f'{arch}/farwing-server', data, 0o755) for arch, data in linux.items()]
-    files.append(('SHA256SUMS.txt', sums(files), 0o644))
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=9) as tar:
-        for d in (f'{folder}/x86_64', f'{folder}/aarch64'):
-            info = tarfile.TarInfo(d)
-            info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o755, int(now)
-            tar.addfile(info)
-        for name, data, mode in files:
-            info = tarfile.TarInfo(f'{folder}/{name}')
-            info.size, info.mode, info.mtime = len(data), mode, int(now)
-            tar.addfile(info, io.BytesIO(data))
-    archive = buf.getvalue()
-    (out / f'{folder}.tar.gz').write_bytes(archive)
+    archive = write_archive(out, folder, files)
+    if args.target == 'linux-server':
+        return
 
     # The full package.
     package = [
@@ -104,7 +132,7 @@ def main():
     package.append(('SHA256SUMS.txt', sums(package)))
     top = f'Farwing-{VERSION}'
     zip_path = out / f'{top}-{time.strftime("%Y%m%d")}-{commit}.zip'
-    stamp = time.localtime(now)[:6]
+    stamp = time.localtime()[:6]
     with zipfile.ZipFile(zip_path, 'w') as z:
         for name, data in package:
             info = zipfile.ZipInfo(f'{top}/{name}', stamp)
