@@ -3,7 +3,7 @@ use super::super::{storage, wire};
 use super::{canonical_dir, parents, safe_relative};
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
-use farwing_client_core::features::file_transfer::storage::Change;
+use farwing_client_core::features::file_transfer::storage::{Change, resume_child};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -89,8 +89,14 @@ pub(in crate::features::file_transfer) fn download_target(
 }
 
 pub(in crate::features::file_transfer) fn resume_target(
-    _dest: &Path,
+    dest: &Path,
     selected: &Path,
 ) -> Result<Option<PathBuf>> {
-    Ok(Some(selected.to_owned()))
+    let Some(root) = storage::if_present(canonical_dir(dest))? else {
+        return Ok(None);
+    };
+    match resume_child(&root, selected)? {
+        None => Ok(Some(root)),
+        Some(name) => storage::if_present(canonical_dir(&root.join(name))),
+    }
 }

@@ -4,11 +4,12 @@ use super::{
     plan::{self, Holding},
 };
 use crate::i18n::t;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
+    ffi::OsStr,
     fs::File,
     future::Future,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +41,19 @@ impl Change {
             );
         }
         Ok(())
+    }
+}
+
+/// A download selects the destination itself or a single (possibly renamed)
+/// folder under it. The backend supplies the normalized local paths.
+pub fn resume_child<'a>(destination: &Path, selected: &'a Path) -> Result<Option<&'a OsStr>> {
+    let outside = t().features.transfer_location_outside;
+    let relative = selected.strip_prefix(destination).context(outside)?;
+    let mut parts = relative.components();
+    match (parts.next(), parts.next()) {
+        (None, None) => Ok(None),
+        (Some(Component::Normal(name)), None) => Ok(Some(name)),
+        _ => anyhow::bail!(outside),
     }
 }
 

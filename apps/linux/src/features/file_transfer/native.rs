@@ -2,14 +2,14 @@
 //! download directory; local names use POSIX rules, not FILE v2/Win32 rules.
 use super::{
     model::{FileEntry, entry},
-    storage::{push_entry, safe_relative, temp_name, wire_modified_ns},
+    storage::{if_present, push_entry, safe_relative, temp_name, wire_modified_ns},
     wire::conflict,
 };
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use farwing_client_core::features::file_transfer::{
     plan::{Existing, numbered_names},
-    storage::Change,
+    storage::{Change, resume_child},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -151,14 +151,6 @@ fn status(result: libc::c_int) -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     Ok(())
-}
-
-fn if_present<T>(value: Result<T>) -> Result<Option<T>> {
-    match value {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
 fn exists_error(e: &anyhow::Error) -> bool {
@@ -406,17 +398,12 @@ pub(super) fn download_target(destination: &Path, folder: &str, policy: i32) -> 
 }
 
 pub(super) fn resume_target(destination: &Path, selected: &Path) -> Result<Option<Directory>> {
-    let destination = absolute(destination)?;
-    let selected = absolute(selected)?;
-    let relative = selected.strip_prefix(&destination).context(t().features.transfer_location_outside)?;
-    ensure!(relative.components().count() <= 1, "{}", t().features.transfer_location_outside);
-    let Some(root) = if_present(Directory::open(&destination))? else {
+    let Some(root) = if_present(Directory::open(destination))? else {
         return Ok(None);
     };
-    if relative.as_os_str().is_empty() {
-        Ok(Some(root))
-    } else {
-        if_present(root.child(relative.as_os_str(), false))
+    match resume_child(root.as_ref(), &absolute(selected)?)? {
+        None => Ok(Some(root)),
+        Some(name) => if_present(root.child(name, false)),
     }
 }
 

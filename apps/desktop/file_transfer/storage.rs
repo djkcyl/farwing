@@ -13,11 +13,24 @@ pub(super) use farwing_client_core::features::file_transfer::plan::{
 };
 use std::{
     fs::File,
-    io::{Seek, SeekFrom},
+    io::{self, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 use tokio_util::sync::CancellationToken;
+
+pub(super) fn if_present<T>(value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// Modification time in nanoseconds since the Unix epoch.
 pub(super) fn modified_ns(m: &std::fs::Metadata) -> u64 {

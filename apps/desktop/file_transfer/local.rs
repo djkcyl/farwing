@@ -79,3 +79,46 @@ impl LocalFiles for NativeFiles {
         storage::cleanup(root, key, items)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::file_transfer::wire::conflict;
+    use std::fs;
+
+    #[test]
+    fn resume_only_reopens_the_selected_download_directory() -> Result<()> {
+        let scratch = std::env::temp_dir().join(format!("farwing-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&scratch)?;
+        let root = dunce::canonicalize(&scratch)?;
+        let dest = root.join("downloads");
+        fs::create_dir_all(dest.join("docs"))?;
+        let direct = NativeFiles::resume_root(&dest, &dest)?.unwrap();
+        let path: &Path = direct.as_ref();
+        assert_eq!(path, dest);
+        drop(direct);
+
+        let selection = NativeFiles::download_root(&dest, "docs", conflict::RENAME)?;
+        let path: &Path = selection.as_ref();
+        let selected = path.to_owned();
+        drop(selection);
+        assert_ne!(selected, dest.join("docs"));
+        let resumed = NativeFiles::resume_root(&dest, &selected)?.unwrap();
+        let path: &Path = resumed.as_ref();
+        assert_eq!(path, selected);
+        drop(resumed);
+
+        let nested = dest.join("docs/sub");
+        fs::create_dir(&nested)?;
+        assert!(NativeFiles::resume_root(&dest, &nested).is_err());
+        assert!(NativeFiles::resume_root(&dest, &root).is_err());
+        fs::remove_dir(&selected)?;
+        assert!(NativeFiles::resume_root(&dest, &selected)?.is_none());
+        assert!(!selected.exists());
+        fs::write(&selected, b"replaced")?;
+        assert!(NativeFiles::resume_root(&dest, &selected).is_err());
+        fs::remove_dir_all(&scratch)?;
+        assert!(NativeFiles::resume_root(&dest, &dest)?.is_none());
+        Ok(())
+    }
+}
