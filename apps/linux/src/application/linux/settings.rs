@@ -279,8 +279,8 @@ impl DeviceCenter {
         ui.label(RichText::new(text.copyright_section).strong());
         ui.weak(text.ffmpeg_notice);
         for (label, contents) in [
-            (text.license_notice, include_str!("../../../LICENSE")),
-            (text.third_party_notices, include_str!("../../../THIRD_PARTY_NOTICES")),
+            (text.license_notice, include_str!("../../../../../LICENSE")),
+            (text.third_party_notices, include_str!("../../../../../THIRD_PARTY_NOTICES")),
         ] {
             ui.collapsing(label, |ui| {
                 ui.add(egui::Label::new(RichText::new(contents).monospace()).wrap().selectable(true));

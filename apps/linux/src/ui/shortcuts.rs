@@ -1,7 +1,6 @@
 //! egui adapter for profile key numbers shared by the viewer, voice and plugins.
 use farwing_client_core::features::viewer_shortcuts;
 
-#[cfg(feature = "desktop")]
 pub(crate) fn key_code(key: egui::Key) -> Option<u16> {
     viewer_shortcuts::key_code(key.name())
 }

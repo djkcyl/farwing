@@ -1,8 +1,8 @@
 //! Farwing Client: self-hosted remote desktop and streaming.
-#![cfg_attr(target_os = "linux", allow(dead_code, reason = "shared client code includes features exposed by the Windows application"))]
+#![allow(dead_code, reason = "shared client code includes features exposed by the Windows application")]
 
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("Farwing supports Windows and Linux");
+#[cfg(not(target_os = "linux"))]
+compile_error!("The Linux controller requires Linux");
 
 pub mod product;
 
@@ -26,9 +26,6 @@ const fn starts_with(text: &str, prefix: &str) -> bool {
 }
 
 pub mod account;
-#[cfg(windows)]
-pub mod application;
-#[cfg(target_os = "linux")]
 #[path = "application/linux.rs"]
 pub mod application;
 pub mod diagnostics;
@@ -40,9 +37,6 @@ pub mod session;
 pub(crate) mod storage;
 pub mod transport;
 
-#[cfg(all(windows, feature = "plugins"))]
-pub mod plugins;
-#[cfg(feature = "controller")]
 mod ui;
 
 mod platform;

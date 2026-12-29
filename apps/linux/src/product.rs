@@ -22,7 +22,7 @@ pub const PRODUCT_NAME: &str = "Farwing";
 pub(crate) fn icon_pixels() -> &'static image::RgbaImage {
     static ICON: OnceLock<image::RgbaImage> = OnceLock::new();
     ICON.get_or_init(|| {
-        image::load_from_memory_with_format(include_bytes!("../assets/icon-256.png"), image::ImageFormat::Png)
+        image::load_from_memory_with_format(include_bytes!("../../../assets/icon-256.png"), image::ImageFormat::Png)
             .expect("embedded application icon")
             .into_rgba8()
     })

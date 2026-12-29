@@ -81,11 +81,15 @@ pub(super) fn shutdown() {
 }
 
 #[derive(Default)]
-pub(super) struct Store {
+pub(super) struct DesktopBackend(Arc<Store>);
+
+#[derive(Default)]
+struct Store {
     local: Mutex<Option<Arc<Local>>>,
     remote: Mutex<Option<Remote>>,
     next_remote: AtomicU64,
-    wake: Notify,
+    wake: tokio::sync::Notify,
+    watcher: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 struct Local {
@@ -104,72 +108,87 @@ struct Remote {
     desktop: Arc<DesktopChange>,
 }
 
-impl Clipboard {
-    pub(crate) async fn run_desktop(self) {
-        let Backend::Desktop(store) = &self.0.backend else {
-            return;
-        };
-        let mut watch = None;
-        loop {
-            let epoch = self.epoch();
-            if !self.0.valid(epoch) || !self.0.auto.load(Ordering::Acquire) {
-                watch = None;
-                store.wake.notified().await;
-                continue;
-            }
-            let (watched_epoch, _active, changes) = watch.get_or_insert_with(|| {
-                let mut changes = DESKTOP.selection.clone();
-                changes.mark_unchanged();
-                (epoch, WatchCopies::start(), changes)
-            });
-            if *watched_epoch != epoch {
-                *watched_epoch = epoch;
-                changes.mark_unchanged();
-            }
-            let received = lock(&store.remote).take();
-            if let Some(remote) = received {
-                let inner = self.0.clone();
-                let store = store.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || store.install(&inner, remote)).await;
-                if let Ok(Err(error)) = result
-                    && self.0.valid(epoch)
-                {
-                    self.0.fail(error.to_string());
-                }
-                continue;
-            }
-            if let DesktopChange::Unavailable(error) = changes.borrow().as_ref() {
-                self.0.fail(error.clone());
-            }
-            tokio::select! {
-                _ = store.wake.notified() => {},
-                changed = changes.changed() => {
-                    if changed.is_err() { break; }
-                    let selection = changes.borrow_and_update().clone();
-                    if let Err(error) = store.publish(&self.0, epoch, selection) {
-                        self.0.fail(error.to_string());
+impl Backend for DesktopBackend {
+    fn activate(&self, session: &Arc<Session>) -> Result<()> {
+        if session.auto() {
+            let mut changes = DESKTOP.selection.clone();
+            changes.mark_unchanged();
+            let active = WatchCopies::start();
+            let epoch = session.epoch();
+            let session = Arc::downgrade(session);
+            let store = self.0.clone();
+            let task = tokio::spawn(async move {
+                let _active = active;
+                loop {
+                    let Some(inner) = session.upgrade().filter(|s| s.valid(epoch)) else {
+                        return;
+                    };
+                    let remote = lock(&store.remote).take();
+                    if let Some(remote) = remote {
+                        let target = store.clone();
+                        let owner = inner.clone();
+                        let result =
+                            tokio::task::spawn_blocking(move || target.install(&owner, remote))
+                                .await;
+                        if let Ok(Err(error)) = result
+                            && inner.valid(epoch)
+                        {
+                            inner.fail(error.to_string());
+                        }
+                        continue;
+                    }
+                    if let DesktopChange::Unavailable(error) = changes.borrow().as_ref() {
+                        inner.fail(error.clone());
+                    }
+                    drop(inner);
+                    tokio::select! {
+                        _ = store.wake.notified() => {},
+                        changed = changes.changed() => {
+                            if changed.is_err() { return; }
+                            let Some(inner) = session.upgrade() else { return };
+                            let selection = changes.borrow_and_update().clone();
+                            if let Err(error) = store.publish(&inner, epoch, selection) {
+                                inner.fail(error.to_string());
+                            }
+                        }
                     }
                 }
-            }
+            });
+            *lock(&self.0.watcher) = Some(task.abort_handle());
         }
+        Ok(())
+    }
+
+    fn remove(&self, _: u64) {
+        if let Some(task) = lock(&self.0.watcher).take() {
+            task.abort();
+        }
+        *lock(&self.0.local) = None;
+        *lock(&self.0.remote) = None;
+    }
+
+    fn request(&self, session: &Arc<Session>, epoch: u64, id: u32, body: Body) -> Result<()> {
+        self.0.serve(session.clone(), epoch, id, body);
+        Ok(())
+    }
+
+    fn offer(
+        &self,
+        session: &Arc<Session>,
+        epoch: u64,
+        number: u32,
+        formats: Vec<Format>,
+        pulled: bool,
+    ) -> Result<()> {
+        self.0
+            .receive_offer(session, epoch, number, formats, pulled)
     }
 }
 
 impl Store {
-    pub(super) fn wake(&self) {
-        self.wake.notify_one();
-    }
-
-    pub(super) fn reset(&self) {
-        *lock(&self.local) = None;
-        *lock(&self.remote) = None;
-        self.wake();
-    }
-
-    fn publish(&self, inner: &Inner, epoch: u64, desktop: Arc<DesktopChange>) -> Result<()> {
+    fn publish(&self, inner: &Session, epoch: u64, desktop: Arc<DesktopChange>) -> Result<()> {
         let mut local = lock(&self.local);
-        if !inner.valid(epoch) || !inner.auto.load(Ordering::Acquire) {
+        if !inner.valid(epoch) || !inner.auto() {
             return Ok(());
         }
         *local = None;
@@ -213,7 +232,10 @@ impl Store {
             .map(|(format, _)| format.clone())
             .collect();
         if paths.is_some() {
-            wire_formats.extend(memory::file_formats());
+            wire_formats.extend(["FileGroupDescriptorW", "FileContents"].map(|name| Format {
+                id: 0,
+                name: name.into(),
+            }));
         }
         let number = inner.offer(epoch, wire_formats)?;
         *local = Some(Arc::new(Local {
@@ -223,13 +245,13 @@ impl Store {
             paths,
             files: Mutex::new(None),
         }));
-        *lock(&inner.error) = None;
+        inner.clear_error();
         Ok(())
     }
 
-    pub(super) fn offer(
+    fn receive_offer(
         &self,
-        inner: &Arc<Inner>,
+        inner: &Arc<Session>,
         epoch: u64,
         number: u32,
         formats: Vec<Format>,
@@ -254,12 +276,12 @@ impl Store {
             );
         } else {
             *lock(&self.remote) = Some(remote);
-            self.wake();
+            self.wake.notify_one();
         }
         Ok(())
     }
 
-    fn install(&self, inner: &Arc<Inner>, remote: Remote) -> Result<bool> {
+    fn install(&self, inner: &Arc<Session>, remote: Remote) -> Result<bool> {
         let desktop = &*DESKTOP;
         let current = || {
             inner.valid(remote.epoch)
@@ -361,11 +383,11 @@ impl Store {
             x11::publish(contents)?;
         }
         *publication = mounted_files;
-        *lock(&inner.error) = None;
+        inner.clear_error();
         Ok(true)
     }
 
-    pub(super) fn serve(&self, inner: Arc<Inner>, epoch: u64, id: u32, body: Body) {
+    pub(super) fn serve(&self, inner: Arc<Session>, epoch: u64, id: u32, body: Body) {
         let local = lock(&self.local).clone();
         tokio::task::spawn_blocking(move || {
             let result = (|| {
@@ -379,7 +401,7 @@ impl Store {
                     .filter(|local| {
                         local.number == request
                             && inner.valid(epoch)
-                            && inner.auto.load(Ordering::Acquire)
+                            && inner.auto()
                             && Arc::ptr_eq(&local.desktop, &DESKTOP.selection.borrow())
                     })
                     .ok_or_else(|| anyhow!("{}", t().features.clipboard_offer_expired))?;

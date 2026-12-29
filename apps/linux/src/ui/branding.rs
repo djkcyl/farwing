@@ -6,12 +6,10 @@ use std::sync::{Arc, OnceLock};
 #[cfg(feature = "controller")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Art {
-    #[cfg(feature = "desktop")]
     /// The application icon: the white mark on a blue tile.
     App,
     /// The winged F alone.
     Mark,
-    #[cfg(feature = "desktop")]
     /// `farwing` in the logo's lettering.
     Wordmark,
 }
@@ -48,11 +46,9 @@ fn source(art: Art) -> &'static image::RgbaImage {
     static SOURCES: [OnceLock<image::RgbaImage>; 3] = [const { OnceLock::new() }; 3];
     SOURCES[art as usize].get_or_init(|| {
         let mut pixels = match art {
-            #[cfg(feature = "desktop")]
             Art::App => crate::product::icon_pixels().clone(),
-            Art::Mark => decode(include_bytes!("../../assets/brand/mark.png")),
-            #[cfg(feature = "desktop")]
-            Art::Wordmark => decode(include_bytes!("../../assets/brand/wordmark.png")),
+            Art::Mark => decode(include_bytes!("../../../../assets/brand/mark.png")),
+            Art::Wordmark => decode(include_bytes!("../../../../assets/brand/wordmark.png")),
         };
         for pixel in pixels.pixels_mut() {
             let alpha = u16::from(pixel[3]);
@@ -114,7 +110,6 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, art: Art, tint: e
     );
 }
 
-#[cfg(feature = "desktop")]
 /// The mark and wordmark side by side, in the brand kit's proportions,
 /// starting at `left` and vertically centred on `center_y`. Returns the
 /// area drawn.
@@ -144,7 +139,6 @@ pub(crate) fn paint_logo(
     egui::Rect::from_min_size(egui::pos2(left, top), size)
 }
 
-#[cfg(feature = "desktop")]
 /// Size of [`paint_logo`] for a mark this tall.
 pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
     let wordmark = mark_height * WORDMARK_HEIGHT;
@@ -155,11 +149,8 @@ pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
 }
 
 // The horizontal lockup, relative to the mark's height.
-#[cfg(feature = "desktop")]
 const LOGO_GAP: f32 = 0.283;
-#[cfg(feature = "desktop")]
 const WORDMARK_HEIGHT: f32 = 0.985;
-#[cfg(feature = "desktop")]
 const WORDMARK_TOP: f32 = 0.12;
 
 #[cfg(all(windows, feature = "controller"))]
