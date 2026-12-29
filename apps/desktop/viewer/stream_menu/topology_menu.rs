@@ -127,6 +127,18 @@ pub(super) fn entries(
             request(ui.ctx(), handle, id, action);
             return true;
         }
+        if !screen.display.is_camera() && matches!(action, Action::Enter { .. } | Action::Exit) {
+            let mut remember = handle.device_preferences().remembered_super_screen.is_some();
+            if ui
+                .add_enabled_ui(ready, |ui| {
+                    switch_row(ui, t().viewer.remember_super_screen, &mut remember)
+                })
+                .inner
+                .changed()
+            {
+                handle.set_remember_super_screen(remember);
+            }
+        }
     }
     false
 }
@@ -192,10 +204,22 @@ pub(super) fn show(
     }
 }
 
-pub(super) fn show_error(ctx: &egui::Context, handle: &StreamControlHandle) {
-    let status = handle.snapshot().topology;
+pub(super) fn update_status(
+    ctx: &egui::Context,
+    handle: &StreamControlHandle,
+    screen_id: i32,
+    local_size: Option<(u32, u32)>,
+) {
+    let snapshot = handle.snapshot();
+    let status = snapshot.topology;
     let viewport = ctx.viewport_id();
     let local_id = local_error_id(viewport);
+    if status.restore_pending && snapshot.ready && !owns_input(ctx) {
+        let (width, height, dpi) = local_parameters(ctx, handle, local_size);
+        if let Err(error) = handle.restore_super_screen(screen_id, width, height, dpi) {
+            ctx.data_mut(|d| d.insert_temp(local_id, error.to_string()));
+        }
+    }
     let local: Option<String> = ctx.data(|d| d.get_temp(local_id));
     let error = local.as_deref().or_else(|| {
         (status.error && !status.dismissed && ctx.input(|i| i.viewport().focused.unwrap_or(false)))

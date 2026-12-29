@@ -622,7 +622,7 @@ pub(crate) fn show_stream_control_window<M: MenuOptions>(
     anchor_offset: egui::Vec2,
 ) {
     topology_menu::show(ctx, handle, local_size);
-    topology_menu::show_error(ctx, handle);
+    topology_menu::update_status(ctx, handle, screen_id, local_size);
     let mic = handle.microphone().snapshot();
     crate::ui::controls::observe_notice(
         ctx,

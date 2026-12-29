@@ -323,6 +323,7 @@ pub(crate) struct Viewer {
     pub exit_super_screen: &'static str,
     pub remove_virtual_screen: &'static str,
     pub enter_super_screen: &'static str,
+    pub remember_super_screen: &'static str,
     /// Screen name
     pub topology_removes: fn(&str) -> String,
     pub topology_exit_interrupts: &'static str,
@@ -710,6 +711,7 @@ pub(crate) const ZH_CN: Viewer = Viewer {
     exit_super_screen: "退出超级屏",
     remove_virtual_screen: "删除虚拟屏",
     enter_super_screen: "切换超级屏",
+    remember_super_screen: "记住超级屏状态",
     topology_removes: |name| format!("将删除“{name}”"),
     topology_exit_interrupts: "画面会短暂中断",
     topology_resolution_unsupported: "此屏幕不支持所选分辨率",
@@ -1085,6 +1087,7 @@ pub(crate) const EN: Viewer = Viewer {
     exit_super_screen: "Exit super screen",
     remove_virtual_screen: "Remove virtual screen",
     enter_super_screen: "Switch to super screen",
+    remember_super_screen: "Remember super screen state",
     topology_removes: |name| format!("\"{name}\" will be removed"),
     topology_exit_interrupts: "The picture will be interrupted briefly",
     topology_resolution_unsupported: "This screen doesn't support the selected resolution",
