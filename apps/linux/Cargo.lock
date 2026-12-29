@@ -1694,6 +1694,7 @@ dependencies = [
  "url",
  "uuid",
  "wayland-client",
+ "wayland-protocols-plasma",
  "webrtc",
  "wl-clipboard-rs",
  "x11rb",

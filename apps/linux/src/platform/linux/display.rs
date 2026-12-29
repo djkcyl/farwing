@@ -5,6 +5,7 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
     protocol::{wl_output, wl_registry},
 };
+use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1;
 use x11rb::{
     connection::Connection as _,
     protocol::randr::{ConnectionExt as _, ModeFlag},
@@ -52,11 +53,32 @@ fn select_display(modes: &[DisplayMode]) -> Result<LocalDisplayInfo> {
 
 #[derive(Default)]
 struct WaylandOutput {
+    name: Option<String>,
     mode: DisplayMode,
     rotated: bool,
 }
 
-struct WaylandOutputs(Vec<WaylandOutput>);
+#[derive(Default)]
+struct WaylandOutputs {
+    outputs: Vec<WaylandOutput>,
+    primary: Option<String>,
+    pending_primary: Option<String>,
+}
+
+impl WaylandOutputs {
+    fn modes(self) -> Vec<DisplayMode> {
+        self.outputs
+            .into_iter()
+            .map(|mut output| {
+                output.mode.primary = self.primary.is_some() && output.name == self.primary;
+                if output.rotated {
+                    std::mem::swap(&mut output.mode.width, &mut output.mode.height);
+                }
+                output.mode
+            })
+            .collect()
+    }
+}
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandOutputs {
     fn event(
@@ -72,10 +94,39 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandOutputs {
             interface,
             version,
         } = event
-            && interface == "wl_output"
         {
-            let _: wl_output::WlOutput = registry.bind(name, version.min(2), queue, state.0.len());
-            state.0.push(WaylandOutput::default());
+            match interface.as_str() {
+                "wl_output" => {
+                    let _: wl_output::WlOutput =
+                        registry.bind(name, version.min(4), queue, state.outputs.len());
+                    state.outputs.push(WaylandOutput::default());
+                }
+                "kde_output_order_v1" => {
+                    let _: kde_output_order_v1::KdeOutputOrderV1 =
+                        registry.bind(name, 1, queue, ());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<kde_output_order_v1::KdeOutputOrderV1, ()> for WaylandOutputs {
+    fn event(
+        state: &mut Self,
+        _: &kde_output_order_v1::KdeOutputOrderV1,
+        event: kde_output_order_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Plasma identifies outputs by wl_output.name. Only a complete list is authoritative.
+        match event {
+            kde_output_order_v1::Event::Output { output_name } => {
+                state.pending_primary.get_or_insert(output_name);
+            }
+            kde_output_order_v1::Event::Done => state.primary = state.pending_primary.take(),
+            _ => {}
         }
     }
 }
@@ -89,12 +140,20 @@ impl Dispatch<wl_output::WlOutput, usize> for WaylandOutputs {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let output = &mut state.0[*index];
+        let output = &mut state.outputs[*index];
         match event {
+            wl_output::Event::Name { name } => output.name = Some(name),
             wl_output::Event::Geometry { transform, .. } => {
-                use wl_output::Transform::{_90, _270, Flipped90, Flipped270};
-                output.rotated =
-                    matches!(transform, WEnum::Value(_90 | _270 | Flipped90 | Flipped270));
+                use wl_output::Transform;
+                output.rotated = matches!(
+                    transform,
+                    WEnum::Value(
+                        Transform::_90
+                            | Transform::_270
+                            | Transform::Flipped90
+                            | Transform::Flipped270
+                    )
+                );
             }
             wl_output::Event::Mode {
                 flags: WEnum::Value(flags),
@@ -120,21 +179,11 @@ fn wayland_modes(mut socket: PathBuf) -> Result<Vec<DisplayMode>> {
     let conn = Connection::from_socket(UnixStream::connect(socket)?)?;
     let mut queue = conn.new_event_queue();
     let _registry = conn.display().get_registry(&queue.handle(), ());
-    let mut outputs = WaylandOutputs(Vec::new());
-    // The first roundtrip discovers the outputs, the second reads their modes.
+    let mut outputs = WaylandOutputs::default();
+    // Discover globals, then read modes, names and any compositor-provided order.
     queue.roundtrip(&mut outputs)?;
     queue.roundtrip(&mut outputs)?;
-    // wl_output gives physical mode pixels and does not designate a primary output.
-    Ok(outputs
-        .0
-        .into_iter()
-        .map(|mut output| {
-            if output.rotated {
-                std::mem::swap(&mut output.mode.width, &mut output.mode.height);
-            }
-            output.mode
-        })
-        .collect())
+    Ok(outputs.modes())
 }
 
 fn x11_modes() -> Result<Vec<DisplayMode>> {
@@ -186,40 +235,59 @@ mod tests {
 
     #[test]
     fn primary_supplies_geometry_and_fastest_active_output_supplies_refresh() {
-        let mut modes = [
-            DisplayMode {
-                width: 2240,
-                height: 1400,
-                refresh_hz: 60,
-                primary: true,
-            },
-            DisplayMode {
-                width: 2560,
-                height: 1440,
-                refresh_hz: 120,
-                primary: false,
-            },
-            DisplayMode {
-                refresh_hz: 240,
+        let display = |primary: Option<&str>| {
+            let outputs = WaylandOutputs {
+                primary: primary.map(str::to_owned),
+                outputs: vec![
+                    WaylandOutput {
+                        name: Some("DP-1".into()),
+                        mode: DisplayMode {
+                            width: 2560,
+                            height: 1440,
+                            refresh_hz: 120,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    WaylandOutput {
+                        name: Some("DP-2".into()),
+                        rotated: true,
+                        mode: DisplayMode {
+                            width: 2240,
+                            height: 1400,
+                            refresh_hz: 60,
+                            ..Default::default()
+                        },
+                    },
+                    WaylandOutput {
+                        mode: DisplayMode {
+                            refresh_hz: 240,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
-            },
-        ];
+            };
+            select_display(&outputs.modes()).unwrap()
+        };
         assert_eq!(
-            select_display(&modes).unwrap(),
+            display(Some("DP-2")),
             LocalDisplayInfo {
-                width: 2240,
-                height: 1400,
+                width: 1400,
+                height: 2240,
                 refresh_hz: 120
             }
         );
-        modes[0].primary = false;
-        assert_eq!(
-            select_display(&modes).unwrap(),
-            LocalDisplayInfo {
-                width: 2560,
-                height: 1440,
-                refresh_hz: 120
-            }
-        );
+        for primary in [None, Some("missing")] {
+            assert_eq!(
+                display(primary),
+                LocalDisplayInfo {
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 120
+                }
+            );
+        }
     }
 }
