@@ -38,6 +38,7 @@ fn independent_controller_uses_the_same_rtc_sources() -> Result<()> {
     for workspace in [
         app.path(),
         root,
+        &root.join("apps/linux"),
         &root.join("server"),
         &root.join("crates/net"),
         &root.join("crates/client-core"),
