@@ -12,8 +12,7 @@ fn label(kbps: u32) -> &'static str {
     }
 }
 
-#[cfg(windows)]
-#[cfg(feature = "desktop")]
+#[cfg(feature = "device-center")]
 pub(crate) fn audio_quality(ui: &mut egui::Ui, quality: &mut Quality) -> bool {
     let previous = *quality;
     egui::ComboBox::from_id_salt("audio-quality")

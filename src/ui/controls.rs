@@ -1,7 +1,5 @@
 //! Windows desktop controls and the shared viewer controls.
-#[path = "../../apps/desktop/ui/controls/mod.rs"]
-mod shared;
-pub(crate) use shared::*;
+pub(crate) use crate::desktop::ui::controls::*;
 
 use super::theme;
 #[cfg(feature = "desktop")]
@@ -9,7 +7,7 @@ use egui::vec2;
 #[cfg(feature = "desktop")]
 use theme::{LINE, MUTED, TEXT};
 
-#[cfg(all(feature = "plugins", not(feature = "desktop")))]
+#[cfg(all(feature = "plugins", not(feature = "device-center")))]
 pub(crate) use farwing_ui::controls::center::switch;
 pub(crate) use farwing_ui::viewer::{
     connection_detail_row, connection_indicator, connection_stage_row, connection_wallpaper,

@@ -16,7 +16,7 @@ pub(crate) use page::ChatUi;
 use page::{Dialog, parts};
 use voice_dialogs::ShareDraft;
 
-const ADAPTIVE_LAYOUT: bool = false;
+use crate::ui::ADAPTIVE_LAYOUT;
 
 #[derive(Default)]
 struct VoiceUi {

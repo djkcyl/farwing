@@ -31,7 +31,7 @@ fn modal_id(ctx: &Context) -> Id {
     notice_id(ctx, "operation-notice-modal")
 }
 fn notice_id(ctx: &Context, name: &'static str) -> Id {
-    if cfg!(target_os = "linux") {
+    if crate::ui::NOTICES_PER_VIEWPORT {
         Id::new((name, ctx.viewport_id()))
     } else {
         Id::new(name)
@@ -355,8 +355,7 @@ pub(crate) fn progress_notice(
     }
 }
 
-#[cfg(windows)]
-#[cfg(feature = "desktop")]
+#[cfg(feature = "device-center")]
 pub(crate) fn observe_form_notice(
     ctx: &Context,
     source: impl egui::AsId,

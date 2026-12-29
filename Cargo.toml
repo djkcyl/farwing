@@ -25,7 +25,8 @@ publish = [
     "dep:farwing-nvenc-sys", "dep:libloading",
 ]
 host = ["publish", "farwing-client-core/host", "dep:regex", "dep:zip"]
-desktop = ["controller", "host", "dep:qrcode", "dep:sha1"]
+device-center = ["controller"]
+desktop = ["device-center", "host", "dep:qrcode", "dep:sha1"]
 plugins = ["controller", "dep:farwing-plugin-api", "dep:libloading", "dep:object"]
 
 [dependencies]

@@ -1,6 +1,4 @@
-#[path = "../../apps/desktop/ui/branding.rs"]
-mod artwork;
-pub(crate) use artwork::*;
+pub(crate) use crate::desktop::ui::branding::*;
 
 #[cfg(feature = "controller")]
 pub(crate) fn window_icon() -> winit::window::Icon {

@@ -7,12 +7,9 @@ pub(crate) struct Editor {
     draft: Option<Settings>,
     baseline: Option<Settings>,
     expected: Option<Vec<u8>>,
-    pub(super) recording: Option<Action>,
+    pub(super) recording: Option<(Action, super::Capture)>,
     pub(super) pending_binding: Option<Binding>,
     pub(super) pending_unsupported: bool,
-    pub(super) held_modifiers: u8,
-    #[cfg(windows)]
-    capture: Option<super::Capture>,
     pub(super) error: Option<String>,
 }
 
@@ -22,18 +19,15 @@ impl Editor {
     }
 
     pub fn cancel_recording(&mut self) {
-        #[cfg(windows)]
-        self.capture.take();
         self.recording = None;
         self.pending_binding = None;
         self.pending_unsupported = false;
-        self.held_modifiers = 0;
     }
     pub(super) fn finish_recording(&mut self, released: bool) {
         if !released {
             return;
         }
-        let Some(action) = self.recording else {
+        let Some((action, _)) = &self.recording else {
             return;
         };
         if let Some(binding) = self.pending_binding {
@@ -67,9 +61,7 @@ impl Editor {
         if !ui.input(|i| i.viewport().focused.unwrap_or(false)) {
             self.cancel_recording();
         }
-        if self.recording.is_some() {
-            self.record(ui);
-        }
+        self.record(ui);
         egui::Frame::new()
             .stroke(egui::Stroke::new(1.0, crate::ui::theme::LINE))
             .corner_radius(crate::ui::theme::PANEL_RADIUS)
@@ -77,6 +69,7 @@ impl Editor {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.set_width(ui.available_width());
                 for (index, &action) in Action::ALL.iter().enumerate() {
+                    let recording = self.recording.as_ref().is_some_and(|(a, _)| *a == action);
                     let binding =
                         self.draft.as_ref().unwrap().bindings[action.index()].map(binding_label);
                     match crate::ui::controls::shortcut_row(
@@ -84,9 +77,9 @@ impl Editor {
                         index,
                         action.label(),
                         binding.as_deref(),
-                        self.recording == Some(action),
+                        recording,
                         self.pending_binding
-                            .filter(|_| self.recording == Some(action))
+                            .filter(|_| recording)
                             .map(binding_label)
                             .as_deref(),
                         index + 1 == Action::ALL.len(),
@@ -94,11 +87,7 @@ impl Editor {
                         crate::ui::controls::ShortcutRowAction::None => {}
                         crate::ui::controls::ShortcutRowAction::Edit => {
                             self.cancel_recording();
-                            self.recording = Some(action);
-                            #[cfg(windows)]
-                            {
-                                self.capture = Some(super::Capture::begin());
-                            }
+                            self.recording = Some((action, super::Capture::begin()));
                             self.error = None;
                         }
                         crate::ui::controls::ShortcutRowAction::Cancel => self.cancel_recording(),

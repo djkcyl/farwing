@@ -14,7 +14,7 @@ use farwing_protocol::chat::{Id, perm};
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
-const ADAPTIVE_LAYOUT: bool = true;
+use crate::ui::ADAPTIVE_LAYOUT;
 
 fn connection_banner(ui: &mut egui::Ui, banner: egui::Rect, chat: &ChatService, connection: Connection) {
     ui.scope_builder(

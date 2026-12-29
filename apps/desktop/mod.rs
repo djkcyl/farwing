@@ -7,4 +7,6 @@ pub mod i18n;
 #[cfg(feature = "controller")]
 pub(crate) mod remote_upgrade;
 #[cfg(feature = "controller")]
+pub(crate) mod ui;
+#[cfg(feature = "controller")]
 pub(crate) mod wallpaper;

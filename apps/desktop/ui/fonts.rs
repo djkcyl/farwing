@@ -64,7 +64,7 @@ fn definitions() -> FontDefinitions {
 /// file (shared, read on demand), not to the process's private memory.
 fn system_cjk() -> Option<&'static (PathBuf, memmap2::Mmap)> {
     static FONT: LazyLock<Option<(PathBuf, memmap2::Mmap)>> = LazyLock::new(|| {
-        super::cjk_paths().into_iter().find_map(|path| {
+        crate::ui::fonts::cjk_paths().into_iter().find_map(|path| {
             let file = std::fs::File::open(&path).ok()?;
             // SAFETY: read-only mapping of an installed font for the process lifetime.
             let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;

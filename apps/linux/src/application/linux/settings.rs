@@ -65,7 +65,7 @@ impl DeviceCenter {
         // The logs editor owns a scrolling module list.
         if self.settings.tab == Tab::Logs {
             self.settings.logs.folder_button(ui);
-            self.settings.logs.show(ui);
+            self.settings.logs.show_with_header(ui, |_| {});
             return;
         }
         controls::page_scroll("linux-settings").show(ui, |ui| match self.settings.tab {

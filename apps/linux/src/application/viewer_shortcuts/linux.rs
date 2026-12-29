@@ -125,8 +125,19 @@ impl WindowShortcuts {
     }
 }
 
+pub(super) struct Capture {
+    held_super: u8,
+}
+
+impl Capture {
+    pub(super) fn begin() -> Self {
+        Self { held_super: 0 }
+    }
+}
+
 impl Editor {
     pub(super) fn record(&mut self, ui: &egui::Ui) {
+        let Some((_, capture)) = self.recording.as_mut() else { return };
         let (events, released) = ui.input_mut(|input| {
             let mut events = Vec::new();
             input.events.retain(|event| match event {
@@ -144,14 +155,14 @@ impl Editor {
                 continue;
             };
             let key = physical_key.unwrap_or(key);
-            track_super(&mut self.held_modifiers, key, pressed);
+            track_super(&mut capture.held_super, key, pressed);
             if !pressed || repeat || matches!(key,
                 Key::SuperLeft | Key::SuperRight | Key::ControlLeft | Key::ControlRight
                 | Key::ShiftLeft | Key::ShiftRight | Key::AltLeft | Key::AltRight)
             {
                 continue;
             }
-            let mods = modifiers(mods, self.held_modifiers);
+            let mods = modifiers(mods, capture.held_super);
             if key == Key::Escape && mods == 0 {
                 self.cancel_recording();
                 return;
@@ -160,7 +171,8 @@ impl Editor {
             self.pending_binding = key_code(key).map(|key| Binding { key, modifiers: mods });
             self.pending_unsupported = self.pending_binding.is_none();
         }
-        self.finish_recording(released && self.held_modifiers == 0);
+        let released = released && capture.held_super == 0;
+        self.finish_recording(released);
     }
 }
 

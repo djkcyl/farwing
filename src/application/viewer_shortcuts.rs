@@ -161,27 +161,31 @@ mod editor;
 pub(crate) use editor::Editor;
 
 #[cfg(feature = "desktop")]
-struct Capture(u64);
+struct Capture {
+    owner: u64,
+    held_modifiers: u8,
+}
 
 #[cfg(feature = "desktop")]
 impl Capture {
     fn begin() -> Self {
         let owner = unsafe { GetForegroundWindow().0 as u64 };
         CAPTURE.store(owner, Ordering::Release);
-        Self(owner)
+        Self { owner, held_modifiers: 0 }
     }
 }
 
 #[cfg(feature = "desktop")]
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = CAPTURE.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _ = CAPTURE.compare_exchange(self.owner, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
 #[cfg(feature = "desktop")]
 impl Editor {
     fn record(&mut self, ui: &egui::Ui) {
+        let Some((_, capture)) = self.recording.as_mut() else { return };
         for event in ui.input(|i| i.events.clone()) {
             if let egui::Event::Key { key, pressed, .. } = &event {
                 let modifier = match key {
@@ -197,12 +201,12 @@ impl Editor {
                 };
                 if let Some((bit, mask)) = modifier {
                     if *pressed {
-                        self.held_modifiers |= 1 << bit;
+                        capture.held_modifiers |= 1 << bit;
                         if let Some(binding) = &mut self.pending_binding {
                             binding.modifiers |= mask;
                         }
                     } else {
-                        self.held_modifiers &= !(1 << bit);
+                        capture.held_modifiers &= !(1 << bit);
                     }
                     self.error = None;
                     continue;
@@ -255,7 +259,7 @@ impl Editor {
                             key = keypad as u16;
                         }
                     }
-                    let win = self.held_modifiers & 0xc0 != 0
+                    let win = capture.held_modifiers & 0xc0 != 0
                         || unsafe {
                             windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(91) < 0
                                 || windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(92)

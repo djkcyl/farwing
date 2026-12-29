@@ -14,7 +14,8 @@ path = "src/main.rs"
 
 [features]
 default = ["controller"]
-controller = ["farwing-client-core/controller", "farwing-audio/controller", "dep:farwing-ui", "dep:egui", "dep:egui-winit", "dep:memmap2", "dep:flate2", "dep:epaint_default_fonts"]
+device-center = []
+controller = ["device-center", "farwing-client-core/controller", "farwing-audio/controller", "dep:farwing-ui", "dep:egui", "dep:egui-winit", "dep:memmap2", "dep:flate2", "dep:epaint_default_fonts"]
 
 [dependencies]
 farwing-client-core = { path = "../../crates/client-core", default-features = false }

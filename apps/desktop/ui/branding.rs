@@ -6,12 +6,12 @@ use std::sync::{Arc, OnceLock};
 #[cfg(feature = "controller")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Art {
-    #[cfg_attr(windows, cfg(feature = "desktop"))]
+    #[cfg(feature = "device-center")]
     /// The application icon: the white mark on a blue tile.
     App,
     /// The winged F alone.
     Mark,
-    #[cfg_attr(windows, cfg(feature = "desktop"))]
+    #[cfg(feature = "device-center")]
     /// `farwing` in the logo's lettering.
     Wordmark,
 }
@@ -48,10 +48,10 @@ fn source(art: Art) -> &'static image::RgbaImage {
     static SOURCES: [OnceLock<image::RgbaImage>; 3] = [const { OnceLock::new() }; 3];
     SOURCES[art as usize].get_or_init(|| {
         let mut pixels = match art {
-            #[cfg_attr(windows, cfg(feature = "desktop"))]
+            #[cfg(feature = "device-center")]
             Art::App => crate::product::icon_pixels().clone(),
             Art::Mark => decode(include_bytes!("../../../assets/brand/mark.png")),
-            #[cfg_attr(windows, cfg(feature = "desktop"))]
+            #[cfg(feature = "device-center")]
             Art::Wordmark => decode(include_bytes!("../../../assets/brand/wordmark.png")),
         };
         for pixel in pixels.pixels_mut() {
@@ -114,7 +114,7 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, art: Art, tint: e
     );
 }
 
-#[cfg_attr(windows, cfg(feature = "desktop"))]
+#[cfg(feature = "device-center")]
 /// The mark and wordmark side by side, in the brand kit's proportions,
 /// starting at `left` and vertically centred on `center_y`. Returns the
 /// area drawn.
@@ -144,7 +144,7 @@ pub(crate) fn paint_logo(
     egui::Rect::from_min_size(egui::pos2(left, top), size)
 }
 
-#[cfg_attr(windows, cfg(feature = "desktop"))]
+#[cfg(feature = "device-center")]
 /// Size of [`paint_logo`] for a mark this tall.
 pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
     let wordmark = mark_height * WORDMARK_HEIGHT;
@@ -155,9 +155,9 @@ pub(crate) fn logo_size(mark_height: f32) -> egui::Vec2 {
 }
 
 // The horizontal lockup, relative to the mark's height.
-#[cfg_attr(windows, cfg(feature = "desktop"))]
+#[cfg(feature = "device-center")]
 const LOGO_GAP: f32 = 0.283;
-#[cfg_attr(windows, cfg(feature = "desktop"))]
+#[cfg(feature = "device-center")]
 const WORDMARK_HEIGHT: f32 = 0.985;
-#[cfg_attr(windows, cfg(feature = "desktop"))]
+#[cfg(feature = "device-center")]
 const WORDMARK_TOP: f32 = 0.12;

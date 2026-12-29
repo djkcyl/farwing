@@ -1,7 +1,7 @@
 //! egui adapter for profile key numbers shared by the viewer, voice and plugins.
 use farwing_client_core::features::viewer_shortcuts;
 
-#[cfg_attr(windows, cfg(feature = "desktop"))]
+#[cfg(feature = "device-center")]
 pub(crate) fn key_code(key: egui::Key) -> Option<u16> {
     viewer_shortcuts::key_code(key.name())
 }
@@ -11,7 +11,7 @@ pub(crate) fn label(key: u16, modifiers: u8) -> String {
 }
 
 #[cfg(test)]
-#[cfg_attr(windows, cfg(feature = "desktop"))]
+#[cfg(feature = "device-center")]
 #[test]
 fn egui_keys_keep_their_profile_numbers() {
     use egui::Key;
