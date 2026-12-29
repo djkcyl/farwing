@@ -67,6 +67,7 @@ struct NativeCapture {
     convert: Convert,
     samples: Samples,
     decoded: Vec<f32>,
+    qpc_fallback_logged: bool,
     _apartment: Apartment,
 }
 fn open_native(endpoint: &Endpoint, samples: Samples) -> Result<NativeCapture> {
@@ -166,6 +167,7 @@ fn open_native(endpoint: &Endpoint, samples: Samples) -> Result<NativeCapture> {
             convert: Convert::new(format.nSamplesPerSec, channels, mask)?,
             samples,
             decoded: Vec::new(),
+            qpc_fallback_logged: false,
             _apartment: apartment,
         };
         result.input.Start()?;
@@ -248,25 +250,29 @@ impl NativeCapture {
                         }
                     }
                     let now = Instant::now();
-                    let at = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 && qpc > 0
-                    {
+                    let timestamp_error =
+                        flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
+                    let stamp = if !timestamp_error && qpc > 0 {
                         let mut ticks = 0;
                         let mut frequency = 0;
                         QueryPerformanceCounter(&mut ticks)?;
                         QueryPerformanceFrequency(&mut frequency)?;
-                        let stamp = (u128::from(ticks as u64) * 10_000_000
-                            / u128::from(frequency as u64))
-                            as u64;
-                        now.checked_sub(Duration::from_nanos(
-                            stamp.saturating_sub(qpc).saturating_mul(100),
-                        ))
-                        .unwrap_or(now)
+                        (u128::from(ticks as u64) * 10_000_000 / u128::from(frequency as u64))
+                            as u64
                     } else {
-                        now.checked_sub(Duration::from_secs_f64(
-                            f64::from(frames) / f64::from(self.rate),
-                        ))
-                        .unwrap_or(now)
+                        0
                     };
+                    let (at, qpc_out_of_range) =
+                        resolve_packet_time(now, stamp, qpc, timestamp_error, frames, self.rate);
+                    if qpc_out_of_range && !self.qpc_fallback_logged {
+                        self.qpc_fallback_logged = true;
+                        tracing::warn!(
+                            qpc,
+                            stamp,
+                            diff_ms = stamp.abs_diff(qpc) / 10_000,
+                            "WASAPI loopback QPC timestamp out of range; falling back to local capture clock"
+                        );
+                    }
                     if position != 0 && flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0
                     {
                         self.convert.reset()?;
@@ -492,5 +498,80 @@ impl Progress {
             "桌面音频缓冲停止交付"
         );
         Ok(())
+    }
+}
+
+/// Bound accepted WASAPI QPC deviation strictly below `media::audio::sender`'s
+/// 100 ms stale-frame drop threshold. Third-party virtual audio drivers (e.g.
+/// AVerMedia) can overflow 64-bit `ticks * 10_000_000` after ~51.24h of uptime
+/// without setting `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`; accepting such a
+/// timestamp shifts `Frame::created` hours into the past and drops 100% of audio.
+const MAX_QPC_DRIFT_100NS: u64 = 80 * 10_000;
+const MAX_FALLBACK_OFFSET: Duration = Duration::from_millis(80);
+
+fn resolve_packet_time(
+    now: Instant,
+    stamp_100ns: u64,
+    qpc_100ns: u64,
+    timestamp_error: bool,
+    frames: u32,
+    rate: u32,
+) -> (Instant, bool) {
+    let fallback = || {
+        let offset = if rate > 0 {
+            Duration::from_secs_f64(f64::from(frames) / f64::from(rate)).min(MAX_FALLBACK_OFFSET)
+        } else {
+            Duration::ZERO
+        };
+        now.checked_sub(offset).unwrap_or(now)
+    };
+    if timestamp_error || qpc_100ns == 0 {
+        return (fallback(), false);
+    }
+    if stamp_100ns.abs_diff(qpc_100ns) <= MAX_QPC_DRIFT_100NS {
+        let at = now
+            .checked_sub(Duration::from_nanos(
+                stamp_100ns.saturating_sub(qpc_100ns).saturating_mul(100),
+            ))
+            .unwrap_or(now);
+        (at, false)
+    } else {
+        (fallback(), true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_packet_time_accepts_healthy_and_slightly_ahead_qpc() {
+        let now = Instant::now();
+        // 5 ms behind current QPC (typical healthy WASAPI loopback)
+        let (at, fallback) = resolve_packet_time(now, 2_377_630_409_045, 2_377_630_359_045, false, 480, 48_000);
+        assert!(!fallback);
+        assert_eq!(now.saturating_duration_since(at), Duration::from_millis(5));
+
+        // 14 ms ahead of current QPC (observed on Steam Streaming Speakers)
+        let (at, fallback) = resolve_packet_time(now, 2_377_631_207_036, 2_377_631_347_036, false, 480, 48_000);
+        assert!(!fallback);
+        assert_eq!(at, now);
+    }
+
+    #[test]
+    fn resolve_packet_time_rejects_u64_wrapped_driver_qpc() {
+        let now = Instant::now();
+        // Observed AVerMedia Streaming Center 51.24h u64 wraparound
+        let (at, fallback) = resolve_packet_time(now, 2_377_630_749_597, 532_956_230_113, false, 480, 48_000);
+        assert!(fallback);
+        assert_eq!(now.saturating_duration_since(at), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn resolve_packet_time_handles_timestamp_error_and_clamps_large_buffer() {
+        let now = Instant::now();
+        let (at, fallback) = resolve_packet_time(now, 1_000_000, 1_000_000, true, 4800, 48_000);
+        assert!(!fallback);
+        assert_eq!(now.saturating_duration_since(at), MAX_FALLBACK_OFFSET);
     }
 }
