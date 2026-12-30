@@ -83,6 +83,8 @@ cargo build --locked --release --bin Farwing
 
 桌面界面需要 X11 或 Wayland、OpenGL；账号和设备身份使用系统的 Secret Service（如 GNOME Keyring 或启用 Secret Service 的 KWallet）。中文设备名需要系统安装 CJK 字体。账号连接使用同版本的 Farwing Server，自签证书需核对 SHA-256 指纹。也可以从未登录的设备中心使用短号协助、地址直连或局域网配对。
 
+近期聊天消息和图片缩略图按账号和频道加密缓存，密钥由 Secret Service 保管。退出登录时清除本地聊天缓存。
+
 命令行用 `./target/release/Farwing --help` 查看。`server probe <地址>` 查看服务器证书，`server set <地址> --pin <指纹>` 保存自签服务器，`login --username <用户名>` 登录，`devices` 列出设备，`connect --device-id <设备ID>` 打开观看窗口。
 
 Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。登录后可在设备详情打开「文件传输」，浏览本机和被控端目录，上传、下载并管理传输队列。支持通过 VA-API 硬解 H.264 8-bit 4:2:0；需要可访问的 DRM render node 和对应显卡驱动。x86-64 仍提供 H.264 / AV1 的 8-bit 4:2:0 或 4:4:4 软件解码，软解协商上限为 1080p。Linux 被控、H.265 和 HDR 待移植。
