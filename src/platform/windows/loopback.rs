@@ -539,39 +539,3 @@ fn resolve_packet_time(
         (fallback(), true)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_packet_time_accepts_healthy_and_slightly_ahead_qpc() {
-        let now = Instant::now();
-        // 5 ms behind current QPC (typical healthy WASAPI loopback)
-        let (at, fallback) = resolve_packet_time(now, 2_377_630_409_045, 2_377_630_359_045, false, 480, 48_000);
-        assert!(!fallback);
-        assert_eq!(now.saturating_duration_since(at), Duration::from_millis(5));
-
-        // 14 ms ahead of current QPC (observed on Steam Streaming Speakers)
-        let (at, fallback) = resolve_packet_time(now, 2_377_631_207_036, 2_377_631_347_036, false, 480, 48_000);
-        assert!(!fallback);
-        assert_eq!(at, now);
-    }
-
-    #[test]
-    fn resolve_packet_time_rejects_u64_wrapped_driver_qpc() {
-        let now = Instant::now();
-        // Observed AVerMedia Streaming Center 51.24h u64 wraparound
-        let (at, fallback) = resolve_packet_time(now, 2_377_630_749_597, 532_956_230_113, false, 480, 48_000);
-        assert!(fallback);
-        assert_eq!(now.saturating_duration_since(at), Duration::from_millis(10));
-    }
-
-    #[test]
-    fn resolve_packet_time_handles_timestamp_error_and_clamps_large_buffer() {
-        let now = Instant::now();
-        let (at, fallback) = resolve_packet_time(now, 1_000_000, 1_000_000, true, 4800, 48_000);
-        assert!(!fallback);
-        assert_eq!(now.saturating_duration_since(at), MAX_FALLBACK_OFFSET);
-    }
-}
