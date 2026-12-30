@@ -74,11 +74,36 @@ pub(super) fn machine() -> Result<()> {
     let directory = root
         .parent()
         .context(t().system.component_invalid_data_directory)?;
+    remove_machine_at(directory, || {
+        crate::platform::windows::virtual_audio::Defaults::ensure_recovered()
+    })
+}
+
+fn remove_machine_at(directory: &Path, recover_audio: impl FnOnce() -> Result<()>) -> Result<()> {
+    let owned = ["host", "resident", "audio-defaults"].map(|name| directory.join(name));
     reject_reparse(directory)?;
-    reject_reparse(&root)?;
-    ensure_recovered(&root)?;
-    crate::platform::windows::virtual_audio::Defaults::ensure_recovered()?;
-    remove_tree(directory)
+    // Finish every preflight before the first deletion. Recovery can need files
+    // in the vault or a sibling directory even when the service has stopped.
+    for root in &owned {
+        reject_reparse(root)?;
+        ensure_recovered(root)?;
+    }
+    recover_audio()?;
+    for root in owned {
+        remove_tree(&root)?;
+    }
+    match std::fs::remove_dir(directory) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 pub(super) fn user() -> Result<()> {
     // The default profile's root also contains `profiles\`, so removing it
@@ -108,6 +133,81 @@ const CREDENTIAL_PATTERN: &str = r"\.farwing\.(?:[a-z0-9][a-z0-9-]{0,31}\.)?(?:s
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("farwing-uninstall-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn populated(&self) -> PathBuf {
+            let directory = self.0.join("Farwing");
+            for name in ["host", "resident", "audio-defaults"] {
+                let root = directory.join(name);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("owned-state"), b"keep until recovery succeeds").unwrap();
+            }
+            directory
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn machine_cleanup_preserves_unrelated_entries() {
+        let scratch = Scratch::new();
+        let directory = scratch.populated();
+        let unrelated = directory.join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("keep"), b"unrelated").unwrap();
+        remove_machine_at(&directory, || Ok(())).unwrap();
+        assert_eq!(std::fs::read(unrelated.join("keep")).unwrap(), b"unrelated");
+        for name in ["host", "resident", "audio-defaults"] {
+            assert!(!directory.join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn machine_cleanup_removes_the_empty_distribution_root() {
+        let scratch = Scratch::new();
+        let directory = scratch.populated();
+        remove_machine_at(&directory, || Ok(())).unwrap();
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn machine_cleanup_keeps_all_owned_data_if_audio_recovery_fails() {
+        let scratch = Scratch::new();
+        let directory = scratch.populated();
+        assert!(remove_machine_at(&directory, || anyhow::bail!("audio recovery failed")).is_err());
+        for name in ["host", "resident", "audio-defaults"] {
+            assert!(directory.join(name).join("owned-state").is_file(), "{name}");
+        }
+    }
+
+    #[test]
+    fn machine_cleanup_keeps_all_owned_data_if_display_recovery_is_pending() {
+        let scratch = Scratch::new();
+        let directory = scratch.populated();
+        let recovery = directory.join("host/displays/recovery");
+        std::fs::create_dir_all(&recovery).unwrap();
+        std::fs::write(recovery.join("screen.json"), b"pending").unwrap();
+        assert!(
+            remove_machine_at(&directory, || panic!("display preflight must stop cleanup"))
+                .is_err()
+        );
+        for name in ["host", "resident", "audio-defaults"] {
+            assert!(directory.join(name).join("owned-state").is_file(), "{name}");
+        }
+    }
+
     #[test]
     fn credential_pattern() {
         let pattern = regex::Regex::new(super::CREDENTIAL_PATTERN).unwrap();
