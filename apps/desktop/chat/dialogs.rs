@@ -414,7 +414,7 @@ fn settle(chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi) {
 }
 
 pub(super) fn image_viewer(ctx: &egui::Context, chat: &ChatService, chat_ui: &mut ChatUi) {
-    let Some(a) = chat_ui.image.clone() else { return };
+    let Some((channel, a)) = chat_ui.image.clone() else { return };
     let screen = ctx.content_rect();
     let mut close = false;
     egui::Area::new(egui::Id::new("chat-image-viewer"))
@@ -427,7 +427,7 @@ pub(super) fn image_viewer(ctx: &egui::Context, chat: &ChatService, chat_ui: &mu
             if scroll != 0.0 {
                 chat_ui.zoom = (chat_ui.zoom * (1.0 + scroll / 400.0)).clamp(0.2, 8.0);
             }
-            let tex = chat.image(&ImageKey::Full(a.id, a.name.clone())).or_else(|| chat.image(&ImageKey::Thumb(a.id)));
+            let tex = chat.image(&ImageKey::Full(a.id, a.name.clone())).or_else(|| chat.image(&ImageKey::Thumb { channel, attachment: a.id }));
             if let Some(t) = tex {
                 let fit = ((rect.width() * 0.92) / a.width.max(1) as f32).min((rect.height() * 0.86) / a.height.max(1) as f32).min(1.0);
                 let size = vec2(a.width as f32, a.height as f32) * fit * chat_ui.zoom;

@@ -101,7 +101,7 @@ pub(crate) struct ChatUi {
     scroll: Scroll,
     pub(super) dialog: Option<Dialog>,
     spoilers: HashSet<(Id, usize)>,
-    image: Option<Attachment>,
+    image: Option<(Id, Attachment)>,
     zoom: f32,
     card: Option<(String, egui::Pos2)>,
     picker: bool,
