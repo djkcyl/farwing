@@ -1,6 +1,5 @@
 //! Text chat in the Linux device center.
-#[path = "../app/view/chat/file_picker.rs"]
-mod file_picker;
+use crate::application::file_picker;
 #[path = "../../../../desktop/chat/mod.rs"]
 mod page;
 

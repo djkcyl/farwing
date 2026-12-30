@@ -1,11 +1,15 @@
-use crate::features::stream_control::{
-    StreamControlHandle,
-    annotation::{Point, Stroke as InkStroke, Style},
-};
 use crate::i18n::t;
 use crate::ui::{controls, theme};
 use controls::AnnotationIcon as Tool;
 use egui::{Pos2, Rect, Sense, vec2};
+use farwing_client_core::features::stream_control::controller::handle::{
+    StreamControlHandle,
+    annotation::{Point, Stroke as InkStroke, Style},
+};
+
+mod artwork;
+mod stamp;
+mod trace;
 
 struct Gesture {
     tool: Tool,
@@ -32,6 +36,7 @@ pub(crate) struct AnnotationUi {
     width: f32,
     board_color: [u8; 3],
     gesture: Option<Gesture>,
+    stamp: Option<stamp::Import>,
     generation: u64,
     error: Option<String>,
     clear_confirm: bool,
@@ -40,10 +45,10 @@ pub(crate) struct AnnotationUi {
     panel_size: egui::Vec2,
 }
 impl AnnotationUi {
-    pub fn new(control: StreamControlHandle, owner: u64) -> Self {
+    pub fn new(control: &StreamControlHandle, owner: u64) -> Self {
         control.annotation_register(owner);
         Self {
-            control,
+            control: control.clone(),
             owner,
             open: false,
             tool: Tool::Pen,
@@ -52,6 +57,7 @@ impl AnnotationUi {
             width: 3.,
             board_color: theme::ANNOTATION_BOARD_COLORS[0],
             gesture: None,
+            stamp: None,
             generation: 0,
             error: None,
             clear_confirm: false,
@@ -63,12 +69,13 @@ impl AnnotationUi {
             ),
         }
     }
-    pub fn bind(&mut self, control: StreamControlHandle) {
+    pub fn bind(&mut self, control: &StreamControlHandle) {
         self.finish();
-        if !self.control.annotation_same_session(&control) {
+        self.cancel_stamp();
+        if !self.control.annotation_same_session(control) {
             self.control.annotation_leave(self.owner);
             control.annotation_register(self.owner);
-            self.control = control;
+            self.control = control.clone();
             self.open = false;
             self.error = None;
         }
@@ -81,6 +88,7 @@ impl AnnotationUi {
     }
     pub fn toggle(&mut self) {
         self.finish();
+        self.cancel_stamp();
         self.clear_confirm = false;
         self.panel_drag = None;
         self.open = !self.open;
@@ -118,6 +126,7 @@ impl AnnotationUi {
         blocked: bool,
         focused: bool,
     ) {
+        let rect = rect.filter(|r| r.is_positive());
         let ctx = ui.ctx().clone();
         let snapshot = self.control.annotation_snapshot();
         // A failure is shown once: reopening the panel or the next click
@@ -149,6 +158,7 @@ impl AnnotationUi {
         let board_color = self.control.annotation_board_color(screen);
         if snapshot.generation != self.generation {
             self.gesture = None;
+            self.stamp = None;
             self.generation = snapshot.generation;
             self.clear_confirm = false;
         }
@@ -160,6 +170,10 @@ impl AnnotationUi {
         }
         if !self.open && !snapshot.enabled {
             return;
+        }
+        let using_stamp = self.stamp.is_some() || snapshot.stamp.is_some();
+        if using_stamp {
+            self.update_stamp(&ctx, screen, &snapshot);
         }
         let panel_was_open = self.open;
         let popup_was_open = ctx.any_popup_open();
@@ -188,8 +202,11 @@ impl AnnotationUi {
                         ui.set_width(theme::ANNOTATION_WIDTH);
                         ui.spacing_mut().interact_size.y = theme::ANNOTATION_HEADER_HEIGHT;
                         ui.spacing_mut().item_spacing.y = theme::ANNOTATION_ROW_GAP;
-                        let (drag, close, undo, redo, end) =
-                            controls::annotation_header(ui, snapshot.can_undo, snapshot.can_redo);
+                        let (drag, close, undo, redo, end) = controls::annotation_header(
+                            ui,
+                            !using_stamp && snapshot.can_undo,
+                            !using_stamp && snapshot.can_redo,
+                        );
                         for event in ctx.input(|i| i.events.clone()) {
                             match event {
                                 egui::Event::PointerButton {
@@ -227,12 +244,14 @@ impl AnnotationUi {
                             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                         }
                         if close {
+                            self.cancel_stamp();
                             self.finish();
                             self.open = false;
                             self.clear_confirm = false;
                             self.panel_drag = None;
                         }
                         if end {
+                            self.cancel_stamp();
                             self.finish();
                             self.error = self
                                 .control
@@ -240,6 +259,22 @@ impl AnnotationUi {
                                 .err()
                                 .map(|e| e.to_string());
                             self.open = self.error.is_some();
+                        }
+                        if close || end {
+                            return;
+                        }
+                        if let Some(progress) = snapshot.stamp {
+                            self.stamp_progress(ui, progress);
+                            return;
+                        }
+                        if self.stamp.is_some() {
+                            self.stamp_controls(
+                                ui,
+                                rect,
+                                !blocked && focused && !snapshot.busy,
+                                snapshot.pictures,
+                            );
+                            return;
                         }
                         if undo {
                             self.error =
@@ -258,6 +293,7 @@ impl AnnotationUi {
                                 (Tool::Arrow, t.tool_arrow),
                                 (Tool::Rectangle, t.tool_rectangle),
                                 (Tool::Ellipse, t.tool_ellipse),
+                                (Tool::Stamp, t.tool_stamp),
                                 (Tool::Eraser, t.tool_eraser),
                             ];
                             // Equal cells span the whole row.
@@ -266,17 +302,31 @@ impl AnnotationUi {
                                 / tools.len() as f32;
                             ui.horizontal(|ui| {
                                 for (tool, name) in tools {
-                                    if controls::annotation_tool_button(
-                                        ui,
-                                        tool,
-                                        self.tool == tool,
-                                        name,
-                                        width,
-                                    )
-                                    .clicked()
+                                    let ready = tool != Tool::Stamp
+                                        || (snapshot.enabled
+                                            && !snapshot.busy
+                                            && !snapshot.uncertain
+                                            && rect.is_some());
+                                    if ui
+                                        .add_enabled_ui(ready, |ui| {
+                                            controls::annotation_tool_button(
+                                                ui,
+                                                tool,
+                                                self.tool == tool,
+                                                name,
+                                                width,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
                                     {
                                         self.finish();
-                                        self.tool = tool;
+                                        if tool == Tool::Stamp {
+                                            self.error = None;
+                                            self.stamp = Some(stamp::Import::pick(screen));
+                                        } else {
+                                            self.tool = tool;
+                                        }
                                     }
                                 }
                             });
@@ -328,10 +378,24 @@ impl AnnotationUi {
                         });
                     });
                 });
-            self.panel_size = panel.response.rect.size();
-            self.panel_position = Some(panel_position(next_position, self.panel_size, bounds));
+            let size = panel.response.rect.size();
             if next_position != position {
+                self.panel_position = Some(next_position);
+            }
+            // A taller preview must not move the normal toolbar permanently.
+            if self.panel_size != size || next_position != position {
+                self.panel_size = size;
                 ctx.request_repaint();
+            }
+            if let Some(video) = rect
+                && let Some(stamp) = &mut self.stamp
+            {
+                let panel_top = self
+                    .panel_position
+                    .map_or(bounds.bottom() - size.y - 10., |pos| {
+                        panel_position(pos, size, bounds).y
+                    });
+                stamp.place_above_tools(video, panel_top);
             }
         }
         // The click that hides or ends the panel must not also reach the canvas.
@@ -354,6 +418,15 @@ impl AnnotationUi {
             || self.clear_confirm
             || ctx.any_popup_open()
             || ctx.text_edit_focused();
+        if using_stamp || self.stamp.is_some() {
+            self.stamp_canvas(
+                ui,
+                rect,
+                !input_blocked && !snapshot.busy,
+                snapshot.pictures,
+            );
+            return;
+        }
         if input_blocked
             || !snapshot.enabled
             || snapshot.toggling
@@ -363,7 +436,7 @@ impl AnnotationUi {
             self.finish();
             return;
         }
-        let Some(rect) = rect.filter(|r| r.width() > 0. && r.height() > 0.) else {
+        let Some(rect) = rect else {
             self.finish();
             return;
         };
@@ -547,6 +620,12 @@ impl AnnotationUi {
             self.error = self
                 .control
                 .annotation_erase(stroke.id)
+                .err()
+                .map(|e| e.to_string());
+        } else {
+            self.error = self
+                .control
+                .annotation_erase_picture(screen, normalize(rect, pos))
                 .err()
                 .map(|e| e.to_string());
         }

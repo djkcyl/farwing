@@ -485,7 +485,7 @@ impl Pane {
             remote_input_region: egui_winit::remote_input_region(ctx, viewport),
             menu: Default::default(),
             fullscreen: FullscreenChrome::default(),
-            annotation: AnnotationUi::new(control.clone(), owner),
+            annotation: AnnotationUi::new(control, owner),
             annotating: false,
             presence: participants::Presence::new(control, ctx),
             modifiers: [false; 3],

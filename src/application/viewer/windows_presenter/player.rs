@@ -88,7 +88,7 @@ impl ThreadedWindowsApp {
             window,
             &session.stream_control,
         )?);
-        self.annotation.bind(session.stream_control.clone());
+        self.annotation.bind(&session.stream_control);
         self.stream_control_ui.reset_for_screen();
         self.mouse.release(window);
         self.mouse = crate::application::viewer::windows_mouse::WindowMouse::new(
@@ -156,7 +156,7 @@ impl ThreadedWindowsApp {
             )?),
             _shortcuts: crate::application::viewer_shortcuts::Watcher::new(&viewer_shortcuts::RUNTIME)?,
             annotation: crate::application::viewer::annotation::AnnotationUi::new(
-                stream_control.clone(),
+                &stream_control,
                 window_hwnd(window)?.0 as u64,
             ),
             mouse: crate::application::viewer::windows_mouse::WindowMouse::new(

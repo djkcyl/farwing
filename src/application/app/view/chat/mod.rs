@@ -4,7 +4,7 @@ use crate::features::chat::ChatService;
 use crate::features::chat::state::{ChatState, Connection};
 use farwing_protocol::chat::Id;
 
-mod file_picker;
+use crate::application::file_picker;
 #[path = "../../../../../apps/desktop/chat/mod.rs"]
 mod page;
 mod popout;
