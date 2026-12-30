@@ -1,5 +1,9 @@
 //! Linux route selection, LAN discovery and network change notifications.
+#[cfg(feature = "controller")]
+pub(crate) mod wol;
+
 use farwing_net::nat::Network;
+use nix::{ifaddrs::InterfaceAddress, net::if_::InterfaceFlags};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 #[cfg(feature = "controller")]
@@ -16,56 +20,51 @@ fn source(bind: &str, destination: &str) -> Option<IpAddr> {
     (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
+fn default_routes(routes: &str) -> impl Iterator<Item = (&str, u32, Ipv4Addr)> {
+    routes.lines().skip(1).filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let name = fields.next()?;
+        let destination = fields.next()?;
+        let gateway = u32::from_str_radix(fields.next()?, 16).ok()?;
+        let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
+        let metric = fields.nth(2)?.parse::<u32>().ok()?;
+        (destination == "00000000" && gateway != 0 && flags & 3 == 3)
+            .then_some((name, metric, Ipv4Addr::from(gateway.to_ne_bytes())))
+    })
+}
+
 pub(crate) fn current() -> Option<Network> {
     let IpAddr::V4(local) = source("0.0.0.0:0", "8.8.8.8:9")? else {
         return None;
     };
     let routes = std::fs::read_to_string("/proc/net/route").ok();
     let gateway = routes.as_deref().and_then(|routes| {
-        routes
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let mut fields = line.split_ascii_whitespace();
-                let destination = fields.nth(1)?;
-                let gateway = u32::from_str_radix(fields.next()?, 16).ok()?;
-                let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
-                let metric = fields.nth(2)?.parse::<u32>().ok()?;
-                (destination == "00000000" && gateway != 0 && flags & 3 == 3)
-                    .then_some((metric, Ipv4Addr::from(gateway.to_ne_bytes())))
-            })
-            .min_by_key(|(metric, _)| *metric)
-            .map(|(_, gateway)| gateway)
+        default_routes(routes)
+            .min_by_key(|(_, metric, _)| *metric)
+            .map(|(_, _, gateway)| gateway)
     });
     Some(Network { local, gateway })
+}
+
+fn lan_interfaces() -> io::Result<impl Iterator<Item = (InterfaceAddress, Ipv4Addr)>> {
+    let required =
+        InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING | InterfaceFlags::IFF_BROADCAST;
+    Ok(nix::ifaddrs::getifaddrs()?.filter_map(move |interface| {
+        let ip = interface.address?.as_sockaddr_in()?.ip();
+        (interface.flags.contains(required) && !ip.is_loopback() && !ip.is_link_local())
+            .then_some((interface, ip))
+    }))
 }
 
 /// Query each active LAN, even if a VPN owns the default route.
 pub(crate) fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
     let mut addresses = Vec::new();
-    let mut first = std::ptr::null_mut();
-    // getifaddrs owns the linked list and its socket addresses until freeifaddrs.
-    unsafe {
-        if libc::getifaddrs(&mut first) != 0 {
-            return addresses;
-        }
-        let mut next = first;
-        while let Some(interface) = next.as_ref() {
-            next = interface.ifa_next;
-            let required = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_BROADCAST) as u32;
-            if interface.ifa_flags & required != required
-                || interface.ifa_addr.is_null()
-                || (*interface.ifa_addr).sa_family != libc::AF_INET as libc::sa_family_t
-            {
-                continue;
-            }
-            let addr = &*interface.ifa_addr.cast::<libc::sockaddr_in>();
-            let ip = Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
-            if !ip.is_loopback() && !ip.is_link_local() && !addresses.contains(&ip) {
+    if let Ok(interfaces) = lan_interfaces() {
+        for (_, ip) in interfaces {
+            if !addresses.contains(&ip) {
                 addresses.push(ip);
             }
         }
-        libc::freeifaddrs(first);
     }
     addresses
 }
