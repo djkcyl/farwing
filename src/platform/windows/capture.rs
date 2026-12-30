@@ -391,6 +391,7 @@ pub(crate) struct RawCapture {
     pub source_hdr: Option<crate::media::video_color::HdrMetadata>,
     pub request: super::preprocess::Request,
     pub lease: super::transfer::pipeline::FrameLease,
+    pub pointer: Option<super::cursor::CursorOverlay>,
     pub mask: Option<super::window_mask::MaskPayload>,
 }
 
@@ -755,12 +756,20 @@ impl Desktop {
         &mut self,
         timeout: u32,
         request: super::preprocess::Request,
+        cursor_capture: bool,
         submitted: Option<u64>,
         sender: &mut super::transfer::pipeline::Sender,
         mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<RawCapture>> {
         if let Backend::Session(local) = &mut self.backend {
-            let raw = local.next_raw(timeout, request, submitted, sender, mask_policy)?;
+            let raw = local.next_raw(
+                timeout,
+                request,
+                cursor_capture,
+                submitted,
+                sender,
+                mask_policy,
+            )?;
             self.device = local.device.clone();
             self.screen = local.screen.clone();
             self.available = local.available;
@@ -786,7 +795,8 @@ impl Desktop {
         let Backend::Dxgi(duplication) = &mut self.backend else {
             return Ok(None);
         };
-        let result = duplication.next_raw(timeout, request, submitted, sender, mask);
+        let result =
+            duplication.next_raw(timeout, request, cursor_capture, submitted, sender, mask);
         match result {
             Ok(raw) => {
                 self.recovery.healthy(std::time::Instant::now());
@@ -998,6 +1008,12 @@ impl Duplication {
         };
         let rotation = self.image_rotation(*desc);
         let captured = update.presented_at.unwrap_or_else(std::time::Instant::now);
+        let pointer = if cursor_capture {
+            self.cursor
+                .render(&self.device, self.screen.width, self.screen.height)?
+        } else {
+            None
+        };
         let texture = self.converter.convert(
             &self.device,
             &self.context,
@@ -1007,11 +1023,7 @@ impl Duplication {
             self.sdr_white,
             self.source_hdr,
             request,
-            if cursor_capture {
-                self.cursor.render(self.screen.width, self.screen.height)
-            } else {
-                None
-            },
+            pointer,
             mask,
         )?;
         let mut output = D3D11_TEXTURE2D_DESC::default();
@@ -1079,6 +1091,7 @@ impl Duplication {
         &mut self,
         timeout_ms: u32,
         request: super::preprocess::Request,
+        cursor_capture: bool,
         submitted: Option<u64>,
         sender: &mut super::transfer::pipeline::Sender,
         mask: Option<super::window_mask::MaskPayload>,
@@ -1087,7 +1100,9 @@ impl Duplication {
         // The next serial frame must compose the current snapshot and cursor.
         self.quality = None;
         let mask_changed = self.last_mask != mask;
-        if mask_changed {
+        let cursor_changed =
+            self.cursor_capture != cursor_capture || (cursor_capture && update.pointer_changed);
+        if mask_changed || cursor_changed {
             self.revision = self.revision.wrapping_add(1).max(1);
         }
         let Some((texture, desc)) = &self.latest else {
@@ -1096,6 +1111,7 @@ impl Duplication {
         let lease = match update.lease {
             Some(lease) => lease,
             None if mask_changed
+                || cursor_changed
                 || (update.presented_at.is_none()
                     && submitted.is_some_and(|id| id != self.revision)) =>
             {
@@ -1106,17 +1122,24 @@ impl Duplication {
             }
             _ => return Ok(None),
         };
+        self.cursor_capture = cursor_capture;
         self.last_mask = mask.clone();
+        let pointer = if cursor_capture {
+            self.cursor.overlay(self.screen.width, self.screen.height)
+        } else {
+            None
+        };
         Ok(Some(RawCapture {
             revision: self.revision,
             captured: update.presented_at.unwrap_or_else(std::time::Instant::now),
-            is_new: update.presented_at.is_some() || mask_changed,
+            is_new: update.presented_at.is_some() || mask_changed || cursor_changed,
             hdr_metadata: if request.hdr { self.source_hdr } else { None },
             rotation: self.image_rotation(*desc),
             white: self.sdr_white,
             source_hdr: self.source_hdr,
             request,
             lease,
+            pointer,
             mask,
         }))
     }
@@ -1179,8 +1202,10 @@ impl Duplication {
                     Err(error) => return Err(error).context("桌面采集失效，需要重建所选屏幕采集"),
                 }
                 let result = (|| -> Result<Option<DesktopUpdate>> {
-                    self.cursor.update(&self.device, duplication, &info)?;
-                    let pointer_changed = saw_pointer_only || info.LastMouseUpdateTime != 0;
+                    self.cursor.update(duplication, &info)?;
+                    let pointer_changed = saw_pointer_only
+                        || info.LastMouseUpdateTime != 0
+                        || info.PointerShapeBufferSize > 0;
                     // A pointer-only acquisition does not contain a valid desktop image.
                     // Coalesce 500-1000Hz pointer-only wakeups inside the capture call
                     // unless cursor shape changed, ~8ms elapsed (120Hz cursor cap), or

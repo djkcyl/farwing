@@ -189,6 +189,9 @@ impl StreamControlHandle {
         state
             .pending_capture_preferences
             .retain(|pending| pending.sequence != sequence);
+        let cursor_failed = state
+            .cursor_pending
+            .is_some_and(|(pending, _, _)| pending == sequence);
         fail_cursor_request(&mut state, sequence, error.to_owned());
         if state
             .track_registration
@@ -203,6 +206,10 @@ impl StreamControlHandle {
             .pending_sequences
             .retain(|pending| *pending != sequence);
         if state.latest_requested_sequence != Some(sequence) {
+            if cursor_failed {
+                drop(state);
+                self.mouse.repaint();
+            }
             return;
         }
         state.last_error = Some(error.to_owned());
@@ -584,7 +591,7 @@ impl StreamControlHandle {
                 return;
             }
         };
-        let _ = self.send_locked(state, outgoing, None, false);
+        let _ = self.send_locked(state, outgoing, None, false, false);
     }
 
     fn maybe_query_system_metrics(&self, state: &mut StreamControlState) {

@@ -58,6 +58,7 @@ impl Session {
         &mut self,
         timeout: u32,
         request: crate::platform::windows::preprocess::Request,
+        cursor_capture: bool,
         submitted: Option<u64>,
         sender: &mut crate::platform::windows::transfer::pipeline::Sender,
         mask_policy: Option<&crate::features::host::assist::WindowProtection>,
@@ -66,7 +67,14 @@ impl Session {
             self.session == process::active_session(),
             "采集Windows会话已结束"
         );
-        match self.acquire_raw(timeout, request, submitted, sender, mask_policy) {
+        match self.acquire_raw(
+            timeout,
+            request,
+            cursor_capture,
+            submitted,
+            sender,
+            mask_policy,
+        ) {
             Ok(raw) => Ok(raw),
             Err(error)
                 if error.is::<crate::media::capture::SourceGone>()
@@ -90,6 +98,7 @@ impl Session {
         &mut self,
         timeout: u32,
         request: crate::platform::windows::preprocess::Request,
+        cursor_capture: bool,
         submitted: Option<u64>,
         sender: &mut crate::platform::windows::transfer::pipeline::Sender,
         mask_policy: Option<&crate::features::host::assist::WindowProtection>,
@@ -119,7 +128,14 @@ impl Session {
             return Ok(None);
         }
         let capture = self.capture.as_mut().unwrap();
-        let raw = capture.next_raw(timeout, request, submitted, sender, mask_policy)?;
+        let raw = capture.next_raw(
+            timeout,
+            request,
+            cursor_capture,
+            submitted,
+            sender,
+            mask_policy,
+        )?;
         if self.native_epoch != capture.generation {
             self.native_epoch = capture.generation;
             self.epoch = self.epoch.wrapping_add(1);

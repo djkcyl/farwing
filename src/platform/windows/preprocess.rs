@@ -138,6 +138,7 @@ impl Converter {
         white: f32,
         source_hdr: Option<crate::media::video_color::HdrMetadata>,
         request: Request,
+        pointer: Option<(ID3D11ShaderResourceView, [f32; 8])>,
         mask: Option<&super::window_mask::MaskPayload>,
     ) -> Result<ID3D11Texture2D> {
         let rotated = if matches!(
@@ -160,6 +161,7 @@ impl Converter {
             )
             && !request.hdr
             && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            && pointer.is_none()
             && !has_mask
         {
             return Ok(texture.clone());
@@ -167,11 +169,11 @@ impl Converter {
         if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
             let view = self.borrowed_view(device, texture)?;
             return self.draw_with_view(
-                device, context, &view, desc, rotation, white, source_hdr, request, None, mask,
+                device, context, &view, desc, rotation, white, source_hdr, request, pointer, mask,
             );
         }
         self.convert(
-            device, context, texture, desc, rotation, white, source_hdr, request, None, mask,
+            device, context, texture, desc, rotation, white, source_hdr, request, pointer, mask,
         )
     }
 

@@ -1,5 +1,9 @@
 //! DDA pointer shapes. Only cursor-sized data is uploaded; desktop pixels stay on GPU.
 use anyhow::{Context, Result, ensure};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use windows::Win32::{
     Foundation::POINT,
     Graphics::{
@@ -8,19 +12,98 @@ use windows::Win32::{
     },
 };
 
-#[derive(Default)]
-pub(super) struct Cursor {
-    view: Option<ID3D11ShaderResourceView>,
-    position: POINT,
-    visible: bool,
-    kind: u32,
+static NEXT_SHAPE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct CursorShape {
+    id: u64,
     width: u32,
     height: u32,
+    kind: u32,
+    rgba: Vec<u8>,
+}
+
+impl CursorShape {
+    fn create_srv(&self, device: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
+        unsafe {
+            let mut texture = None;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: self.width,
+                    Height: self.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_IMMUTABLE,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
+                },
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: self.rgba.as_ptr().cast(),
+                    SysMemPitch: self.width * 4,
+                    SysMemSlicePitch: 0,
+                }),
+                Some(&mut texture),
+            )?;
+            let mut view = None;
+            device.CreateShaderResourceView(
+                &texture.context("光标纹理未创建")?,
+                None,
+                Some(&mut view),
+            )?;
+            view.context("光标视图未创建")
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CursorOverlay {
+    shape: Arc<CursorShape>,
+    metadata: [f32; 8],
+}
+
+/// Per-D3D11-device cache of the uploaded DDA cursor texture, so the async
+/// encode thread can composite cursors on its own device without cross-device
+/// SRVs or rebuilding the encoder when toggling `cursor_capture`.
+#[derive(Default)]
+pub(crate) struct OverlayCache {
+    cached: Option<(u64, ID3D11ShaderResourceView)>,
+}
+
+impl OverlayCache {
+    pub(crate) fn resolve(
+        &mut self,
+        device: &ID3D11Device,
+        overlay: Option<&CursorOverlay>,
+    ) -> Result<Option<(ID3D11ShaderResourceView, [f32; 8])>> {
+        let Some(overlay) = overlay else {
+            return Ok(None);
+        };
+        let view = match &self.cached {
+            Some((id, view)) if *id == overlay.shape.id => view.clone(),
+            _ => {
+                let view = overlay.shape.create_srv(device)?;
+                self.cached = Some((overlay.shape.id, view.clone()));
+                view
+            }
+        };
+        Ok(Some((view, overlay.metadata)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cursor {
+    shape: Option<Arc<CursorShape>>,
+    cache: OverlayCache,
+    position: POINT,
+    visible: bool,
 }
 impl Cursor {
     pub fn update(
         &mut self,
-        device: &ID3D11Device,
         duplication: &IDXGIOutputDuplication,
         frame: &DXGI_OUTDUPL_FRAME_INFO,
     ) -> Result<()> {
@@ -99,63 +182,42 @@ impl Cursor {
                 }
             }
         }
-        unsafe {
-            let mut texture = None;
-            device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: info.Width,
-                    Height: height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_IMMUTABLE,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                    ..Default::default()
-                },
-                Some(&D3D11_SUBRESOURCE_DATA {
-                    pSysMem: rgba.as_ptr().cast(),
-                    SysMemPitch: info.Width * 4,
-                    SysMemSlicePitch: 0,
-                }),
-                Some(&mut texture),
-            )?;
-            let mut view = None;
-            device.CreateShaderResourceView(
-                &texture.context("光标纹理未创建")?,
-                None,
-                Some(&mut view),
-            )?;
-            self.view = Some(view.context("光标视图未创建")?);
-        }
-        self.kind = info.Type;
-        self.width = info.Width;
-        self.height = height;
+        let id = NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed);
+        self.shape = Some(Arc::new(CursorShape {
+            id,
+            width: info.Width,
+            height,
+            kind: info.Type,
+            rgba,
+        }));
         Ok(())
     }
-    pub fn render(
-        &self,
-        screen_width: u32,
-        screen_height: u32,
-    ) -> Option<(ID3D11ShaderResourceView, [f32; 8])> {
+
+    pub fn overlay(&self, screen_width: u32, screen_height: u32) -> Option<CursorOverlay> {
         if !self.visible {
             return None;
         }
-        Some((
-            self.view.as_ref()?.clone(),
-            [
-                self.position.x as f32,
-                self.position.y as f32,
-                self.width as f32,
-                self.height as f32,
-                screen_width as f32,
-                screen_height as f32,
-                self.kind as f32,
-                1.0,
-            ],
-        ))
+        let shape = self.shape.as_ref()?.clone();
+        let metadata = [
+            self.position.x as f32,
+            self.position.y as f32,
+            shape.width as f32,
+            shape.height as f32,
+            screen_width as f32,
+            screen_height as f32,
+            shape.kind as f32,
+            1.0,
+        ];
+        Some(CursorOverlay { shape, metadata })
+    }
+
+    pub fn render(
+        &mut self,
+        device: &ID3D11Device,
+        screen_width: u32,
+        screen_height: u32,
+    ) -> Result<Option<(ID3D11ShaderResourceView, [f32; 8])>> {
+        let overlay = self.overlay(screen_width, screen_height);
+        self.cache.resolve(device, overlay.as_ref())
     }
 }
