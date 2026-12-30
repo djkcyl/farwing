@@ -1,6 +1,6 @@
-//! Linux presentation and download destinations for shared text chat.
+//! Linux presentation, protected caching and download destinations for shared text chat.
 use crate::account::client::AuthenticatedClient;
-use farwing_client_core::features::chat::service::Frontend;
+use farwing_client_core::features::chat::{cache::Cache, service::Frontend};
 pub(crate) use farwing_client_core::features::chat::service::{
     GroupList, ImageKey, Search, SearchScope, invite_code, invite_link,
 };
@@ -17,6 +17,12 @@ impl Frontend for LinuxChatFrontend {
 
     fn repaint(&self) {
         self.0.request_repaint()
+    }
+
+    fn cache(&self, server: &str, user: &str) -> Option<Cache> {
+        super::cache::open(server, user)
+            .inspect_err(|_| tracing::warn!("protected chat cache unavailable"))
+            .ok()
     }
 
     fn destination(&self, name: &str) -> PathBuf {

@@ -1663,6 +1663,7 @@ version = "0.2.6"
 dependencies = [
  "anyhow",
  "bytes",
+ "chacha20poly1305",
  "chrono",
  "clap",
  "dunce",
@@ -1698,6 +1699,7 @@ dependencies = [
  "wl-clipboard-rs",
  "x11rb",
  "yuv",
+ "zeroize",
 ]
 
 [[package]]
