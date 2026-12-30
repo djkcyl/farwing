@@ -3205,6 +3205,7 @@ dependencies = [
  "openuuyc-codec",
  "openuuyc-nvenc-sys",
  "openuuyc-plugin-api",
+ "openuuyc-vcam-protocol",
  "openuuyc-vpl-sys",
  "opusic-c",
  "prost",
@@ -3314,6 +3315,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "openuuyc-vcam-protocol"
+version = "0.1.0"
 
 [[package]]
 name = "openuuyc-vpl-sys"

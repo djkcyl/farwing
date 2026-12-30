@@ -25,6 +25,8 @@ pub enum Kind {
     #[value(skip)]
     DisplayDriver,
     AudioDriver,
+    VirtualCamera,
+    VirtualCameraCompat,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Operation {
@@ -38,12 +40,17 @@ pub struct RemovalOptions {
     #[arg(long)]
     pub remove_audio_driver: bool,
     #[arg(long)]
+    pub remove_virtual_camera: bool,
+    #[arg(long)]
     pub remove_data: bool,
 }
 impl RemovalOptions {
     fn validate(self, kind: Kind, operation: Operation) -> Result<()> {
         ensure!(
-            !(self.remove_display_driver || self.remove_audio_driver || self.remove_data)
+            !(self.remove_display_driver
+                || self.remove_audio_driver
+                || self.remove_virtual_camera
+                || self.remove_data)
                 || (operation == Operation::Uninstall
                     && matches!(kind, Kind::Suite | Kind::Application)),
             "附加卸载选项只适用于整套卸载"
@@ -58,6 +65,7 @@ impl RemovalOptions {
         [
             (self.remove_display_driver, " --remove-display-driver"),
             (self.remove_audio_driver, " --remove-audio-driver"),
+            (self.remove_virtual_camera, " --remove-virtual-camera"),
             (self.remove_data, " --remove-data"),
         ]
         .into_iter()
@@ -80,6 +88,9 @@ impl RemovalOptions {
         }
         if self.remove_display_driver {
             reboot |= super::display::install::uninstall()?;
+        }
+        if self.remove_virtual_camera {
+            reboot |= super::output::vcam_install::uninstall()?;
         }
         Ok(reboot)
     }
@@ -119,11 +130,12 @@ pub(crate) struct Status {
     pub ready: bool,
 }
 impl Kind {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::HostService,
         Self::InputDriver,
         Self::DisplayDriver,
         Self::AudioDriver,
+        Self::VirtualCamera,
     ];
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -133,11 +145,16 @@ impl Kind {
             Self::InputDriver => "输入驱动",
             Self::DisplayDriver => "虚拟显示驱动",
             Self::AudioDriver => "虚拟音频驱动",
+            Self::VirtualCamera | Self::VirtualCameraCompat => "虚拟摄像头",
         }
     }
     pub(crate) fn certificate(self) -> Option<(&'static str, &'static str, &'static [u8])> {
         match self {
-            Self::HostService | Self::Suite | Self::Application => None,
+            Self::HostService
+            | Self::Suite
+            | Self::Application
+            | Self::VirtualCamera
+            | Self::VirtualCameraCompat => None,
             Self::InputDriver | Self::DisplayDriver | Self::AudioDriver => Some((
                 "CN=OpenUUYC Drivers",
                 "CCDA4E99C26E394C8A0AFD3B85AB03A608C66611",
@@ -201,6 +218,7 @@ pub(crate) fn status(kind: Kind) -> Result<Status> {
         Kind::InputDriver => super::input::install::status(),
         Kind::DisplayDriver => super::display::install::status(),
         Kind::AudioDriver => super::virtual_audio::install::status(),
+        Kind::VirtualCamera | Kind::VirtualCameraCompat => super::output::vcam_install::status(),
     }
 }
 pub(crate) fn execute(
@@ -212,7 +230,14 @@ pub(crate) fn execute(
 ) -> Result<bool> {
     let result = (|| {
         ensure!(
-            matches!(kind, Kind::Application | Kind::Suite | Kind::AudioDriver),
+            matches!(
+                kind,
+                Kind::Application
+                    | Kind::Suite
+                    | Kind::AudioDriver
+                    | Kind::VirtualCamera
+                    | Kind::VirtualCameraCompat
+            ),
             "请使用统一安装或卸载入口"
         );
         ensure!(
@@ -225,12 +250,21 @@ pub(crate) fn execute(
             "SAS策略只属于被控服务"
         );
         let _serial = Serial::acquire()?;
-        super::host_service::install::preflight()?;
+        if !matches!(kind, Kind::VirtualCamera | Kind::VirtualCameraCompat) {
+            super::host_service::install::preflight()?;
+        }
         match (kind, operation) {
             (Kind::Application, Operation::Uninstall) => application::uninstall(removal),
             (Kind::Application, Operation::Install) => anyhow::bail!("请使用程序安装入口"),
             (Kind::Suite, operation) => suite::execute(operation, owner, allow_sas, removal),
             (Kind::AudioDriver, operation) => super::virtual_audio::install::execute(operation),
+            (Kind::VirtualCamera, operation) => super::output::vcam_install::execute(operation),
+            (Kind::VirtualCameraCompat, Operation::Install) => super::output::vcam_install::install(
+                super::output::vcam_install::VcamBackend::DirectShow,
+            ),
+            (Kind::VirtualCameraCompat, Operation::Uninstall) => {
+                super::output::vcam_install::uninstall()
+            }
             _ => unreachable!("component target checked above"),
         }
     })();
@@ -305,6 +339,24 @@ fn request_with_resume(
         return elevate(
             &format!(
                 "component audio-driver {}",
+                if operation == Operation::Install {
+                    "install"
+                } else {
+                    "uninstall"
+                }
+            ),
+            kind,
+        );
+    }
+    if matches!(kind, Kind::VirtualCamera | Kind::VirtualCameraCompat) {
+        let name = if kind == Kind::VirtualCamera {
+            "virtual-camera"
+        } else {
+            "virtual-camera-compat"
+        };
+        return elevate(
+            &format!(
+                "component {name} {}",
                 if operation == Operation::Install {
                     "install"
                 } else {

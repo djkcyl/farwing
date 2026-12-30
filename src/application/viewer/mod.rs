@@ -336,6 +336,7 @@ pub struct NativeViewerSession {
     manager_wake: std::thread::Thread,
     fatal_error: Arc<Mutex<Option<String>>>,
     decode_activity: Box<DecodeActivity>,
+    output_active: Arc<AtomicBool>,
     _timer_resolution: TimerResolutionGuard,
 }
 
@@ -467,6 +468,7 @@ impl NativeViewerSession {
                 pause_epoch,
                 idle: decode_idle,
             }),
+            output_active: Arc::new(AtomicBool::new(false)),
             _timer_resolution: TimerResolutionGuard::acquire_1ms(),
         };
         Ok(session)
@@ -484,6 +486,14 @@ impl NativeViewerSession {
 
     pub(crate) fn is_software(&self) -> bool {
         self.decode_activity.software.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn output_active(&self) -> bool {
+        self.output_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn output_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.output_active)
     }
 
     pub(crate) async fn pause_software(&self) -> Result<()> {

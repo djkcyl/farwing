@@ -27,6 +27,7 @@ pub(crate) mod loopback;
 pub(crate) mod mmcss;
 pub(crate) mod notifications;
 pub(crate) mod nvenc;
+pub(crate) mod output;
 pub(crate) mod power_request;
 pub(crate) mod preprocess;
 pub(crate) mod privacy_screen;

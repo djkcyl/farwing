@@ -94,3 +94,5 @@ secrets.json
 !/assets/drivers/display/OpenUUYCDisplay.cat
 !/assets/drivers/audio/OpenUUYCAudio.sys
 !/assets/drivers/audio/OpenUUYCAudio.cat
+!/assets/vcam/openuuyc_vcam_x64.dll
+!/assets/vcam/openuuyc_vcam_x86.dll

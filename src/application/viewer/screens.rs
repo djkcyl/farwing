@@ -118,8 +118,8 @@ impl ScreenPlayback {
         });
         let wanted = self.visible.borrow().clone();
         let needs_update = super::mutex_lock(&self.decoders).values().any(|session| {
-            session.is_software()
-                && session.decode_paused() == wanted.contains(&session.screen_id())
+            let active = wanted.contains(&session.screen_id()) || session.output_active();
+            session.is_software() && session.decode_paused() == active
         });
         if !(changed || needs_update) || self.visibility_update.swap(true, Ordering::AcqRel) {
             return;
@@ -136,10 +136,11 @@ impl ScreenPlayback {
                 .cloned()
                 .collect::<Vec<_>>();
             // Suspend hidden CPU decoders to avoid unnecessary background work.
-            // Late RTP for a paused decoder is retired without decoding.
+            // Screens with active Spout/NDI/Virtual Camera output stay active.
             for session in &sessions {
                 if session.is_software()
                     && !visible.contains(&session.screen_id())
+                    && !session.output_active()
                     && let Err(error) = session.pause_software().await
                 {
                     tracing::debug!(%error, "hidden software decoder already stopped");
@@ -147,7 +148,8 @@ impl ScreenPlayback {
             }
             for session in sessions {
                 if session.is_software()
-                    && factory.visible.borrow().contains(&session.screen_id())
+                    && (factory.visible.borrow().contains(&session.screen_id())
+                        || session.output_active())
                     && session.resume_decode()
                 {
                     if let Some(peer) = factory.peer.upgrade() {

@@ -4,6 +4,8 @@ use crate::platform::windows::components::{self as install, Kind, Operation, Sta
 struct ResultState {
     status: Result<Status, String>,
     components: Vec<(Kind, Result<Status, String>)>,
+    vcam_backend: Option<crate::platform::windows::output::vcam_install::VcamBackend>,
+    is_win11: bool,
     operation: Option<(Kind, Operation, Result<bool, String>)>,
 }
 #[derive(Default)]
@@ -13,6 +15,9 @@ pub(in crate::application::app) struct Manager {
     pending: Option<std::sync::mpsc::Receiver<ResultState>>,
     confirm: Option<Operation>,
     audio_confirm: Option<Operation>,
+    vcam_confirm: Option<(Kind, Operation)>,
+    vcam_backend: Option<crate::platform::windows::output::vcam_install::VcamBackend>,
+    is_win11: Option<bool>,
     error: Option<String>,
     reboot: bool,
     allow_sas: bool,
@@ -87,6 +92,8 @@ impl Manager {
             let _ = tx.send(ResultState {
                 status,
                 components,
+                vcam_backend: crate::platform::windows::output::vcam_install::installed_backend(),
+                is_win11: crate::platform::windows::output::vcam_install::is_windows_11_or_newer(),
                 operation,
             });
             ctx.request_repaint();
@@ -98,6 +105,8 @@ impl Manager {
             Ok(result) => {
                 self.pending = None;
                 self.components = result.components;
+                self.vcam_backend = result.vcam_backend;
+                self.is_win11 = Some(result.is_win11);
                 match result.status {
                     Ok(status) => self.status = Some(status),
                     Err(error) => self.error = Some(error),
@@ -248,6 +257,128 @@ impl Manager {
             self.work(None, ui.ctx().clone());
         }
         self.audio_management(ui, active);
+        self.vcam_management(ui);
+    }
+    fn vcam_management(&mut self, ui: &mut egui::Ui) {
+        use crate::platform::windows::output::vcam_install::VcamBackend;
+        let vcam_result = self
+            .components
+            .iter()
+            .find(|(kind, _)| *kind == Kind::VirtualCamera)
+            .map(|(_, status)| status);
+        let vcam = vcam_result.and_then(|status| status.as_ref().ok());
+        let installed = vcam.is_some_and(|s| s.installed);
+        let removable = vcam.is_some_and(|s| s.removable);
+        let ready = vcam.is_some_and(|s| s.ready);
+        let label = match vcam_result {
+            Some(Ok(status)) => status.label.clone(),
+            Some(Err(error)) => format!("检查失败：{error}"),
+            None => "正在检查…".into(),
+        };
+        let disabled_hint = if self.pending.is_some() {
+            "正在执行组件维护，请稍候"
+        } else {
+            "虚拟摄像头尚未安装"
+        };
+        form_row(ui, "虚拟摄像头", &label, |ui| {
+            if !ready
+                && ui
+                    .add_enabled(
+                        self.pending.is_none(),
+                        crate::ui::controls::secondary(if installed {
+                            "更新组件"
+                        } else {
+                            "安装组件"
+                        }),
+                    )
+                    .on_disabled_hover_text(disabled_hint)
+                    .clicked()
+            {
+                self.vcam_confirm = Some((Kind::VirtualCamera, Operation::Install));
+            }
+            if installed && self.is_win11 == Some(true) {
+                let (switch_label, switch_kind) = match self.vcam_backend {
+                    Some(VcamBackend::MediaFoundation) => ("切至兼容模式", Kind::VirtualCameraCompat),
+                    _ => ("切回 Win11 原生", Kind::VirtualCamera),
+                };
+                if ui
+                    .add_enabled(
+                        self.pending.is_none(),
+                        crate::ui::controls::secondary(switch_label),
+                    )
+                    .on_hover_text("Win11 原生支持系统相机与 UWP；仅当个别老旧 DirectShow 软件不识别时切换兼容模式")
+                    .on_disabled_hover_text(disabled_hint)
+                    .clicked()
+                {
+                    self.vcam_confirm = Some((switch_kind, Operation::Install));
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.pending.is_none() && removable,
+                    crate::ui::controls::secondary("卸载组件"),
+                )
+                .on_disabled_hover_text(disabled_hint)
+                .clicked()
+            {
+                self.vcam_confirm = Some((Kind::VirtualCamera, Operation::Uninstall));
+            }
+        });
+    }
+    fn vcam_dialog(&mut self, ctx: &egui::Context) {
+        if let Some((kind, operation)) = self.vcam_confirm {
+            let title = if operation == Operation::Uninstall {
+                "卸载虚拟摄像头"
+            } else if kind == Kind::VirtualCameraCompat {
+                "切换为 DirectShow 兼容虚拟摄像头"
+            } else if self.components.iter().any(|(k, status)| {
+                *k == Kind::VirtualCamera && status.as_ref().is_ok_and(|s| s.installed)
+            }) {
+                "更新虚拟摄像头"
+            } else {
+                "安装虚拟摄像头"
+            };
+            let mut accepted = false;
+            let mut dismissed = false;
+            let result = egui::Modal::new(egui::Id::new("vcam-component-confirm"))
+                .frame(crate::ui::controls::dialog_frame())
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    dismissed = crate::ui::controls::dialog_header(
+                        ui,
+                        title,
+                        crate::ui::controls::DialogIcon::Info,
+                        true,
+                    );
+                    ui.label(if operation == Operation::Uninstall {
+                        "注销并移除 OpenUUYC Camera 虚拟摄像头组件。请先关闭正在使用该摄像头的应用。"
+                    } else if kind == Kind::VirtualCameraCompat {
+                        "将 OpenUUYC Camera 注册为 DirectShow 虚拟摄像头（同时支持 64 位与 32 位程序），并注销 Win11 原生注册以避免重复设备。"
+                    } else if crate::platform::windows::output::vcam_install::is_windows_11_or_newer() {
+                        "安装纯用户态 OpenUUYC Camera（Windows 11 原生 Media Foundation 方案，无需内核驱动或测试签名），支持系统相机、UWP、浏览器、会议与直播软件。"
+                    } else {
+                        "安装纯用户态 OpenUUYC Camera（DirectShow 64 位 + 32 位组件，无需内核驱动或测试签名），支持浏览器、会议与直播软件。"
+                    });
+                    let (yes, close) = crate::ui::controls::dialog_actions(
+                        ui,
+                        Some(
+                            crate::ui::controls::DialogAction::new(title)
+                                .enabled(self.pending.is_none())
+                                .danger(operation == Operation::Uninstall)
+                                .disabled_hint("正在执行组件维护，请稍候"),
+                        ),
+                        Some("取消"),
+                    );
+                    accepted = yes;
+                    dismissed |= close;
+                });
+            if accepted {
+                self.vcam_confirm = None;
+                self.work_kind(kind, Some(operation), ctx.clone());
+            } else if dismissed || result.should_close() {
+                self.vcam_confirm = None;
+            }
+        }
     }
     fn audio_management(&mut self, ui: &mut egui::Ui, active: bool) {
         let audio_result = self
@@ -352,12 +483,14 @@ impl Manager {
     }
     fn dialogs(&mut self, ctx: &egui::Context, active: bool, home: bool) {
         self.audio_dialog(ctx, active);
+        self.vcam_dialog(ctx);
         if home
             && !self.offered
             && !active
             && self.pending.is_none()
             && self.confirm.is_none()
             && self.audio_confirm.is_none()
+            && self.vcam_confirm.is_none()
             && self.error.is_none()
             && self.status.is_some()
             && ctx.memory(|m| m.top_modal_layer().is_none())
@@ -430,6 +563,7 @@ impl Manager {
                     ui.label("停止开机被控，卸载服务和输入驱动，移除自启动与后台账号授权。");
                     ui.checkbox(&mut self.removal.remove_display_driver, "同时卸载 OpenUUYC 虚拟显示驱动" );
                     ui.checkbox(&mut self.removal.remove_audio_driver, "同时卸载 OpenUUYC 虚拟声卡" );
+                    ui.checkbox(&mut self.removal.remove_virtual_camera, "同时卸载 OpenUUYC 虚拟摄像头" );
                     ui.label("保留程序本体、当前账号和设置，仍可在普通桌面以便携模式使用。");
                 }
                 for (kind, status) in &self.components {

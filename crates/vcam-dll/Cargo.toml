@@ -1,0 +1,41 @@
+[package]
+name = "openuuyc-vcam"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "openuuyc_vcam"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+openuuyc-vcam-protocol = { path = "../vcam-protocol" }
+windows-core = "0.62.2"
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_DirectShow",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

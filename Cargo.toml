@@ -71,6 +71,7 @@ cc = "1.2"
 embed-resource = "3.0.11"
 epaint_default_fonts = "=0.36.1"
 flate2 = "1.1.10"
+sha2 = "0.10.9"
 
 [target.'cfg(windows)'.dependencies]
 openuuyc-bootstrap = { path = "crates/bootstrap", features = ["extract", "signing"] }
@@ -79,6 +80,7 @@ windows-core = "0.62.2"
 windows-collections = "0.3.2"
 openuuyc-plugin-api = { path = "plugins/sdk" }
 openuuyc-codec = { path = "crates/codec" }
+openuuyc-vcam-protocol = { path = "crates/vcam-protocol" }
 libloading = "0.8.9"
 openuuyc-nvenc-sys = { path = "vendor/nvenc-sys" }
 egui-directx11 = { path = "vendor/egui-directx11" }
@@ -108,6 +110,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_Media_MediaFoundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",

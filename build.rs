@@ -13,6 +13,32 @@ fn main() {
     build_neteq();
     build_fonts();
     bundle_audio_driver();
+    bundle_vcam_dlls();
+}
+
+fn bundle_vcam_dlls() {
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let dir = PathBuf::from("assets/vcam");
+    let mut hasher = Sha256::new();
+    for name in ["openuuyc_vcam_x64.dll", "openuuyc_vcam_x86.dll"] {
+        let path = dir.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("read bundled virtual camera DLL {}: {e}", path.display()));
+        assert!(!bytes.is_empty(), "bundled virtual camera DLL is empty: {name}");
+        hasher.update(&bytes);
+        std::fs::write(output.join(name), &bytes).unwrap();
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02X}")).collect();
+    let generated = format!(
+        "pub(super) const BUNDLE_SHA256: &str = \"{hex}\";\n\
+         pub(super) const VCAM_X64_DLL: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/openuuyc_vcam_x64.dll\"));\n\
+         pub(super) const VCAM_X86_DLL: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/openuuyc_vcam_x86.dll\"));\n"
+    );
+    std::fs::write(output.join("vcam_bundle.rs"), generated).unwrap();
 }
 
 fn bundle_audio_driver() {

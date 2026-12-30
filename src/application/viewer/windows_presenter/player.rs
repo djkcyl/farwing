@@ -984,6 +984,7 @@ impl ThreadedWindowsApp {
                 &self.stream_control,
                 &mut self.stream_control_ui,
                 &mut view,
+                &self.renderer.output,
                 self._session.screen_id(),
                 window
                     .current_monitor()

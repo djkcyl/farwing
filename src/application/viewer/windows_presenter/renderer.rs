@@ -8,6 +8,7 @@ use crate::application::viewer::{DecodedVideoFrame, mutex_lock};
 use crate::media::decoder::RenderSurface;
 use crate::media::video_color::RenderColor;
 use crate::platform::graphics::{create_backbuffer, nonzero_size};
+use crate::platform::output::pipeline::OutputPipeline;
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -447,6 +448,7 @@ impl D3D11Presenter {
         height: u32,
         rotation: u16,
         color: RenderColor,
+        output: &mut OutputPipeline,
     ) -> Result<()> {
         let (coded_width, coded_height) = surface.coded_size();
         let (visible_x, visible_y) = surface.visible_origin();
@@ -487,6 +489,7 @@ impl D3D11Presenter {
                 height,
                 rotation,
             },
+            output,
         );
         if result.is_err() {
             self.release_active_input_sync();
@@ -572,6 +575,7 @@ impl D3D11Presenter {
         width: u32,
         height: u32,
         rotation: u16,
+        output: &mut OutputPipeline,
     ) -> Result<()> {
         let expected = usize::try_from(width)
             .ok()
@@ -660,13 +664,141 @@ impl D3D11Presenter {
                 height,
                 rotation,
             },
+            output,
         )
+    }
+
+    /// Background output-only path used when the viewer window is hidden/minimized
+    /// while Spout2, NDI, or Virtual Camera sharing is active. Avoids touching the
+    /// hidden DXGI swap chain while keeping external outputs fed at full frame rate.
+    pub(super) fn publish_output_only(
+        &mut self,
+        frame: &DecodedVideoFrame,
+        output: &mut OutputPipeline,
+    ) -> Result<()> {
+        let aspect = self.video_renderer.display_aspect();
+        let fps = self.nominal_fps;
+        match &frame.surface {
+            RenderSurface::D3D11(surface) => {
+                let (coded_width, coded_height) = surface.coded_size();
+                let (visible_x, visible_y) = surface.visible_origin();
+                validate_visible_geometry(
+                    visible_x,
+                    visible_y,
+                    frame.width,
+                    frame.height,
+                    coded_width,
+                    coded_height,
+                )?;
+                let (texture, array_slice) = self.acquire_surface_texture(surface)?;
+                let view = VideoTextureView {
+                    array_slice,
+                    color: frame.color,
+                    input_format: surface.format(),
+                    visible_x,
+                    visible_y,
+                    coded_width,
+                    coded_height,
+                    width: frame.width,
+                    height: frame.height,
+                    rotation: frame.rotation,
+                };
+                output.submit(&self.device, &self.context, &texture, view, aspect, fps);
+                self.release_active_input_sync();
+                Ok(())
+            }
+            RenderSurface::CpuRgba8(pixels) => {
+                let expected = usize::try_from(frame.width)
+                    .ok()
+                    .and_then(|w| usize::try_from(frame.height).ok().and_then(|h| w.checked_mul(h)))
+                    .context("CPU decoded dimensions overflow")?;
+                if pixels.len() < expected {
+                    bail!("CPU decoded surface is shorter than its dimensions");
+                }
+                let recreate = self.cpu_upload.as_ref().is_none_or(|upload| {
+                    upload.width != frame.width || upload.height != frame.height
+                });
+                if recreate {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: frame.width,
+                        Height: frame.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DYNAMIC,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                        ..Default::default()
+                    };
+                    let mut texture = None;
+                    unsafe {
+                        self.device
+                            .CreateTexture2D(&desc, None, Some(&raw mut texture))
+                    }
+                    .context("create D3D11 CPU fallback upload texture")?;
+                    self.cpu_upload = Some(CpuUploadTexture {
+                        width: frame.width,
+                        height: frame.height,
+                        texture: texture.context("D3D11 did not return a CPU upload texture")?,
+                    });
+                }
+                let upload = self
+                    .cpu_upload
+                    .as_ref()
+                    .context("CPU upload texture was not initialized")?;
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    self.context.Map(
+                        &upload.texture,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&raw mut mapped),
+                    )
+                }
+                .context("map D3D11 CPU fallback upload texture")?;
+                let source =
+                    bytemuck::cast_slice::<crate::media::decoder::Rgba8, u8>(&pixels[..expected]);
+                let source_pitch = frame.width as usize * 4;
+                let destination_pitch = mapped.RowPitch as usize;
+                for row in 0..frame.height as usize {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            source.as_ptr().add(row * source_pitch),
+                            (mapped.pData as *mut u8).add(row * destination_pitch),
+                            source_pitch,
+                        );
+                    }
+                }
+                unsafe { self.context.Unmap(&upload.texture, 0) };
+                let texture = upload.texture.clone();
+                let view = VideoTextureView {
+                    array_slice: 0,
+                    color: RenderColor::default(),
+                    input_format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    visible_x: 0,
+                    visible_y: 0,
+                    coded_width: frame.width,
+                    coded_height: frame.height,
+                    width: frame.width,
+                    height: frame.height,
+                    rotation: frame.rotation,
+                };
+                output.submit(&self.device, &self.context, &texture, view, aspect, fps);
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn draw_texture(
         &mut self,
         texture: &ID3D11Texture2D,
         view: VideoTextureView,
+        output: &mut OutputPipeline,
     ) -> Result<()> {
         let hdr = view.color.hdr_peak_nits.is_some();
         if self.input_hdr != hdr {
@@ -745,6 +877,17 @@ impl D3D11Presenter {
                 self.analysis_at,
             );
         }
+        if self.analysis_new && output.any_active() && (self.effects.is_none() || !output.include_effects())
+        {
+            output.submit(
+                &self.device,
+                &self.context,
+                texture,
+                view,
+                self.video_renderer.display_aspect(),
+                self.nominal_fps,
+            );
+        }
         if let Some(engine) = self.effects.as_mut() {
             let result = if self.analysis_new {
                 engine.process(
@@ -767,7 +910,7 @@ impl D3D11Presenter {
                 self.effects = None;
                 self.video_renderer.reset_input_cache();
             } else {
-                return self.draw_effect_output(view.color, !self.analysis_new);
+                return self.draw_effect_output(view.color, !self.analysis_new, output);
             }
         }
         let target_size = Self::backbuffer_size(
@@ -792,7 +935,12 @@ impl D3D11Presenter {
         self.effect_output = self.effect_input;
         Ok(())
     }
-    pub(super) fn draw_effect_output(&mut self, color: RenderColor, redraw: bool) -> Result<()> {
+    pub(super) fn draw_effect_output(
+        &mut self,
+        color: RenderColor,
+        redraw: bool,
+        output: &mut OutputPipeline,
+    ) -> Result<()> {
         let Some(engine) = self.effects.as_mut() else {
             return Ok(());
         };
@@ -811,6 +959,16 @@ impl D3D11Presenter {
             // decoder mutex before any swap-chain ResizeBuffers.
             self.release_active_input_sync();
             let effect_view = plugin_video::view(&picture.target, color);
+            if fresh && output.any_active() && output.include_effects() {
+                output.submit(
+                    &self.device,
+                    &self.context,
+                    &picture.target.texture,
+                    effect_view,
+                    self.video_renderer.display_aspect(),
+                    self.nominal_fps,
+                );
+            }
             let target_size = Self::backbuffer_size(
                 effect_view.width,
                 effect_view.height,
