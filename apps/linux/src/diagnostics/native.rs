@@ -36,6 +36,7 @@ pub(crate) const APP: &[&str] = &[
     "farwing::session::controller",
     "farwing::desktop::controller",
     "farwing::desktop::updates",
+    "farwing::platform::linux::notifications",
     "farwing_client_core::features::chat",
     "farwing::features::chat",
     "farwing_net::chat",
