@@ -21,6 +21,7 @@ pub(in crate::application::viewer) enum RenderCommand {
     DisplayAspect(Option<(u32, u32)>),
     Resize(PhysicalSize<u32>),
     Occluded(bool),
+    Redraw,
     Stop,
 }
 
@@ -93,6 +94,11 @@ impl RenderWorker {
                                 redraw = visible;
                                 performance.pause_presentation();
                             }
+                            RenderCommand::Redraw => {
+                                if !occluded && size.width > 0 && size.height > 0 {
+                                    redraw = true;
+                                }
+                            }
                             RenderCommand::Stop => break 'render,
                         }
                     }
@@ -126,8 +132,8 @@ impl RenderWorker {
                     });
                     redraw |= chain_changed;
                     if let Some(p) = presenter.as_mut() {
-                        match p.resize(size).and_then(|()| p.ready()) {
-                            Ok(true) => {},
+                        match p.ready() {
+                            Ok(true) => {}
                             Ok(false) => {
                                 // Leave the newest-frame mailbox replaceable while
                                 // waiting, and service Stop/resize on every turn.
@@ -156,7 +162,14 @@ impl RenderWorker {
                             presenter.take();
                         }
                         if presenter.is_none() {
-                            match D3D11Presenter::for_frame(hwnd, size, frame, &cpu_device) {
+                            let initial_size = D3D11Presenter::backbuffer_size(
+                                frame.width,
+                                frame.height,
+                                frame.rotation,
+                                display_aspect,
+                            );
+                            match D3D11Presenter::for_frame(hwnd, initial_size, frame, &cpu_device)
+                            {
                                 Ok(p) => {
                                     presenter = Some(p);
                                     if let Some(frame) = replacement {
@@ -194,7 +207,6 @@ impl RenderWorker {
                             p.video_renderer.set_display_aspect(display_aspect);
                             p.analysis_at = frame.received_at;
                             p.analysis_new = is_new_submission || chain_changed;
-                            p.resize(size).map_err(VideoRenderError::prepare)?;
                             render_thread_frame(p, frame, &performance, is_new_submission)
                         })();
                         match result {
@@ -214,8 +226,14 @@ impl RenderWorker {
                                     );
                                 }
                                 if let Some(frame) = replacement {
-                                    *mutex_lock(&worker_video_size) =
-                                        Some((frame.width, frame.height, frame.rotation));
+                                    let next_size = (frame.width, frame.height, frame.rotation);
+                                    let mut guard = mutex_lock(&worker_video_size);
+                                    let size_changed = *guard != Some(next_size);
+                                    *guard = Some(next_size);
+                                    drop(guard);
+                                    if size_changed {
+                                        first_frame_repaint.request_repaint();
+                                    }
                                     current_frame = Some(frame);
                                 }
                             }

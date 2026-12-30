@@ -14,6 +14,7 @@ use winit::dpi::PhysicalSize;
 
 pub(crate) struct VideoShaderRenderer {
     display_aspect: Option<(u32, u32)>,
+    fill_output: bool,
     input_layout: ID3D11InputLayout,
     vertex_shader: ID3D11VertexShader,
     yuv_pixel_shader: ID3D11PixelShader,
@@ -53,6 +54,7 @@ struct VideoShaderGeometry {
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct VideoGeometryKey {
     display_aspect: Option<(u32, u32)>,
+    fill_output: bool,
     visible_x: u32,
     visible_y: u32,
     coded_width: u32,
@@ -111,6 +113,9 @@ impl VideoShaderRenderer {
     }
     pub(crate) fn display_aspect(&self) -> Option<(u32, u32)> {
         self.display_aspect
+    }
+    pub(crate) fn set_fill_output(&mut self, fill: bool) {
+        self.fill_output = fill;
     }
     pub(crate) fn set_rgba_shader(&mut self, shader: ID3D11PixelShader) {
         self.rgba_pixel_shader = shader;
@@ -240,6 +245,7 @@ impl VideoShaderRenderer {
             rasterizer: rasterizer.context("D3D11 did not return the video rasterizer")?,
             color_buffer: None,
             display_aspect: None,
+            fill_output: false,
             geometry: None,
             views: VecDeque::with_capacity(OFFICIAL_SHARED_TEXTURE_CACHE_SIZE),
             views_coded_size: None,
@@ -263,6 +269,7 @@ impl VideoShaderRenderer {
         let (plane_0, plane_1, is_array) = self.shader_views(device, texture, &view)?;
         let geometry_key = VideoGeometryKey {
             display_aspect: self.display_aspect,
+            fill_output: self.fill_output,
             visible_x: view.visible_x,
             visible_y: view.visible_y,
             coded_width: view.coded_width,
@@ -379,7 +386,13 @@ impl VideoShaderRenderer {
         } else {
             (view.width, view.height)
         };
-        let sampler = if self.display_aspect.is_none()
+        let sampler = if self.fill_output {
+            if display_width == output_size.width && display_height == output_size.height {
+                &self.point_sampler
+            } else {
+                &self.sampler
+            }
+        } else if self.display_aspect.is_none()
             && display_width.abs_diff(output_size.width) <= 1
             && display_height.abs_diff(output_size.height) <= 1
         {
@@ -611,24 +624,30 @@ fn create_video_shader_resource_view(
 }
 
 fn video_vertices(key: VideoGeometryKey) -> [VideoVertex; 4] {
-    let (display_width, display_height) = if key.rotation == 90 || key.rotation == 270 {
-        (key.height, key.width)
+    let (left, right, top, bottom) = if key.fill_output {
+        (-1.0, 1.0, 1.0, -1.0)
     } else {
-        (key.width, key.height)
+        let (display_width, display_height) = if key.rotation == 90 || key.rotation == 270 {
+            (key.height, key.width)
+        } else {
+            (key.width, key.height)
+        };
+        let (display_width, display_height) = key
+            .display_aspect
+            .unwrap_or((display_width, display_height));
+        let destination = fit_rect(
+            display_width,
+            display_height,
+            key.output_width,
+            key.output_height.max(1),
+        );
+        (
+            destination.left as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0,
+            destination.right as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0,
+            1.0 - destination.top as f32 / key.output_height.max(1) as f32 * 2.0,
+            1.0 - destination.bottom as f32 / key.output_height.max(1) as f32 * 2.0,
+        )
     };
-    let (display_width, display_height) = key
-        .display_aspect
-        .unwrap_or((display_width, display_height));
-    let destination = fit_rect(
-        display_width,
-        display_height,
-        key.output_width,
-        key.output_height.max(1),
-    );
-    let left = destination.left as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0;
-    let right = destination.right as f32 / key.output_width.max(1) as f32 * 2.0 - 1.0;
-    let top = 1.0 - destination.top as f32 / key.output_height.max(1) as f32 * 2.0;
-    let bottom = 1.0 - destination.bottom as f32 / key.output_height.max(1) as f32 * 2.0;
     let u0 = key.visible_x as f32 / key.coded_width.max(1) as f32;
     let v0 = key.visible_y as f32 / key.coded_height.max(1) as f32;
     let u1 = key.visible_x.saturating_add(key.width) as f32 / key.coded_width.max(1) as f32;

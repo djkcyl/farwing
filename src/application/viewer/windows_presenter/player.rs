@@ -443,7 +443,7 @@ impl ThreadedWindowsApp {
         self.last_mouse_mode = crate::features::remote_input::MouseMode::View;
         self.renderer.stop();
         self.performance.pause_presentation();
-        let size = self.video_window.resize(window, window.inner_size())?;
+        let size = self.video_window.resize(window, window.inner_size(), None)?;
         self.renderer = RenderWorker::spawn(
             self.video_window.handle(),
             size,
@@ -475,7 +475,7 @@ impl ThreadedWindowsApp {
         let shutdown = Arc::clone(&session.shutdown);
         let fatal_error = Arc::clone(&session.fatal_error);
         let video_window = VideoWindow::new(window)?;
-        let size = video_window.resize(window, window.inner_size())?;
+        let size = video_window.resize(window, window.inner_size(), None)?;
         let cpu_device = Arc::new(Mutex::new(None));
         let renderer = RenderWorker::spawn(
             video_window.handle(),
@@ -589,6 +589,11 @@ impl ThreadedWindowsApp {
         if let WindowEvent::Focused(focused) = event {
             tracing::debug!(focused, mouse_mode = ?self.stream_control.mouse().mode(),
                 "viewer input focus changed");
+            if *focused {
+                // Present once on focus gain so external DXGI capture hooks can
+                // attach even when the remote desktop is currently static (0 FPS).
+                self.renderer.send(RenderCommand::Redraw);
+            }
         }
         if matches!(
             event,
@@ -777,6 +782,13 @@ impl ThreadedWindowsApp {
             self.display_aspect = display_aspect;
             self.renderer
                 .send(RenderCommand::DisplayAspect(display_aspect));
+            if let Err(error) = self.video_window.resize(
+                window,
+                window.inner_size(),
+                self.current_presentation_size(),
+            ) {
+                tracing::warn!(%error, "update video surface aspect layout");
+            }
         }
         if let Ok(hwnd) = window_hwnd(window) {
             crate::application::viewer::windows_keyboard::finish_lock_releases(hwnd.0 as u64);
@@ -1166,8 +1178,12 @@ impl ThreadedWindowsApp {
             self.resize_targets(window, size)?;
         }
         let current_video_size = self.current_presentation_size();
-        if current_video_size.is_some() && current_video_size != self.last_aspect_video_size {
-            self.fit_window_to_current_aspect(window);
+        if current_video_size != self.last_aspect_video_size {
+            self.video_window
+                .resize(window, window.inner_size(), current_video_size)?;
+            if current_video_size.is_some() {
+                self.fit_window_to_current_aspect(window);
+            }
         }
         self.last_aspect_video_size = current_video_size;
         if chrome_action.toggle_fullscreen
@@ -1228,7 +1244,9 @@ impl ThreadedWindowsApp {
         size: PhysicalSize<u32>,
     ) -> Result<()> {
         self.ui_presenter.resize(size)?;
-        let video_size = self.video_window.resize(window, size)?;
+        let video_size =
+            self.video_window
+                .resize(window, size, self.current_presentation_size())?;
         self.renderer.send(RenderCommand::Resize(
             if size.width == 0 || size.height == 0 {
                 PhysicalSize::new(0, 0)

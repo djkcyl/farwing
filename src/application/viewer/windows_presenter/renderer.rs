@@ -2,7 +2,7 @@
 use super::plugin_video;
 use super::shader::{OFFICIAL_SHARED_TEXTURE_CACHE_SIZE, VideoShaderRenderer, VideoTextureView};
 use super::swapchain::{
-    create_swap_chain, fit_rect, is_device_lost, swap_chain_output_size, validate_visible_geometry,
+    create_swap_chain, is_device_lost, swap_chain_output_size, validate_visible_geometry,
 };
 use crate::application::viewer::{DecodedVideoFrame, mutex_lock};
 use crate::media::decoder::RenderSurface;
@@ -313,7 +313,7 @@ impl D3D11Presenter {
         } else {
             HANDLE::default()
         };
-        let video_renderer = match VideoShaderRenderer::new(&device) {
+        let mut video_renderer = match VideoShaderRenderer::new(&device) {
             Ok(renderer) => renderer,
             Err(error) => {
                 if !frame_latency_waitable.is_invalid() && !frame_latency_waitable.0.is_null() {
@@ -324,6 +324,7 @@ impl D3D11Presenter {
                 return Err(error);
             }
         };
+        video_renderer.set_fill_output(true);
         Ok(Self {
             hwnd,
             hdr_output: false,
@@ -413,21 +414,19 @@ impl D3D11Presenter {
         Ok(std::mem::take(&mut self.ready_wait))
     }
 
-    fn needs_letterbox_clear(&self, width: u32, height: u32, rotation: u16) -> bool {
-        let (display_w, display_h) = if rotation == 90 || rotation == 270 {
+    pub(super) fn backbuffer_size(
+        width: u32,
+        height: u32,
+        rotation: u16,
+        display_aspect: Option<(u32, u32)>,
+    ) -> PhysicalSize<u32> {
+        let rotated = if rotation == 90 || rotation == 270 {
             (height, width)
         } else {
             (width, height)
         };
-        let (display_w, display_h) = self
-            .video_renderer
-            .display_aspect()
-            .unwrap_or((display_w, display_h));
-        let rect = fit_rect(display_w, display_h, self.size.width, self.size.height);
-        rect.left != 0
-            || rect.top != 0
-            || rect.right != self.size.width as i32
-            || rect.bottom != self.size.height as i32
+        let (w, h) = crate::media::geometry::DisplayAspect::stretched_size(rotated, display_aspect);
+        PhysicalSize::new(w.max(1), h.max(1))
     }
 
     pub(super) fn reset_video_resources(&mut self) {
@@ -461,8 +460,17 @@ impl D3D11Presenter {
         )
         .with_context(|| format!("decoded D3D11 texture format is {:?}", surface.format()))?;
         // Match official 4.51 D3d11VideoRenderer (`sub_180C75860`): prepare output
-        // color / swapchain BEFORE acquiring the decoder's keyed mutex so 1Hz HDR
-        // queries and ResizeBuffers/Flush never stall the decoder thread.
+        // size / color / swapchain BEFORE acquiring the decoder's keyed mutex so
+        // 1Hz HDR queries and ResizeBuffers/Flush never stall the decoder thread.
+        if self.effects.is_none() {
+            let target_size = Self::backbuffer_size(
+                width,
+                height,
+                rotation,
+                self.video_renderer.display_aspect(),
+            );
+            self.resize(target_size)?;
+        }
         self.ensure_output_color(color.hdr_peak_nits.is_some())?;
         let (texture, array_slice) = self.acquire_surface_texture(surface)?;
         let result = self.draw_texture(
@@ -762,8 +770,14 @@ impl D3D11Presenter {
                 return self.draw_effect_output(view.color, !self.analysis_new);
             }
         }
-        let needs_clear = self.needs_letterbox_clear(view.width, view.height, view.rotation);
-        self.submission_wait = self.begin_frame_with_clear(needs_clear)?;
+        let target_size = Self::backbuffer_size(
+            view.width,
+            view.height,
+            view.rotation,
+            self.video_renderer.display_aspect(),
+        );
+        self.resize(target_size)?;
+        self.submission_wait = self.begin_frame_with_clear(false)?;
         self.video_renderer.draw(
             &self.device,
             &self.context,
@@ -793,10 +807,18 @@ impl D3D11Presenter {
         let fresh = due.is_some();
         let picture = due.or_else(|| if redraw { engine.last() } else { None });
         if let Some(picture) = picture {
+            // The effect engine already consumed the source frame; release the
+            // decoder mutex before any swap-chain ResizeBuffers.
+            self.release_active_input_sync();
             let effect_view = plugin_video::view(&picture.target, color);
-            let needs_clear =
-                self.needs_letterbox_clear(effect_view.width, effect_view.height, effect_view.rotation);
-            self.submission_wait = self.begin_frame_with_clear(needs_clear)?;
+            let target_size = Self::backbuffer_size(
+                effect_view.width,
+                effect_view.height,
+                effect_view.rotation,
+                self.video_renderer.display_aspect(),
+            );
+            self.resize(target_size)?;
+            self.submission_wait = self.begin_frame_with_clear(false)?;
             self.video_renderer.draw(
                 &self.device,
                 &self.context,

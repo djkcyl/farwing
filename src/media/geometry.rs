@@ -49,6 +49,36 @@ impl DisplayAspect {
             _ => video,
         }
     }
+
+    /// Native presentation buffer size for a decoded picture after applying an
+    /// optional aspect stretch without downscaling either source axis.
+    pub fn stretched_size(video: (u32, u32), ratio: Option<(u32, u32)>) -> (u32, u32) {
+        const MAX_DIM: u64 = 8192;
+        let vw = u64::from(video.0.max(1));
+        let vh = u64::from(video.1.max(1));
+        let Some((rw, rh)) = ratio.filter(|(w, h)| *w > 0 && *h > 0) else {
+            return (vw.min(MAX_DIM) as u32, vh.min(MAX_DIM) as u32);
+        };
+        let rw = u64::from(rw);
+        let rh = u64::from(rh);
+        let (mut out_w, mut out_h) = if vw.saturating_mul(rh) <= vh.saturating_mul(rw) {
+            let w = (vh.saturating_mul(rw) + rh / 2) / rh;
+            (w.max(1), vh)
+        } else {
+            let h = (vw.saturating_mul(rh) + rw / 2) / rw;
+            (vw, h.max(1))
+        };
+        if out_w > MAX_DIM || out_h > MAX_DIM {
+            if out_w >= out_h {
+                out_h = ((out_h * MAX_DIM + out_w / 2) / out_w).max(1);
+                out_w = MAX_DIM;
+            } else {
+                out_w = ((out_w * MAX_DIM + out_h / 2) / out_h).max(1);
+                out_h = MAX_DIM;
+            }
+        }
+        (out_w as u32, out_h as u32)
+    }
 }
 
 pub(crate) fn dimensions(quality: i32) -> (u32, u32) {

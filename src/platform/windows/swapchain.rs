@@ -48,11 +48,10 @@ pub(crate) fn create_swap_chain(
         } else {
             DXGI_SWAP_CHAIN_FLAG(0)
         };
-        let scaling = if effect == DXGI_SWAP_EFFECT_DISCARD {
-            DXGI_SCALING_STRETCH
-        } else {
-            DXGI_SCALING_NONE
-        };
+        // Stretch the native-resolution video backbuffer to the aspect-fitted
+        // child HWND in DWM so external DXGI capture hooks always observe the
+        // pre-window-scale video frame (including user aspect stretching).
+        let scaling = DXGI_SCALING_STRETCH;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: buffer_size.width,
             Height: buffer_size.height,

@@ -401,6 +401,7 @@ impl ConnectingWindowsRunner {
             initial_geometry: false,
             audio_restore_geometry: None,
             attributes: WindowAttributes::default()
+                .with_class_name("OpenUUYC.Viewer")
                 .with_active(false)
                 .with_drag_and_drop(false)
                 .with_visible(false)
