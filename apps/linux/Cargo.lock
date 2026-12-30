@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "farwing"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "bytes",
