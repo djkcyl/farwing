@@ -21,7 +21,7 @@ pub(crate) enum PerformancePanelMode {
 /// Explicit user choices. Runtime readiness, held input and clipboard contents
 /// must never be serialized here or written back by session cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct DevicePreferences {
     pub display_aspect: crate::media::geometry::DisplayAspect,
     #[serde(skip_serializing_if = "Option::is_none")]
