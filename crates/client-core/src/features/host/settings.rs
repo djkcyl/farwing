@@ -125,6 +125,7 @@ pub struct HostSettings {
     pub audio_quality: crate::media::audio::encoder::Quality,
     pub clipboard: super::access::ClipboardSettings,
     pub file_transfer: bool,
+    pub annotation_images: bool,
     pub port_mapping: bool,
     pub remote_power: bool,
     pub wol: bool,
@@ -164,6 +165,7 @@ impl Default for HostSettings {
             audio_quality: Default::default(),
             clipboard: Default::default(),
             file_transfer: true,
+            annotation_images: false,
             port_mapping: false,
             remote_power: false,
             wol: false,
@@ -221,6 +223,9 @@ mod tests {
         );
         assert_eq!(settings.max_participants, 1);
         assert!(settings.allow_control);
+        assert!(!settings.annotation_images);
+        assert!(!HostSettings::initial(false).annotation_images);
+        assert!(!HostSettings::initial(true).annotation_images);
         assert_eq!(settings.audio_apps, AudioApps::default());
         assert!(!settings.camera.allowed && !settings.camera.listen);
         assert!(HostSettings::initial(false).allow_control);

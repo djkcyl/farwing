@@ -1,7 +1,7 @@
 //! Session-owned drawing. The rendering thread owns all native resources.
 mod model;
 mod renderer;
-pub use model::Model;
+pub use model::{Bitmap, Model};
 pub use renderer::Overlay;
 
 use crate::media::capture::Screen;
@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Default)]
 pub struct Context {
     pub allowed: bool,
+    pub images_allowed: bool,
     pub current: i32,
     pub screens: Vec<Screen>,
 }

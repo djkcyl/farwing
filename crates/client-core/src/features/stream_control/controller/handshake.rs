@@ -30,6 +30,7 @@ pub struct Handshake {
     /// An empty feature table is still a known peer.
     peer: Option<Hello>,
     grants: Option<Vec<String>>,
+    pub(super) annotation_images: bool,
 }
 
 impl Handshake {
@@ -39,6 +40,7 @@ impl Handshake {
             status: HelloStatus::default(),
             peer: None,
             grants: None,
+            annotation_images: false,
         }
     }
 
@@ -78,6 +80,7 @@ impl Handshake {
             status.connected = false;
             self.peer = None;
             self.grants = None;
+            self.annotation_images = false;
         }
         true
     }

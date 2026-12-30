@@ -60,6 +60,8 @@ pub mod feature {
     pub const PEN: &str = "pen";
     /// Drawing on the host's screens (`ANNOTATION` frames).
     pub const ANNOTATION: &str = "annotation";
+    /// The host understands embedded pictures on the annotation layer.
+    pub const ANNOTATION_IMAGE: &str = "annotation.image";
     /// Ctrl+Alt+Del (`SystemCommand::Sas`): the host can send the secure
     /// attention sequence.
     pub const INPUT_SAS: &str = "input.sas";

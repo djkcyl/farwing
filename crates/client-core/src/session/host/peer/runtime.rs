@@ -293,6 +293,7 @@ impl<B: Platform> Peer<B> {
                 allowed: input::Access::requested(&annotation_lease)
                     && annotation_lease.granted(farwing_protocol::caps::ANNOTATION)
                     && annotation_connected.load(Ordering::Acquire),
+                images_allowed: channels::Access::annotation_images_allowed(&annotation_lease),
                 current: annotation_reports.current.load(Ordering::Acquire),
                 screens: lock(&annotation_reports.catalog)
                     .iter()

@@ -564,7 +564,7 @@ DragImage {
 
 单个 DRAG 帧不超过 64 KiB。`files` 中的 CLIPBOARD 帧只用于本次拖放的文件交换，数据为 `TRANSFER{kind: DRAG}`（farwing-protocol.md §5.8）。v1 的 `data`（tag 10）已删除。
 
-## ANNOTATION（0x0601）—— `src/protocol/annotation.rs`
+## ANNOTATION（0x0601）—— `crates/client-core/src/protocol/annotation.rs`
 
 被控以 HELLO 特性 `annotation` 提供批注。除 `reset` 外都是主控的请求，被控执行后回空响应，或回 `PeerError`。
 
@@ -573,11 +573,12 @@ Annotation { oneof op {
   bool show = 1                 // 开启 / 关闭批注层；关闭时清空一切
   Stroke draw = 2               // 给一笔追加点（第一次即新建），1–4096 个点
   Stroke put = 3                // 整笔替换同 id 的一笔，至多 32768 个点
-  StrokeId erase = 4            // 删除一笔
-  bool clear = 5                // 清除全部笔迹；true 同时清除白板
+  StrokeId erase = 4            // 按屏幕和 id 删除一笔或一张图片
+  bool clear = 5                // 清除全部笔迹和图片；true 同时清除白板
   Board board = 6               // 某屏的白板
-  Strokes restore = 7           // 一次放回多笔（至多 512），全部成功或都不生效
+  Strokes restore = 7           // 一次放回多笔（至多 1024），全部成功或都不生效
   Reset reset = 8               // H→C 推送 {}：被控已撤下批注层，批注已关闭
+  Picture picture = 9           // 仅在 annotation.image 协商成功且机主允许时
 }}
 Stroke {
   id: uint32 = 1                // 非 0，同屏唯一
@@ -586,10 +587,18 @@ Stroke {
   width: float = 4              // (0, 64]，100% 缩放下的像素
   color: fixed32 = 5            // 0xAARRGGBB
 }
+Picture {
+  id: uint32 = 1, screen: int32 = 2
+  left: float = 3, top: float = 4, right: float = 5, bottom: float = 6
+  data: bytes = 7              // PNG 或 JPEG，1..491520 字节
+  opacity: uint32 = 8          // 1..100
+}
 StrokeId { id: uint32 = 1, screen: int32 = 2 }
 Board { screen: int32 = 1, color: optional fixed32 = 2 }   // 0xFFRRGGBB；缺省时撤下白板
 Strokes { strokes: repeated Stroke = 1 }
 ```
+
+图片与笔迹共用屏幕内非零 ID，矩形使用 0 到 1 的归一化坐标，左上和右下须有正间距。每个参与者至多同时放四张图，每边至多 1600 像素。图片位于白板与笔迹之间。撤销清空时按原有 `restore` 放回笔迹，另为每张原图发一条 `picture` 请求。主控只在握手声明 `annotation.image` 且 `PERMISSIONS.annotation_images` 为真并授予批注权限时发送。关闭许可会撤下图片，清除图片撤销记录，保留其他笔迹。逐笔贴图使用原有 `draw`，不发送图片数据。
 
 拒绝的 `reason`：`signed_out`（unavailable，被控端没有用户登录，批注随之关闭）、`locked`（unavailable，被控端已锁定）、`not_allowed`（forbidden，没有 `annotation` 能力或本参与者不在观看）、`off`（unavailable，批注层未开启）、`invalid`（bad_request，格式错误、屏幕不存在或超出上限）、`failed`（internal）。传输中断或本参与者停止观看时，被控撤下批注层并推送 `reset`。单帧不超过 512 KiB。
 
@@ -655,10 +664,13 @@ Failed { stream: uint32 = 1 }
 
 `Request` 的错误回复（`message` 为空，主控按代码措辞）：`unsupported`（被控不提供诊断包）、`forbidden`（本参与者无权获取）、`busy`（正在生成）、`internal`。诊断包内容为 `TRANSFER{kind: DIAGNOSTICS, stream}`；主控无响应 30 秒即放弃。
 
-## PERMISSIONS（0x0901，被控→主控）—— `src/protocol/host_event.rs`
+## PERMISSIONS（0x0901，被控→主控）—— `crates/client-core/src/protocol/host_event.rs`
 
 ```
-Permissions { grants: repeated string = 1 }   // 能力名（farwing_protocol::caps），未知名称被丢弃
+Permissions {
+  grants: repeated string = 1  // 能力名（farwing_protocol::caps），未知名称被丢弃
+  annotation_images: bool = 2  // 机主允许本参与者使用原图贴图，缺省为 false
+}
 ```
 
 ## PARTICIPANTS（0x0902，被控→主控）—— `src/protocol/participants.rs`

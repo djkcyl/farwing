@@ -27,6 +27,30 @@ fn allowed() -> (Handle<()>, Lease<()>) {
 }
 
 #[test]
+fn pictures_need_owner_consent_and_the_participants_annotation_grant() -> anyhow::Result<()> {
+    let (host, viewer) = allowed();
+    let painter = viewer.with_grants(vec![
+        "view".into(),
+        farwing_protocol::caps::ANNOTATION.into(),
+    ]);
+    assert!(!host.annotation_images_allowed());
+    assert!(!painter.annotation_images_allowed());
+    host.set_annotation_images_allowed(true)?;
+    assert!(painter.annotation_images_allowed());
+    assert!(!viewer.annotation_images_allowed());
+    let saved = serde_json::to_vec(&host.host_settings())?;
+    let resident = handle(|| true);
+    resident.set_host_settings(serde_json::from_slice(&saved)?)?;
+    assert!(resident.annotation_images_allowed());
+    let restored = handle(|| false);
+    restored.restore(Ok((resident.host_settings(), Default::default())));
+    assert!(restored.annotation_images_allowed());
+    host.set_annotation_images_allowed(false)?;
+    assert!(!painter.annotation_images_allowed());
+    Ok(())
+}
+
+#[test]
 fn all_audio_owners_follow_the_saved_application_across_restarts() -> anyhow::Result<()> {
     let (host, lease) = allowed();
     let mut participant = lease.audio_selection_changes();

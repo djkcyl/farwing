@@ -668,6 +668,7 @@ v1 的 `MOUSE_POLICY`、`AUDIO_QUALITY`、`FILE_BLOCK`、`DRAG_DATA`（0x0502）
 | 输入 | `touch`、`pen` | 被控只在运行时具备合成指针（Windows 10 1809 起）时声明，主控只向声明了的被控发送 TOUCH / PEN，否则用鼠标模拟 |
 | 输入 | `input.sas` | 被控能发送 Ctrl+Alt+Del 时声明：后台服务在运行，并且系统策略允许服务发送（`SoftwareSASGeneration` 为 1 或 3）或 Farwing Input 虚拟键盘可用；主控只在声明了的被控上提供“发送 Ctrl+Alt+Del” |
 | 批注 | `annotation` | 被控声明；主控只向声明了的被控发 ANNOTATION 请求 |
+| 原图贴图 | `annotation.image` | 被控支持批注层内的图片，还须机主在本机开启，并经 PERMISSIONS 通知获批注权限的参与者 |
 
 其余功能（音频、拖放、端口、诊断、权限、参与者、被控事件、FCT）两端总是具备，或由各自的推送、SDP 属性表明可用，不再作为特性声明。
 
@@ -701,7 +702,7 @@ v1 的 `MOUSE_POLICY`、`AUDIO_QUALITY`、`FILE_BLOCK`、`DRAG_DATA`（0x0502）
 - **CLIPBOARD**：两端都可发请求。内容按需渲染：先推送 `Offer`（格式清单），应用粘贴时才 `Fetch`；内容 ≤ 32 KiB 在 `Data.inline` 中，更大时以 `TRANSFER{kind: CLIPBOARD, stream: 请求中的 stream, entry: 0}` 发送，按请求方的 `FLOW` 信用（单个格式最多 128 MiB；30 秒无进展即放弃并推送 `Abort`）。文件以 `ListFiles` 固定清单、`ReadFile` 按下标读取（每次 ≤ 1 MiB），结束后 `Release`。自动同步：被控只对单人会话中拥有 `clipboard` 的参与者、或多人会话中同时拥有 `clipboard` 与 `control` 的参与者这样做；主控只在控制模式且开启“剪贴板同步”时自动同步。`Pull`（C→H）让拥有 `clipboard` 的参与者手动获取被控当前剪贴板。失败码：`not_found`、`forbidden`、`unavailable`、`bad_request`、`internal`。
 - **FILE**：主控发请求，被控以 `RESPONSE` 回复，失败回复 `PeerError`（原因由主控措辞）；请求 60 秒未获响应视为失败。数据走 `TRANSFER{kind: FILE, stream: transfer}` 与 `FLOW{channel: BULK, kind: FILE}`。上传：`Upload` → `Plan` → `UploadStart` → 主控发送；下载：`Download` → `Manifest` → `DownloadStart` → `Accepted` → 被控发送。续传以接收方已有的字节数与末尾（≤ 1 MiB）的 SHA-256 核对。被控的磁盘操作在被控用户的普通权限进程中执行，拒绝 `..`、设备名、链接与重解析点。
 - **DRAG**：每次拖放有独立的文件交换，不读写系统剪贴板：`Packet.Files` 中携带一个完整的 CLIPBOARD 帧（`Offer`/`ListFiles`/`Files`/`ReadFile`/`Data`/`Release`/`Abort`），文件内容为 `TRANSFER{kind: DRAG}` / `FLOW{kind: DRAG}`。只接受文件格式（`Fetch`、`Pull` 回复 `forbidden`）。单个 DRAG 帧不超过 64 KiB。握手：被控发 `Hello(1)`，主控回 `HelloAck(1)`；之后双方都支持拖回主控。
-- **ANNOTATION**：被控声明 `annotation` 特性；主控的每个操作（开关、追加、替换、删除、清除、白板、放回）都是请求，被控执行后回空响应或 `PeerError`。被控撤下批注层（传输中断、本参与者停止观看）时推送 `reset`。单帧不超过 512 KiB。
+- **ANNOTATION**：被控声明 `annotation` 特性；主控的每个操作（开关、追加、替换、删除、清除、白板、放回、原图贴图）都是请求，被控执行后回空响应或 `PeerError`。被控撤下批注层（传输中断、本参与者停止观看）时推送 `reset`。单帧不超过 512 KiB。
 - **PORT**：主控分配 `stream` 并发 `Open`；目标可以是任意地址，主机名在被控侧解析（超时 5 秒），TCP 连接超时 10 秒；被控只连接单播地址。TCP 两个方向各自 `ShutdownWrite`，`Reset` 中止（`CLOSED` 表示正常结束）。UDP 数据报走 dgram 通道，超出预算只丢弃单个数据报；UDP 关联空闲 60 秒结束。转发规则只存在于主控，不上线。需要 `ports` 能力与被控本机端口转发开关。
 - **DIAGNOSTICS**：被控在 session 通道打开时与变化时推送 `Status{allowed}`（主控声明 `diagnostics` 且本参与者拥有 `diagnostics` 能力时为真）。主控登记流后发 `Request{stream}`，被控生成期间推送 `Progress`（约 200 ms 一次），以 `Ready{size, sha256, …}` 响应后以 `TRANSFER{kind: DIAGNOSTICS}` 发送；主控收到最后一块后核对大小与 SHA-256。被控只发送自己的脱敏诊断包，不接受路径。
 

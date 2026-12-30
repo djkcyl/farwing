@@ -223,6 +223,22 @@ impl<W: Clone + Default> Handle<W> {
             }
         }
     }
+    pub fn annotation_images_allowed(&self) -> bool {
+        lock(&self.ownership).annotation_images
+    }
+    pub fn set_annotation_images_allowed(&self, allowed: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(
+            state.access.active(),
+            "{}",
+            t().features.host_account_session_ended
+        );
+        if state.annotation_images != allowed {
+            state.annotation_images = allowed;
+            state.changed();
+        }
+        Ok(())
+    }
     pub fn port_mapping_allowed(&self) -> bool {
         lock(&self.ownership).port_mapping
     }
@@ -448,6 +464,7 @@ impl<W: Clone + Default> Handle<W> {
         self.set_audio_quality(settings.audio_quality)?;
         self.set_clipboard_settings(settings.clipboard)?;
         self.set_file_transfer_allowed(settings.file_transfer)?;
+        self.set_annotation_images_allowed(settings.annotation_images)?;
         self.set_port_mapping_allowed(settings.port_mapping)?;
         self.set_power_allowed(settings.remote_power)?;
         self.set_wol_allowed(settings.wol)?;

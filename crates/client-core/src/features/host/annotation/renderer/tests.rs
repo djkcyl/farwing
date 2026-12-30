@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "controller")]
+mod stamp;
 use crate::media::capture::Screen;
 use crate::protocol::annotation::{Point, Stroke, Strokes};
 
@@ -46,6 +48,7 @@ fn context() -> Context {
     Context {
         current: 2,
         allowed: true,
+        images_allowed: false,
         screens: vec![Screen {
             id: 2,
             device_name: "screen".into(),

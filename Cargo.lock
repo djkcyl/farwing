@@ -1737,6 +1737,7 @@ dependencies = [
  "farwing-net",
  "farwing-protocol",
  "hkdf",
+ "image",
  "prost",
  "rand 0.9.5",
  "rcgen",

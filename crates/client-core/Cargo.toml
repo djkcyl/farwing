@@ -12,7 +12,7 @@ description = "Farwing client account, session, feature and media policy"
 default = []
 controller = ["dep:socket2", "dep:unicode-segmentation"]
 publish = ["dep:x25519-dalek"]
-host = ["publish", "dep:rcgen", "dep:socket2"]
+host = ["publish", "dep:rcgen", "dep:socket2", "dep:image"]
 
 [dependencies]
 farwing-net = { path = "../net" }
@@ -25,6 +25,7 @@ bytes = "1.11.1"
 crossbeam-queue = "0.3.14"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 hkdf = "0.12.4"
+image = { version = "0.25.10", optional = true, default-features = false, features = ["jpeg", "png"] }
 prost = "0.14"
 rand = "0.9"
 rcgen = { version = "0.13", optional = true }
