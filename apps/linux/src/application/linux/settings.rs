@@ -1,4 +1,5 @@
 use super::DeviceCenter;
+use crate::diagnostics::bundle::ExportUi;
 use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::features::stream_control::StreamQuality;
 use crate::i18n::{Choice, Language, t};
@@ -24,6 +25,7 @@ enum Tab {
 pub(super) struct SettingsUi {
     tab: Tab,
     logs: log_settings::LogSettings,
+    export: ExportUi,
     shortcuts: super::viewer_shortcuts::Editor,
     change_server: bool,
     pub(super) error: Option<String>,
@@ -64,8 +66,15 @@ impl DeviceCenter {
         }
         // The logs editor owns a scrolling module list.
         if self.settings.tab == Tab::Logs {
-            self.settings.logs.folder_button(ui);
-            self.settings.logs.show_with_header(ui, |_| {});
+            ui.horizontal_wrapped(|ui| {
+                self.settings.logs.folder_button(ui);
+                if self.settings.export.button(ui) {
+                    let input = self.diagnostic_bundle_input();
+                    self.settings.export.start(ui, input);
+                }
+            });
+            let settings = &mut self.settings;
+            settings.logs.show_with_header(ui, |ui| settings.export.status(ui, true));
             return;
         }
         controls::page_scroll("linux-settings").show(ui, |ui| match self.settings.tab {
@@ -77,6 +86,34 @@ impl DeviceCenter {
             Tab::Logs => unreachable!(),
             Tab::About => self.about_settings(ui),
         });
+    }
+
+    fn diagnostic_bundle_input(&self) -> crate::diagnostics::bundle::Input {
+        let mut private_values = Vec::new();
+        if let Some((client, list)) = &self.account {
+            private_values.extend([client.account_name(), client.user_id().to_owned()]);
+            for device in std::iter::once(&list.current_device)
+                .chain(&list.devices)
+                .chain(&list.shared)
+            {
+                private_values.extend([
+                    device.device_id.clone(),
+                    device.alias.clone(),
+                    device.public_key.clone(),
+                ]);
+            }
+        }
+        let display = self.local_display;
+        crate::diagnostics::bundle::Input {
+            private_values,
+            summary: serde_json::json!({
+                "local_display": {
+                    "width": display.width,
+                    "height": display.height,
+                    "refresh_hz": display.refresh_hz,
+                },
+            }),
+        }
     }
 
     fn account_and_server(&mut self, ui: &mut egui::Ui) {

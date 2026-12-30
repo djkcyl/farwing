@@ -1,19 +1,24 @@
-//! Destination for downloaded remote diagnostics.
+//! Local support bundles and downloaded remote diagnostics share this profile's destination.
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-pub(crate) fn open_folder(path: &std::path::Path) -> Result<()> {
-    let parent = path.parent().context(crate::i18n::t().session.diag_path_invalid)?;
-    super::logging::open_folder(parent)
+mod collect;
+#[path = "../../../desktop/diagnostics/export.rs"]
+mod export;
+pub(crate) use export::{ExportUi, Input, Task, open_folder};
+
+impl Task {
+    pub fn start(input: Input, wake: impl FnOnce() + Send + 'static) -> Result<Self> {
+        Self::spawn(input, wake, false, ())
+    }
 }
 
 pub(crate) fn output_directory() -> Result<PathBuf> {
-    let snapshot =
-        super::logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
-    Ok(snapshot
-        .directory
-        .parent()
-        .context(crate::i18n::t().session.diag_output_folder_invalid)?
-        .join("diagnostics"))
+    super::logging::snapshot()
+        .context(crate::i18n::t().session.logging_not_ready)?
+        .diagnostics_directory()
 }
+
+#[cfg(test)]
+mod tests;
