@@ -685,7 +685,8 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| editor.draw(ui, 2, Some(video), false, true));
+            let mut output = ctx.run_ui(input, |ui| editor.draw(ui, 2, Some(video), false, true));
+            output.textures_delta.clear();
         };
         frame(&mut editor, vec![]);
         let preview = || {
