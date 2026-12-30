@@ -38,8 +38,11 @@ impl Frontend for LinuxChatFrontend {
     }
 }
 
-fn downloads_dir() -> std::path::PathBuf {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+fn downloads_dir() -> PathBuf {
+    if let Some(dir) = dirs::download_dir().filter(|dir| dir.is_dir()) {
+        return dir;
+    }
+    let Some(home) = dirs::home_dir() else {
         return std::env::temp_dir();
     };
     let downloads = home.join("Downloads");

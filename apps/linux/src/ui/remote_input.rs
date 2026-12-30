@@ -169,6 +169,37 @@ impl Capture {
 
         let previous = input.egui_input().events.len();
         let response = input.on_window_event(window, event);
+        // egui-winit handles text paste. Preserve an otherwise consumed press
+        // for the chat composer to request an image from the local clipboard.
+        if id == ViewportId::ROOT
+            && input.egui_input().focused
+            && input.egui_input().events.len() == previous
+            && let WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } = event
+            && event.state.is_pressed()
+            && !event.repeat
+        {
+            let logical = event.logical_key.to_text().and_then(Key::from_name);
+            let paste =
+                event.logical_key == NamedKey::Paste || event.physical_key == KeyCode::Paste;
+            if paste
+                || (self.modifiers.ctrl
+                    && (logical == Some(Key::V)
+                        || (logical.is_none() && event.physical_key == KeyCode::KeyV)))
+            {
+                input.egui_input_mut().events.push(Event::Key {
+                    key: if paste { Key::Paste } else { Key::V },
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: self.modifiers,
+                });
+                return true;
+            }
+        }
         for translated in &input.egui_input().events[previous..] {
             match translated {
                 Event::ModifiersChanged(modifiers) => self.modifiers = *modifiers,

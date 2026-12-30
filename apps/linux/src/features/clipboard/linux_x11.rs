@@ -146,6 +146,31 @@ struct Watcher {
     pending: Option<Selection>,
 }
 
+pub(super) fn paste_image() -> Result<Option<Vec<u8>>> {
+    let x = X11::connect()?;
+    if x.owner()? == NONE {
+        return Ok(None);
+    }
+    let mut read = SelectionRead {
+        window: x.window,
+        watcher: &mut Watcher { x, pending: None },
+        time: CURRENT_TIME,
+        deadline: Instant::now() + SNAPSHOT_TIMEOUT,
+    };
+    let targets = read.targets()?;
+    if targets.contains(&read.watcher.x.atoms.SECRET) {
+        return Ok(None);
+    }
+    let conn = &read.watcher.x.conn;
+    for mime in super::IMAGE_TYPES {
+        let target = conn.intern_atom(true, mime.as_bytes())?.reply()?.atom;
+        if target != NONE && targets.contains(&target) {
+            return read.convert(target, target, 8, MAX_DATA).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn watch(changes: Sender<Arc<DesktopChange>>) -> Result<()> {
     let x = X11::connect()?;
     let version = x.conn.xfixes_query_version(2, 0)?.reply()?;
@@ -253,11 +278,7 @@ impl Watcher {
             time: selection.time,
             deadline,
         };
-        let bytes = read.convert(atoms.TARGETS, AtomEnum::ATOM.into(), 32, MAX_TARGETS * 4)?;
-        let targets: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|bytes| Atom::from_ne_bytes(bytes.try_into().expect("four-byte atom")))
-            .collect();
+        let targets = read.targets()?;
         // KDE uses `secret`. An advertised but unreadable or unknown hint
         // must also fail closed, so there is no need to read its value.
         if targets.contains(&atoms.REMOTE) || targets.contains(&atoms.SECRET) {
@@ -313,6 +334,15 @@ struct SelectionRead<'a> {
 }
 
 impl SelectionRead<'_> {
+    fn targets(&mut self) -> Result<Vec<Atom>> {
+        let target = self.watcher.x.atoms.TARGETS;
+        let bytes = self.convert(target, AtomEnum::ATOM.into(), 32, MAX_TARGETS * 4)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|bytes| Atom::from_ne_bytes(bytes.try_into().expect("four-byte atom")))
+            .collect())
+    }
+
     fn wait<T>(&mut self, matches: impl Fn(Event) -> Option<T>) -> Result<T> {
         let deadline = self.deadline.min(Instant::now() + IDLE_TIMEOUT);
         while let Some(event) = next_event(&self.watcher.x.conn, deadline)? {

@@ -15,7 +15,7 @@ path = "src/main.rs"
 [features]
 default = ["controller"]
 device-center = []
-controller = ["device-center", "farwing-client-core/controller", "farwing-audio/controller", "dep:farwing-ui", "dep:egui", "dep:egui-winit", "dep:memmap2"]
+controller = ["device-center", "farwing-client-core/controller", "farwing-audio/controller", "dep:farwing-ui", "dep:egui", "dep:egui-winit", "dep:memmap2", "dep:ashpd", "dep:dirs", "tokio/process"]
 
 [dependencies]
 farwing-client-core = { path = "../../crates/client-core", default-features = false }
@@ -47,6 +47,8 @@ uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "../../vendor/webrtc" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13.13", optional = true, default-features = false, features = ["async-io", "file_chooser"] }
+dirs = { version = "7", optional = true }
 egui-winit = { version = "0.36.1", optional = true, default-features = false, features = ["clipboard", "wayland", "x11"] }
 egui_glow = "0.36.1"
 glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "wayland", "x11"] }

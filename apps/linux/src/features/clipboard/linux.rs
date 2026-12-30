@@ -24,6 +24,28 @@ const URI_LIST: &str = "text/uri-list";
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const KDE_FILES: &str = "application/x-kde4-urilist";
 
+const IMAGE_TYPES: [&str; 2] = ["image/png", "image/jpeg"];
+
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+/// Explicit local paste reads the current offer, independent of clipboard sync.
+pub(crate) fn paste_image() -> Result<Option<(String, Vec<u8>)>> {
+    let data = if wayland_session() {
+        wayland::paste_image()?
+    } else {
+        x11::paste_image()?
+    };
+    let Some(bytes) = data else { return Ok(None) };
+    let name = match image::guess_format(&bytes)? {
+        image::ImageFormat::Png => "image.png",
+        image::ImageFormat::Jpeg => "image.jpg",
+        _ => bail!("unsupported clipboard image"),
+    };
+    Ok(Some((name.into(), bytes)))
+}
+
 /// Only active automatic sessions read application data. The watcher still
 /// observes ownership changes while a manual fetch is being installed.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -59,7 +81,7 @@ struct Desktop {
 }
 
 static DESKTOP: LazyLock<Desktop> = LazyLock::new(|| {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    let wayland = wayland_session();
     let (changes, selection) = watch::channel(Arc::new(DesktopChange::Starting));
     std::thread::spawn(move || {
         let result = if wayland {
