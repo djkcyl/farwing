@@ -11,6 +11,7 @@
 pub mod config_gen;
 pub mod engine;
 pub mod input_guard;
+pub mod peer_ext;
 pub mod policy;
 pub mod prompts;
 pub mod protocol;

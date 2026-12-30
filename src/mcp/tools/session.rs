@@ -119,6 +119,7 @@ pub fn definitions() -> Vec<RegisteredTool> {
 
 pub fn session_summary_json(sess: &Arc<McpDeviceSession>) -> Value {
     let sc = sess.stream_control().snapshot();
+    let native_ext = sess.peer_ext().cached_capabilities();
     json!({
         "device_id": sess.device_id,
         "alias": sess.alias,
@@ -133,6 +134,7 @@ pub fn session_summary_json(sess: &Arc<McpDeviceSession>) -> Value {
         "pb_connected": sc.pb_connected,
         "screen_count": sc.screens.len(),
         "clipboard_supported": sc.clipboard_supported,
+        "openuuyc_native_ext": native_ext,
     })
 }
 

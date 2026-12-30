@@ -40,6 +40,12 @@ pub(crate) struct Status {
     pub privacy_mode: i32,
     #[serde(default)]
     pub direct_display: DirectDisplayStatus,
+    #[serde(default)]
+    pub mcp_activity: Option<String>,
+    #[serde(default)]
+    pub assist_temp_exec: bool,
+    #[serde(default)]
+    pub assist_temp_files: bool,
     pub saving: bool,
     pub encoder: Option<(i32, (u32, u32))>,
     pub capture: Option<String>,
@@ -277,6 +283,9 @@ fn clear_session(state: &mut Ownership) {
     state.privacy_emergency = None;
     state.status.privacy_mode = 1;
     state.status.direct_display = Default::default();
+    state.status.mcp_activity = None;
+    state.status.assist_temp_exec = false;
+    state.status.assist_temp_files = false;
     if state.status.connected {
         state.last_controlled = Some(std::time::Instant::now());
     }
@@ -299,6 +308,42 @@ fn clear_session(state: &mut Ownership) {
 }
 
 impl Handle {
+    pub(crate) fn set_assist_temp_exec(&self, enabled: bool) {
+        if crate::platform::windows::host_service::resident::managed() {
+            let _ = crate::platform::windows::host_service::resident::call(
+                crate::platform::windows::host_service::resident::Request::AssistTempPermissions {
+                    account: self.account.clone(),
+                    exec: Some(enabled),
+                    files: None,
+                },
+            );
+        }
+        let mut state = lock(&self.ownership);
+        if state.status.connected && state.status.assistance {
+            state.status.assist_temp_exec = enabled;
+        } else {
+            state.status.assist_temp_exec = false;
+        }
+    }
+
+    pub(crate) fn set_assist_temp_files(&self, enabled: bool) {
+        if crate::platform::windows::host_service::resident::managed() {
+            let _ = crate::platform::windows::host_service::resident::call(
+                crate::platform::windows::host_service::resident::Request::AssistTempPermissions {
+                    account: self.account.clone(),
+                    exec: None,
+                    files: Some(enabled),
+                },
+            );
+        }
+        let mut state = lock(&self.ownership);
+        if state.status.connected && state.status.assistance {
+            state.status.assist_temp_files = enabled;
+        } else {
+            state.status.assist_temp_files = false;
+        }
+    }
+
     pub(crate) async fn prepare_update(&self) -> anyhow::Result<()> {
         let notice = {
             let mut state = lock(&self.ownership);
@@ -1491,6 +1536,19 @@ impl Lease {
         self.modify(|state| {
             state.status.direct_display = status;
         });
+    }
+    pub(crate) fn set_mcp_activity(&self, activity: Option<String>) {
+        self.modify(|state| {
+            state.status.mcp_activity = activity;
+        });
+    }
+    pub(crate) fn assist_temp_exec(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state) && self.assistance.is_some() && state.status.assist_temp_exec
+    }
+    pub(crate) fn assist_temp_files(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state) && self.assistance.is_some() && state.status.assist_temp_files
     }
     pub(crate) fn set_privacy_emergency(&self, cb: Arc<dyn Fn() -> bool + Send + Sync>) {
         self.modify(|state| {

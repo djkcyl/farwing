@@ -138,6 +138,7 @@ impl Peer {
         diagnostics_extension: bool,
         drag_extension: bool,
         terminal_extension: bool,
+        mcp_extension: bool,
         controlling_features: Option<crate::account::feature_ability::FeatureCatalog>,
         clipboard_platform: crate::protocol::peer_platform::PeerPlatform,
         clipboard_level: i32,
@@ -735,6 +736,7 @@ impl Peer {
             viewing_active,
             handle.display_scope().to_owned(),
         );
+        let mcp_displays = Arc::clone(&displays);
         let privacy_screen = super::privacy_screen::PrivacyScreen::new(
             handle.is_assistance(),
             viewing_active,
@@ -807,6 +809,8 @@ impl Peer {
         let channel_control = control_receiver.clone();
         let diagnostics_binding: Arc<Mutex<Option<crate::diagnostics::remote::HostBinding>>> =
             Default::default();
+        let mcp_binding: Arc<Mutex<Option<crate::mcp::peer_ext::HostBinding>>> =
+            Default::default();
         let diagnostics_lease = handle.clone();
         let diagnostics_connected = connected.clone();
         connection.on_data_channel(Box::new(move |channel| {
@@ -826,12 +830,32 @@ impl Peer {
                 } else {
                     None
                 };
+                let mcp_ext = if mcp_extension {
+                    let binding = crate::mcp::peer_ext::bind_host(
+                        Arc::clone(&channel),
+                        diagnostics_lease.clone(),
+                        diagnostics_connected.clone(),
+                        Arc::clone(&mcp_displays),
+                        channel_cancel.clone(),
+                    );
+                    if let Some(previous) = lock(&mcp_binding).replace(binding.clone()) {
+                        previous.cancel();
+                    }
+                    Some(binding)
+                } else {
+                    None
+                };
                 channel_terminal.bind(&channel);
                 let diag_msg = diag.clone();
+                let mcp_msg = mcp_ext.clone();
                 let term_msg = channel_terminal.clone();
                 channel.on_message(Box::new(move |message| {
                     if crate::diagnostics::remote::is_packet(&message.data) {
                         if let Some(binding) = &diag_msg {
+                            binding.receive(&message.data);
+                        }
+                    } else if crate::mcp::peer_ext::is_packet(&message.data) {
+                        if let Some(binding) = &mcp_msg {
                             binding.receive(&message.data);
                         }
                     } else {
@@ -840,9 +864,13 @@ impl Peer {
                     Box::pin(async {})
                 }));
                 let diag_close = diag;
+                let mcp_close = mcp_ext;
                 let term_close = channel_terminal.clone();
                 channel.on_close(Box::new(move || {
                     if let Some(binding) = &diag_close {
+                        binding.cancel();
+                    }
+                    if let Some(binding) = &mcp_close {
                         binding.cancel();
                     }
                     term_close.close();

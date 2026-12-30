@@ -404,6 +404,8 @@ impl Session {
                     streamer.get("openuuyc_drag_drop").and_then(Value::as_u64) == Some(1);
                 let terminal_extension =
                     streamer.get("openuuyc_terminal").and_then(Value::as_u64) == Some(1);
+                let mcp_extension =
+                    streamer.get("openuuyc_mcp").and_then(Value::as_u64) == Some(1);
                 let audio_only = streamer
                     .get("openuuyc_audio_only")
                     .and_then(Value::as_bool)
@@ -574,6 +576,7 @@ impl Session {
                             diagnostics_extension,
                             drag_extension,
                             terminal_extension,
+                            mcp_extension,
                             configuration_client.controlling_features(),
                             crate::protocol::peer_platform::PeerPlatform::from_connect_client_type(
                                 options.client_type,

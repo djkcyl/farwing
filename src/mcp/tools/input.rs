@@ -446,10 +446,40 @@ pub async fn dispatch(
                 super::session::open_via_context(ctx, device_id, SessionTier::Interactive, false)
                     .await?;
             let control = sess.stream_control();
-            let method = sess
-                .input_ledger
-                .type_text(device_id, &control, text, prefer_clipboard, sess.platform)
-                .await?;
+
+            // When clipboard paste is needed on an OpenUUYC peer, write directly to the remote
+            // clipboard via OUMCP01 so the local controller's Windows clipboard stays untouched!
+            let needs_clipboard = prefer_clipboard || !text.is_ascii() || text.len() > 64;
+            let method = if needs_clipboard
+                && let Some(caps) = sess.probe_peer_ext(false, &ctx.cancel).await
+                && caps.clipboard_allowed
+                && sess
+                    .peer_ext()
+                    .call(
+                        crate::mcp::peer_ext::McpPeerRequest::ClipboardSet {
+                            text: text.to_owned(),
+                        },
+                        Duration::from_secs(8),
+                        &ctx.cancel,
+                    )
+                    .await
+                    .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let paste_combo: &[u16] = if sess.platform == 2 {
+                    &[0x5B, 0x56]
+                } else {
+                    &[0xA2, 0x56]
+                };
+                sess.input_ledger
+                    .press_combo(device_id, &control, paste_combo)
+                    .await?;
+                "openuuyc_native_clipboard_paste"
+            } else {
+                sess.input_ledger
+                    .type_text(device_id, &control, text, prefer_clipboard, sess.platform)
+                    .await?
+            };
             if press_enter {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 sess.input_ledger
@@ -520,8 +550,37 @@ pub async fn dispatch(
         "clipboard_get" => {
             let device_id = req_str(args, "device_id")?;
             let sess =
-                super::session::open_via_context(ctx, device_id, SessionTier::Interactive, false)
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
+            if let Some(caps) = sess.probe_peer_ext(false, &ctx.cancel).await
+                && caps.clipboard_allowed
+            {
+                match sess
+                    .peer_ext()
+                    .call(
+                        crate::mcp::peer_ext::McpPeerRequest::ClipboardGet,
+                        Duration::from_secs(10),
+                        &ctx.cancel,
+                    )
+                    .await
+                {
+                    Ok(crate::mcp::peer_ext::McpPeerResponse::ClipboardText { text, length }) => {
+                        return Ok(Some(CallToolResult::json(json!({
+                            "text": text,
+                            "length": length,
+                            "source": "openuuyc_native_clipboard",
+                            "local_clipboard_untouched": true,
+                        }))));
+                    }
+                    Err(err) if err.to_string().contains("CLIPBOARD_FAILED") || err.to_string().contains("CLIPBOARD_DISABLED") => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "OUMCP01 native clipboard_get unavailable, falling back to official sync");
+                    }
+                    _ => {}
+                }
+            }
             let control = sess.stream_control();
             ensure!(
                 control.snapshot().clipboard_supported,
@@ -541,8 +600,39 @@ pub async fn dispatch(
             let device_id = req_str(args, "device_id")?;
             let text = req_str(args, "text")?;
             let sess =
-                super::session::open_via_context(ctx, device_id, SessionTier::Interactive, false)
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
+            if let Some(caps) = sess.probe_peer_ext(false, &ctx.cancel).await
+                && caps.clipboard_allowed
+            {
+                match sess
+                    .peer_ext()
+                    .call(
+                        crate::mcp::peer_ext::McpPeerRequest::ClipboardSet {
+                            text: text.to_owned(),
+                        },
+                        Duration::from_secs(10),
+                        &ctx.cancel,
+                    )
+                    .await
+                {
+                    Ok(crate::mcp::peer_ext::McpPeerResponse::Ok { .. }) => {
+                        return Ok(Some(CallToolResult::json(json!({
+                            "ok": true,
+                            "length": text.chars().count(),
+                            "source": "openuuyc_native_clipboard",
+                            "local_clipboard_untouched": true,
+                        }))));
+                    }
+                    Err(err) if err.to_string().contains("CLIPBOARD_FAILED") || err.to_string().contains("CLIPBOARD_DISABLED") => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "OUMCP01 native clipboard_set unavailable, falling back to official sync");
+                    }
+                    _ => {}
+                }
+            }
             let control = sess.stream_control();
             ensure!(
                 control.snapshot().clipboard_supported,

@@ -108,8 +108,14 @@ pub(super) fn caption(
     } else {
         "自有设备"
     };
+    let mcp_suffix = status
+        .mcp_activity
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" · AI {s}"))
+        .unwrap_or_default();
     Some(TitleBarAlert {
-        source: format!("{kind} · {name}{privacy_suffix}"),
+        source: format!("{kind} · {name}{mcp_suffix}{privacy_suffix}"),
         duration: if connection.observation_lost {
             format!("上次已连接 {}", duration(seconds))
         } else {

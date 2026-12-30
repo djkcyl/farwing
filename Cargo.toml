@@ -90,9 +90,13 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
+    "Globalization",
     "Graphics",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_System_WinRT",
@@ -153,6 +157,8 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
+    "Win32_Storage_Xps",
+    "Win32_Globalization",
 ] }
 
 [patch.crates-io]

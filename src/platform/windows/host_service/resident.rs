@@ -97,6 +97,13 @@ pub(crate) enum Request {
     DisablePrivacyAndLock {
         account: String,
     },
+    AssistTempPermissions {
+        account: String,
+        #[serde(default)]
+        exec: Option<bool>,
+        #[serde(default)]
+        files: Option<bool>,
+    },
     Retry {
         account: String,
     },
@@ -1109,6 +1116,20 @@ async fn run_authorized_account(
                                         current.host.disable_privacy_and_lock(),
                                         "当前未启用隐私屏"
                                     );
+                                    Ok(Reply::Done)
+                                }
+                                Request::AssistTempPermissions {
+                                    account: expected,
+                                    exec,
+                                    files,
+                                } => {
+                                    ensure!(expected == account, "账号已改变");
+                                    if let Some(enabled) = exec {
+                                        current.host.set_assist_temp_exec(enabled);
+                                    }
+                                    if let Some(enabled) = files {
+                                        current.host.set_assist_temp_files(enabled);
+                                    }
                                     Ok(Reply::Done)
                                 }
                                 Request::Retire { account: expected } => {

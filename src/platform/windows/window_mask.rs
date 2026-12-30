@@ -641,7 +641,7 @@ pub(crate) fn compute_screen_mask(
     })
 }
 
-fn hwnd_matches_protection(hwnd: HWND, policy: &WindowProtection) -> bool {
+pub(crate) fn hwnd_matches_protection(hwnd: HWND, policy: &WindowProtection) -> bool {
     if hwnd.0.is_null() || !policy.active() {
         return false;
     }

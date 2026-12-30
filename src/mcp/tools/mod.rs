@@ -5,6 +5,7 @@ pub mod display_system;
 pub mod files;
 pub mod host_diag;
 pub mod input;
+pub mod native_ext;
 pub mod port_forward;
 pub mod screen;
 pub mod session;
@@ -22,7 +23,7 @@ pub struct RegisteredTool {
 }
 
 fn all_tools() -> Vec<RegisteredTool> {
-    let mut tools = Vec::with_capacity(64);
+    let mut tools = Vec::with_capacity(80);
     tools.extend(account::definitions());
     tools.extend(session::definitions());
     tools.extend(terminal::definitions());
@@ -32,6 +33,7 @@ fn all_tools() -> Vec<RegisteredTool> {
     tools.extend(input::definitions());
     tools.extend(display_system::definitions());
     tools.extend(host_diag::definitions());
+    tools.extend(native_ext::definitions());
     tools
 }
 
@@ -76,6 +78,9 @@ pub async fn call_tool(ctx: &ToolContext<'_>, name: &str, args: Value) -> Result
         return Ok(res);
     }
     if let Some(res) = Box::pin(host_diag::dispatch(ctx, name, &args)).await? {
+        return Ok(res);
+    }
+    if let Some(res) = Box::pin(native_ext::dispatch(ctx, name, &args)).await? {
         return Ok(res);
     }
 

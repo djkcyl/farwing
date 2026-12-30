@@ -68,6 +68,7 @@ pub struct McpDeviceSession {
     pub data_conn: AsyncMutex<Option<ControllerConnection>>,
     pub stream_control_handle: crate::features::stream_control::StreamControlHandle,
     pub perf_monitor: crate::diagnostics::performance::PerformanceMonitor,
+    pub(crate) peer_ext: Arc<crate::mcp::peer_ext::Controller>,
     pub tier: Mutex<SessionTier>,
     pub video: AsyncMutex<Option<ManagedVideoLease>>,
     pub(crate) terminal: Mutex<Option<terminal_service::Handle>>,
@@ -100,6 +101,18 @@ impl McpDeviceSession {
 
     pub fn performance(&self) -> crate::diagnostics::performance::PerformanceMonitor {
         self.perf_monitor.clone()
+    }
+
+    pub(crate) fn peer_ext(&self) -> Arc<crate::mcp::peer_ext::Controller> {
+        Arc::clone(&self.peer_ext)
+    }
+
+    pub(crate) async fn probe_peer_ext(
+        &self,
+        refresh: bool,
+        cancel: &CancellationToken,
+    ) -> Option<crate::mcp::peer_ext::HostCapabilities> {
+        self.peer_ext.probe(refresh, cancel).await
     }
 
     /// Releases the headless video lease (returning `RtpForwarder` to `shared::Session`)
@@ -589,7 +602,13 @@ impl McpEngine {
         })?;
 
         let stream_control_handle = data_conn.stream_control_handle();
+        // `connect_files` leaves keyboard_platform unset (0) until GUI viewing takes ownership.
+        // Initialize it upfront so headless MCP `input_key_press` / `input_type_text` work without GUI.
+        stream_control_handle
+            .mouse()
+            .set_keyboard_platform(device.platform);
         let perf_monitor = data_conn.performance_monitor();
+        let peer_ext = data_conn.mcp_ext();
         let sess_cancel = client.ended().child_token();
         let sess = Arc::new(McpDeviceSession {
             device_id: device.device_id.clone(),
@@ -601,6 +620,7 @@ impl McpEngine {
             data_conn: AsyncMutex::new(Some(data_conn)),
             stream_control_handle,
             perf_monitor,
+            peer_ext,
             tier: Mutex::new(SessionTier::DataOnly),
             video: AsyncMutex::new(None),
             terminal: Mutex::new(None),
@@ -696,7 +716,11 @@ impl McpEngine {
         }
 
         let stream_control_handle = data_conn.stream_control_handle();
+        stream_control_handle
+            .mouse()
+            .set_keyboard_platform(reply.publisher_platform);
         let perf_monitor = data_conn.performance_monitor();
+        let peer_ext = data_conn.mcp_ext();
         let sess_cancel = client.ended().child_token();
         let sess = Arc::new(McpDeviceSession {
             device_id: device_id.clone(),
@@ -708,6 +732,7 @@ impl McpEngine {
             data_conn: AsyncMutex::new(Some(data_conn)),
             stream_control_handle,
             perf_monitor,
+            peer_ext,
             tier: Mutex::new(SessionTier::DataOnly),
             video: AsyncMutex::new(None),
             terminal: Mutex::new(None),
@@ -757,6 +782,10 @@ impl McpEngine {
     ) -> Result<()> {
         session.touch();
         session.set_tier(target_tier);
+        session
+            .stream_control()
+            .mouse()
+            .set_keyboard_platform(session.platform);
 
         // If a GUI viewer window is already rendering this device, reuse its frames
         // directly — zero extra decoding and zero viewing-lease conflict!

@@ -310,6 +310,9 @@ impl ControllerConnection {
     pub(crate) fn terminal_transport(&self) -> Arc<crate::features::terminal::Transport> {
         self.peer.terminal()
     }
+    pub(crate) fn mcp_ext(&self) -> Arc<crate::mcp::peer_ext::Controller> {
+        self.peer.mcp_ext()
+    }
     pub(crate) async fn wait_terminal_ready(&self) -> Result<()> {
         self.terminal_transport().wait_ready().await
     }

@@ -126,7 +126,7 @@ pub fn build_ai_setup_prompt(
     let profile_desc = match opts.profile {
         PermissionProfile::Readonly => "readonly（只读模式：仅查询设备、截屏、读终端、列目录与批注）",
         PermissionProfile::Operator => "operator（标准操作员模式：远程终端、文件传输、端口转发、远程协助连接与发文件、截屏、键鼠触摸、虚拟屏与批注；不含删文件/关机重启/强抢会话/隐私屏）",
-        PermissionProfile::Admin => "admin（完整管理员模式：包含全部 64 个工具，含远程协助、删文件、关机/重启、强制接管、提权终端与隐私屏）",
+        PermissionProfile::Admin => "admin（完整管理员模式：包含全部 78 个工具，含双端 OpenUUYC 原生扩展、UIA/原生 OCR、远程协助、删文件、关机/重启、强制接管、提权终端与隐私屏）",
     };
 
     let transport_block = match opts.transport {

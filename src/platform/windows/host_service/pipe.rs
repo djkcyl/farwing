@@ -397,6 +397,23 @@ impl Pipe {
     ) -> Result<()> {
         self.send_raw(serde_json::to_vec(message)?, permitted)
     }
+    pub(crate) fn send_timeout<T: serde::Serialize>(
+        &self,
+        message: &T,
+        timeout: Duration,
+        permitted: impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut bytes = serde_json::to_vec(message)?;
+        ensure!(bytes.len() <= MAX_FRAME, "被控服务消息过长");
+        let deadline = Instant::now() + timeout;
+        self.transfer_until(
+            &mut (bytes.len() as u32).to_le_bytes(),
+            true,
+            &permitted,
+            deadline,
+        )?;
+        self.transfer_until(&mut bytes, true, &permitted, deadline)
+    }
     pub(crate) fn send_raw(&self, mut bytes: Vec<u8>, permitted: impl Fn() -> bool) -> Result<()> {
         ensure!(bytes.len() <= MAX_FRAME, "被控服务消息过长");
         self.transfer(&mut (bytes.len() as u32).to_le_bytes(), true, &permitted)?;

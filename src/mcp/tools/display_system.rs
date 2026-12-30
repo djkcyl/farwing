@@ -42,14 +42,15 @@ pub fn definitions() -> Vec<RegisteredTool> {
         RegisteredTool {
             definition: ToolDefinition {
                 name: "display_virtual_create".into(),
-                description: "Create a new dedicated OpenUUYC/UU virtual display on the remote Windows host (ideal for non-intrusive background GUI tasks). Returns the updated screen list with the new virtual screen_id.".into(),
+                description: "Create a new dedicated OpenUUYC/UU virtual display on the remote Windows host (ideal for non-intrusive background GUI tasks). On OpenUUYC-to-OpenUUYC peers, ephemeral=true (default) creates a session-bound virtual display with zero video streaming and automatic reclamation if MCP disconnects.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["device_id"],
                     "properties": {
                         "device_id": { "type": "string" },
                         "width": { "type": "integer", "minimum": 800, "maximum": 3840, "default": 1920 },
-                        "height": { "type": "integer", "minimum": 600, "maximum": 2160, "default": 1080 }
+                        "height": { "type": "integer", "minimum": 600, "maximum": 2160, "default": 1080 },
+                        "ephemeral": { "type": "boolean", "default": true, "description": "Bind virtual display lifetime to this MCP session on OpenUUYC peers (auto-removed on disconnect)" }
                     },
                     "additionalProperties": false
                 }),
@@ -232,14 +233,49 @@ pub async fn dispatch(
             let device_id = req_str(args, "device_id")?;
             let width = opt_u64(args, "width").unwrap_or(1920).clamp(800, 3840) as u32;
             let height = opt_u64(args, "height").unwrap_or(1080).clamp(600, 2160) as u32;
+            let ephemeral = opt_bool(args, "ephemeral").unwrap_or(true);
 
             let sess =
-                super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
             ensure!(
                 !sess.is_assistance,
                 "当前会话为远程协助连接，协议与安全边界不开放虚拟显示器扩展"
             );
+
+            // Fast path: session-bound ephemeral virtual display on OpenUUYC peers (no video needed,
+            // auto-reclaimed by host watchdog if MCP disconnects).
+            if ephemeral
+                && let Some(caps) = sess.probe_peer_ext(false, &ctx.cancel).await
+                && caps.display_virtual_allowed
+            {
+                let resp = sess
+                    .peer_ext()
+                    .call(
+                        crate::mcp::peer_ext::McpPeerRequest::CreateEphemeralVirtualDisplay {
+                            width,
+                            height,
+                        },
+                        Duration::from_secs(20),
+                        &ctx.cancel,
+                    )
+                    .await?;
+                if let crate::mcp::peer_ext::McpPeerResponse::Ok { data } = resp {
+                    if let Some(sid) = data.get("screen_id").and_then(Value::as_i64) {
+                        sess.created_virtual_screens
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(sid as i32);
+                    }
+                    ctx.engine
+                        .notify_resource_updated(format!("uuyc://sessions/{device_id}/screens"));
+                    return Ok(Some(CallToolResult::json(data)));
+                }
+            }
+
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
+                    .await?;
             let control = sess.stream_control();
             let before_ids: std::collections::HashSet<i32> = control
                 .snapshot()
@@ -294,6 +330,29 @@ pub async fn dispatch(
             let device_id = req_str(args, "device_id")?;
             let screen_id = opt_i64(args, "screen_id")
                 .ok_or_else(|| anyhow!("缺少 screen_id"))? as i32;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
+            if sess.probe_peer_ext(false, &ctx.cancel).await.is_some()
+                && let Ok(crate::mcp::peer_ext::McpPeerResponse::Ok { data }) = sess
+                    .peer_ext()
+                    .call(
+                        crate::mcp::peer_ext::McpPeerRequest::RemoveEphemeralVirtualDisplay {
+                            screen_id,
+                        },
+                        Duration::from_secs(15),
+                        &ctx.cancel,
+                    )
+                    .await
+            {
+                sess.created_virtual_screens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|id| *id != screen_id);
+                ctx.engine
+                    .notify_resource_updated(format!("uuyc://sessions/{device_id}/screens"));
+                return Ok(Some(CallToolResult::json(data)));
+            }
             let sess =
                 super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
                     .await?;

@@ -94,6 +94,7 @@ fn build_control_frames_with_id(
         "openuuyc_diagnostics": 1,
         "openuuyc_drag_drop": 1,
         "openuuyc_terminal": 1,
+        "openuuyc_mcp": 1,
         "device_capability": decoder_support
     }))?;
     let event = json!([
