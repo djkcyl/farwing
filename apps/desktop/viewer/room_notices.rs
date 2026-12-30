@@ -39,6 +39,8 @@ const PADDING: f32 = 12.0;
 
 #[derive(Default)]
 pub(crate) struct RoomNotices {
+    /// When egui paints the picture, keep the overlays in its layer below menus and dialogs.
+    picture_layer: Option<egui::LayerId>,
     /// The other participants (id → nickname); `None` until the first list,
     /// which is not announced.
     known: Option<BTreeMap<u64, String>>,
@@ -55,22 +57,42 @@ pub(crate) struct RoomNotices {
 }
 
 impl RoomNotices {
-    /// Notices for what changed since the last frame, then paint them (and
-    /// the switch scrim) over `bounds`, the picture's area.
+    pub(crate) fn new(picture_layer: Option<egui::LayerId>) -> Self {
+        Self {
+            picture_layer,
+            ..Self::default()
+        }
+    }
+
+    /// A new picture has its own stall history, but the room and suggestion cooldowns remain.
+    pub(crate) fn reset_picture(&mut self) {
+        self.stalling = false;
+        self.stalls.clear();
+    }
+
+    /// Paint changes and the switch scrim over `bounds`. Return the first
+    /// free row for other hints below the notices.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         control: &StreamControlHandle,
         performance: &PerformanceMonitor,
         bounds: Rect,
-    ) {
+    ) -> f32 {
         let now = Instant::now();
         self.observe(control, now);
         self.watch_stalls(control, performance, now);
         // The stall watch runs while the picture stands still too.
         ctx.request_repaint_after(Duration::from_millis(250));
         self.paint_scrim(ctx, performance, bounds);
-        self.paint_notices(ctx, bounds, now);
+        self.paint_notices(ctx, bounds, now)
+    }
+
+    fn painter(&self, ctx: &egui::Context, bounds: Rect, id: &'static str) -> egui::Painter {
+        match self.picture_layer {
+            Some(layer) => ctx.layer_painter(layer).with_clip_rect(bounds),
+            None => ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(id))),
+        }
     }
 
     fn observe(&mut self, control: &StreamControlHandle, now: Instant) {
@@ -210,10 +232,7 @@ impl RoomNotices {
         if pending < SWITCHING || performance.picture_age().is_none_or(|age| age < HELD) {
             return;
         }
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("picture-switch-scrim"),
-        ));
+        let painter = self.painter(ctx, bounds, "picture-switch-scrim");
         painter.rect_filled(bounds, 0.0, theme::VIEWER_SCRIM);
         let center = bounds.center();
         let angle = (ctx.input(|i| i.time) * 6.0) as f32;
@@ -234,14 +253,11 @@ impl RoomNotices {
         );
     }
 
-    fn paint_notices(&self, ctx: &egui::Context, bounds: Rect, now: Instant) {
+    fn paint_notices(&self, ctx: &egui::Context, bounds: Rect, now: Instant) -> f32 {
         if self.shown.is_empty() {
-            return;
+            return bounds.top();
         }
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("room-notices"),
-        ));
+        let painter = self.painter(ctx, bounds, "room-notices");
         let font = FontId::proportional(theme::SMALL + 1.0);
         let mut y = bounds.top() + MARGIN;
         for (at, text) in &self.shown {
@@ -269,5 +285,6 @@ impl RoomNotices {
             y += HEIGHT + GAP;
         }
         ctx.request_repaint_after(Duration::from_millis(50));
+        y - GAP
     }
 }
