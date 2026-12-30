@@ -15,6 +15,7 @@ pub(crate) fn host_hello() -> peer::Hello {
         feature::CURSOR_PARTICIPANTS,
         feature::VIDEO_RECOVERY,
         feature::ANNOTATION,
+        feature::ANNOTATION_IMAGE,
     ]);
     if crate::platform::pointer_input_available() {
         hello.features.insert(feature::TOUCH.into(), 1);

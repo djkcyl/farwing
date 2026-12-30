@@ -302,6 +302,8 @@ impl DeviceCenterApp {
     fn host_access_settings(&mut self, ui: &mut egui::Ui, host: &crate::features::host::Handle) {
         // Remote power and Wake-on-LAN go through the account's server.
         let account = !host.is_guest();
+        let original_images = host.annotation_images_allowed();
+        let mut images = original_images;
         let mut files = host.file_transfer_allowed();
         let mut ports = host.port_mapping_allowed();
         let mut power = host.power_allowed();
@@ -310,7 +312,8 @@ impl DeviceCenterApp {
         let mut max_participants = host.max_participants();
         let mut forwarding = host.forwarding_mode();
         let before = (files, ports, power, wol, clipboard, max_participants, forwarding);
-        let enabled = usize::from(clipboard.enabled)
+        let enabled = usize::from(images)
+            + usize::from(clipboard.enabled)
             + usize::from(clipboard.enabled && clipboard.files)
             + usize::from(files)
             + usize::from(ports)
@@ -319,7 +322,7 @@ impl DeviceCenterApp {
             } else {
                 0
             };
-        let total = if account { 6 } else { 4 };
+        let total = if account { 7 } else { 5 };
         let id = egui::Id::new(("host-access-settings", self.login_generation));
         let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
         let text = &t().settings;
@@ -348,6 +351,8 @@ impl DeviceCenterApp {
                     ui.columns(2, |columns| {
                         let ui = &mut columns[0];
                         ui.label(RichText::new(text.files_and_clipboard).strong());
+                        ui.checkbox(&mut images, text.annotation_images)
+                            .on_hover_text(text.annotation_images_hint);
                         ui.checkbox(&mut files, text.file_transfer);
                         ui.checkbox(&mut clipboard.enabled, text.clipboard_sync);
                         ui.add_enabled_ui(clipboard.enabled, |ui| {
@@ -402,6 +407,7 @@ impl DeviceCenterApp {
             ui.add_space(theme::MENU_GROUP_GAP);
         }
         let results = [
+            (images != original_images).then(|| host.set_annotation_images_allowed(images)),
             (files != before.0).then(|| host.set_file_transfer_allowed(files)),
             (ports != before.1).then(|| host.set_port_mapping_allowed(ports)),
             (power != before.2).then(|| host.set_power_allowed(power)),
