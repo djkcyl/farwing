@@ -3,7 +3,7 @@
 //! pasted, dropped), replying and editing, the length limit.
 use super::file_picker::FilePicker;
 use super::parts::{self, Glyph};
-use super::ChatUi;
+use super::{ChatUi, PickedFiles};
 use crate::features::chat::state::ChatState;
 use crate::features::chat::{ChatService, ImageKey, emoji};
 use crate::i18n::t;
@@ -47,18 +47,31 @@ pub(super) fn height(ui: &egui::Ui, chat_ui: &ChatUi, chat: &ChatService, channe
 
 pub(super) fn poll_files(ctx: &egui::Context, chat: &ChatService, chat_ui: &mut ChatUi) {
     let Some(picker) = &mut chat_ui.files else { return };
-    if let Some(paths) = picker.dialog.poll(ctx) {
+    if let Some(files) = picker.dialog.poll(ctx) {
         // The modal picker belongs to the original composer. An independent
         // native window attaches to the channel active when it returns.
         let channel = if FilePicker::MODAL { Some(picker.channel) } else { chat_ui.channel };
         chat_ui.files = None;
-        if let Some(channel) = channel {
-            attach_paths(chat, channel, paths);
+        if let Some(channel) = channel
+            && chat.view().channel(channel).is_some_and(|(c, _, _)| {
+                c.permissions & perm::SEND != 0 && c.permissions & perm::ATTACH != 0
+            })
+        {
+            attach(chat, channel, files);
         }
     }
 }
 
-pub(super) fn attach_paths(chat: &ChatService, channel: Id, paths: Vec<std::path::PathBuf>) {
+pub(super) fn attach(chat: &ChatService, channel: Id, files: PickedFiles) {
+    let paths = match files {
+        PickedFiles::Paths(paths) => paths,
+        PickedFiles::Loaded(files) => {
+            if !files.is_empty() {
+                chat.attach(channel, files);
+            }
+            return;
+        }
+    };
     if paths.is_empty() {
         return;
     }
@@ -212,14 +225,18 @@ pub(super) fn composer(
             if draft(chat_ui, channel.id).is_empty() && chat_ui.editing.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                 edit_last(state, chat_ui, channel.id);
             }
-            // A pasted picture becomes an attachment.
-            if let Some(clipboard_png) = super::MEDIA.clipboard_png
-                && ui.input(|i| i.modifiers.command && i.key_pressed(Key::V))
-                && channel.permissions & perm::ATTACH != 0
-                && let Some(png) = clipboard_png()
-            {
-                chat.attach(channel.id, vec![("image.png".into(), png)]);
-            }
+        }
+        if let Some(paste) = super::MEDIA.paste_image
+            && focused
+            && chat_ui.editing.is_none()
+            && chat_ui.files.is_none()
+            && channel.permissions & perm::ATTACH != 0
+            && ui.memory(|m| m.allows_interaction(ui.layer_id()))
+            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::V) || i.consume_key(Modifiers::NONE, Key::Paste))
+        {
+            chat_ui.files = Some(AttachmentPicker { dialog: paste(), channel: channel.id });
+            // Synchronous clipboard reads belong to the composer focused now.
+            poll_files(ui.ctx(), chat, chat_ui);
         }
         let rounded = if chat_ui.reply.is_some() || chat_ui.editing.is_some() || !uploads.is_empty() {
             egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }
@@ -236,7 +253,7 @@ pub(super) fn composer(
                     && chat_ui.files.is_none()
                 {
                     chat_ui.files = Some(AttachmentPicker {
-                        dialog: FilePicker::open(c.attach),
+                        dialog: FilePicker::open(c.attach, state.snap.as_ref().map(|s| &s.limits)),
                         channel: channel.id,
                     });
                 }

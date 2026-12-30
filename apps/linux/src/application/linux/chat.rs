@@ -20,7 +20,7 @@ type VoiceUi = ();
 type ShareDraft = std::convert::Infallible;
 
 const MEDIA: page::Media = page::Media {
-    clipboard_png: None,
+    paste_image: None,
     voice_channel: |_, _, _, _, _, response| {
         response.on_hover_text(voice_hint());
     },

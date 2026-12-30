@@ -13,10 +13,16 @@ use egui::{Align, Color32, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Attachment, Id, Message};
 use std::collections::{HashMap, HashSet};
 
+/// A native dialog can return paths or already-read data, including clipboard images.
+pub(super) enum PickedFiles {
+    Paths(Vec<std::path::PathBuf>),
+    Loaded(Vec<(String, Vec<u8>)>),
+}
+
 /// The window owns media resources. Text-only clients still present voice
 /// channels, and image paste can be offered independently of calling.
 pub(super) struct Media {
-    pub clipboard_png: Option<fn() -> Option<Vec<u8>>>,
+    pub paste_image: Option<fn() -> file_picker::FilePicker>,
     pub voice_channel: fn(&mut egui::Ui, &ChatService, &ChatState, &mut ChatUi, Id, egui::Response),
     pub calls: Option<CallControls>,
 }
@@ -326,7 +332,7 @@ impl ChatUi {
         if !dropped.is_empty()
             && let Some(channel) = self.drop_target(&state)
         {
-            composer::attach_paths(chat, channel, dropped);
+            composer::attach(chat, channel, PickedFiles::Paths(dropped));
         }
         if let Some((text, at)) = &self.toast {
             if at.elapsed() > std::time::Duration::from_millis(2500) {

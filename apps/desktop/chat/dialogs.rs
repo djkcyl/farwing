@@ -51,15 +51,17 @@ fn preview_card(ui: &mut egui::Ui, chat: &ChatService, g: &GroupPreview, note: O
 pub(super) fn show(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &mut ChatUi) {
     dialog(ctx, chat, state, chat_ui);
     settle(chat, state, chat_ui);
-    if let Some(picker) = &mut chat_ui.settings.avatar_pick
-        && let Some(paths) = picker.poll(ctx)
-    {
-        chat_ui.settings.avatar_pick = None;
-        if let Some(path) = paths.into_iter().next()
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            chat.upload_avatar(bytes);
-        }
+    if let Some(bytes) = poll_image(ctx, &mut chat_ui.settings.avatar_pick) {
+        chat.upload_avatar(bytes);
+    }
+}
+
+pub(super) fn poll_image(ctx: &egui::Context, picker: &mut Option<FilePicker>) -> Option<Vec<u8>> {
+    let files = picker.as_mut()?.poll(ctx)?;
+    *picker = None;
+    match files {
+        super::PickedFiles::Paths(paths) => std::fs::read(paths.into_iter().next()?).ok(),
+        super::PickedFiles::Loaded(files) => Some(files.into_iter().next()?.1),
     }
 }
 
@@ -281,7 +283,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                     ui.vertical(|ui| {
                         let can_pick = if FilePicker::MODAL { chat_ui.settings.avatar_pick.is_none() } else { chat_ui.files.is_none() };
                         if ui.button(c.change_avatar).clicked() && can_pick {
-                            chat_ui.settings.avatar_pick = Some(FilePicker::open(c.change_avatar));
+                            chat_ui.settings.avatar_pick = Some(FilePicker::open(c.change_avatar, None));
                         }
                         if !snap.me.avatar.is_empty() && ui.button(c.remove_avatar).clicked() {
                             chat.delete_avatar();

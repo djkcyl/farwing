@@ -19,7 +19,7 @@ use voice_dialogs::ShareDraft;
 use crate::ui::ADAPTIVE_LAYOUT;
 
 const MEDIA: page::Media = page::Media {
-    clipboard_png: Some(file_picker::clipboard_png),
+    paste_image: Some(|| file_picker::FilePicker::Clipboard),
     voice_channel: voice_sidebar::channel,
     calls: Some(page::CallControls {
         start: |chat, channel| chat.start_call(channel),

@@ -186,15 +186,8 @@ pub(super) fn show(ctx: &egui::Context, chat: &ChatService, state: &ChatState, c
     if close || response.should_close() {
         chat_ui.dialog = None;
     }
-    if let Some(picker) = &mut chat_ui.settings.icon_pick
-        && let Some(paths) = picker.poll(ctx)
-    {
-        chat_ui.settings.icon_pick = None;
-        if let Some(path) = paths.into_iter().next()
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            chat.upload_group_icon(g.group.id, bytes);
-        }
+    if let Some(bytes) = super::dialogs::poll_image(ctx, &mut chat_ui.settings.icon_pick) {
+        chat.upload_group_icon(g.group.id, bytes);
     }
 }
 
@@ -209,7 +202,7 @@ fn overview(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
         if manage {
             ui.vertical(|ui| {
                 if ui.button(c.change_icon).clicked() && s.icon_pick.is_none() {
-                    s.icon_pick = Some(FilePicker::open(c.change_icon));
+                    s.icon_pick = Some(FilePicker::open(c.change_icon, None));
                 }
                 if !g.group.icon.is_empty() && ui.button(c.remove_icon).clicked() {
                     chat.delete_group_icon(id);

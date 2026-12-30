@@ -1,4 +1,6 @@
 //! File selection for chat attachments, avatars and group icons.
+use super::page::PickedFiles;
+use farwing_protocol::chat::ChatLimits;
 use std::path::PathBuf;
 
 pub(super) struct FilePicker {
@@ -10,12 +12,12 @@ pub(super) struct FilePicker {
 impl FilePicker {
     pub(super) const MODAL: bool = true;
 
-    pub(super) fn open(title: &'static str) -> Self {
+    pub(super) fn open(title: &'static str, _limits: Option<&ChatLimits>) -> Self {
         Self { title, path: String::new(), invalid: false }
     }
 
     /// None while open, Some(empty) when cancelled.
-    pub(super) fn poll(&mut self, ctx: &egui::Context) -> Option<Vec<PathBuf>> {
+    pub(super) fn poll(&mut self, ctx: &egui::Context) -> Option<PickedFiles> {
         use crate::i18n::{Language, language, t};
         use crate::ui::controls::{DialogAction, DialogIcon, dialog_actions, dialog_frame, dialog_header};
 
@@ -50,6 +52,6 @@ impl FilePicker {
                 picked = Some(Vec::new());
             }
         });
-        picked.or_else(|| modal.should_close().then(Vec::new))
+        picked.or_else(|| modal.should_close().then(Vec::new)).map(PickedFiles::Paths)
     }
 }
