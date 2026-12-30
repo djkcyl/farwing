@@ -12,7 +12,7 @@ use crate::desktop::viewer::{
 };
 use decode_pipeline::{DecodeActivity, DecoderConfig, FrameNotifier, decoder_manager};
 use farwing_client_core::session::controller::{screens::Decoder, viewing::VideoPlayer};
-use egui::{ColorImage, Key, Rect, TextureHandle};
+use egui::{ColorImage, Rect, TextureHandle};
 use frames::*;
 use std::sync::{
     Arc, Mutex,
@@ -408,45 +408,4 @@ fn image(frame: &DecodedVideoFrame) -> Result<ColorImage> {
         [width as usize, height as usize],
         &pixels,
     ))
-}
-
-fn key_usage(key: Key) -> Option<u32> {
-    use Key::*;
-    let usage = match key {
-        _ if (A as u32..=Z as u32).contains(&(key as u32)) => key as u32 - A as u32 + 0x04,
-        _ if (Num1 as u32..=Num9 as u32).contains(&(key as u32)) => key as u32 - Num1 as u32 + 0x1e,
-        Num0 => 0x27,
-        _ if (F1 as u32..=F12 as u32).contains(&(key as u32)) => key as u32 - F1 as u32 + 0x3a,
-        _ if (F13 as u32..=F24 as u32).contains(&(key as u32)) => key as u32 - F13 as u32 + 0x68,
-        Enter => 0x28,
-        Escape => 0x29,
-        Backspace => 0x2a,
-        Tab => 0x2b,
-        Space => 0x2c,
-        Minus => 0x2d,
-        Equals => 0x2e,
-        OpenBracket => 0x2f,
-        CloseBracket => 0x30,
-        Backslash => 0x31,
-        Semicolon => 0x33,
-        Quote => 0x34,
-        Backtick => 0x35,
-        Comma => 0x36,
-        Period => 0x37,
-        Slash => 0x38,
-        Insert => 0x49,
-        Home => 0x4a,
-        PageUp => 0x4b,
-        Delete => 0x4c,
-        End => 0x4d,
-        PageDown => 0x4e,
-        ArrowRight => 0x4f,
-        ArrowLeft => 0x50,
-        ArrowDown => 0x51,
-        ArrowUp => 0x52,
-        SuperLeft => 0xe3,
-        SuperRight => 0xe7,
-        _ => return None,
-    };
-    Some(crate::protocol::keyboard::KEYBOARD | usage)
 }

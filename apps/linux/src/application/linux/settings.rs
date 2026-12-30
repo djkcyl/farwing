@@ -73,7 +73,7 @@ impl DeviceCenter {
             Tab::Language => self.language_settings(ui),
             Tab::Controller => self.controller_settings(ui),
             Tab::Network => self.network_settings(ui),
-            Tab::Shortcuts => self.settings.shortcuts.draw(ui),
+            Tab::Shortcuts => self.settings.shortcuts.draw_native(ui),
             Tab::Logs => unreachable!(),
             Tab::About => self.about_settings(ui),
         });

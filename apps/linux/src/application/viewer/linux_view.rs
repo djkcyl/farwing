@@ -1,8 +1,8 @@
 use super::{
     Decoder, LinuxDecoder, ScreenStreams, VideoPicture, annotation::AnnotationUi,
-    audio_view::AudioView, frames::mutex_lock, hud, key_usage, participants, stream_menu, waiting,
+    audio_view::AudioView, frames::mutex_lock, hud, participants, stream_menu, waiting,
 };
-use crate::application::viewer_shortcuts::{self, Action, WindowShortcuts};
+use crate::application::viewer_shortcuts::{self, Action};
 use crate::features::stream_control::{
     CursorImage, DisplayTopologyAction, MouseMode, RemoteScreen, StreamControlHandle,
 };
@@ -11,7 +11,7 @@ use crate::ui::controls::{ViewerCaptionIcon as Icon, viewer_caption_button as bu
 use crate::ui::{branding, controls, remote_input, theme};
 use anyhow::Result;
 use egui::{
-    Align, Event, Layout, MouseWheelUnit, PointerButton, Rect, RichText, Sense,
+    Align, Layout, Rect, RichText, Sense,
     ViewportCommand as WindowCommand, ViewportId, vec2,
 };
 use farwing_client_core::session::controller::progress::{
@@ -21,7 +21,6 @@ use farwing_ui::viewer::fullscreen::{FullscreenChrome, Toolbar};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -185,7 +184,7 @@ impl Screens {
                 .filter(|id| displays.iter().any(|s| s.id == *id))
             {
                 self.extras.remove(&id);
-                self.main.select(id, self.streams.control());
+                self.main.select(id);
             }
         }
         if !displays.iter().any(|s| s.id == self.main.screen)
@@ -195,7 +194,7 @@ impl Screens {
                 .min_by_key(|s| !s.primary)
         {
             self.extras.remove(&screen.id);
-            self.main.select(screen.id, self.streams.control());
+            self.main.select(screen.id);
         }
 
         // A pane can start loading on a worker as soon as it is shown.
@@ -282,7 +281,7 @@ impl Screens {
                             || pane.show(root, &title, &streams, |_, _| {}))
                     {
                         pane.closed = true;
-                        streams.control().mouse().pause_owner(pane.owner());
+                        pane.pause_input();
                         root.ctx().request_repaint_of(main_id);
                     }
                     controls::show_notices(root.ctx());
@@ -304,7 +303,7 @@ impl Screens {
                     ))),
                 );
             } else {
-                self.main.select(id, self.streams.control());
+                self.main.select(id);
             }
             ctx.request_repaint();
         }
@@ -327,7 +326,7 @@ fn isolate_remote_keyboard(ctx: &egui::Context, region: Option<Rect>) {
     if let Some(rect) = region
         && ctx.input(|i| i.focused && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)))
     {
-        // egui queues navigation before drawing widgets. Leave the key events for Pane::input.
+        // Retire local caption focus when ownership moves back to the picture.
         ctx.memory_mut(|memory| {
             memory.move_focus(egui::FocusDirection::None);
             if let Some(id) = memory.focused() {
@@ -455,11 +454,10 @@ struct Pane {
     fullscreen: FullscreenChrome,
     annotation: AnnotationUi,
     control: StreamControlHandle,
-    remote_input_region: Arc<Mutex<Option<remote_input::RemoteInputRegion>>>,
+    input: Arc<Mutex<remote_input::ViewerInput>>,
+    input_rect: Option<Rect>,
     annotating: bool,
     presence: participants::Presence,
-    modifiers: [bool; 3],
-    shortcuts: WindowShortcuts,
     mini: Option<NormalWindow>,
     cursor: Option<(Arc<CursorImage>, Option<egui::TextureHandle>)>,
     _repaint: Arc<dyn Fn() + Send + Sync>,
@@ -482,14 +480,13 @@ impl Pane {
             error: None,
             closed: false,
             control: control.clone(),
-            remote_input_region: remote_input::remote_input_region(ctx, viewport),
+            input: remote_input::ViewerInput::new(ctx, viewport, control),
+            input_rect: None,
             menu: Default::default(),
             fullscreen: FullscreenChrome::default(),
             annotation: AnnotationUi::new(control.clone(), owner),
             annotating: false,
             presence: participants::Presence::new(control, ctx),
-            modifiers: [false; 3],
-            shortcuts: WindowShortcuts::default(),
             mini: None,
             cursor: None,
             _repaint: control
@@ -505,9 +502,7 @@ impl Pane {
         self.menu.open = false;
         self.annotation.finish();
         self.annotating = false;
-        self.control.mouse().pause_owner(self.owner());
-        self.modifiers = [false; 3];
-        *mutex_lock(&self.remote_input_region) = None;
+        self.pause_input();
         let (normal, width) = ctx.input(|input| {
             let viewport = input.viewport();
             let normal = NormalWindow {
@@ -590,10 +585,14 @@ impl Pane {
         self.viewport.0.value()
     }
 
-    fn select(&mut self, screen: i32, control: &StreamControlHandle) {
+    fn pause_input(&mut self) {
+        self.input_rect = None;
+        mutex_lock(&self.input).pause();
+    }
+
+    fn select(&mut self, screen: i32) {
         if self.screen != screen {
-            control.mouse().pause_owner(self.owner());
-            self.modifiers = [false; 3];
+            self.pause_input();
             self.annotation.finish();
             self.reset_picture();
             self.error = None;
@@ -659,17 +658,21 @@ impl Pane {
         let focused = ctx.input(|i| i.focused);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
         self.fullscreen.sync(fullscreen);
-        let relative_mouse = control.mouse().relative_mode();
-        if !self.fullscreen.owns_pointer(&ctx, relative_mouse) {
-            let region = *mutex_lock(&self.remote_input_region);
-            isolate_remote_keyboard(&ctx, region.map(|r| r.rect));
+        let (relative_mouse, actions) = {
+            let mut input = mutex_lock(&self.input);
+            (input.locked, std::mem::take(&mut input.actions))
+        };
+        if control.mouse().keyboard_supported()
+            && !self.fullscreen.owns_pointer(&ctx, relative_mouse)
+            && !ctx.text_edit_focused()
+        {
+            isolate_remote_keyboard(&ctx, self.input_rect);
         }
         let mut toggle_performance = false;
-        for action in self.shortcuts.take(&ctx) {
+        for action in actions {
             match action {
                 Action::ReleaseMouse => {
-                    control.mouse().pause_owner(self.owner());
-                    self.modifiers = [false; 3];
+                    self.pause_input();
                     self.menu.local_error = control
                         .set_mouse_mode(MouseMode::View)
                         .err()
@@ -770,17 +773,20 @@ impl Pane {
                     text.viewer.control_mouse.to_owned()
                 };
                 if ui
-                    .add_enabled_ui(size.is_some() && !state.mouse_pending, |ui| {
+                    .add_enabled_ui(size.is_some() && (!state.mouse_pending || active), |ui| {
                         button(ui, Icon::Mouse, active, &hint)
                     })
                     .inner
                     .clicked()
                 {
+                    if !active {
+                        controls::clear_notice(&ctx, "remote-input-error");
+                    }
                     self.menu.local_error = control
                         .set_mouse_mode(if active {
                             MouseMode::View
                         } else {
-                            MouseMode::Local
+                            state.mouse_preference
                         })
                         .err()
                         .map(|e| format!("{e:#}"));
@@ -961,121 +967,56 @@ impl Pane {
         focused: bool,
         intercept_shortcuts: bool,
     ) {
+        use farwing_client_core::features::remote_input::window::InputAccess;
+
+        let ctx = ui.ctx();
+        let editing = ctx.text_edit_focused();
+        mutex_lock(&self.input).editing = editing;
+        let access = InputAccess::resolve(
+            rect.is_none(),
+            ui.input(|i| i.viewport().minimized == Some(true)),
+            focused,
+            ctx.any_popup_open(),
+            editing,
+        );
+        let Some(rect) = rect.filter(|_| access == InputAccess::Attentive) else {
+            self.pause_input();
+            return;
+        };
         let mouse = control.mouse();
-        let owner = self.owner();
-        let rect = rect.filter(|_| focused && !ui.ctx().text_edit_focused());
-        // Transport recovery temporarily puts the mouse in view-only mode.
-        if rect.is_some()
-            && mouse.transport_recovering()
-            && let Err(error) = control.restore_input_control()
-        {
+        if let Err(error) = control.restore_input_control() {
             mouse.fail(error.to_string());
         }
-        let rect = rect.filter(|_| mouse.mode() != MouseMode::View);
-        *mutex_lock(&self.remote_input_region) = rect.map(|rect| remote_input::RemoteInputRegion {
-            rect,
-            intercept_shortcuts: intercept_shortcuts && mouse.keyboard_supported(),
-        });
-        let Some(rect) = rect else {
-            mouse.pause_owner(owner);
-            self.modifiers = [false; 3];
+        if mouse.mode() == MouseMode::View {
+            self.pause_input();
             return;
-        };
-        let (mods, pointer, neutral, events) = ui.input(|i| {
-            (
-                i.modifiers,
-                i.pointer.hover_pos(),
-                i.keys_down.is_empty() && !i.pointer.any_down() && i.modifiers.is_none(),
-                i.events.clone(),
-            )
-        });
-        if let Some(pos) = pointer.filter(|_| ui.rect_contains_pointer(rect)) {
-            self.paint_cursor(ui, control, rect, pos);
         }
         if mouse.waiting_for_neutral() {
-            if neutral {
-                mouse.confirm_neutral(mouse.activation_generation());
-            }
-            return;
-        }
-        let in_picture = pointer.is_some_and(|pos| rect.contains(pos));
-        let move_to = |pos: egui::Pos2| {
-            let p = (pos - rect.min) / rect.size();
-            mouse.absolute(
-                owner,
-                self.screen,
-                f64::from(p.x.clamp(0.0, 0.999_999)),
-                f64::from(p.y.clamp(0.0, 0.999_999)),
-            );
-        };
-        let mut sync_modifiers = |mods: egui::Modifiers| {
-            for (i, (held, next)) in self
-                .modifiers
-                .iter_mut()
-                .zip([mods.ctrl, mods.shift, mods.alt])
-                .enumerate()
+            let generation = mouse.activation_generation();
+            if mutex_lock(&self.input).neutral
+                && ui.input(|i| {
+                    i.keys_down.is_empty() && !i.pointer.any_down() && i.modifiers.is_none()
+                })
             {
-                if *held != next && (!next || in_picture) {
-                    mouse.key(owner, 0x0007_00e0 + i as u32, next);
-                    *held = next;
-                }
-            }
-        };
-        for event in events {
-            match event {
-                Event::ModifiersChanged(modifiers) => sync_modifiers(modifiers),
-                Event::PointerMoved(pos) if rect.contains(pos) => move_to(pos),
-                Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    ..
-                } if !pressed || rect.contains(pos) => {
-                    if rect.contains(pos) {
-                        move_to(pos);
-                    }
-                    mouse.button(
-                        owner,
-                        match button {
-                            PointerButton::Primary => 1,
-                            PointerButton::Secondary => 2,
-                            PointerButton::Middle => 16,
-                            PointerButton::Extra1 => 32,
-                            PointerButton::Extra2 => 64,
-                        },
-                        pressed,
-                    );
-                }
-                Event::Key {
-                    physical_key: Some(key),
-                    pressed,
-                    modifiers,
-                    ..
-                } if !pressed || in_picture => {
-                    if let Some(usage) = key_usage(key) {
-                        sync_modifiers(modifiers);
-                        mouse.key(owner, usage, pressed);
-                    }
-                }
-                Event::MouseWheel { unit, delta, .. } if in_picture => {
-                    let scale = match unit {
-                        MouseWheelUnit::Point => 1.0,
-                        MouseWheelUnit::Line => 120.0,
-                        MouseWheelUnit::Page => 360.0,
-                    };
-                    mouse.wheel(
-                        owner,
-                        (delta.x * scale).round() as i32,
-                        (delta.y * scale).round() as i32,
-                    );
-                }
-                _ => {}
+                mouse.confirm_neutral(generation);
             }
         }
-        sync_modifiers(mods);
-        mouse.heartbeat();
-        if !neutral {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        self.input_rect = Some(rect);
+        if let Some(picture) = &self.picture {
+            mutex_lock(&self.input).present(
+                rect,
+                ctx.pixels_per_point(),
+                picture.decoder.track,
+                picture.binding,
+                intercept_shortcuts && mouse.keyboard_supported(),
+            );
+        }
+        if !mouse.relative_mode()
+            && let Some(pos) = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|_| ui.rect_contains_pointer(rect))
+        {
+            self.paint_cursor(ui, control, rect, pos);
         }
     }
 
@@ -1140,8 +1081,7 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        *mutex_lock(&self.remote_input_region) = None;
-        self.control.mouse().pause_owner(self.owner());
+        self.pause_input();
         self.reset_picture();
     }
 }
@@ -1188,7 +1128,7 @@ fn local_monitor_size(ctx: &egui::Context) -> Option<(u32, u32)> {
 
 #[test]
 fn remote_typing_does_not_activate_caption() {
-    use egui::{Key, Modifiers, RawInput};
+    use egui::{Event, Key, Modifiers, RawInput};
 
     let ctx = egui::Context::default();
     let frame = |key: Key, remote: bool| {
@@ -1268,9 +1208,10 @@ async fn focused_picture_resumes_input_after_transport_recovery() {
 
     let ctx = egui::Context::default();
     let mut pane = Pane::new(&control, &ctx, ViewportId::ROOT, 1);
+    let native = pane.input.clone();
     let mut frame = |focused, modifiers| {
         let mut input = egui::RawInput::default();
-        input.events.push(Event::ModifiersChanged(modifiers));
+        input.events.push(egui::Event::ModifiersChanged(modifiers));
         let mut output = ctx.run_ui(input, |ui| {
             pane.input(ui, &control, Some(ui.max_rect()), focused, true);
         });
@@ -1289,6 +1230,22 @@ async fn focused_picture_resumes_input_after_transport_recovery() {
     frame(true, egui::Modifiers::CTRL);
     assert_eq!(mouse.mode(), MouseMode::Local);
     assert!(mouse.waiting_for_neutral());
+    frame(true, egui::Modifiers::NONE);
+    assert!(!mouse.waiting_for_neutral());
+
+    control.set_mouse_mode(MouseMode::Remote).unwrap();
+    mouse.pause_for_recovery("relative input stalled");
+    let InputWork::Recovery(recovery) = mouse.next().await else {
+        panic!("expected relative input release");
+    };
+    mouse.finish_transport_recovery(recovery.epoch, Ok(()));
+    // A physical keypad key may be down without an egui key event.
+    mutex_lock(&native).neutral = false;
+    frame(true, egui::Modifiers::NONE);
+    assert_eq!(mouse.mode(), MouseMode::Remote);
+    assert!(mouse.relative_mode());
+    assert!(mouse.waiting_for_neutral());
+    mutex_lock(&native).neutral = true;
     frame(true, egui::Modifiers::NONE);
     assert!(!mouse.waiting_for_neutral());
 }

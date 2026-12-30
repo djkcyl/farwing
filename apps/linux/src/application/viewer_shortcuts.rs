@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::LazyLock};
 
 #[path = "viewer_shortcuts/linux.rs"]
 mod linux;
-pub(crate) use linux::WindowShortcuts;
+pub(crate) use linux::{record_key, release_bound, shortcut};
 use linux::{Capture, label as binding_label};
 use crate::desktop::viewer_shortcuts as profile;
 use profile::path;
