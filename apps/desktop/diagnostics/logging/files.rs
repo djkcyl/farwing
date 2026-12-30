@@ -311,7 +311,7 @@ impl Drop for Writer {
 
 // Only our generated files are eligible; never recurse, follow links or remove
 // explicit --log-file outputs. Active processes hold a separate lease until close.
-pub(super) fn managed_name(name: &str) -> bool {
+pub(crate) fn managed_name(name: &str) -> bool {
     let Some((stem, segment)) = name.strip_suffix(".log").and_then(|s| s.rsplit_once('.')) else {
         return false;
     };

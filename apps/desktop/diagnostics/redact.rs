@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 pub(super) struct Redactor {
     salt: [u8; 16],
     secrets: Regex,
+    #[cfg(target_os = "linux")]
+    private_lines: Regex,
     fields: Regex,
     patterns: Vec<(&'static str, Regex)>,
     known: Vec<String>,
@@ -20,6 +22,10 @@ impl Redactor {
             known,
             secrets: Regex::new(
                 r#"(?i)(?:password|passwd|verification[_-]?code|verify[_-]?code|auth[_-]?code|access[_-]?token|refresh[_-]?token|authorization|cookie|secret|private[_-]?key|ice[_-]?(?:pwd|ufrag)|credential|signature|(?:\b|_)sign\b|\btoken\b|\bbody\b|\bpayload\b|\bsdp\b|验证码|密码)"#,
+            )?,
+            #[cfg(target_os = "linux")]
+            private_lines: Regex::new(
+                r#"(?i)(?:access[_-]?code|bearer\b|(?:api|public|session|signing)[_-]?key|[_-]token\b|访问码|(?:^|[\s("'=:])/[^\s/])"#,
             )?,
             fields: Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)=("(?:\\.|[^"\\])*"|[^\s,;]+)"#)?,
             patterns: vec![
@@ -97,6 +103,9 @@ impl Redactor {
                             | "mac"
                             | "username"
                     );
+                #[cfg(target_os = "linux")]
+                let identity = identity
+                    || matches!(lower.as_str(), "session" | "nickname" | "server" | "host" | "identity");
                 let opaque = v.starts_with('"')
                     && !matches!(
                         key,
@@ -140,6 +149,10 @@ impl Redactor {
         s
     }
     pub fn line(&self, line: &str) -> String {
+        #[cfg(target_os = "linux")]
+        if self.private_lines.is_match(line) {
+            return "[已移除私密日志内容]\n".into();
+        }
         if self.secrets.is_match(line) || line.contains("{\"") || line.contains(r#"{\""#) {
             // Raw protocol/authentication dumps are excluded as a whole, including unquoted tails.
             return "[已移除认证或原始协议内容]\n".into();

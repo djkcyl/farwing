@@ -1,14 +1,20 @@
 //! Explicit support bundle with shared local/remote snapshot and progress handling. Collection and compression never run on UI/media threads.
 #[path = "redact.rs"]
 mod redact;
-use super::{ARCHIVE_LIMIT, Progress, Step, output_directory};
+#[cfg(feature = "device-center")]
+#[path = "../ui/diagnostic_export.rs"]
+mod ui;
+#[cfg(feature = "device-center")]
+pub(crate) use ui::ExportUi;
+use super::collect;
 use crate::diagnostics::logging;
 use anyhow::{Context, Result, ensure};
+use farwing_client_core::diagnostics::bundle::{ARCHIVE_LIMIT, Progress, Step};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,13 +24,7 @@ use std::{
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 const CHUNK_BYTES: u64 = 4 * 1024 * 1024; // Working memory, not an inclusion limit.
-static REMOTE_EXPORTING: AtomicBool = AtomicBool::new(false);
-struct RemotePermit;
-impl Drop for RemotePermit {
-    fn drop(&mut self) {
-        REMOTE_EXPORTING.store(false, Ordering::Release);
-    }
-}
+pub(super) type LogFile = (SystemTime, PathBuf, u64, File);
 
 pub(crate) struct Input {
     pub summary: Value,
@@ -53,33 +53,18 @@ impl Drop for Task {
     }
 }
 impl Task {
-    #[cfg(feature = "desktop")]
-    pub fn start(input: Input, wake: impl FnOnce() + Send + 'static) -> Result<Self> {
-        Self::spawn(input, wake, false)
-    }
-    pub fn remote(input: Input) -> Result<Self> {
-        Self::spawn(input, || {}, true)
-    }
     pub fn progress(&self) -> Progress {
         self.progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-    fn spawn(input: Input, wake: impl FnOnce() + Send + 'static, ephemeral: bool) -> Result<Self> {
-        let permit = if ephemeral {
-            ensure!(
-                REMOTE_EXPORTING
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok(),
-                "{}",
-                crate::i18n::t().session.diag_busy
-            );
-            Some(RemotePermit)
-        } else {
-            None
-        };
-        let activity = crate::platform::windows::host_service::activity::Work::new();
+    pub(super) fn spawn(
+        input: Input,
+        wake: impl FnOnce() + Send + 'static,
+        ephemeral: bool,
+        guard: impl Send + 'static,
+    ) -> Result<Self> {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let worker_progress = progress.clone();
         let snapshot = logging::snapshot().context(crate::i18n::t().session.logging_not_ready)?;
@@ -89,9 +74,10 @@ impl Task {
         std::thread::Builder::new()
             .name("diagnostic-export".into())
             .spawn(move || {
-                let _permit = permit;
-                let _activity = activity;
+                let _guard = guard;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cancelled(&worker_cancel)?;
+                    logging::sync_written();
                     export(input, snapshot, &worker_cancel, &worker_progress, ephemeral)
                 }))
                 .map_err(|_| crate::i18n::t().session.diag_export_crashed.to_owned())
@@ -109,13 +95,13 @@ impl Task {
         self.cancel.store(true, Ordering::Release);
     }
 }
-fn cancelled(cancel: &AtomicBool) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Acquire), "{}", crate::i18n::t().session.diag_export_cancelled);
+pub(super) fn cancelled(cancel: &AtomicBool) -> Result<()> {
+    ensure!(
+        !cancel.load(Ordering::Acquire),
+        "{}",
+        crate::i18n::t().session.diag_export_cancelled
+    );
     Ok(())
-}
-fn regular(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
 }
 fn compressed_entry(name: &str, data: &[u8]) -> Result<Vec<u8>> {
     let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -155,127 +141,26 @@ impl Archive {
         Ok(())
     }
 }
-fn export(
+pub(super) fn export(
     mut input: Input,
     snapshot: logging::Snapshot,
     cancel: &AtomicBool,
     progress: &Mutex<Progress>,
     ephemeral: bool,
 ) -> Result<Exported> {
-    cancelled(cancel)?;
-    logging::sync_written();
-    let mut roots = vec![snapshot.directory.clone()];
-    if let Ok(local) = crate::product::local_data_dir() {
-        let path = local.join("logs");
-        if path != snapshot.directory {
-            roots.push(path);
-        }
-    }
-    if crate::platform::windows::host_service::vault::applies().unwrap_or(false) {
-        if let Ok(root) = crate::platform::windows::host_service::vault::root() {
-            roots.push(root.join("logs"));
-        }
-    }
-    roots.sort();
-    roots.dedup();
     let mut warnings = Vec::new();
-    let mut candidates = Vec::new();
-    for root in roots {
-        cancelled(cancel)?;
-        use std::os::windows::fs::MetadataExt;
-        if !fs::symlink_metadata(&root)
-            .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
-        {
-            continue;
-        }
-        let entries = match fs::read_dir(root) {
-            Ok(v) => v,
-            Err(_) => {
-                warnings.push("一个日志目录无法读取".to_owned());
-                continue;
-            }
-        };
-        for entry in entries.flatten() {
-            cancelled(cancel)?;
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !(name.starts_with("farwing-") && name.ends_with(".log") || path == snapshot.file)
-                || !regular(&path)
-            {
-                continue;
-            }
-            // Directory enumeration can retain a stale (even zero) length while
-            // the logger keeps its write handle open. Capture length and identity
-            // from a shared read handle, and keep it through rotation/deletion.
-            use std::os::windows::fs::OpenOptionsExt;
-            match OpenOptions::new()
-                .read(true)
-                .share_mode(1 | 2 | 4)
-                .custom_flags(0x00200000)
-                .open(&path)
-            {
-                Ok(file) => match file.metadata() {
-                    Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => {
-                        let stamp = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        candidates.push((stamp, path, m.len(), file));
-                    }
-                    _ => warnings.push("一个日志快照不可读取或是重解析目标".into()),
-                },
-                Err(_) => warnings.push("一个日志文件无法读取或已轮转删除".into()),
-            }
-        }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.dedup_by(|a, b| a.1 == b.1);
-    {
-        let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
-        progress.stage = crate::i18n::t().session.diag_reading_hardware.into();
-        progress.step = Step::ReadingHardware;
-    }
-    // Hardware collection is read-only and does not enumerate windows or capture content.
-    if let Ok(h) = crate::platform::device_profile::Hardware::read() {
-        input.private_values.push(h.name);
-        input.summary["hardware"] =
-            json!({"os":h.os,"cpu":h.cpu,"base_board":h.base_board,"memory_mib":h.memory});
-    } else {
-        warnings.push("硬件摘要读取失败".into());
-    }
-    cancelled(cancel)?;
-    use crate::platform::windows::components::{self, Kind};
-    let mut components = serde_json::Map::new();
-    for (label, kind) in [
-        ("service", Kind::HostService),
-        ("input", Kind::InputDriver),
-        ("display", Kind::DisplayDriver),
-        ("audio", Kind::AudioDriver),
-    ] {
-        cancelled(cancel)?;
-        *progress.lock().unwrap_or_else(|e| e.into_inner()) = Progress {
-            stage: crate::i18n::t().session.diag_checking_components.into(),
-            step: Step::CheckingComponents,
-            completed: components.len() as u64,
-            total: 4,
-        };
-        components.insert(
-            label.into(),
-            match components::status(kind) {
-                Ok(s) => json!({"installed":s.installed,"ready":s.ready,"status":s.label}),
-                Err(_) => json!({"status":"unavailable"}),
-            },
-        );
-    }
-    input.summary["components"] = components.into();
+    let candidates = collect::collect(&mut input, &snapshot, cancel, progress, &mut warnings)?;
     input.summary["application"] = json!({"version":crate::product::VERSION,"architecture":crate::product::ARCH,"logging":snapshot.settings,"dropped_logs":snapshot.dropped});
-    for key in ["USERNAME", "USERPROFILE"] {
-        if let Ok(value) = std::env::var(key) {
-            input.private_values.push(value);
-        }
-    }
     let redactor = redact::Redactor::new(input.private_values)?;
     redactor.json(&mut input.summary);
-    let output = output_directory()?;
+    let output = snapshot.diagnostics_directory()?;
     fs::create_dir_all(&output)?;
+    #[cfg(unix)]
+    ensure!(
+        fs::symlink_metadata(&output)?.is_dir(),
+        "{}",
+        crate::i18n::t().session.diag_output_folder_invalid
+    );
     let name = format!(
         "Farwing-diagnostics-{}-{}.zip",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
@@ -284,10 +169,13 @@ fn export(
     let path = output.join(name);
     let temporary = path.with_extension("zip.partial");
     let result = (|| -> Result<Exported> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.write(true).create_new(true).open(&temporary)?;
         struct Partial(PathBuf);
         impl Drop for Partial {
             fn drop(&mut self) {
@@ -423,8 +311,10 @@ fn export(
     })();
     result
 }
-#[cfg(feature = "desktop")]
-pub(crate) fn open_folder(path: &Path) -> Result<()> {
-    let parent = path.parent().context(crate::i18n::t().session.diag_path_invalid)?;
+#[cfg(feature = "controller")]
+pub(crate) fn open_folder(path: &std::path::Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .context(crate::i18n::t().session.diag_path_invalid)?;
     logging::open_folder(parent)
 }
