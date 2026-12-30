@@ -982,7 +982,13 @@ impl DeviceCenterApp {
             State::Checking => (
                 "检查中…".into(),
                 MUTED,
-                format!("当前版本 {current}，正在检查更新…"),
+                if let Some(secs) = self.updates.next_check_retry_wait() {
+                    format!(
+                        "当前版本 {current}，等待网络或代理就绪，将在 {secs} 秒后自动重试\n点击立即重试"
+                    )
+                } else {
+                    format!("当前版本 {current}，正在检查更新…")
+                },
                 None,
             ),
             State::Current => (
@@ -1012,12 +1018,15 @@ impl DeviceCenterApp {
                 ),
                 None,
             ),
-            State::Failed(error) => (
-                format!("{current} !"),
-                AMBER,
-                format!("当前版本 {current}\n检查更新失败：{error}\n点击重试"),
-                None,
-            ),
+            State::Failed(error) => {
+                let mut text = format!("当前版本 {current}\n检查更新失败：{error}");
+                if let Some(secs) = self.updates.next_check_retry_wait() {
+                    text.push_str(&format!("\n将在 {secs} 秒后自动重试，点击立即重试"));
+                } else {
+                    text.push_str("\n点击重试");
+                }
+                (format!("{current} !"), AMBER, text, None)
+            }
             State::Available { info, .. } => {
                 let label = format!("↑ v{}", info.version);
                 (
@@ -1077,11 +1086,12 @@ impl DeviceCenterApp {
                 None,
             ),
         };
-        let checking = matches!(self.updates.state, State::Checking | State::Applying { .. });
+        let checking = self.updates.is_check_in_flight()
+            || matches!(self.updates.state, State::Applying { .. });
         let wait = self.updates.retry_wait();
         let enabled = !checking && (destination.is_some() || wait == 0);
         if !checking && destination.is_none() && wait > 0 {
-            hint.push_str(&format!("\n{wait} 秒后可重新检查"));
+            hint.push_str(&format!("\n{wait} 秒后可手动重试"));
         }
         let mut job = egui::text::LayoutJob::simple_singleline(
             label,

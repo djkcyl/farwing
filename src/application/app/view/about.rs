@@ -173,12 +173,23 @@ impl DeviceCenterApp {
             },
         );
         let (message, color, can_open_dialog, button_label) = match &self.updates.state {
-            State::Checking => (
-                format!("正在检查最新{}…", self.updates.release_label()),
-                MUTED,
-                false,
-                "检查中…",
-            ),
+            State::Checking => {
+                if let Some(secs) = self.updates.next_check_retry_wait() {
+                    (
+                        format!("等待网络就绪，{secs} 秒后自动重试检查…"),
+                        MUTED,
+                        false,
+                        "立即重试",
+                    )
+                } else {
+                    (
+                        format!("正在检查最新{}…", self.updates.release_label()),
+                        MUTED,
+                        false,
+                        "检查中…",
+                    )
+                }
+            }
             State::Current => (
                 format!("已是最新{}", self.updates.release_label()),
                 GREEN,
@@ -197,7 +208,16 @@ impl DeviceCenterApp {
                 false,
                 "检查更新",
             ),
-            State::Failed(_) => ("未能检查更新".into(), RED, false, "检查更新"),
+            State::Failed(_) => (
+                if let Some(secs) = self.updates.next_check_retry_wait() {
+                    format!("未能检查更新（{secs} 秒后自动重试）")
+                } else {
+                    "未能检查更新".into()
+                },
+                RED,
+                false,
+                "检查更新",
+            ),
             State::Available { info, .. } => (
                 format!(
                     "发现{} v{}",
@@ -252,7 +272,8 @@ impl DeviceCenterApp {
                 "更新中…",
             ),
         };
-        let busy = matches!(self.updates.state, State::Checking | State::Applying { .. });
+        let busy = self.updates.is_check_in_flight()
+            || matches!(self.updates.state, State::Applying { .. });
         let wait = self.updates.retry_wait();
         let enabled = !busy && (can_open_dialog || wait == 0);
         let mut clicked = false;
