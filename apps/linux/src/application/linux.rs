@@ -88,11 +88,13 @@ enum Event {
     RefreshDevices(u64),
     SignedOut(u64, Option<String>),
     Center(u64, Result<center::Update>),
-    NoticeCount(u64, Result<u32>),
+    Notices(u64, Result<farwing_protocol::api::NoticeList>),
+    OpenNotification(u64, crate::platform::notifications::Target),
 }
 
 struct DeviceCenter {
     ctx: egui::Context,
+    wake: Arc<dyn Fn() + Send + Sync>,
     runtime: tokio::runtime::Handle,
     sender: mpsc::Sender<Event>,
     events: mpsc::Receiver<Event>,
@@ -120,6 +122,7 @@ impl DeviceCenter {
     fn new(
         runtime: tokio::runtime::Handle,
         ctx: egui::Context,
+        wake: Arc<dyn Fn() + Send + Sync>,
         launch: Option<cli::Launch>,
     ) -> Self {
         let (sender, events) = mpsc::channel();
@@ -141,6 +144,7 @@ impl DeviceCenter {
         let mut state = Self {
             updates: updates::UpdateCheck::start(&ctx, updates::ReleaseSource::Selected(source)),
             ctx,
+            wake,
             runtime,
             sender,
             events,
@@ -232,10 +236,10 @@ impl DeviceCenter {
         list.sort();
         let generation = self.generation;
         let sender = self.sender.clone();
-        let ctx = self.ctx.clone();
+        let wake = self.wake.clone();
         self.devices = Some(Devices::start(client.clone(), move |update| {
             let _ = sender.send(Event::Devices(generation, update));
-            ctx.request_repaint();
+            wake();
         }));
         self.login_open = false;
         self.start_chat(&client);
@@ -347,16 +351,22 @@ impl Drop for DeviceCenter {
 }
 
 impl DeviceCenter {
-    fn logic(&mut self) {
+    fn logic(&mut self, window: &winit::window::Window) {
         self.wallpapers.poll(&self.ctx);
         self.updates.poll();
+        self.process_events(window);
+    }
+
+    fn process_events(&mut self, window: &winit::window::Window) {
+        let focused = window.has_focus() && window.is_minimized() != Some(true);
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Account(generation, _)
                 | Event::LoginProgress(generation, _)
                 | Event::Devices(generation, _)
                 | Event::RefreshDevices(generation)
-                | Event::NoticeCount(generation, _)
+                | Event::Notices(generation, _)
+                | Event::OpenNotification(generation, _)
                 | Event::SignedOut(generation, _)
                 | Event::Center(generation, _) if generation != self.generation => continue,
                 Event::Account(_, result) => {
@@ -395,9 +405,18 @@ impl DeviceCenter {
                     self.error = error;
                 }
                 Event::Center(_, result) => self.finish_center(result),
-                Event::NoticeCount(_, result) => self.finish_notice_count(result),
+                Event::Notices(_, result) => self.finish_notices(result, focused),
+                Event::OpenNotification(_, target) => {
+                    if self.account.as_ref().is_some_and(|(client, _)| client.is_active()) {
+                        self.open_notification(target);
+                        window.set_minimized(false);
+                        window.focus_window();
+                        window.request_redraw();
+                    }
+                }
             }
         }
+        self.poll_chat_notices(focused);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {

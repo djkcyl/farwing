@@ -43,8 +43,23 @@ pub(super) fn run(launch: Option<cli::Launch>) -> Result<()> {
             });
         }
     });
+    // egui coalesces repaint requests until the next frame. A minimized
+    // surface still needs each notification wake to reach the event loop.
+    let wake = {
+        let proxy = event_loop.create_proxy();
+        let ctx = ctx.clone();
+        Arc::new(move || {
+            let _ = proxy.send_event(Repaint {
+                window: ViewportId::ROOT,
+                generation: 0,
+                pass: ctx.cumulative_pass_nr_for(ViewportId::ROOT),
+                when: Instant::now(),
+            });
+        })
+    };
     let mut desktop = Desktop {
         ctx,
+        wake,
         launch,
         running: None,
         error: None,
@@ -55,6 +70,7 @@ pub(super) fn run(launch: Option<cli::Launch>) -> Result<()> {
 
 struct Desktop {
     ctx: Context,
+    wake: Arc<dyn Fn() + Send + Sync>,
     launch: Option<cli::Launch>,
     running: Option<(Graphics, DeviceCenter)>,
     error: Option<anyhow::Error>,
@@ -70,6 +86,7 @@ impl ApplicationHandler<Repaint<ViewportId>> for Desktop {
                 let center = DeviceCenter::new(
                     tokio::runtime::Handle::current(),
                     self.ctx.clone(),
+                    self.wake.clone(),
                     self.launch.take(),
                 );
                 self.running = Some((graphics, center));
@@ -112,6 +129,9 @@ impl ApplicationHandler<Repaint<ViewportId>> for Desktop {
                 }
             }
             _ => {
+                if id == ViewportId::ROOT && matches!(event, WindowEvent::Focused(false)) {
+                    center.poll_chat_notices(false);
+                }
                 if matches!(
                     event,
                     WindowEvent::Moved(_)
@@ -132,10 +152,14 @@ impl ApplicationHandler<Repaint<ViewportId>> for Desktop {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, repaint: Repaint<ViewportId>) {
-        let Some((graphics, _)) = &mut self.running else {
+        let Some((graphics, center)) = &mut self.running else {
             return;
         };
         if let Some(view) = graphics.windows.get_mut(&repaint.window) {
+            // A minimized Wayland surface may not get another frame until restored.
+            if repaint.window == ViewportId::ROOT && !view.window.has_focus() {
+                center.process_events(&view.window);
+            }
             let pass = self.ctx.cumulative_pass_nr_for(repaint.window);
             view.frames.request(repaint, 0, pass, Activity::Playing);
         }
@@ -301,7 +325,7 @@ impl Graphics {
         let view = self.windows.get_mut(&id).unwrap();
         view.frames.frame_started(Instant::now());
         if id == ViewportId::ROOT {
-            center.logic();
+            center.logic(&view.window);
         }
         let size = view.window.inner_size();
         if size.width == 0 || size.height == 0 {

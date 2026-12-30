@@ -6,7 +6,10 @@ pub(crate) use farwing_client_core::features::chat::service::{
 };
 use std::path::PathBuf;
 
-pub(crate) struct LinuxChatFrontend(pub(crate) egui::Context);
+pub(crate) struct LinuxChatFrontend {
+    pub(crate) ctx: egui::Context,
+    pub(crate) wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
 
 pub(crate) type ChatService =
     farwing_client_core::features::chat::service::ChatService<LinuxChatFrontend>;
@@ -16,7 +19,7 @@ impl Frontend for LinuxChatFrontend {
     type Image = egui::TextureHandle;
 
     fn repaint(&self) {
-        self.0.request_repaint()
+        (self.wake)()
     }
 
     fn destination(&self, name: &str) -> PathBuf {
@@ -32,7 +35,7 @@ impl Frontend for LinuxChatFrontend {
         let size = [decoded.width() as usize, decoded.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
         Some(
-            self.0
+            self.ctx
                 .load_texture(format!("chat-{key:?}"), image, egui::TextureOptions::LINEAR),
         )
     }

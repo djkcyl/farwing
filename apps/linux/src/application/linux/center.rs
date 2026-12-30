@@ -13,6 +13,7 @@ use crate::account::api::{DeviceGroups, DeviceInfo, DeviceList, device_id_text, 
 use crate::account::client::AuthenticatedClient;
 use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::i18n::t;
+use crate::platform::notifications::{Notifications, Target};
 use crate::session::controller::devices::Update as DeviceUpdate;
 use crate::ui::center_icon::{Icon, paint_icon};
 use crate::ui::controls::{self, DialogAction, DialogIcon};
@@ -21,7 +22,7 @@ use anyhow::Result;
 use egui::{Align, Layout, RichText, Sense, vec2};
 use farwing_client_core::account::device_sync::{Event as SyncEvent, catalog::Catalog};
 use farwing_client_core::session::presence::PresenceState;
-use farwing_protocol::api::{AuthSession, Me};
+use farwing_protocol::api::{AuthSession, Me, NoticeList};
 use std::{
     future::Future,
     sync::Arc,
@@ -78,7 +79,10 @@ pub(super) struct State {
     message: Option<String>,
     files: std::collections::BTreeMap<String, crate::features::file_transfer::ui::Window>,
     ports: std::collections::BTreeMap<String, crate::features::port_mapping::ui::PortWindow>,
-    notice_checked: Option<std::time::Instant>,
+    desktop: Option<Notifications>,
+    seen_notice: Option<i64>,
+    checking_notices: bool,
+    recheck_notices: bool,
     unread: u32,
     chat: Option<super::chat::LinuxChat>,
 }
@@ -198,9 +202,9 @@ impl DeviceCenter {
         match result {
             Ok(Update::Friends(update)) => self.finish_friends(update),
             Ok(Update::Activity(update)) => {
-                if matches!(&update, activity::Update::Notices(None, ..)) {
+                if let activity::Update::Notices(None, list, _) = &update {
                     self.center.unread = 0;
-                    self.center.notice_checked = Some(std::time::Instant::now());
+                    self.center.seen_notice = self.center.seen_notice.max(list.iter().map(|n| n.id).max());
                 }
                 self.center.activity.finish(update);
             }
@@ -228,36 +232,65 @@ impl DeviceCenter {
         }
     }
 
-    pub(super) fn finish_notice_count(&mut self, result: Result<u32>) {
-        if self.center.page != Page::Notices && let Ok(unread) = result
-        {
-            self.center.unread = unread;
+    pub(super) fn finish_notices(&mut self, result: Result<NoticeList>, focused: bool) {
+        self.center.checking_notices = false;
+        if let Ok(list) = result {
+            let newest = list.notices.iter().map(|n| n.id).max();
+            if !focused || self.center.page != Page::Notices {
+                self.center.unread = list.unread;
+            }
+            if let Some(seen) = self.center.seen_notice {
+                for notice in list.notices.iter().rev().filter(|n| !n.read && n.id > seen) {
+                    if !focused && let Some(desktop) = &self.center.desktop {
+                        // Keep device names, IP addresses and account details in the app.
+                        let text = &t().notices;
+                        desktop.show(Target::Account(notice.id), text.page, (text.kind)(&notice.kind));
+                    } else if self.center.page == Page::Notices {
+                        self.center.load = true;
+                    }
+                }
+            }
+            self.center.seen_notice = self.center.seen_notice.max(newest).or(Some(0));
+        }
+        if std::mem::take(&mut self.center.recheck_notices) {
+            self.check_notices();
         }
     }
 
-    fn check_notices(&mut self, client: &Arc<AuthenticatedClient>) {
-        let interval = std::time::Duration::from_secs(60);
-        let remaining = self
-            .center
-            .notice_checked
-            .map_or(std::time::Duration::ZERO, |checked| {
-                interval.saturating_sub(checked.elapsed())
-            });
-        if remaining.is_zero() && self.center.page != Page::Notices {
-            self.center.notice_checked = Some(std::time::Instant::now());
-            let (client, sender, ctx) = (client.clone(), self.sender.clone(), self.ctx.clone());
-            let generation = self.generation;
-            self.runtime.spawn(async move {
-                let result = client
-                    .request(|api| async move { api.notices(None, 0).await })
-                    .await
-                    .map(|list| list.unread);
-                let _ = sender.send(Event::NoticeCount(generation, result));
-                ctx.request_repaint();
-            });
-            self.ctx.request_repaint_after(interval);
-        } else if !remaining.is_zero() {
-            self.ctx.request_repaint_after(remaining);
+    fn check_notices(&mut self) {
+        let Some((client, _)) = &self.account else { return };
+        if self.center.checking_notices {
+            self.center.recheck_notices = true;
+            return;
+        }
+        self.center.checking_notices = true;
+        let (client, sender, wake) = (client.clone(), self.sender.clone(), self.wake.clone());
+        let generation = self.generation;
+        self.runtime.spawn(async move {
+            let result = client
+                .request(|api| async move { api.notices(None, 20).await })
+                .await;
+            let _ = sender.send(Event::Notices(generation, result));
+            wake();
+        });
+    }
+
+    pub(super) fn poll_chat_notices(&mut self, focused: bool) {
+        if let Some(chat) = &mut self.center.chat {
+            chat.set_visibility(self.center.page == Page::Chat && self.center.detail.is_none(), focused);
+            chat.poll_notices(if focused { None } else { self.center.desktop.as_ref() });
+        }
+    }
+
+    pub(super) fn open_notification(&mut self, target: Target) {
+        match target {
+            Target::Chat(channel) => {
+                self.navigate(Page::Chat);
+                if let Some(chat) = &mut self.center.chat {
+                    chat.open(channel);
+                }
+            }
+            Target::Account(_) => self.navigate(Page::Notices),
         }
     }
 
@@ -267,8 +300,14 @@ impl DeviceCenter {
     }
 
     pub(super) fn start_chat(&mut self, client: &Arc<AuthenticatedClient>) {
+        let generation = self.generation;
+        let (sender, wake) = (self.sender.clone(), self.wake.clone());
+        self.center.desktop = Some(Notifications::start(&self.runtime, move |target| {
+            let _ = sender.send(Event::OpenNotification(generation, target));
+            wake();
+        }));
         self.center.chat = Some(super::chat::LinuxChat::new(
-            Arc::clone(client), self.runtime.clone(), self.ctx.clone(),
+            Arc::clone(client), self.runtime.clone(), self.ctx.clone(), self.wake.clone(),
         ));
     }
 
@@ -277,7 +316,7 @@ impl DeviceCenter {
             self.settings.leave();
         }
         if page != Page::Chat && let Some(chat) = &self.center.chat {
-            chat.set_visible(false);
+            chat.set_visibility(false, false);
         }
         self.center.page = page;
         self.center.detail = None;
@@ -364,6 +403,7 @@ impl DeviceCenter {
             return;
         };
         match update {
+            DeviceUpdate::CheckNotices => self.check_notices(),
             DeviceUpdate::Sync(SyncEvent::Refreshing) => self.center.refreshing = true,
             DeviceUpdate::Sync(SyncEvent::Devices(mut devices)) => {
                 devices.sort();
@@ -527,8 +567,7 @@ impl DeviceCenter {
     pub(super) fn devices_page(&mut self, root: &mut egui::Ui) {
         let account = self.account.clone();
         let client = account.as_ref().map(|(client, _)| client);
-        if let Some(client) = client {
-            self.check_notices(client);
+        if client.is_some() {
             // Input ownership and background transfers can change without a device push.
             if matches!(self.center.page, Page::Devices | Page::Friends) || self.center.detail.is_some() {
                 root.ctx().request_repaint_after(Duration::from_millis(250));
@@ -545,13 +584,6 @@ impl DeviceCenter {
                     .inner_margin(egui::Margin::symmetric(12, 18)),
             )
             .show(root, |ui| self.navigation(ui, client));
-        if let Some(chat) = &self.center.chat {
-            chat.set_visible(
-                self.center.page == Page::Chat
-                    && self.center.detail.is_none()
-                    && root.input(|input| input.focused && input.viewport().minimized != Some(true)),
-            );
-        }
 
         if self.center.load && !self.busy {
             self.center.load = false;
