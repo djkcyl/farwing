@@ -130,7 +130,7 @@ pub(super) struct MediaArgs {
     /// Stream frame rate: auto, 144, 90, 60, or 30.
     #[arg(long)]
     fps: Option<FrameRateChoice>,
-    /// Video codec: auto, prefer-av1, prefer-h264, av1, or h264.
+    /// Video codec: auto, prefer-av1, prefer-h265, prefer-h264, av1, h265, or h264.
     #[arg(long)]
     codec: Option<CodecPreference>,
     /// Transport preference: auto, p2p, or relay (when available).
@@ -153,10 +153,6 @@ impl MediaArgs {
         if let Some(transport) = self.transport {
             options.transport = transport;
         }
-        anyhow::ensure!(
-            !matches!(options.codec, CodecPreference::H265 | CodecPreference::PreferH265),
-            "H.265 decoding is not supported on Linux; choose AV1, H.264 or auto"
-        );
         options.validate()?;
         Ok(options)
     }

@@ -46,6 +46,9 @@ url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "../../vendor/webrtc" }
 
+[build-dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.36.1", default-features = false, features = ["glow", "wayland", "x11"] }
 egui-winit = { version = "0.36.1", optional = true, default-features = false }

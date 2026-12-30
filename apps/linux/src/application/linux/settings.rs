@@ -3,7 +3,7 @@ use crate::account::server::{ProfileServer as _, ServerConfig};
 use crate::features::stream_control::StreamQuality;
 use crate::i18n::{Choice, Language, t};
 use crate::media::selection::ProcessingMode;
-use crate::media::{FrameRateChoice, TransportChoice, VideoCodec, preferences};
+use crate::media::{FrameRateChoice, TransportChoice, decoder, preferences};
 use crate::transport::nat::settings as network;
 use crate::ui::{branding, controls, log_settings, theme};
 use egui::{Align, Layout, RichText, Sense, vec2};
@@ -205,12 +205,7 @@ impl DeviceCenter {
             egui::ComboBox::from_id_salt("codec")
                 .selected_text(next.codec.label())
                 .show_ui(ui, |ui| {
-                    for codec in crate::media::decoder::codec_preferences().filter(|codec| {
-                        next.decoder.mode.software()
-                            || codec
-                                .preferred()
-                                .is_none_or(|c| c == farwing_protocol::session::Codec::H264)
-                    }) {
+                    for codec in decoder::codec_preferences(next.decoder.mode) {
                         ui.selectable_value(&mut next.codec, codec, codec.label());
                     }
                 });
@@ -220,7 +215,7 @@ impl DeviceCenter {
                 .selected_text(next.decoder.mode.label())
                 .show_ui(ui, |ui| {
                     for mode in ProcessingMode::ALL {
-                        let compatible = mode.software() || next.codec.accepts(VideoCodec::H264);
+                        let compatible = decoder::codec_preferences(mode).any(|choice| choice == next.codec);
                         ui.add_enabled_ui(compatible, |ui| {
                             ui.selectable_value(&mut next.decoder.mode, mode, mode.label());
                         });
