@@ -99,7 +99,8 @@ def verify(path, version, web):
         return
     if path.name == f'{client_dir}.tar.gz':
         files = read_archive(path.read_bytes(), client_dir)
-        check_files(files, ['Farwing', 'README.md', 'LICENSE', 'licenses/openh264-algorithms.txt'])
+        check_files(files, ['Farwing', 'install.sh', 'farwing.png', 'README.md', 'LICENSE',
+                            'licenses/openh264-algorithms.txt'])
         check_elf(files['Farwing'], 62)
         print(f'{path.name} verified: Linux x86_64 desktop client')
         return
