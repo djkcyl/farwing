@@ -57,6 +57,18 @@ enum CpuPixels {
     Vuya(Bytes),
 }
 
+impl From<vaapi::Frame> for CpuVideoFrame {
+    fn from(frame: vaapi::Frame) -> Self {
+        Self {
+            width: frame.width,
+            height: frame.height,
+            coded_width: frame.width.next_multiple_of(2),
+            coded_height: frame.height,
+            pixels: CpuPixels::Nv12(frame.data.into()),
+        }
+    }
+}
+
 impl CpuVideoFrame {
     pub(crate) const fn size(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -346,13 +358,7 @@ impl NativeVideoDecoder {
                         width: frame.width,
                         height: frame.height,
                         ready_at: Instant::now(),
-                        picture: Picture::Surface(CpuVideoFrame {
-                            width: frame.width,
-                            height: frame.height,
-                            coded_width: frame.width.next_multiple_of(2),
-                            coded_height: frame.height,
-                            pixels: CpuPixels::Nv12(frame.data.into()),
-                        }),
+                        picture: Picture::Surface(frame.into()),
                     }),
                     Ok(None) => batch.output_issues.push(DecoderOutputIssue::Dropped(decode_token)),
                     Err(error) => {
