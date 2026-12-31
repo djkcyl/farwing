@@ -212,8 +212,22 @@ pub(crate) fn classify(bytes: &[u8]) -> Result<Incoming> {
                     operation: "FlipScreen",
                     quit_capture: false,
                 }),
+                Some(PbRpcRequestPayload::Clipboard(_) | PbRpcRequestPayload::ClipboardText(_)) => {
+                    Ok(Incoming::Clipboard)
+                }
                 _ => Ok(Incoming::Ignored),
             }
+        }
+        Some(PbPayload::RpcResponse(response))
+            if matches!(
+                response.payload,
+                Some(
+                    PbRpcResponsePayload::ClipResponse(_)
+                        | PbRpcResponsePayload::TextChangeResponse(_)
+                )
+            ) =>
+        {
+            Ok(Incoming::Clipboard)
         }
         _ => Ok(Incoming::Ignored),
     }
@@ -1261,6 +1275,37 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(classify(&clip).unwrap(), Incoming::Clipboard));
+
+        for rpc_req_payload in [
+            PbRpcRequestPayload::Clipboard(vec![1, 2]),
+            PbRpcRequestPayload::ClipboardText(vec![3, 4]),
+        ] {
+            let rpc = PbRpcRequest {
+                request_header: Some(PbRequestHeader { request_id: 1 }),
+                payload: Some(rpc_req_payload),
+            }
+            .encode_to_vec();
+            let msg = PbControlMessage {
+                payload: Some(PbPayload::RpcRequest(rpc)),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            assert!(matches!(classify(&msg).unwrap(), Incoming::Clipboard));
+        }
+        for rpc_rsp_payload in [
+            PbRpcResponsePayload::ClipResponse(vec![5, 6]),
+            PbRpcResponsePayload::TextChangeResponse(vec![7, 8]),
+        ] {
+            let msg = PbControlMessage {
+                payload: Some(PbPayload::RpcResponse(PbRpcResponse {
+                    response_header: Some(PbResponseHeader { request_id: 1 }),
+                    payload: Some(rpc_rsp_payload),
+                })),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            assert!(matches!(classify(&msg).unwrap(), Incoming::Clipboard));
+        }
 
         let echo_req = echo(7, 99, true);
         match classify(&echo_req).unwrap() {
