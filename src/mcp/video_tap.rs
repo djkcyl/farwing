@@ -18,7 +18,7 @@ use crate::platform::surface::D3D11Surface;
 use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
-use image::{ImageBuffer, Rgba, RgbaImage};
+use crate::platform::image_codec::{RgbaImage, resize_rgba_bilinear};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -831,12 +831,11 @@ pub fn encode_captured_frame(
     frame: &CapturedFrame,
     options: &CaptureOptions,
 ) -> Result<EncodedSnapshot> {
-    let view = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(
-        frame.width,
-        frame.height,
-        frame.rgba.as_slice(),
-    )
-    .context("构造 RGBA 图像缓冲失败")?;
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .context("RGBA 图像尺寸溢出")?;
+    ensure!(frame.rgba.len() == expected, "构造 RGBA 图像缓冲失败");
 
     let (crop_x, crop_y, crop_w, crop_h) = if let Some((rx, ry, rw, rh)) = options.region {
         let x = ((rx.clamp(0.0, 1.0)) * frame.width as f64).floor() as u32;
@@ -872,16 +871,18 @@ pub fn encode_captured_frame(
     }
 
     // Avoid cloning the full 2K/4K RGBA buffer when we can resize/crop directly
-    // from the borrowed view or encode it as-is.
+    // from the borrowed slice or encode it as-is.
     let owned_working: Option<RgbaImage> = if scale < 1.0 {
         let nw = ((crop_w as f64 * scale).round() as u32).max(1);
         let nh = ((crop_h as f64 * scale).round() as u32).max(1);
-        let mut resized = if cropped {
-            let sub = image::imageops::crop_imm(&view, crop_x, crop_y, crop_w, crop_h);
-            image::imageops::resize(&*sub, nw, nh, image::imageops::FilterType::Triangle)
-        } else {
-            image::imageops::resize(&view, nw, nh, image::imageops::FilterType::Triangle)
-        };
+        let mut resized = resize_rgba_bilinear(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            (crop_x, crop_y, crop_w, crop_h),
+            nw,
+            nh,
+        );
         if options.grid_overlay {
             draw_normalized_grid(&mut resized);
         }
@@ -897,9 +898,9 @@ pub fn encode_captured_frame(
                 buf[row * dst_stride..(row + 1) * dst_stride]
                     .copy_from_slice(&frame.rgba[s0..s0 + dst_stride]);
             }
-            ImageBuffer::from_raw(crop_w, crop_h, buf).context("构造裁剪 RGBA 缓冲失败")?
+            RgbaImage::from_raw(crop_w, crop_h, buf).context("构造裁剪 RGBA 缓冲失败")?
         } else {
-            ImageBuffer::from_raw(frame.width, frame.height, frame.rgba.clone())
+            RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
                 .context("构造 RGBA 图像缓冲失败")?
         };
         if options.grid_overlay {
@@ -911,7 +912,7 @@ pub fn encode_captured_frame(
     };
 
     let (raw_rgba, out_w, out_h): (&[u8], u32, u32) = match owned_working.as_ref() {
-        Some(img) => (img.as_raw().as_slice(), img.width(), img.height()),
+        Some(img) => (img.as_raw(), img.width(), img.height()),
         None => (frame.rgba.as_slice(), frame.width, frame.height),
     };
 
@@ -943,7 +944,7 @@ fn draw_normalized_grid(img: &mut RgbaImage) {
     if w < 40 || h < 40 {
         return;
     }
-    let blend = |p: &mut Rgba<u8>, color: [u8; 3], alpha: f32| {
+    let blend = |p: &mut [u8; 4], color: [u8; 3], alpha: f32| {
         for i in 0..3 {
             p[i] = ((p[i] as f32) * (1.0 - alpha) + (color[i] as f32) * alpha) as u8;
         }
@@ -955,18 +956,18 @@ fn draw_normalized_grid(img: &mut RgbaImage) {
         let color = if major { [255, 80, 80] } else { [0, 210, 255] };
         let alpha = if major { 0.55 } else { 0.35 };
         for y in 0..h {
-            blend(img.get_pixel_mut(gx, y), color, alpha);
+            blend(img.pixel_mut(gx, y), color, alpha);
         }
         for x in 0..w {
-            blend(img.get_pixel_mut(x, gy), color, alpha);
+            blend(img.pixel_mut(x, gy), color, alpha);
         }
         // Small high-contrast tick notches on top/left edges for easy reading
         for d in 0..6 {
             if d < h {
-                *img.get_pixel_mut(gx, d) = Rgba([255, 255, 0, 255]);
+                *img.pixel_mut(gx, d) = [255, 255, 0, 255];
             }
             if d < w {
-                *img.get_pixel_mut(d, gy) = Rgba([255, 255, 0, 255]);
+                *img.pixel_mut(d, gy) = [255, 255, 0, 255];
             }
         }
     }

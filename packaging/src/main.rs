@@ -135,7 +135,7 @@ fn no_reparse(path: &Path) -> Result<()> {
 
 fn file_sha256(path: &Path) -> Result<[u8; 32]> {
     let mut f = File::open(path)?;
-    let mut hasher = boot::FastSha256::new();
+    let mut hasher = boot::FastSha256::new()?;
     let mut buf = [0u8; 262_144];
     loop {
         let n = f.read(&mut buf)?;
@@ -214,14 +214,8 @@ fn replace_portable(target: PathBuf, parent_pid: Option<u32>) -> Result<i32> {
     }
 
     let expected_hash = file_sha256(&self_exe)?;
-    let staged = parent_dir.join(format!(
-        ".openuuyc-staged-{}.exe",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let retired = parent_dir.join(format!(
-        ".openuuyc-retired-{}.exe",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let staged = parent_dir.join(format!(".openuuyc-staged-{}.exe", boot::random_hex_16()?));
+    let retired = parent_dir.join(format!(".openuuyc-retired-{}.exe", boot::random_hex_16()?));
     no_reparse(&staged)?;
     no_reparse(&retired)?;
 
@@ -292,12 +286,11 @@ fn execute(args: &[OsString], gui: bool) -> Result<i32> {
     }
     let manifest_bytes = load_rcdata(boot::release::RESOURCE_MANIFEST_ID)?;
     let payload_bytes = load_rcdata(boot::release::RESOURCE_PAYLOAD_ID)?;
-    let manifest: boot::Manifest = serde_json::from_slice(manifest_bytes)?;
+    let manifest = boot::Manifest::from_json_slice(manifest_bytes)?;
     manifest.validate()?;
     let source = std::env::current_exe()?;
     cleanup_portable_leftovers(&source);
     let installed_image = installed(&manifest);
-    let reused_installation = installed_image.is_some();
     let image = if let Some(image) = installed_image {
         image
     } else {
@@ -317,7 +310,7 @@ fn execute(args: &[OsString], gui: bool) -> Result<i32> {
         let name = format!(
             "Local\\OpenUUYC.Boot.{}-{}",
             std::process::id(),
-            uuid::Uuid::new_v4().simple()
+            boot::random_hex_16()?
         );
         let wide: Vec<_> = std::ffi::OsStr::new(&name)
             .encode_wide()
@@ -341,12 +334,7 @@ fn execute(args: &[OsString], gui: bool) -> Result<i32> {
         }
         let handles = [ready.as_ref().unwrap().0, HANDLE(child.as_raw_handle())];
         match unsafe { WaitForMultipleObjects(&handles, false, 30000) } {
-            WAIT_OBJECT_0 => {
-                if reused_installation {
-                    let _ = boot::collect();
-                }
-                Ok(0)
-            }
+            WAIT_OBJECT_0 => Ok(0),
             value if value.0 == WAIT_OBJECT_0.0 + 1 => {
                 let code = child.wait()?.code().unwrap_or(1);
                 ensure!(code == 0, "OpenUUYC启动失败（退出码 {code}），请查看日志");

@@ -52,10 +52,6 @@ version = "1"
 [dependencies.ctr]
 version = "0.9"
 
-[dependencies.hmac]
-version = "0.12"
-features = ["std"]
-
 [dependencies.log]
 version = "0.4"
 
@@ -71,9 +67,6 @@ version = "0.17.1"
 
 [dependencies.rtp]
 version = "0.17.1"
-
-[dependencies.sha1]
-version = "0.10"
 
 [dependencies.subtle]
 version = "2"

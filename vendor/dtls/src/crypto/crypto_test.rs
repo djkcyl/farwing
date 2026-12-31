@@ -1,11 +1,41 @@
-use std::io::Cursor;
-
-use x509_parser::pem::Pem;
-
 use super::crypto_ccm::*;
 use super::*;
 use crate::content::ContentType;
 use crate::record_layer::record_layer_header::{ProtocolVersion, RECORD_LAYER_HEADER_SIZE};
+
+fn decode_pem_body(pem: &str) -> Vec<u8> {
+    let b64: Vec<u8> = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .flat_map(str::bytes)
+        .collect();
+    let val = |c: u8| -> u8 {
+        match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    for chunk in b64.chunks_exact(4) {
+        let a = val(chunk[0]);
+        let b = val(chunk[1]);
+        let c = val(chunk[2]);
+        let d = val(chunk[3]);
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            out.push((b << 4) | (c >> 2));
+        }
+        if chunk[3] != b'=' {
+            out.push((c << 6) | d);
+        }
+    }
+    out
+}
 
 const RAW_PRIVATE_KEY: &str = "
 -----BEGIN RSA PRIVATE KEY-----
@@ -39,12 +69,8 @@ JPhfPySIPG4UmwE4gW8t79vfOKxnUu2fDD1ZXUYopan6EckACNH/
 
 #[test]
 fn test_generate_key_signature() -> Result<()> {
-    let reader = Cursor::new(RAW_PRIVATE_KEY.as_bytes());
-    let pem = match Pem::read(reader) {
-        Ok((pem, _)) => pem,
-        Err(_) => return Err(Error::Other("Pem::read error".to_owned())),
-    };
-    //let private_key = rsa::RSAPrivateKey::from_pkcs1(&pem.contents)?;
+    let pem_contents = decode_pem_body(RAW_PRIVATE_KEY);
+    //let private_key = rsa::RSAPrivateKey::from_pkcs1(&pem_contents)?;
 
     let client_random = vec![
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
@@ -89,10 +115,10 @@ fn test_generate_key_signature() -> Result<()> {
         NamedCurve::X25519,
         &CryptoPrivateKey {
             kind: CryptoPrivateKeyKind::Rsa256(
-                ring::rsa::KeyPair::from_der(&pem.contents)
+                ring::rsa::KeyPair::from_der(&pem_contents)
                     .map_err(|e| Error::Other(e.to_string()))?,
             ),
-            serialized_der: pem.contents.clone(),
+            serialized_der: pem_contents,
         }, //hashAlgorithmSHA256,
     )?;
 

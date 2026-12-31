@@ -781,7 +781,7 @@ pub(super) struct WindowMouse {
     capture_center: Option<POINT>,
     restore_position: Option<winit::dpi::PhysicalPosition<f64>>,
     shape: Option<Arc<crate::features::remote_cursor::CursorImage>>,
-    decoded_shape: Option<image::RgbaImage>,
+    decoded_shape: Option<crate::platform::image_codec::RgbaImage>,
     system_source: Option<super::windows_cursor::SystemCursorSource>,
     system_cursor: Option<super::windows_cursor::SystemCursor>,
     cursor_size: [u32; 2],
@@ -1165,7 +1165,7 @@ fn system_cursor(kind: i32) -> CursorIcon {
 
 fn decode_cursor(
     shape: &crate::features::remote_cursor::CursorImage,
-) -> anyhow::Result<Option<image::RgbaImage>> {
+) -> anyhow::Result<Option<crate::platform::image_codec::RgbaImage>> {
     if shape.png.is_empty() {
         return Ok(None);
     }
@@ -1184,46 +1184,16 @@ fn cursor_dimensions(size: [u32; 2], scale: f64) -> [u32; 2] {
     size.map(|n| (f64::from(n) * scale).floor().max(1.0) as u32)
 }
 
-fn scaled_cursor_pixels(image: &image::RgbaImage, dimensions: [u32; 2]) -> Vec<u8> {
-    if [image.width(), image.height()] == dimensions {
-        return image.as_raw().clone();
-    }
-    // Filter premultiplied colors so transparent PNG borders do not produce
-    // dark/colored fringes. Winit expects straight alpha at the API boundary.
-    let premultiplied = image::Rgba32FImage::from_fn(image.width(), image.height(), |x, y| {
-        let p = image.get_pixel(x, y);
-        let a = f32::from(p[3]) / 255.0;
-        image::Rgba([
-            f32::from(p[0]) / 255.0 * a,
-            f32::from(p[1]) / 255.0 * a,
-            f32::from(p[2]) / 255.0 * a,
-            a,
-        ])
-    });
-    let resized = image::imageops::resize(
-        &premultiplied,
-        dimensions[0],
-        dimensions[1],
-        image::imageops::FilterType::Triangle,
-    );
-    let mut pixels = Vec::with_capacity(resized.len());
-    for p in resized.pixels() {
-        let alpha = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
-        for c in &p.0[..3] {
-            pixels.push(if alpha == 0 {
-                0
-            } else {
-                (c / p[3] * 255.0).round().clamp(0.0, 255.0) as u8
-            });
-        }
-        pixels.push(alpha);
-    }
-    pixels
+fn scaled_cursor_pixels(
+    image: &crate::platform::image_codec::RgbaImage,
+    dimensions: [u32; 2],
+) -> Vec<u8> {
+    image.resize_premultiplied_bilinear(dimensions[0], dimensions[1])
 }
 
 fn make_cursor(
     shape: &crate::features::remote_cursor::CursorImage,
-    image: Option<&image::RgbaImage>,
+    image: Option<&crate::platform::image_codec::RgbaImage>,
     dimensions: [u32; 2],
     event_loop: &ActiveEventLoop,
 ) -> anyhow::Result<Cursor> {

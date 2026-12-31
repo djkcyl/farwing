@@ -418,17 +418,23 @@ impl Rav1dLoopFilterDSPContext {
             self.loop_filter_sb.uv.h = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_uv, avx2);
             self.loop_filter_sb.uv.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_uv, avx2);
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
+            #[cfg(feature = "avx512")]
+            {
+                if !flags.contains(CpuFlags::AVX512ICL) {
+                    return self;
+                }
 
-            self.loop_filter_sb.y.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_y, avx512icl);
-            self.loop_filter_sb.uv.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_uv, avx512icl);
+                self.loop_filter_sb.y.v =
+                    bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_y, avx512icl);
+                self.loop_filter_sb.uv.v =
+                    bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_uv, avx512icl);
 
-            if !flags.contains(CpuFlags::SLOW_GATHER) {
-                self.loop_filter_sb.y.h = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_y, avx512icl);
-                self.loop_filter_sb.uv.h =
-                    bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_uv, avx512icl);
+                if !flags.contains(CpuFlags::SLOW_GATHER) {
+                    self.loop_filter_sb.y.h =
+                        bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_y, avx512icl);
+                    self.loop_filter_sb.uv.h =
+                        bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_uv, avx512icl);
+                }
             }
         }
 

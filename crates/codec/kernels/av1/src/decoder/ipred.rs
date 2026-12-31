@@ -12,7 +12,7 @@ use crate::decoder::enum_map::{enum_map, enum_map_ty, DefaultValue};
 use crate::decoder::ffi_safe::FFISafe;
 #[cfg(feature = "asm")]
 use crate::decoder::include::common::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", target_arch = "x86_64"))]
+#[cfg(all(feature = "asm", feature = "avx512", target_arch = "x86_64"))]
 use crate::decoder::include::common::bitdepth::bpc_fn;
 use crate::decoder::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel, BPC};
 use crate::decoder::include::common::intops::{apply_sign, iclip};
@@ -1561,45 +1561,48 @@ impl Rav1dIntraPredDSPContext {
 
             self.pal_pred = bd_fn!(pal_pred::decl_fn, BD, pal_pred, avx2);
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
+            #[cfg(feature = "avx512")]
+            {
+                if !flags.contains(CpuFlags::AVX512ICL) {
+                    return self;
+                }
 
-            if let BPC::BPC8 = BD::BPC {
-                self.intra_pred[DC_PRED as usize] =
-                    bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc, avx512icl);
-                self.intra_pred[DC_128_PRED as usize] =
-                    bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc_128, avx512icl);
-                self.intra_pred[TOP_DC_PRED as usize] =
-                    bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc_top, avx512icl);
-                self.intra_pred[LEFT_DC_PRED as usize] =
-                    bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc_left, avx512icl);
-                self.intra_pred[HOR_PRED as usize] =
-                    bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_h, avx512icl);
-                self.intra_pred[VERT_PRED as usize] =
-                    bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_v, avx512icl);
+                if let BPC::BPC8 = BD::BPC {
+                    self.intra_pred[DC_PRED as usize] =
+                        bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc, avx512icl);
+                    self.intra_pred[DC_128_PRED as usize] =
+                        bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc_128, avx512icl);
+                    self.intra_pred[TOP_DC_PRED as usize] =
+                        bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc_top, avx512icl);
+                    self.intra_pred[LEFT_DC_PRED as usize] =
+                        bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_dc_left, avx512icl);
+                    self.intra_pred[HOR_PRED as usize] =
+                        bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_h, avx512icl);
+                    self.intra_pred[VERT_PRED as usize] =
+                        bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_v, avx512icl);
+                    self.intra_pred[Z2_PRED as usize] =
+                        bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_z2, avx512icl);
+                }
+
+                self.intra_pred[PAETH_PRED as usize] =
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_paeth, avx512icl);
+                self.intra_pred[SMOOTH_PRED as usize] =
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_smooth, avx512icl);
+                self.intra_pred[SMOOTH_H_PRED as usize] =
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_smooth_h, avx512icl);
+                self.intra_pred[SMOOTH_V_PRED as usize] =
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_smooth_v, avx512icl);
+                self.intra_pred[Z1_PRED as usize] =
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_z1, avx512icl);
                 self.intra_pred[Z2_PRED as usize] =
-                    bpc_fn!(angular_ipred::decl_fn, 8 bpc, ipred_z2, avx512icl);
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_z2, avx512icl);
+                self.intra_pred[Z3_PRED as usize] =
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_z3, avx512icl);
+                self.intra_pred[FILTER_PRED as usize] =
+                    bd_fn!(angular_ipred::decl_fn, BD, ipred_filter, avx512icl);
+
+                self.pal_pred = bd_fn!(pal_pred::decl_fn, BD, pal_pred, avx512icl);
             }
-
-            self.intra_pred[PAETH_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_paeth, avx512icl);
-            self.intra_pred[SMOOTH_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_smooth, avx512icl);
-            self.intra_pred[SMOOTH_H_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_smooth_h, avx512icl);
-            self.intra_pred[SMOOTH_V_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_smooth_v, avx512icl);
-            self.intra_pred[Z1_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_z1, avx512icl);
-            self.intra_pred[Z2_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_z2, avx512icl);
-            self.intra_pred[Z3_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_z3, avx512icl);
-            self.intra_pred[FILTER_PRED as usize] =
-                bd_fn!(angular_ipred::decl_fn, BD, ipred_filter, avx512icl);
-
-            self.pal_pred = bd_fn!(pal_pred::decl_fn, BD, pal_pred, avx512icl);
         }
 
         self

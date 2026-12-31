@@ -780,9 +780,11 @@ impl Peer {
             viewing_active,
             display_geometry,
         ));
-        let (control_receiver, control_responses) = ingress::ControlIngress {
+        let (control_receiver, text_receiver, control_responses) = ingress::HostIngress {
             input: input.receiver(),
             microphone: microphone.receiver(),
+            audio: audio.clone(),
+            clipboard: clipboard_receiver.clone(),
             files: files.clone(),
             annotation: annotation.clone(),
             screens: screens.clone(),
@@ -793,7 +795,6 @@ impl Peer {
             cancel: cancel.clone(),
         }
         .start();
-        let channel_screens = screens.clone();
         let channel_cancel = cancel.clone();
         let channel_kcp = kcp.clone();
         let channel_input = input.receiver();
@@ -803,10 +804,9 @@ impl Peer {
         let channel_ports = ports.clone();
         let channel_terminal = terminal.clone();
         let channel_annotation = annotation.clone();
-        let channel_system_controls = system_controls.clone();
-        let channel_privacy_screen = privacy_screen.clone();
         let channel_clipboard = clipboard_receiver.clone();
         let channel_control = control_receiver.clone();
+        let channel_text = text_receiver;
         let diagnostics_binding: Arc<Mutex<Option<crate::diagnostics::remote::HostBinding>>> =
             Default::default();
         let mcp_binding: Arc<Mutex<Option<crate::mcp::peer_ext::HostBinding>>> =
@@ -878,7 +878,6 @@ impl Peer {
                 }));
                 return Box::pin(async {});
             }
-            let screens = channel_screens.clone();
             let stop = channel_cancel.clone();
             let kcp = channel_kcp.clone();
             let report_target = report_target.clone();
@@ -889,13 +888,11 @@ impl Peer {
             let files = channel_files.clone();
             let ports = channel_ports.clone();
             let annotation = channel_annotation.clone();
-            let system_controls = channel_system_controls.clone();
-            let privacy_screen = channel_privacy_screen.clone();
             let control = channel_control.clone();
+            let text = channel_text.clone();
             Box::pin(async move {
                 bind_channel(
                     channel,
-                    screens,
                     stop,
                     kcp,
                     report_target,
@@ -906,9 +903,8 @@ impl Peer {
                     files,
                     ports,
                     annotation,
-                    system_controls,
-                    privacy_screen,
                     control,
+                    text,
                 )
                 .await;
             })

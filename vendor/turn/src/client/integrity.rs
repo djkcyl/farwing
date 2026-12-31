@@ -1,13 +1,23 @@
 //! UU 1A88DE/1A8BE6/1A8EA6: integrity is checked against original wire
 //! offsets, not the normalized attribute lengths of the typed parser.
-use hmac::{Hmac, Mac};
-use sha1::Sha1;
+use ring::hmac;
 use stun::{
     attributes::{AttrType, ATTR_MESSAGE_INTEGRITY},
     message::Message,
 };
 
 pub const GOOG_INTEGRITY_32: AttrType = AttrType(0xC060);
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
 
 pub fn verify(message: &Message, key: &[u8]) -> bool {
     let (typ, size) = if message.contains(ATTR_MESSAGE_INTEGRITY) {
@@ -35,11 +45,9 @@ pub fn verify(message: &Message, key: &[u8]) -> bool {
             }
             let mut prefix = raw[..cursor].to_vec();
             prefix[2..4].copy_from_slice(&((end - 20) as u16).to_be_bytes());
-            let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(key) else {
-                return false;
-            };
-            mac.update(&prefix);
-            return mac.verify_truncated_left(&raw[cursor + 4..end]).is_ok();
+            let mac_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+            let tag = hmac::sign(&mac_key, &prefix);
+            return ct_eq(&tag.as_ref()[..size], &raw[cursor + 4..end]);
         }
         cursor = end + (4 - length % 4) % 4;
     }
@@ -50,9 +58,8 @@ pub fn append_goog_integrity(raw: &mut Vec<u8>, key: &[u8]) {
     // Callers construct a complete 20-byte header plus aligned attributes.
     let length = raw.len() + 8 - 20;
     raw[2..4].copy_from_slice(&(length as u16).to_be_bytes());
-    let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts arbitrary key lengths");
-    mac.update(raw);
-    let tag = mac.finalize().into_bytes();
+    let mac_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    let tag = hmac::sign(&mac_key, raw);
     raw.extend_from_slice(&[0xc0, 0x60, 0, 4]);
-    raw.extend_from_slice(&tag[..4]);
+    raw.extend_from_slice(&tag.as_ref()[..4]);
 }

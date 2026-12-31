@@ -117,8 +117,19 @@ impl Receiver {
         {
             return Ok(false);
         }
+        self.deliver(Some(generation), bytes)
+    }
+    /// Admit a pre-classified protobuf `ClipboardChange` envelope from either
+    /// `TEXT` (with explicit channel generation) or `CONTROL` (active binding).
+    pub fn receive_pb(&self, generation: Option<u64>, bytes: &[u8]) -> Result<bool> {
+        ensure!(bytes.len() < 524288, "剪贴板消息过大");
+        self.deliver(generation, bytes)
+    }
+    fn deliver(&self, generation: Option<u64>, bytes: &[u8]) -> Result<bool> {
         let state = super::lock(&self.0);
-        if state.generation != generation {
+        if let Some(expected) = generation
+            && state.generation != expected
+        {
             return Ok(true);
         }
         if let Some(sender) = state.sender.as_ref() {

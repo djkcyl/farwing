@@ -2,7 +2,6 @@ use crate::media::decode_api::{DecodeError, DecoderMode, VideoDecoderConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-use yuv::{YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix, yuv_nv12_to_rgba};
 
 use crate::media::video_color::{ColorMatrix, RenderColor};
 use crate::media::{ConnectionMediaProfile, VideoCodec};
@@ -54,7 +53,7 @@ pub(crate) enum RenderSurface {
 }
 
 #[repr(C, align(4))]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Rgba8(pub [u8; 4]);
 
 impl DecodedSurface {
@@ -476,7 +475,7 @@ fn poll_platform_decoder(
     batch
 }
 
-const DECODER_PROBE_CACHE_SCHEMA: u32 = 2;
+const DECODER_PROBE_CACHE_SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CachedDecoderAdapter {
@@ -541,7 +540,7 @@ fn load_decoder_probe_cache(
     if let Some(pairs) = &cache.software_av1
         && !pairs
             .iter()
-            .all(|&(chroma, depth)| matches!(chroma, 1 | 3) && matches!(depth, 8 | 10))
+            .all(|&(chroma, depth)| matches!(chroma, 1 | 3) && depth == 8)
     {
         return None;
     }
@@ -750,11 +749,9 @@ pub(crate) fn detect_native_decoder_support(
                 if let Some(writer) = writer_ref {
                     let mut pairs = Vec::new();
                     for chroma in [1, 3] {
-                        for depth in [8, 10] {
-                            anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
-                            if writer.supports_software_av1(depth, chroma) {
-                                pairs.push((chroma, depth));
-                            }
+                        anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
+                        if writer.supports_software_av1(8, chroma) {
+                            pairs.push((chroma, 8));
                         }
                     }
                     anyhow::ensure!(!stop.is_cancelled(), "native capability probe cancelled");
@@ -849,6 +846,210 @@ fn nv12_layout(width: u32, height: u32, nv12: &[u8]) -> Result<(usize, usize)> {
     Ok((luma_len, expected_len))
 }
 
+#[derive(Clone, Copy)]
+struct YuvCoeffsQ10 {
+    y_bias: i32,
+    cy: i32,
+    rv: i32,
+    gu: i32,
+    gv: i32,
+    bu: i32,
+}
+
+impl YuvCoeffsQ10 {
+    fn from_render_color(color: RenderColor) -> Self {
+        let (kr, kb): (f64, f64) = match color.matrix {
+            ColorMatrix::Bt601 => (0.299, 0.114),
+            ColorMatrix::Bt709 => (0.2126, 0.0722),
+            ColorMatrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        let (y_bias, y_scale, c_scale) = if color.full_range {
+            (0, 1.0, 1.0)
+        } else {
+            (16, 255.0 / 219.0, 255.0 / 224.0)
+        };
+        let q = |v: f64| (v * 1024.0).round() as i32;
+        Self {
+            y_bias,
+            cy: q(y_scale),
+            rv: q(c_scale * 2.0 * (1.0 - kr)),
+            gu: q(c_scale * -2.0 * kb * (1.0 - kb) / kg),
+            gv: q(c_scale * -2.0 * kr * (1.0 - kr) / kg),
+            bu: q(c_scale * 2.0 * (1.0 - kb)),
+        }
+    }
+
+    #[inline(always)]
+    fn pixel(self, y: u8, u: u8, v: u8) -> Rgba8 {
+        let yy = self.cy * (i32::from(y) - self.y_bias) + 512;
+        let uu = i32::from(u) - 128;
+        let vv = i32::from(v) - 128;
+        let r = ((yy + self.rv * vv) >> 10).clamp(0, 255) as u8;
+        let g = ((yy + self.gu * uu + self.gv * vv) >> 10).clamp(0, 255) as u8;
+        let b = ((yy + self.bu * uu) >> 10).clamp(0, 255) as u8;
+        Rgba8([r, g, b, 255])
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn yuv_row_to_rgba_avx2(
+    y_ptr: *const u8,
+    u_ptr: *const u8,
+    v_ptr: *const u8,
+    dst_ptr: *mut u8,
+    len: usize,
+    c: YuvCoeffsQ10,
+) {
+    use std::arch::x86_64::*;
+    let y_bias = _mm256_set1_epi32(c.y_bias);
+    let c128 = _mm256_set1_epi32(128);
+    let c512 = _mm256_set1_epi32(512);
+    let cy = _mm256_set1_epi32(c.cy);
+    let rv = _mm256_set1_epi32(c.rv);
+    let gu = _mm256_set1_epi32(c.gu);
+    let gv = _mm256_set1_epi32(c.gv);
+    let bu = _mm256_set1_epi32(c.bu);
+    let zero = _mm256_setzero_si256();
+    let max255 = _mm256_set1_epi32(255);
+    let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let y8 = _mm_loadl_epi64(y_ptr.add(i).cast());
+            let u8v = _mm_loadl_epi64(u_ptr.add(i).cast());
+            let v8v = _mm_loadl_epi64(v_ptr.add(i).cast());
+            let y = _mm256_sub_epi32(_mm256_cvtepu8_epi32(y8), y_bias);
+            let u = _mm256_sub_epi32(_mm256_cvtepu8_epi32(u8v), c128);
+            let v = _mm256_sub_epi32(_mm256_cvtepu8_epi32(v8v), c128);
+            let yy = _mm256_add_epi32(_mm256_mullo_epi32(y, cy), c512);
+            let r = _mm256_min_epi32(
+                _mm256_max_epi32(
+                    _mm256_srai_epi32(_mm256_add_epi32(yy, _mm256_mullo_epi32(v, rv)), 10),
+                    zero,
+                ),
+                max255,
+            );
+            let g = _mm256_min_epi32(
+                _mm256_max_epi32(
+                    _mm256_srai_epi32(
+                        _mm256_add_epi32(
+                            yy,
+                            _mm256_add_epi32(_mm256_mullo_epi32(u, gu), _mm256_mullo_epi32(v, gv)),
+                        ),
+                        10,
+                    ),
+                    zero,
+                ),
+                max255,
+            );
+            let b = _mm256_min_epi32(
+                _mm256_max_epi32(
+                    _mm256_srai_epi32(_mm256_add_epi32(yy, _mm256_mullo_epi32(u, bu)), 10),
+                    zero,
+                ),
+                max255,
+            );
+            let rgba = _mm256_or_si256(
+                _mm256_or_si256(r, _mm256_slli_epi32(g, 8)),
+                _mm256_or_si256(_mm256_slli_epi32(b, 16), alpha),
+            );
+            _mm256_storeu_si256(dst_ptr.add(i * 4).cast(), rgba);
+        }
+        i += 8;
+    }
+    while i < len {
+        unsafe {
+            let px = c.pixel(*y_ptr.add(i), *u_ptr.add(i), *v_ptr.add(i));
+            std::ptr::copy_nonoverlapping(px.0.as_ptr(), dst_ptr.add(i * 4), 4);
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn nv12_row_to_rgba_avx2(
+    y_ptr: *const u8,
+    uv_ptr: *const u8,
+    dst_ptr: *mut u8,
+    width: usize,
+    c: YuvCoeffsQ10,
+) {
+    use std::arch::x86_64::*;
+    let y_bias = _mm256_set1_epi32(c.y_bias);
+    let c128 = _mm256_set1_epi32(128);
+    let c512 = _mm256_set1_epi32(512);
+    let cy = _mm256_set1_epi32(c.cy);
+    let rv = _mm256_set1_epi32(c.rv);
+    let gu = _mm256_set1_epi32(c.gu);
+    let gv = _mm256_set1_epi32(c.gv);
+    let bu = _mm256_set1_epi32(c.bu);
+    let zero = _mm256_setzero_si256();
+    let max255 = _mm256_set1_epi32(255);
+    let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    // Unpack 4 interleaved (U,V) pairs -> duplicate each to 8 pixels: [0,0,2,2,4,4,6,6] & [1,1,3,3,5,5,7,7].
+    let shuf_u = _mm_setr_epi8(0, 0, 2, 2, 4, 4, 6, 6, -1, -1, -1, -1, -1, -1, -1, -1);
+    let shuf_v = _mm_setr_epi8(1, 1, 3, 3, 5, 5, 7, 7, -1, -1, -1, -1, -1, -1, -1, -1);
+
+    let mut x = 0usize;
+    while x + 8 <= width {
+        unsafe {
+            let y8 = _mm_loadl_epi64(y_ptr.add(x).cast());
+            let uv8 = _mm_loadl_epi64(uv_ptr.add(x).cast());
+            let u8v = _mm_shuffle_epi8(uv8, shuf_u);
+            let v8v = _mm_shuffle_epi8(uv8, shuf_v);
+            let y = _mm256_sub_epi32(_mm256_cvtepu8_epi32(y8), y_bias);
+            let u = _mm256_sub_epi32(_mm256_cvtepu8_epi32(u8v), c128);
+            let v = _mm256_sub_epi32(_mm256_cvtepu8_epi32(v8v), c128);
+            let yy = _mm256_add_epi32(_mm256_mullo_epi32(y, cy), c512);
+            let r = _mm256_min_epi32(
+                _mm256_max_epi32(
+                    _mm256_srai_epi32(_mm256_add_epi32(yy, _mm256_mullo_epi32(v, rv)), 10),
+                    zero,
+                ),
+                max255,
+            );
+            let g = _mm256_min_epi32(
+                _mm256_max_epi32(
+                    _mm256_srai_epi32(
+                        _mm256_add_epi32(
+                            yy,
+                            _mm256_add_epi32(_mm256_mullo_epi32(u, gu), _mm256_mullo_epi32(v, gv)),
+                        ),
+                        10,
+                    ),
+                    zero,
+                ),
+                max255,
+            );
+            let b = _mm256_min_epi32(
+                _mm256_max_epi32(
+                    _mm256_srai_epi32(_mm256_add_epi32(yy, _mm256_mullo_epi32(u, bu)), 10),
+                    zero,
+                ),
+                max255,
+            );
+            let rgba = _mm256_or_si256(
+                _mm256_or_si256(r, _mm256_slli_epi32(g, 8)),
+                _mm256_or_si256(_mm256_slli_epi32(b, 16), alpha),
+            );
+            _mm256_storeu_si256(dst_ptr.add(x * 4).cast(), rgba);
+        }
+        x += 8;
+    }
+    while x < width {
+        unsafe {
+            let uv_idx = x & !1;
+            let px = c.pixel(*y_ptr.add(x), *uv_ptr.add(uv_idx), *uv_ptr.add(uv_idx + 1));
+            std::ptr::copy_nonoverlapping(px.0.as_ptr(), dst_ptr.add(x * 4), 4);
+        }
+        x += 1;
+    }
+}
+
 fn i444_to_rgba_pixels(
     width: u32,
     height: u32,
@@ -864,33 +1065,28 @@ fn i444_to_rgba_pixels(
             data.len()
         );
     }
+    let coeffs = YuvCoeffsQ10::from_render_color(color);
     let mut pixels = vec![Rgba8([0, 0, 0, 255]); plane];
-    let image = yuv::YuvPlanarImage {
-        y_plane: &data[..plane],
-        y_stride: width,
-        u_plane: &data[plane..2 * plane],
-        u_stride: width,
-        v_plane: &data[2 * plane..],
-        v_stride: width,
-        width,
-        height,
-    };
-    yuv::yuv444_to_rgba(
-        &image,
-        bytemuck::cast_slice_mut(&mut pixels),
-        width.checked_mul(4).context("RGBA stride overflow")?,
-        if color.full_range {
-            YuvRange::Full
-        } else {
-            YuvRange::Limited
-        },
-        match color.matrix {
-            ColorMatrix::Bt601 => YuvStandardMatrix::Bt601,
-            ColorMatrix::Bt709 => YuvStandardMatrix::Bt709,
-            ColorMatrix::Bt2020 => YuvStandardMatrix::Bt2020,
-        },
-    )
-    .map_err(|error| anyhow!("convert I444 to RGBA: {error}"))?;
+    let y_plane = &data[..plane];
+    let u_plane = &data[plane..2 * plane];
+    let v_plane = &data[2 * plane..];
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe {
+            yuv_row_to_rgba_avx2(
+                y_plane.as_ptr(),
+                u_plane.as_ptr(),
+                v_plane.as_ptr(),
+                pixels.as_mut_ptr().cast(),
+                plane,
+                coeffs,
+            );
+        }
+        return Ok(pixels);
+    }
+    for i in 0..plane {
+        pixels[i] = coeffs.pixel(y_plane[i], u_plane[i], v_plane[i]);
+    }
     Ok(pixels)
 }
 
@@ -901,35 +1097,39 @@ fn nv12_to_rgba_pixels(
     color: RenderColor,
 ) -> Result<Vec<Rgba8>> {
     let (luma_len, expected_len) = nv12_layout(width, height, nv12)?;
-    let pixel_count = luma_len;
-    let mut pixels = vec![Rgba8([0, 0, 0, 255]); pixel_count];
-    let image = YuvBiPlanarImage {
-        y_plane: &nv12[..luma_len],
-        y_stride: width,
-        uv_plane: &nv12[luma_len..expected_len],
-        uv_stride: width,
-        width,
-        height,
-    };
-    yuv_nv12_to_rgba(
-        &image,
-        bytemuck::cast_slice_mut(&mut pixels),
-        width
-            .checked_mul(4)
-            .context("decoded RGBA stride overflow")?,
-        if color.full_range {
-            YuvRange::Full
-        } else {
-            YuvRange::Limited
-        },
-        match color.matrix {
-            ColorMatrix::Bt601 => YuvStandardMatrix::Bt601,
-            ColorMatrix::Bt709 => YuvStandardMatrix::Bt709,
-            ColorMatrix::Bt2020 => YuvStandardMatrix::Bt2020,
-        },
-        YuvConversionMode::Balanced,
-    )
-    .map_err(|error| anyhow!("convert native NV12 frame to RGBA: {error}"))?;
+    let w = width as usize;
+    let h = height as usize;
+    let coeffs = YuvCoeffsQ10::from_render_color(color);
+    let mut pixels = vec![Rgba8([0, 0, 0, 255]); luma_len];
+    let y_plane = &nv12[..luma_len];
+    let uv_plane = &nv12[luma_len..expected_len];
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        for row in 0..h {
+            let y_row = &y_plane[row * w..];
+            let uv_row = &uv_plane[(row / 2) * w..];
+            let dst_row = &mut pixels[row * w..];
+            unsafe {
+                nv12_row_to_rgba_avx2(
+                    y_row.as_ptr(),
+                    uv_row.as_ptr(),
+                    dst_row.as_mut_ptr().cast(),
+                    w,
+                    coeffs,
+                );
+            }
+        }
+        return Ok(pixels);
+    }
+    for row in 0..h {
+        let y_row = &y_plane[row * w..(row + 1) * w];
+        let uv_row = &uv_plane[(row / 2) * w..(row / 2 + 1) * w];
+        let dst_row = &mut pixels[row * w..(row + 1) * w];
+        for x in 0..w {
+            let uv = x & !1;
+            dst_row[x] = coeffs.pixel(y_row[x], uv_row[uv], uv_row[uv + 1]);
+        }
+    }
     Ok(pixels)
 }
 
@@ -943,4 +1143,73 @@ enum FrameReader {
     Cpu,
 
     Windows(windows_surface::D3D11SurfaceWriter),
+}
+
+#[cfg(test)]
+mod yuv_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_and_scalar_yuv_match_float_transform_for_all_matrices() {
+        for matrix in [ColorMatrix::Bt601, ColorMatrix::Bt709, ColorMatrix::Bt2020] {
+            for full_range in [false, true] {
+                let color = RenderColor {
+                    matrix,
+                    full_range,
+                    hdr_peak_nits: None,
+                };
+                let coeffs = YuvCoeffsQ10::from_render_color(color);
+                let mat = color.transform(8);
+                // Odd-tail width (18x4) exercises both 8-wide AVX2 loop and scalar tail.
+                let (w, h) = (18u32, 4u32);
+                let plane = (w * h) as usize;
+                let mut i444 = vec![0u8; plane * 3];
+                let mut nv12 = vec![0u8; plane + plane / 2];
+                for row in 0..h as usize {
+                    for col in 0..w as usize {
+                        let idx = row * w as usize + col;
+                        let y = ((idx * 17 + 16) % 240) as u8;
+                        let u = ((col * 13 + 40) % 220) as u8;
+                        let v = ((row * 41 + col * 7 + 32) % 220) as u8;
+                        i444[idx] = y;
+                        i444[plane + idx] = u;
+                        i444[2 * plane + idx] = v;
+                        nv12[idx] = y;
+                        if row % 2 == 0 && col % 2 == 0 {
+                            let uv = (row / 2) * w as usize + col;
+                            nv12[plane + uv] = u;
+                            nv12[plane + uv + 1] = v;
+                        }
+                    }
+                }
+                let rgba444 = i444_to_rgba_pixels(w, h, &i444, color).unwrap();
+                for i in 0..plane {
+                    let expected = coeffs.pixel(i444[i], i444[plane + i], i444[2 * plane + i]);
+                    assert_eq!(rgba444[i], expected, "I444 AVX2/scalar mismatch at {i}");
+                    let yf = f32::from(i444[i]) / 255.0;
+                    let uf = f32::from(i444[plane + i]) / 255.0;
+                    let vf = f32::from(i444[2 * plane + i]) / 255.0;
+                    for ch in 0..3 {
+                        let ref_f = (mat[ch][0] * yf
+                            + mat[ch][1] * uf
+                            + mat[ch][2] * vf
+                            + mat[ch][3])
+                            .clamp(0.0, 1.0)
+                            * 255.0;
+                        let diff = (f32::from(rgba444[i].0[ch]) - ref_f).abs();
+                        assert!(diff <= 1.1, "matrix={matrix:?} full={full_range} ch={ch} diff={diff}");
+                    }
+                }
+                let rgba_nv12 = nv12_to_rgba_pixels(w, h, &nv12, color).unwrap();
+                for row in 0..h as usize {
+                    for col in 0..w as usize {
+                        let idx = row * w as usize + col;
+                        let uv = (row / 2) * w as usize + (col & !1);
+                        let expected = coeffs.pixel(nv12[idx], nv12[plane + uv], nv12[plane + uv + 1]);
+                        assert_eq!(rgba_nv12[idx], expected, "NV12 AVX2/scalar mismatch at {idx}");
+                    }
+                }
+            }
+        }
+    }
 }

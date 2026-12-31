@@ -6,7 +6,7 @@ use crate::platform::graphics as d3d11;
 
 mod tray;
 pub(crate) mod window_manager;
-mod windows;
+pub(crate) mod windows;
 
 mod app;
 pub(crate) mod branding;

@@ -28,7 +28,12 @@ pub(super) fn build() {
 
     // Note that avx* is never (at runtime) supported on x86.
     let x86_generic = &["cdef_sse", "itx_sse", "msac", "pal", "refmvs"][..];
-    let x86_64_generic = &["cdef_avx2", "itx_avx2", "itx_avx512"][..];
+    let x86_64_generic = &[
+        "cdef_avx2",
+        "itx_avx2",
+        #[cfg(feature = "avx512")]
+        "itx_avx512",
+    ][..];
     let x86_bpc8 = &[
         "ipred_sse",
         "loopfilter_sse",
@@ -36,16 +41,22 @@ pub(super) fn build() {
         "mc_sse",
     ][..];
     let x86_64_bpc8 = &[
+        #[cfg(feature = "avx512")]
         "cdef_avx512",
         "ipred_avx2",
+        #[cfg(feature = "avx512")]
         "ipred_avx512",
         "loopfilter_avx2",
+        #[cfg(feature = "avx512")]
         "loopfilter_avx512",
         "looprestoration_avx2",
+        #[cfg(feature = "avx512")]
         "looprestoration_avx512",
         "mc_avx2",
+        #[cfg(feature = "avx512")]
         "mc_avx512",
     ][..];
+    #[cfg(feature = "bitdepth_16")]
     let x86_bpc16 = &[
         "cdef16_sse",
         "ipred16_sse",
@@ -57,20 +68,27 @@ pub(super) fn build() {
         // but a const used in sse is defined in avx2 (a bug).
         "ipred16_avx2",
     ][..];
+    #[cfg(feature = "bitdepth_16")]
     let x86_64_bpc16 = &[
         "cdef16_avx2",
+        #[cfg(feature = "avx512")]
         "cdef16_avx512",
         // TODO(kkysen) avx2 should only be in x86_64,
         // but a const used in sse is defined in avx2 (a bug).
         // "ipred16_avx2",
+        #[cfg(feature = "avx512")]
         "ipred16_avx512",
         "itx16_avx2",
+        #[cfg(feature = "avx512")]
         "itx16_avx512",
         "loopfilter16_avx2",
+        #[cfg(feature = "avx512")]
         "loopfilter16_avx512",
         "looprestoration16_avx2",
+        #[cfg(feature = "avx512")]
         "looprestoration16_avx512",
         "mc16_avx2",
+        #[cfg(feature = "avx512")]
         "mc16_avx512",
     ][..];
 

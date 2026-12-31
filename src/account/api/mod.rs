@@ -11,13 +11,11 @@ use std::{
 
 use crate::account::nrd_http::RetryPolicy;
 use anyhow::{Context, Result, bail};
-use hmac::{Hmac, Mac};
 use reqwest::{
     Method as HttpMethod,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::Sha256;
 
 pub const PROTOCOL_VERSION: &str = crate::protocol::official_version::CLIENT;
 pub const DEFAULT_CHANNEL: &str = "gwqd";
@@ -34,7 +32,6 @@ enum IdentityScope {
     AccountDevice,
 }
 
-type HmacSha256 = Hmac<Sha256>;
 mod assist;
 mod entitlements;
 pub(crate) use entitlements::Entitlements;
@@ -1217,13 +1214,13 @@ fn make_signature(
         .collect::<Vec<_>>()
         .join("&");
 
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(SIGNING_KEY)
-        .context("failed to initialize request signer")?;
-    mac.update(method.to_ascii_uppercase().as_bytes());
-    mac.update(path.as_bytes());
-    mac.update(canonical.as_bytes());
-    mac.update(body);
-    Ok(hex_lower(&mac.finalize().into_bytes()))
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SIGNING_KEY);
+    let mut ctx = ring::hmac::Context::with_key(&key);
+    ctx.update(method.to_ascii_uppercase().as_bytes());
+    ctx.update(path.as_bytes());
+    ctx.update(canonical.as_bytes());
+    ctx.update(body);
+    Ok(hex_lower(ctx.sign().as_ref()))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

@@ -573,25 +573,35 @@ impl Engine {
         match event {
             Event::Command(command) => {
                 use super::wire::Command;
+                use crate::platform::windows::host_service::process;
                 self.release()?;
                 ensure!(permitted(), "被控输入许可已撤销");
-                let keys: &[u16] = match command {
-                    Command::Desktop => &[0x5b, 0x44],
-                    Command::TaskView => &[0x5b, 0x09],
-                    Command::TaskManager => &[0x11, 0x10, 0x1b],
-                    Command::Lock => {
-                        unsafe {
-                            windows::Win32::System::Shutdown::LockWorkStation()?;
-                        }
-                        return Ok(());
-                    }
+                let native = match command {
+                    Command::Desktop => process::show_desktop(),
+                    Command::TaskView => process::show_task_view(),
+                    Command::TaskManager => process::show_task_manager(),
+                    Command::Lock => return process::lock_workstation(),
                 };
-                for &key in keys {
-                    ensure!(permitted(), "快捷输入已撤销");
-                    self.key(key, true)?;
-                }
-                for &key in keys.iter().rev() {
-                    self.key(key, false)?;
+                if let Err(error) = native {
+                    tracing::warn!(
+                        %error,
+                        ?command,
+                        "native quick action failed; falling back to key chord"
+                    );
+                    let keys: &[u16] = match command {
+                        Command::Desktop => &[0x5b, 0x44],
+                        Command::TaskView => &[0x5b, 0x09],
+                        Command::TaskManager => &[0x11, 0x10, 0x1b],
+                        Command::Lock => unreachable!(),
+                    };
+                    for &key in keys {
+                        ensure!(permitted(), "快捷输入已撤销");
+                        self.key(key, true)?;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                    for &key in keys.iter().rev() {
+                        self.key(key, false)?;
+                    }
                 }
             }
             Event::Heartbeat => {}
@@ -607,9 +617,7 @@ impl Engine {
                 if down && key == 0x4c && [0x5b, 0x5c].iter().any(|k| self.keys.contains_key(k)) {
                     self.release()?;
                     ensure!(permitted(), "被控输入许可已撤销");
-                    unsafe {
-                        windows::Win32::System::Shutdown::LockWorkStation()?;
-                    }
+                    crate::platform::windows::host_service::process::lock_workstation()?;
                     return Ok(());
                 }
                 if down

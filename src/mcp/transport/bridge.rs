@@ -21,7 +21,7 @@ use crate::mcp::protocol::{
 };
 use crate::platform::windows::host_service::pipe::Pipe;
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,7 @@ const BACKGROUND_RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
 const ON_DEMAND_RECONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const AUTO_RECONNECT_WAIT_BEFORE_FALLBACK: Duration = Duration::from_millis(900);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ClientFrame {
     Hello {
@@ -52,7 +52,54 @@ enum ClientFrame {
     Goodbye,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl ClientFrame {
+    fn from_json_slice(bytes: &[u8]) -> Result<Self> {
+        let mut obj = match serde_json::from_slice::<serde_json::Value>(bytes)? {
+            serde_json::Value::Object(map) => map,
+            _ => bail!("invalid bridge client frame"),
+        };
+        let kind = obj
+            .remove("kind")
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .context("missing client frame kind")?;
+        match kind.as_str() {
+            "hello" => Ok(Self::Hello {
+                client_label: obj
+                    .remove("client_label")
+                    .and_then(|v| match v {
+                        serde_json::Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .context("missing client_label")?,
+                policy: serde_json::from_value(
+                    obj.remove("policy").context("missing policy")?,
+                )?,
+            }),
+            "request" => Ok(Self::Request {
+                seq: obj
+                    .remove("seq")
+                    .and_then(|v| v.as_u64())
+                    .context("missing seq")?,
+                request: serde_json::from_value(
+                    obj.remove("request").context("missing request")?,
+                )?,
+            }),
+            "cancel" => Ok(Self::Cancel {
+                seq: obj
+                    .remove("seq")
+                    .and_then(|v| v.as_u64())
+                    .context("missing seq")?,
+            }),
+            "goodbye" => Ok(Self::Goodbye),
+            _ => bail!("unknown client frame kind"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ServerFrame {
     Welcome {
@@ -73,6 +120,69 @@ enum ServerFrame {
     Rejected {
         reason: String,
     },
+}
+
+impl ServerFrame {
+    fn from_json_slice(bytes: &[u8]) -> Result<Self> {
+        let mut obj = match serde_json::from_slice::<serde_json::Value>(bytes)? {
+            serde_json::Value::Object(map) => map,
+            _ => bail!("invalid bridge server frame"),
+        };
+        let kind = obj
+            .remove("kind")
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .context("missing server frame kind")?;
+        match kind.as_str() {
+            "welcome" => Ok(Self::Welcome {
+                server_pid: u32::try_from(
+                    obj.remove("server_pid")
+                        .and_then(|v| v.as_u64())
+                        .context("missing server_pid")?,
+                )?,
+                account_ready: obj
+                    .remove("account_ready")
+                    .and_then(|v| v.as_bool())
+                    .context("missing account_ready")?,
+            }),
+            "response" => Ok(Self::Response {
+                seq: obj
+                    .remove("seq")
+                    .and_then(|v| v.as_u64())
+                    .context("missing seq")?,
+                response: match obj.remove("response") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => Some(serde_json::from_value(v)?),
+                },
+            }),
+            "progress" => Ok(Self::Progress {
+                seq: obj
+                    .remove("seq")
+                    .and_then(|v| v.as_u64())
+                    .context("missing seq")?,
+                notification: serde_json::from_value(
+                    obj.remove("notification").context("missing notification")?,
+                )?,
+            }),
+            "notification" => Ok(Self::Notification {
+                notification: serde_json::from_value(
+                    obj.remove("notification").context("missing notification")?,
+                )?,
+            }),
+            "rejected" => Ok(Self::Rejected {
+                reason: obj
+                    .remove("reason")
+                    .and_then(|v| match v {
+                        serde_json::Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .context("missing reason")?,
+            }),
+            _ => bail!("unknown server frame kind"),
+        }
+    }
 }
 
 pub fn current_user_sid() -> Result<String> {
@@ -235,7 +345,7 @@ fn serve_bridge_connection(
 
     // Expect Hello frame first.
     let hello_raw = pipe.receive_raw(Duration::from_secs(5), alive)?;
-    let (client_label, client_policy) = match serde_json::from_slice::<ClientFrame>(&hello_raw) {
+    let (client_label, client_policy) = match ClientFrame::from_json_slice(&hello_raw) {
         Ok(ClientFrame::Hello {
             client_label,
             policy,
@@ -305,7 +415,7 @@ fn serve_bridge_connection(
             }
             if pipe.available()? {
                 let raw = pipe.receive_raw(BRIDGE_IO_TIMEOUT, alive)?;
-                let frame: ClientFrame = serde_json::from_slice(&raw)?;
+                let frame = ClientFrame::from_json_slice(&raw)?;
                 match frame {
                     ClientFrame::Goodbye => break,
                     ClientFrame::Cancel { seq } => {
@@ -544,7 +654,7 @@ impl BridgeClientDispatcher {
         };
         pipe.send(&hello, || !self.stop.is_cancelled())?;
         let raw = pipe.receive_raw(Duration::from_secs(5), || !self.stop.is_cancelled())?;
-        let server_pid = match serde_json::from_slice::<ServerFrame>(&raw)? {
+        let server_pid = match ServerFrame::from_json_slice(&raw)? {
             ServerFrame::Welcome { server_pid, .. } => server_pid,
             ServerFrame::Rejected { reason } => return Ok(DialOutcome::Rejected(reason)),
             _ => bail!("控制中心 MCP 桥接握手响应无效"),
@@ -584,7 +694,7 @@ impl BridgeClientDispatcher {
                     }
                     match pipe.available() {
                         Ok(true) => match pipe.receive_raw(BRIDGE_IO_TIMEOUT, alive) {
-                            Ok(raw) => match serde_json::from_slice::<ServerFrame>(&raw) {
+                            Ok(raw) => match ServerFrame::from_json_slice(&raw) {
                                 Ok(ServerFrame::Response { seq, response }) => {
                                     if let Some((tx, _)) = pump_pending
                                         .lock()

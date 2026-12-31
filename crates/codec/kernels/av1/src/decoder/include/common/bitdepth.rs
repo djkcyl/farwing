@@ -269,6 +269,7 @@ impl BitDepth for BitDepth8 {
     const PREP_BIAS: i16 = 0;
 }
 
+#[cfg_attr(not(feature = "bitdepth_16"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub struct BitDepth16;
 
@@ -326,6 +327,7 @@ impl Display for DisplayPixel8 {
     }
 }
 
+#[cfg_attr(not(feature = "bitdepth_16"), allow(dead_code))]
 pub struct DisplayPixel16(<BitDepth16 as BitDepth>::Pixel);
 
 impl Display for DisplayPixel16 {

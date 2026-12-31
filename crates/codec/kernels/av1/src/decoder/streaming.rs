@@ -11,8 +11,10 @@ pub enum PackError {
 #[derive(Clone, Copy, Debug)]
 pub enum PixelFormat {
     Nv12,
+    #[cfg(feature = "bitdepth_16")]
     P010,
     Ayuv,
+    #[cfg(feature = "bitdepth_16")]
     Y410,
 }
 pub struct PackedPicture {
@@ -37,7 +39,8 @@ pub fn pack_picture(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, P
         PixelLayout::I444 => false,
         _ => return Err(PackError::Unsupported),
     };
-    if !matches!(depth, 8 | 10) {
+    let supported_depth = depth == 8 || (cfg!(feature = "bitdepth_16") && depth == 10);
+    if !supported_depth {
         return Err(PackError::Unsupported);
     }
     let (w, h) = (p.width() as usize, p.height() as usize);
@@ -99,6 +102,7 @@ pub fn pack_picture(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, P
                 }
             }
         }
+        #[cfg(feature = "bitdepth_16")]
         (true, 10) => {
             for y in 0..ch {
                 if cancel.load(Ordering::Acquire) {
@@ -136,6 +140,7 @@ pub fn pack_picture(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, P
                 }
             }
         }
+        #[cfg(feature = "bitdepth_16")]
         (false, 10) => {
             for y in 0..h {
                 if cancel.load(Ordering::Acquire) {
@@ -163,9 +168,12 @@ pub fn pack_picture(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, P
         coded_height: ch as u32,
         format: match (half, depth) {
             (true, 8) => PixelFormat::Nv12,
+            #[cfg(feature = "bitdepth_16")]
             (true, _) => PixelFormat::P010,
             (false, 8) => PixelFormat::Ayuv,
+            #[cfg(feature = "bitdepth_16")]
             (false, _) => PixelFormat::Y410,
+            _ => unreachable!(),
         },
         data,
     })
@@ -209,6 +217,7 @@ unsafe fn pack_nv12_uv_avx2(u: *const u8, v: *const u8, out: *mut u8, n: usize) 
     i
 }
 
+#[cfg(feature = "bitdepth_16")]
 #[inline]
 unsafe fn pack_p010_y_row(source: &[u8], out: *mut u8, w: usize, cw: usize, use_avx2: bool) {
     let mut i = 0usize;
@@ -236,7 +245,7 @@ unsafe fn pack_p010_y_row(source: &[u8], out: *mut u8, w: usize, cw: usize, use_
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "bitdepth_16", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_p010_y_avx2(src: *const u8, out: *mut u8, w: usize) -> usize {
     use std::arch::x86_64::*;
@@ -252,6 +261,7 @@ unsafe fn pack_p010_y_avx2(src: *const u8, out: *mut u8, w: usize) -> usize {
     i
 }
 
+#[cfg(feature = "bitdepth_16")]
 #[inline]
 unsafe fn pack_p010_uv_row(u: &[u8], v: &[u8], out: *mut u8, use_avx2: bool) {
     let n = (u.len().min(v.len())) / 2;
@@ -273,7 +283,7 @@ unsafe fn pack_p010_uv_row(u: &[u8], v: &[u8], out: *mut u8, use_avx2: bool) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "bitdepth_16", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_p010_uv_avx2(u: *const u8, v: *const u8, out: *mut u8, n: usize) -> usize {
     use std::arch::x86_64::*;
@@ -353,6 +363,7 @@ unsafe fn pack_ayuv_avx2(
     i
 }
 
+#[cfg(feature = "bitdepth_16")]
 #[inline]
 unsafe fn pack_y410_row(yy: &[u8], u: &[u8], v: &[u8], out: *mut u8, use_avx2: bool) {
     let n = (yy.len().min(u.len()).min(v.len())) / 2;
@@ -373,7 +384,7 @@ unsafe fn pack_y410_row(yy: &[u8], u: &[u8], v: &[u8], out: *mut u8, use_avx2: b
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "bitdepth_16", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_y410_avx2(
     yy: *const u8,
@@ -431,41 +442,44 @@ mod tests {
         assert_eq!(s_ayuv, a_ayuv);
 
         // 10-bit inputs
-        let mk10 = |mul: usize| -> Vec<u8> {
-            (0..w)
-                .flat_map(|i| (((i * mul + 17) & 0x3ff) as u16).to_le_bytes())
-                .collect()
-        };
-        let y10 = mk10(19);
-        let u10 = mk10(23);
-        let v10 = mk10(29);
+        #[cfg(feature = "bitdepth_16")]
+        {
+            let mk10 = |mul: usize| -> Vec<u8> {
+                (0..w)
+                    .flat_map(|i| (((i * mul + 17) & 0x3ff) as u16).to_le_bytes())
+                    .collect()
+            };
+            let y10 = mk10(19);
+            let u10 = mk10(23);
+            let v10 = mk10(29);
 
-        // P010 Y (including odd width padding)
-        let cw = w.div_ceil(2) * 2;
-        let mut s_p010y = vec![0u8; cw * 2];
-        let mut a_p010y = vec![0u8; cw * 2];
-        unsafe {
-            pack_p010_y_row(&y10, s_p010y.as_mut_ptr(), w, cw, false);
-            pack_p010_y_row(&y10, a_p010y.as_mut_ptr(), w, cw, true);
-        }
-        assert_eq!(s_p010y, a_p010y);
+            // P010 Y (including odd width padding)
+            let cw = w.div_ceil(2) * 2;
+            let mut s_p010y = vec![0u8; cw * 2];
+            let mut a_p010y = vec![0u8; cw * 2];
+            unsafe {
+                pack_p010_y_row(&y10, s_p010y.as_mut_ptr(), w, cw, false);
+                pack_p010_y_row(&y10, a_p010y.as_mut_ptr(), w, cw, true);
+            }
+            assert_eq!(s_p010y, a_p010y);
 
-        // P010 UV
-        let mut s_p010uv = vec![0u8; w * 4];
-        let mut a_p010uv = vec![0u8; w * 4];
-        unsafe {
-            pack_p010_uv_row(&u10, &v10, s_p010uv.as_mut_ptr(), false);
-            pack_p010_uv_row(&u10, &v10, a_p010uv.as_mut_ptr(), true);
-        }
-        assert_eq!(s_p010uv, a_p010uv);
+            // P010 UV
+            let mut s_p010uv = vec![0u8; w * 4];
+            let mut a_p010uv = vec![0u8; w * 4];
+            unsafe {
+                pack_p010_uv_row(&u10, &v10, s_p010uv.as_mut_ptr(), false);
+                pack_p010_uv_row(&u10, &v10, a_p010uv.as_mut_ptr(), true);
+            }
+            assert_eq!(s_p010uv, a_p010uv);
 
-        // Y410
-        let mut s_y410 = vec![0u8; w * 4];
-        let mut a_y410 = vec![0u8; w * 4];
-        unsafe {
-            pack_y410_row(&y10, &u10, &v10, s_y410.as_mut_ptr(), false);
-            pack_y410_row(&y10, &u10, &v10, a_y410.as_mut_ptr(), true);
+            // Y410
+            let mut s_y410 = vec![0u8; w * 4];
+            let mut a_y410 = vec![0u8; w * 4];
+            unsafe {
+                pack_y410_row(&y10, &u10, &v10, s_y410.as_mut_ptr(), false);
+                pack_y410_row(&y10, &u10, &v10, a_y410.as_mut_ptr(), true);
+            }
+            assert_eq!(s_y410, a_y410);
         }
-        assert_eq!(s_y410, a_y410);
     }
 }

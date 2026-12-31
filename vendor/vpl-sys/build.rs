@@ -9,7 +9,8 @@ fn main() {
         .include("dispatcher/libvpl")
         .define("MFX_DEPRECATED_OFF", None)
         .define("NDEBUG", None)
-        .flag_if_supported("/EHsc")
+        .define("_HAS_EXCEPTIONS", "0")
+        .flag_if_supported("/EHs-c-")
         .flag_if_supported("/Gy")
         .flag_if_supported("/Gw")
         .flag_if_supported("/Zc:__cplusplus");
@@ -31,7 +32,6 @@ fn main() {
         "mfx_dispatcher_vpl_log.cpp",
         "mfx_dispatcher_vpl_msdk.cpp",
         "mfx_config_interface/mfx_config_interface.cpp",
-        "mfx_config_interface/mfx_config_interface_string_api.cpp",
     ] {
         cpp.file(format!("dispatcher/libvpl/src/{source}"));
     }

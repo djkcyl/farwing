@@ -88,7 +88,7 @@ impl Session {
             if unit.kind == 1 {
                 let s = openuuyc_av1::bitstream::Sequence::parse(unit)
                     .map_err(|_| Error::NeedKeyframe)?;
-                if !matches!(s.depth, 8 | 10)
+                if s.depth != 8
                     || !matches!(
                         s.chroma,
                         openuuyc_av1::bitstream::Chroma::Yuv420
@@ -176,9 +176,7 @@ fn pack(p: &Picture, token: i64, cancel: &AtomicBool) -> Result<Frame, Error> {
         coded_height: picture.coded_height,
         format: match picture.format {
             PackedFormat::Nv12 => PixelFormat::Nv12,
-            PackedFormat::P010 => PixelFormat::P010,
             PackedFormat::Ayuv => PixelFormat::Ayuv,
-            PackedFormat::Y410 => PixelFormat::Y410,
         },
         data: Bytes::from(picture.data),
     })

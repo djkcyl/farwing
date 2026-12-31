@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use bytes::Bytes;
 pub(crate) use controller::{Controller, Phase, Snapshot};
 pub(crate) use host::{Binding as HostBinding, bind as bind_host};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::RTCDataChannel;
@@ -22,7 +22,7 @@ pub(crate) fn is_packet(data: &[u8]) -> bool {
 const CHUNK: usize = 32 * 1024;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 type Id = [u8; 16];
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Message {
     Hello {
@@ -45,6 +45,62 @@ enum Message {
         message: String,
     },
 }
+
+impl Message {
+    fn from_json_slice(bytes: &[u8]) -> Result<Self> {
+        let mut obj = match serde_json::from_slice::<serde_json::Value>(bytes)? {
+            serde_json::Value::Object(map) => map,
+            _ => anyhow::bail!("无效诊断消息"),
+        };
+        let kind = obj
+            .remove("type")
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("诊断消息缺少 type"))?;
+        let take_u64 = |m: &mut serde_json::Map<String, serde_json::Value>, k: &str| {
+            m.remove(k)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("诊断消息缺少 {k}"))
+        };
+        let take_str = |m: &mut serde_json::Map<String, serde_json::Value>, k: &str| {
+            m.remove(k)
+                .and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("诊断消息缺少 {k}"))
+        };
+        match kind.as_str() {
+            "hello" => Ok(Self::Hello {
+                allowed: obj
+                    .remove("allowed")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| anyhow::anyhow!("诊断消息缺少 allowed"))?,
+            }),
+            "request" => Ok(Self::Request),
+            "progress" => Ok(Self::Progress(serde_json::from_value(
+                serde_json::Value::Object(obj),
+            )?)),
+            "begin" => Ok(Self::Begin {
+                size: take_u64(&mut obj, "size")?,
+                sha256: take_str(&mut obj, "sha256")?,
+                logs: usize::try_from(take_u64(&mut obj, "logs")?)?,
+                warnings: usize::try_from(take_u64(&mut obj, "warnings")?)?,
+            }),
+            "ack" => Ok(Self::Ack {
+                offset: take_u64(&mut obj, "offset")?,
+            }),
+            "finish" => Ok(Self::Finish),
+            "cancel" => Ok(Self::Cancel),
+            "error" => Ok(Self::Error {
+                message: take_str(&mut obj, "message")?,
+            }),
+            _ => anyhow::bail!("未知诊断消息类型"),
+        }
+    }
+}
 enum Packet {
     Control(Id, Message),
     Data(Id, u64, Vec<u8>),
@@ -56,7 +112,7 @@ fn decode(data: &[u8]) -> Result<Packet> {
     );
     let id = data[8..24].try_into().unwrap();
     match data[24] {
-        0 => Ok(Packet::Control(id, serde_json::from_slice(&data[25..])?)),
+        0 => Ok(Packet::Control(id, Message::from_json_slice(&data[25..])?)),
         1 => {
             ensure!(
                 data.len() > 33 && data.len() <= CHUNK + 33,

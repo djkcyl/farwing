@@ -21,6 +21,7 @@ struct ComGuard {
 }
 impl ComGuard {
     fn init() -> Self {
+        crate::platform::windows::pin_mta();
         let should_uninit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         Self { should_uninit }
     }
@@ -191,11 +192,9 @@ pub(crate) async fn handle_ocr(
             scale = (w.max(h) as f64) / (max_dim as f64);
             let nw = ((w as f64 / scale).round() as u32).max(1);
             let nh = ((h as f64 / scale).round() as u32).max(1);
-            let img = image::RgbaImage::from_raw(w, h, buf)
+            let img = crate::platform::image_codec::RgbaImage::from_raw(w, h, buf)
                 .ok_or_else(|| anyhow!("OCR 图像缓冲无效"))?;
-            let resized =
-                image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
-            buf = resized.into_raw();
+            buf = img.resize_bilinear(nw, nh).into_raw();
             w = nw;
             h = nh;
         }

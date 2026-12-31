@@ -59,6 +59,79 @@ fn sync_tray(tray: Option<&super::tray::Tray>, controlled: bool) {
     }
 }
 
+/// Syncs Win32 clipboard text into `egui_winit`'s internal fallback buffer right
+/// before paste key events so `egui-winit` needs neither `arboard` nor `image`.
+pub(crate) fn on_egui_window_event(
+    state: &mut egui_winit::State,
+    window: &Window,
+    event: &WindowEvent,
+) -> egui_winit::EventResponse {
+    if let WindowEvent::KeyboardInput { event: key, .. } = event
+        && key.state == winit::event::ElementState::Pressed
+        && matches!(
+            key.physical_key,
+            winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyV
+                    | winit::keyboard::KeyCode::Insert
+                    | winit::keyboard::KeyCode::Paste
+            )
+        )
+        && let Ok(text) = crate::mcp::input_guard::get_local_clipboard_text()
+    {
+        state.set_clipboard_text(text);
+    }
+    state.on_window_event(window, event)
+}
+
+/// Handles `CopyText` and `OpenUrl` via native Win32 clipboard / `ShellExecuteW`
+/// before forwarding the remaining platform output to `egui_winit`.
+pub(crate) fn handle_egui_platform_output(
+    state: &mut egui_winit::State,
+    window: &Window,
+    mut platform: egui::PlatformOutput,
+) {
+    platform.commands.retain(|command| match command {
+        egui::OutputCommand::CopyText(text) => {
+            if let Err(error) = crate::mcp::input_guard::set_local_clipboard_text(text) {
+                tracing::warn!(%error, "set Windows clipboard text failed");
+            }
+            false
+        }
+        egui::OutputCommand::OpenUrl(open_url) => {
+            open_external_url(&open_url.url);
+            false
+        }
+        _ => true,
+    });
+    state.handle_platform_output(window, platform);
+}
+
+fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:"))
+    {
+        tracing::warn!(url = trimmed, "refused to open non-web URL");
+        return;
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let res = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            tracing::warn!(url = trimmed, code = res.0 as isize, "ShellExecuteW failed");
+        }
+    }
+}
+
 struct Runner {
     root: bool,
     closed: bool,
@@ -328,7 +401,7 @@ impl DesktopWindow {
         // 收进托盘后窗口不再呈现，但这一趟 UI 照跑，角标跟着走。
         sync_tray(self.tray.as_ref(), controlled);
         let (drawing, platform, mut viewports) = egui_directx11::split_output(output);
-        self.input.handle_platform_output(&self.window, platform);
+        handle_egui_platform_output(&mut self.input, &self.window, platform);
         if let Some(root) = viewports.remove(&egui::ViewportId::ROOT) {
             for command in &root.commands {
                 match command {
@@ -354,9 +427,8 @@ impl DesktopWindow {
                 let event = match action {
                     egui_winit::ActionRequested::Cut => Some(egui::Event::Cut),
                     egui_winit::ActionRequested::Copy => Some(egui::Event::Copy),
-                    egui_winit::ActionRequested::Paste => self
-                        .input
-                        .clipboard_text()
+                    egui_winit::ActionRequested::Paste => crate::mcp::input_guard::get_local_clipboard_text()
+                        .ok()
                         .map(|text| text.replace("\r\n", "\n"))
                         .filter(|text| !text.is_empty())
                         .map(egui::Event::Paste),
@@ -428,7 +500,7 @@ impl ApplicationHandler<Event> for Runner {
         let Some(state) = self.state.as_mut().filter(|state| state.window.id() == id) else {
             return;
         };
-        let response = state.input.on_window_event(&state.window, &event);
+        let response = on_egui_window_event(&mut state.input, &state.window, &event);
         let result = match event {
             WindowEvent::Focused(focused) => {
                 if !focused {

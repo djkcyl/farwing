@@ -787,3 +787,238 @@ pub(crate) fn cleanup_update_staging() {
     }
     let _ = std::fs::remove_dir(&root);
 }
+
+fn is_running_as_system() -> bool {
+    static IS_SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_SYSTEM.get_or_init(|| {
+        super::vault::sid(std::process::id()).ok().as_deref() == Some("S-1-5-18")
+    })
+}
+
+fn windows_dir() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+}
+
+fn launch_in_active_user_session(
+    exe: &std::path::Path,
+    args: Option<&str>,
+    prefer_elevated: bool,
+) -> Result<()> {
+    let session = active_session();
+    ensure!(session != u32::MAX, "当前没有可用的Windows会话");
+    let exe_str = exe
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("系统程序路径无效"))?;
+    ensure!(!exe_str.contains('"'), "系统程序路径无效");
+
+    privilege(w!("SeTcbPrivilege"))?;
+    privilege(w!("SeAssignPrimaryTokenPrivilege"))?;
+    privilege(w!("SeIncreaseQuotaPrivilege"))?;
+
+    let primary = if prefer_elevated {
+        match query_elevated_primary_token(session) {
+            Ok(token) => token,
+            Err(_) => {
+                let mut raw = HANDLE::default();
+                unsafe {
+                    WTSQueryUserToken(session, &mut raw)?;
+                }
+                Handle(raw)
+            }
+        }
+    } else {
+        let mut raw = HANDLE::default();
+        unsafe {
+            WTSQueryUserToken(session, &mut raw)?;
+        }
+        Handle(raw)
+    };
+
+    struct Environment(*mut std::ffi::c_void);
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = windows::Win32::System::Environment::DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+    let mut environment = Environment(std::ptr::null_mut());
+    unsafe {
+        let _ = windows::Win32::System::Environment::CreateEnvironmentBlock(
+            &mut environment.0,
+            Some(primary.0),
+            false,
+        );
+    }
+
+    let path: Vec<u16> = exe_str.encode_utf16().chain(Some(0)).collect();
+    let command_text = match args {
+        Some(args) if !args.is_empty() => format!("\"{exe_str}\" {args}"),
+        _ => format!("\"{exe_str}\""),
+    };
+    let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0 as u16,
+        ..Default::default()
+    };
+    let base_flags = if environment.0.is_null() {
+        PROCESS_CREATION_FLAGS(0)
+    } else {
+        CREATE_UNICODE_ENVIRONMENT
+    };
+    let try_spawn = |flags: PROCESS_CREATION_FLAGS| -> windows::core::Result<()> {
+        let mut command: Vec<u16> = command_text.encode_utf16().chain(Some(0)).collect();
+        let mut info = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessAsUserW(
+                Some(primary.0),
+                PCWSTR(path.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                (!environment.0.is_null()).then_some(environment.0.cast_const()),
+                None,
+                &startup,
+                &mut info,
+            )?;
+        }
+        let _process = Handle(info.hProcess);
+        let _thread = Handle(info.hThread);
+        Ok(())
+    };
+    match try_spawn(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            try_spawn(base_flags)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn shell_open_portable(exe: &std::path::Path, args: Option<&str>) -> Result<()> {
+    use windows::Win32::{
+        System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        },
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+    let exe_str = exe
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("系统程序路径无效"))?;
+    let file_w: Vec<u16> = exe_str.encode_utf16().chain(Some(0)).collect();
+    let args_w: Option<Vec<u16>> = args.map(|a| a.encode_utf16().chain(Some(0)).collect());
+    let com_ok =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(file_w.as_ptr()),
+            args_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+    let code = result.0 as isize;
+    ensure!(code > 32, "ShellExecuteW 启动失败 (code={code})");
+    Ok(())
+}
+
+/// Official `SimpleAction` `2` (`ACTION_TYPE_SHOW_DESKTOP`):
+/// toggles desktop via Explorer's native Show Desktop shell CLSID.
+pub(crate) fn show_desktop() -> Result<()> {
+    const CLSID_SHOW_DESKTOP: &str = "shell:::{3080F90D-D7AD-11D9-BD98-0000947B0257}";
+    let explorer = windows_dir().join("explorer.exe");
+    if is_running_as_system() {
+        launch_in_active_user_session(&explorer, Some(CLSID_SHOW_DESKTOP), false)
+    } else {
+        std::process::Command::new(&explorer)
+            .arg(CLSID_SHOW_DESKTOP)
+            .spawn()?;
+        Ok(())
+    }
+}
+
+/// Official `SimpleAction` `3` (`ACTION_TYPE_SHOW_WINDOWS`):
+/// opens Windows Task View via Explorer's native Window Switcher shell CLSID.
+pub(crate) fn show_task_view() -> Result<()> {
+    const CLSID_TASK_VIEW: &str = "shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}";
+    let explorer = windows_dir().join("explorer.exe");
+    if is_running_as_system() {
+        launch_in_active_user_session(&explorer, Some(CLSID_TASK_VIEW), false)
+    } else {
+        std::process::Command::new(&explorer)
+            .arg(CLSID_TASK_VIEW)
+            .spawn()?;
+        Ok(())
+    }
+}
+
+/// Official `SimpleAction` `13` (`ACTION_TYPE_SHOW_TASKMGR`):
+/// launches Task Manager in the active interactive user session.
+pub(crate) fn show_task_manager() -> Result<()> {
+    let taskmgr = windows_dir().join("System32").join("taskmgr.exe");
+    if is_running_as_system() {
+        launch_in_active_user_session(&taskmgr, None, true)
+    } else {
+        shell_open_portable(&taskmgr, None)
+    }
+}
+
+/// Official `SimpleAction` `10` (`ACTION_TYPE_LOCK_SYSTEM`) and disconnect auto-lock:
+/// locks the active interactive user session in both portable and SYSTEM service modes.
+pub(crate) fn lock_workstation() -> Result<()> {
+    use windows::Win32::System::Shutdown::LockWorkStation;
+    if !is_running_as_system() {
+        unsafe {
+            LockWorkStation()?;
+        }
+        return Ok(());
+    }
+    let session_id = active_session();
+    ensure!(session_id != u32::MAX, "当前没有可用的Windows会话");
+    let current_session = session(std::process::id()).ok();
+    if current_session == Some(session_id) && current_session != Some(0) {
+        let _ = privilege(w!("SeTcbPrivilege"));
+        let mut raw = HANDLE::default();
+        if unsafe { WTSQueryUserToken(session_id, &mut raw) }.is_ok() {
+            let token = Handle(raw);
+            struct RevertGuard;
+            impl Drop for RevertGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = RevertToSelf();
+                    }
+                }
+            }
+            if unsafe { ImpersonateLoggedOnUser(token.0) }.is_ok() {
+                let _guard = RevertGuard;
+                if unsafe { LockWorkStation() }.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        if unsafe { LockWorkStation() }.is_ok() {
+            return Ok(());
+        }
+    }
+    let rundll32 = windows_dir().join("System32").join("rundll32.exe");
+    launch_in_active_user_session(&rundll32, Some("user32.dll,LockWorkStation"), false)
+}

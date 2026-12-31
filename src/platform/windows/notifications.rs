@@ -109,6 +109,7 @@ pub(crate) struct Native {
 }
 impl Native {
     pub fn new() -> Result<Self> {
+        super::pin_mta();
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED)?;
         }

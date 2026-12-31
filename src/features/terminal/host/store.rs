@@ -1,4 +1,4 @@
-//! Persistent multi-session terminal registry with `vt100` screen replay.
+//! Persistent multi-session terminal registry with `alacritty_terminal` screen replay.
 //!
 //! Sessions live in a process-global `Store` (inside the GUI process in portable
 //! mode, or inside `user_backend` in installed SYSTEM service mode) so detached
@@ -10,9 +10,15 @@ use crate::features::terminal::protocol::{
     DEFAULT_COLS, DEFAULT_ROWS, MAX_SESSIONS, NativeSessionMeta, SessionSummary, ShellOption,
     clamp_grid, normalize_session_name,
 };
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::num::NonZeroU16;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::mpsc;
@@ -20,8 +26,180 @@ use tokio::sync::mpsc;
 const REPLAY_SCROLLBACK: usize = 2000;
 const RAW_HISTORY_CAP: usize = 512 * 1024;
 
-fn nz(v: u16) -> NonZeroU16 {
-    NonZeroU16::new(v.max(1)).expect("non-zero u16")
+#[derive(Clone, Copy)]
+struct ReplaySize {
+    columns: usize,
+    screen_lines: usize,
+}
+
+impl Dimensions for ReplaySize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines
+    }
+    fn screen_lines(&self) -> usize {
+        self.screen_lines
+    }
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+struct ScreenParser {
+    term: Term<VoidListener>,
+    processor: Processor,
+}
+
+impl ScreenParser {
+    fn new(rows: u16, cols: u16) -> Self {
+        let mut config = Config::default();
+        config.scrolling_history = REPLAY_SCROLLBACK;
+        let size = ReplaySize {
+            columns: usize::from(cols.max(1)),
+            screen_lines: usize::from(rows.max(1)),
+        };
+        Self {
+            term: Term::new(config, &size, VoidListener),
+            processor: Processor::new(),
+        }
+    }
+
+    fn process(&mut self, bytes: &[u8]) {
+        self.processor.advance(&mut self.term, bytes);
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.term.resize(ReplaySize {
+            columns: usize::from(cols.max(1)),
+            screen_lines: usize::from(rows.max(1)),
+        });
+    }
+
+    fn format_state(&self) -> Vec<u8> {
+        let grid = self.term.grid();
+        let rows = grid.screen_lines();
+        let cols = grid.columns();
+        let mut out = String::with_capacity(rows * cols.min(128) + 64);
+        out.push_str("\x1b[!p\x1b[2J\x1b[H");
+        let default_style = (
+            Color::Named(NamedColor::Foreground),
+            Color::Named(NamedColor::Background),
+            Flags::empty(),
+        );
+        let mut cur_style = default_style;
+        let sgr_mask = Flags::BOLD
+            | Flags::DIM
+            | Flags::ITALIC
+            | Flags::UNDERLINE
+            | Flags::INVERSE
+            | Flags::STRIKEOUT;
+
+        for row in 0..rows {
+            let line = &grid[Line(row as i32)];
+            let mut last_non_empty = 0usize;
+            for col in 0..cols {
+                let cell = &line[Column(col)];
+                let flags = cell.flags & sgr_mask;
+                let has_content = cell.c != ' '
+                    || cell.zerowidth().is_some_and(|z| !z.is_empty())
+                    || cell.bg != Color::Named(NamedColor::Background)
+                    || flags.intersects(Flags::INVERSE | Flags::UNDERLINE | Flags::STRIKEOUT);
+                if has_content {
+                    last_non_empty = col + 1;
+                }
+            }
+            for col in 0..last_non_empty {
+                let cell = &line[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let style = (cell.fg, cell.bg, cell.flags & sgr_mask);
+                if style != cur_style {
+                    write_sgr(&mut out, style.0, style.1, style.2);
+                    cur_style = style;
+                }
+                out.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    for &ch in extra {
+                        out.push(ch);
+                    }
+                }
+            }
+            if row + 1 < rows {
+                if cur_style != default_style {
+                    out.push_str("\x1b[0m");
+                    cur_style = default_style;
+                }
+                out.push_str("\r\n");
+            }
+        }
+        if cur_style != default_style {
+            out.push_str("\x1b[0m");
+        }
+        let cursor = grid.cursor.point;
+        let _ = write!(
+            out,
+            "\x1b[{};{}H",
+            (cursor.line.0.max(0) as usize) + 1,
+            cursor.column.0 + 1
+        );
+        if !self.term.mode().contains(TermMode::SHOW_CURSOR) {
+            out.push_str("\x1b[?25l");
+        }
+        out.into_bytes()
+    }
+}
+
+fn write_sgr(out: &mut String, fg: Color, bg: Color, flags: Flags) {
+    out.push_str("\x1b[0");
+    if flags.contains(Flags::BOLD) {
+        out.push_str(";1");
+    }
+    if flags.contains(Flags::DIM) {
+        out.push_str(";2");
+    }
+    if flags.contains(Flags::ITALIC) {
+        out.push_str(";3");
+    }
+    if flags.contains(Flags::UNDERLINE) {
+        out.push_str(";4");
+    }
+    if flags.contains(Flags::INVERSE) {
+        out.push_str(";7");
+    }
+    if flags.contains(Flags::STRIKEOUT) {
+        out.push_str(";9");
+    }
+    write_sgr_color(out, fg, true);
+    write_sgr_color(out, bg, false);
+    out.push('m');
+}
+
+fn write_sgr_color(out: &mut String, color: Color, is_fg: bool) {
+    match color {
+        Color::Named(NamedColor::Foreground) if is_fg => {}
+        Color::Named(NamedColor::Background) if !is_fg => {}
+        Color::Named(named) => {
+            let idx = named as u8;
+            if idx < 8 {
+                let _ = write!(out, ";{}", (if is_fg { 30 } else { 40 }) + idx);
+            } else if idx < 16 {
+                let _ = write!(out, ";{}", (if is_fg { 90 } else { 100 }) + (idx - 8));
+            }
+        }
+        Color::Indexed(idx) => {
+            let _ = write!(out, ";{};5;{idx}", if is_fg { 38 } else { 48 });
+        }
+        Color::Spec(rgb) => {
+            let _ = write!(
+                out,
+                ";{};2;{};{};{}",
+                if is_fg { 38 } else { 48 },
+                rgb.r,
+                rgb.g,
+                rgb.b
+            );
+        }
+    }
 }
 
 pub(crate) mod b64_bytes {
@@ -86,7 +264,7 @@ struct SessionEntry {
     state: SessionState,
     cols: u16,
     rows: u16,
-    parser: vt100::Parser,
+    parser: ScreenParser,
     raw_history: VecDeque<u8>,
     history_wrapped: bool,
     attached_client: Option<u64>,
@@ -294,7 +472,7 @@ impl Store {
                         if entry.cols != cols || entry.rows != rows {
                             entry.cols = cols;
                             entry.rows = rows;
-                            entry.parser.screen_mut().set_size(nz(rows), nz(cols));
+                            entry.parser.resize(rows, cols);
                             if let Some(pty) = &entry.pty {
                                 let _ = pty.resize(cols, rows);
                             }
@@ -302,7 +480,7 @@ impl Store {
                         let replay = if native_replay {
                             entry.build_native_replay()
                         } else {
-                            entry.parser.screen().state_formatted().into_bytes()
+                            entry.parser.format_state()
                         };
                         return OpenResult {
                             session_id: entry.id,
@@ -375,7 +553,7 @@ impl Store {
                 entry.cols = cols;
                 entry.rows = rows;
                 entry.last_active_ms = now_ms;
-                entry.parser = vt100::Parser::new(nz(rows), nz(cols), REPLAY_SCROLLBACK);
+                entry.parser = ScreenParser::new(rows, cols);
                 entry.raw_history.clear();
                 entry.history_wrapped = false;
                 entry.attached_client = Some(client_id);
@@ -459,7 +637,7 @@ impl Store {
                     state: SessionState::Running,
                     cols,
                     rows,
-                    parser: vt100::Parser::new(nz(rows), nz(cols), REPLAY_SCROLLBACK),
+                    parser: ScreenParser::new(rows, cols),
                     raw_history: VecDeque::new(),
                     history_wrapped: false,
                     attached_client: Some(client_id),
@@ -536,7 +714,7 @@ impl Store {
             };
             entry.cols = cols;
             entry.rows = rows;
-            entry.parser.screen_mut().set_size(nz(rows), nz(cols));
+            entry.parser.resize(rows, cols);
             entry.last_active_ms = chrono::Utc::now().timestamp_millis();
             entry.pty.clone()
         };
@@ -834,4 +1012,27 @@ fn broadcast_changed(inner: &mut Inner) {
     inner
         .clients
         .retain(|_, tx| tx.send(StoreEvent::SessionsChanged).is_ok());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_parser_replays_text_sgr_and_cursor() {
+        let mut parser = ScreenParser::new(10, 40);
+        parser.process(b"\x1b[1;32mhello\x1b[0m\r\nworld");
+        let replay = String::from_utf8(parser.format_state()).expect("utf8 replay");
+        assert!(replay.contains("hello"), "replay missing hello: {replay:?}");
+        assert!(replay.contains("world"), "replay missing world: {replay:?}");
+        // Cursor should end at row 2, col 6 (1-based) after "world".
+        assert!(
+            replay.contains("\x1b[2;6H"),
+            "replay missing cursor move: {replay:?}"
+        );
+        // Resize should not panic and should preserve replay formatting.
+        parser.resize(12, 50);
+        let resized_replay = String::from_utf8(parser.format_state()).expect("utf8 replay");
+        assert!(resized_replay.contains("hello"));
+    }
 }

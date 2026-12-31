@@ -496,14 +496,8 @@ fn apply_disconnect_controls(restore_mute: Option<bool>, should_lock: bool) {
         }
     }
     if should_lock {
-        if crate::platform::windows::host_service::process::session(std::process::id()).ok()
-            == Some(0)
-        {
-            tracing::warn!("skipping LockWorkStation in Session 0 (no interactive desktop)");
-            return;
-        }
         tracing::info!("host locking workstation after remote session disconnect");
-        if let Err(error) = unsafe { windows::Win32::System::Shutdown::LockWorkStation() } {
+        if let Err(error) = crate::platform::windows::host_service::process::lock_workstation() {
             tracing::warn!(%error, "LockWorkStation on disconnect failed");
         }
     }

@@ -67,7 +67,7 @@ pub(crate) enum Event {
         points: Vec<Point>,
     },
 }
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Command {
     Desktop,
     TaskView,
