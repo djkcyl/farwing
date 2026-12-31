@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use farwing_client_core::diagnostics::bundle::{ARCHIVE_LIMIT, Progress, Step};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
@@ -155,12 +155,6 @@ pub(super) fn export(
     redactor.json(&mut input.summary);
     let output = snapshot.diagnostics_directory()?;
     fs::create_dir_all(&output)?;
-    #[cfg(unix)]
-    ensure!(
-        fs::symlink_metadata(&output)?.is_dir(),
-        "{}",
-        crate::i18n::t().session.diag_output_folder_invalid
-    );
     let name = format!(
         "Farwing-diagnostics-{}-{}.zip",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
@@ -169,13 +163,7 @@ pub(super) fn export(
     let path = output.join(name);
     let temporary = path.with_extension("zip.partial");
     let result = (|| -> Result<Exported> {
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.write(true).create_new(true).open(&temporary)?;
+        let file = collect::create_archive(&temporary)?;
         struct Partial(PathBuf);
         impl Drop for Partial {
             fn drop(&mut self) {

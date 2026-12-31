@@ -41,6 +41,10 @@ impl Task {
     }
 }
 
+pub(super) fn create_archive(path: &Path) -> Result<fs::File> {
+    Ok(OpenOptions::new().write(true).create_new(true).open(path)?)
+}
+
 fn regular(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)

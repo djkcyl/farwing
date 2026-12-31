@@ -14,7 +14,6 @@ use std::{
 use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 mod files;
-#[cfg(target_os = "linux")]
 pub(crate) use files::managed_name;
 pub use files::{MAX_FILE_MIB, MAX_TOTAL_MIB, RETENTION_DAYS};
 
@@ -372,7 +371,7 @@ pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
         .ok()
         .filter(|stem| {
             stem.ends_with(&format!("-{session}"))
-                && files::managed_name(&format!("{stem}.0000.log"))
+                && managed_name(&format!("{stem}.0000.log"))
         })
         .unwrap_or_else(|| {
             format!(

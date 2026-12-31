@@ -6,9 +6,26 @@ use farwing_client_core::diagnostics::bundle::{Progress, Step};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
     sync::{Mutex, atomic::AtomicBool},
     time::SystemTime,
 };
+
+pub(super) fn create_archive(path: &Path) -> Result<fs::File> {
+    let directory = path
+        .parent()
+        .expect("archive under the diagnostics directory");
+    ensure!(
+        fs::symlink_metadata(directory)?.is_dir(),
+        "{}",
+        crate::i18n::t().session.diag_output_folder_invalid
+    );
+    Ok(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
 
 pub(super) fn collect(
     input: &mut Input,
