@@ -27,7 +27,11 @@ pub(super) fn refusal_text(reason: &str) -> String {
 
 /// Take in the host's display list (a push, or the answer to a request);
 /// an older list than the one in effect is dropped.
-pub(super) fn apply_displays(state: &mut StreamControlState, list: wire::Displays) {
+pub(super) fn apply_displays(
+    handle: &StreamControlHandle,
+    state: &mut StreamControlState,
+    list: wire::Displays,
+) {
     let Some(lost_binding) = state.viewer.apply_displays(list) else {
         return;
     };
@@ -40,7 +44,7 @@ pub(super) fn apply_displays(state: &mut StreamControlState, list: wire::Display
             track = screen.video_track_index, width = screen.width, height = screen.height,
             preferred = ?screen.display.preferred, "remote screen mapping");
     }
-    state.topology.observe(&state.viewer.screens);
+    handle.observe_topology(state);
     state.display_changes.observe(&state.viewer.screens);
     super::settings::refresh_active_screen(state);
 }

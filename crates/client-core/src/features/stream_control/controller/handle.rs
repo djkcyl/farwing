@@ -179,6 +179,8 @@ struct StreamControlState {
     remote_display: Option<RemoteDisplayState>,
     viewer: ViewerControl,
     viewing_enabled: bool,
+    /// A desktop player, not just a data connection or a camera player.
+    desktop_viewing: bool,
     last_applied_sequence: Option<i64>,
     latest_requested_sequence: Option<i64>,
     last_error: Option<String>,
@@ -269,6 +271,7 @@ impl StreamControlHandle {
             remote_display: None,
             viewer: ViewerControl::new(local_hello),
             viewing_enabled: true,
+            desktop_viewing: false,
             last_applied_sequence: None,
             latest_requested_sequence: None,
             last_error: None,

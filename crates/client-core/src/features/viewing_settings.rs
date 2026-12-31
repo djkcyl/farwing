@@ -26,6 +26,10 @@ impl PerformancePanelMode {
 #[serde(default, deny_unknown_fields)]
 pub struct DevicePreferences {
     pub display_aspect: crate::media::geometry::DisplayAspect,
+    /// None: do not remember. Some: the last confirmed super screen choice,
+    /// never the host's layout or the controller's previous screen size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remembered_super_screen: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec: Option<crate::media::CodecPreference>,
     pub clipboard_sync: bool,
@@ -70,6 +74,7 @@ impl Default for DevicePreferences {
     fn default() -> Self {
         Self {
             display_aspect: Default::default(),
+            remembered_super_screen: None,
             codec: None,
             // Clipboard text and files sync both ways unless turned off.
             clipboard_sync: true,
