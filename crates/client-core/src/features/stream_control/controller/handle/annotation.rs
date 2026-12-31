@@ -7,11 +7,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 mod board;
+mod picture;
+mod stamp;
 mod transport;
+pub use picture::PictureSupport;
+pub use stamp::{StampLine, StampProgress, StampSpeed};
 use transport::InFlight;
 
-const MAX_POINTS: usize = 32_768;
-const MAX_STROKES: usize = 1024;
+pub const MAX_POINTS: usize = 32_768;
+pub const MAX_STROKES: usize = 1024;
 const MAX_PENDING: usize = 512;
 const MAX_HISTORY: usize = 32;
 /// How long a request may wait for the host's answer. A lossy path holds
@@ -57,8 +61,11 @@ pub struct Stroke {
 #[derive(Clone)]
 enum Edit {
     Add(Stroke),
+    Stamp(Vec<Stroke>),
     Remove(Stroke),
-    Clear(Vec<Stroke>),
+    AddPicture(ann::Picture),
+    RemovePicture(ann::Picture),
+    Clear(Vec<Stroke>, Vec<ann::Picture>),
 }
 #[derive(Clone, Copy)]
 enum Direction {
@@ -98,6 +105,8 @@ struct LiveShape {
 enum Pending {
     Toggle(bool),
     Stroke(u32),
+    Stamp,
+    Picture,
     Edit,
     Shape,
     Board,
@@ -110,9 +119,11 @@ pub(super) struct Annotation {
     pub(super) enabled: bool,
     pending: HashMap<u32, InFlight>,
     drawing: Option<Drawing>,
+    stamp: Option<stamp::Playback>,
     live_shape: Option<LiveShape>,
     finishing: VecDeque<Stroke>,
     strokes: Vec<Stroke>,
+    pictures: Vec<ann::Picture>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     editing: Option<Editing>,
@@ -130,9 +141,11 @@ impl Default for Annotation {
             enabled: false,
             pending: HashMap::new(),
             drawing: None,
+            stamp: None,
             live_shape: None,
             finishing: VecDeque::new(),
             strokes: Vec::new(),
+            pictures: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             editing: None,
@@ -150,12 +163,14 @@ impl Annotation {
         self.enabled = false;
         self.pending.clear();
         self.drawing = None;
+        self.stamp = None;
         self.live_shape = None;
         self.finishing.clear();
         self.editing = None;
         self.boards.clear();
         self.board_edit = None;
         self.strokes.clear();
+        self.pictures.clear();
         self.undo.clear();
         self.redo.clear();
         self.uncertain = false;
@@ -168,12 +183,14 @@ impl Annotation {
     }
     fn busy(&self) -> bool {
         self.drawing.is_some()
+            || self.stamp.is_some()
             || self.live_shape.is_some()
             || self.editing.is_some()
             || !self.pending.is_empty()
     }
     fn push_history(&mut self, edit: Edit) {
-        if matches!(&edit, Edit::Clear(strokes) if strokes.is_empty()) {
+        if matches!(&edit, Edit::Clear(strokes, pictures) if strokes.is_empty() && pictures.is_empty())
+        {
             return;
         }
         if self.undo.len() == MAX_HISTORY {
@@ -237,6 +254,7 @@ impl Annotation {
         self.generation = self.generation.wrapping_add(1);
         self.pending.clear();
         self.drawing = None;
+        self.stamp = None;
         self.live_shape = None;
         self.finishing.clear();
         self.editing = None;
@@ -252,8 +270,27 @@ impl Annotation {
             (Edit::Add(s), true) | (Edit::Remove(s), false) => {
                 self.strokes.retain(|v| v.id != s.id)
             }
-            (Edit::Clear(_), false) => self.strokes.clear(),
-            (Edit::Clear(strokes), true) => self.strokes = strokes.clone(),
+            (Edit::Stamp(strokes), false) => self.strokes.extend_from_slice(strokes),
+            (Edit::Stamp(strokes), true) => {
+                // Stamp IDs are reserved together, no other tool can interleave.
+                let ids = strokes[0].id..=strokes.last().unwrap().id;
+                self.strokes.retain(|s| !ids.contains(&s.id));
+            }
+            (Edit::AddPicture(p), false) | (Edit::RemovePicture(p), true) => {
+                self.pictures.push(p.clone());
+                self.pictures.sort_by_key(|p| p.id);
+            }
+            (Edit::AddPicture(p), true) | (Edit::RemovePicture(p), false) => {
+                self.pictures.retain(|item| item.id != p.id);
+            }
+            (Edit::Clear(..), false) => {
+                self.strokes.clear();
+                self.pictures.clear();
+            }
+            (Edit::Clear(strokes, pictures), true) => {
+                self.strokes.clone_from(strokes);
+                self.pictures.clone_from(pictures);
+            }
         }
         self.strokes.sort_by_key(|s| s.id);
     }
@@ -281,34 +318,38 @@ impl Annotation {
         match p {
             Pending::Board => board::complete(self),
             Pending::Stroke(_) => self.commit_drawing(),
+            Pending::Stamp => self.commit_stamp(),
             Pending::Shape => self.finish_live_shape(),
-            Pending::Edit => {
-                if let Some(edit) = &mut self.editing {
-                    edit.remaining = edit.remaining.saturating_sub(1);
-                    if edit.remaining == 0 {
-                        let edit = self.editing.take().unwrap();
-                        if edit.clears_boards {
-                            self.boards.clear();
-                        }
-                        self.apply_edit(&edit.edit, matches!(edit.direction, Direction::Undo));
-                        match edit.direction {
-                            Direction::Forward => self.push_history(edit.edit),
-                            Direction::Undo => {
-                                self.undo.pop();
-                                self.redo.push(edit.edit);
-                            }
-                            Direction::Redo => {
-                                self.redo.pop();
-                                self.undo.push(edit.edit);
-                            }
-                        }
-                        self.uncertain = false;
-                        self.error = None;
-                    }
-                }
-            }
+            Pending::Edit | Pending::Picture => self.finish_edit(1),
             Pending::Toggle(..) => unreachable!(),
         }
+    }
+    fn finish_edit(&mut self, count: usize) {
+        let Some(edit) = &mut self.editing else {
+            return;
+        };
+        edit.remaining = edit.remaining.saturating_sub(count);
+        if edit.remaining != 0 {
+            return;
+        }
+        let edit = self.editing.take().unwrap();
+        if edit.clears_boards {
+            self.boards.clear();
+        }
+        self.apply_edit(&edit.edit, matches!(edit.direction, Direction::Undo));
+        match edit.direction {
+            Direction::Forward => self.push_history(edit.edit),
+            Direction::Undo => {
+                self.undo.pop();
+                self.redo.push(edit.edit);
+            }
+            Direction::Redo => {
+                self.redo.pop();
+                self.undo.push(edit.edit);
+            }
+        }
+        self.uncertain = false;
+        self.error = None;
     }
 }
 pub struct Snapshot {
@@ -317,6 +358,8 @@ pub struct Snapshot {
     pub toggling: bool,
     pub busy: bool,
     pub board_busy: bool,
+    pub stamp: Option<StampProgress>,
+    pub pictures: PictureSupport,
     pub can_undo: bool,
     pub can_redo: bool,
     pub uncertain: bool,
@@ -331,6 +374,7 @@ impl StreamControlHandle {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
     pub fn annotation_leave(&self, owner: u64) {
+        self.annotation_stop_stamp(owner);
         self.annotation_shape_end(owner, false);
         self.annotation_finish(owner);
         let mut s = lock(&self.shared);
@@ -350,6 +394,8 @@ impl StreamControlHandle {
             toggling: a.toggling(),
             busy: a.busy(),
             board_busy: a.board_edit.is_some(),
+            stamp: a.stamp.as_ref().map(stamp::Playback::progress),
+            pictures: picture::support(&s),
             can_undo: !a.busy() && !a.uncertain && !a.undo.is_empty(),
             can_redo: !a.busy() && !a.uncertain && !a.redo.is_empty(),
             uncertain: a.uncertain,
@@ -443,6 +489,7 @@ impl StreamControlHandle {
             bail!("{}", t().features.annotation_not_ready);
         }
         if s.annotation.drawing.is_some()
+            || s.annotation.stamp.is_some()
             || s.annotation.live_shape.is_some()
             || s.annotation.editing.is_some()
             || s.annotation.board_edit.is_some()
@@ -454,12 +501,7 @@ impl StreamControlHandle {
         {
             bail!("{}", t().features.annotation_screen_changed);
         }
-        if points.is_empty()
-            || !points.iter().all(|p| p.valid())
-            || !style.width.is_finite()
-            || style.width <= 0.0
-            || style.width > 64.0
-        {
+        if !valid_line(&points, style) {
             bail!("{}", t().features.annotation_invalid_parameters);
         }
         let a = &mut s.annotation;
@@ -659,6 +701,7 @@ impl StreamControlHandle {
         }
         self.flush_annotation(&mut s);
         self.drive_live_shape(&mut s);
+        self.drive_stamp(&mut s);
         self.refresh_board(&mut s);
     }
     pub fn annotation_undo(&self) -> Result<()> {
@@ -708,7 +751,12 @@ impl StreamControlHandle {
         } else {
             s.annotation.strokes.clone()
         };
-        self.edit_annotation(&mut s, Edit::Clear(old), Direction::Forward)
+        let pictures = if s.annotation.uncertain {
+            Vec::new()
+        } else {
+            s.annotation.pictures.clone()
+        };
+        self.edit_annotation(&mut s, Edit::Clear(old, pictures), Direction::Forward)
     }
     fn edit_annotation(
         &self,
@@ -721,36 +769,88 @@ impl StreamControlHandle {
             bail!("{}", t().features.annotation_not_ready);
         }
         let reverse = matches!(direction, Direction::Undo);
-        let clears_boards = matches!(&edit, Edit::Clear(_)) && s.annotation.uncertain;
+        let clears_boards = matches!(&edit, Edit::Clear(..)) && s.annotation.uncertain;
         let put = |stroke: &Stroke| encoded_stroke(stroke, &stroke.points);
-        let op = match (&edit, reverse) {
-            (Edit::Clear(_), false) => Op::Clear(clears_boards),
+        // If this is all the ink, a single Clear(false) keeps the boards
+        // and avoids hundreds of full-screen erases on older hosts.
+        if let (Edit::Stamp(strokes), true) = (&edit, reverse)
+            && (strokes.len() != s.annotation.strokes.len() || !s.annotation.pictures.is_empty())
+        {
+            let remaining = strokes.len();
+            s.annotation.editing = Some(Editing {
+                edit,
+                direction,
+                remaining,
+                clears_boards,
+            });
+            s.annotation.error = None;
+            return self.erase_stamp(s);
+        }
+        let mut operations = Vec::new();
+        match (&edit, reverse) {
+            (Edit::Clear(..), false) | (Edit::Stamp(_), true) => {
+                operations.push(Op::Clear(clears_boards))
+            }
             (Edit::Add(stroke), true) | (Edit::Remove(stroke), false) => {
-                Op::Erase(stroke_id(stroke))
+                operations.push(Op::Erase(stroke_id(stroke)))
             }
-            (Edit::Add(stroke), false) | (Edit::Remove(stroke), true) => Op::Put(put(stroke)),
-            (Edit::Clear(strokes), true) => {
-                if strokes.is_empty() {
-                    return Ok(());
+            (Edit::Add(stroke), false) | (Edit::Remove(stroke), true) => {
+                operations.push(Op::Put(put(stroke)))
+            }
+            (Edit::AddPicture(p), false) | (Edit::RemovePicture(p), true) => {
+                operations.push(Op::Picture(p.clone()))
+            }
+            (Edit::AddPicture(p), true) | (Edit::RemovePicture(p), false) => {
+                operations.push(Op::Erase(ann::StrokeId {
+                    id: p.id,
+                    screen: p.screen,
+                }));
+            }
+            (Edit::Clear(strokes, _), true) | (Edit::Stamp(strokes), false) => {
+                if !strokes.is_empty() {
+                    operations.push(Op::Restore(ann::Strokes {
+                        strokes: strokes.iter().map(put).collect(),
+                    }));
                 }
-                Op::Restore(ann::Strokes {
-                    strokes: strokes.iter().map(put).collect(),
-                })
+                // Keep each image within a separate bounded frame, including
+                // when undoing a clear of mixed ink and photographs.
+                if let Edit::Clear(_, pictures) = &edit {
+                    operations.extend(pictures.iter().cloned().map(Op::Picture));
+                }
             }
-        };
+        }
+        if operations.iter().any(|op| matches!(op, Op::Picture(_)))
+            && picture::support(s) != PictureSupport::Enabled
+        {
+            bail!("{}", t().features.annotation_image_disabled);
+        }
         s.annotation.editing = Some(Editing {
             clears_boards,
             edit,
             direction,
-            remaining: 1,
+            remaining: operations.len(),
         });
         s.annotation.error = None;
-        if let Err(error) = self.send_op(s, op, Pending::Edit) {
-            s.annotation.uncertain(error.to_string());
-            return Err(error);
+        for op in operations {
+            let pending = if matches!(op, Op::Picture(_)) {
+                Pending::Picture
+            } else {
+                Pending::Edit
+            };
+            if let Err(error) = self.send_op(s, op, pending) {
+                s.annotation.uncertain(error.to_string());
+                return Err(error);
+            }
         }
         Ok(())
     }
+}
+fn valid_line(points: &[Point], style: Style) -> bool {
+    !points.is_empty()
+        && points.iter().all(|p| p.valid())
+        && style.width.is_finite()
+        && style.width > 0.0
+        && style.width <= 64.0
 }
 fn annotation_supported(s: &StreamControlState) -> bool {
     s.peer_supports(crate::protocol::peer::feature::ANNOTATION)

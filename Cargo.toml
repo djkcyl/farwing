@@ -1,6 +1,6 @@
 [package]
 name = "farwing"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 description = "Farwing Client — self-hosted remote desktop and streaming"
 license = "AGPL-3.0-only"
@@ -157,6 +157,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Security_Cryptography",
     "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",

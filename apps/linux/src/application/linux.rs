@@ -5,6 +5,8 @@ mod center;
 mod cli;
 #[path = "linux/chat.rs"]
 mod chat;
+#[path = "file_picker.rs"]
+pub(crate) mod file_picker;
 use crate::desktop::device_status;
 #[path = "linux/device_switch.rs"]
 mod device_switch;

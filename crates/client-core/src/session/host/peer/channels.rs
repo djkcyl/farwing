@@ -19,6 +19,7 @@ pub trait Access: crate::features::host::input::Access {
     fn control_limited(&self) -> bool;
     fn ask_control(&self) -> impl Future<Output = bool> + Send;
     fn grants(&self) -> Vec<String>;
+    fn annotation_images_allowed(&self) -> bool;
 }
 
 /// Serialize mutations and snapshots on the same screen owner.
@@ -758,15 +759,14 @@ pub async fn publish_state<S: Screens, B: audio::Backend>(
             }
         };
         // Capabilities in effect for this participant.
-        let grants = lease.grants();
-        if last_grants.as_ref() != Some(&grants)
-            && send(
-                false,
-                crate::protocol::host_event::encode_permissions(grants.clone()),
-            )
-            .await
+        let access = crate::protocol::host_event::Permissions {
+            grants: lease.grants(),
+            annotation_images: lease.annotation_images_allowed(),
+        };
+        if last_grants.as_ref() != Some(&access)
+            && send(false, crate::protocol::host_event::encode_access(&access)).await
         {
-            last_grants = Some(grants);
+            last_grants = Some(access);
         }
         let mic = microphone.borrow_and_update().clone();
         let state = microphone_event(last_microphone.as_ref(), &mic);

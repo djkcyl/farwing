@@ -6,6 +6,8 @@
 //! point costs that stroke, not the whole drawing.
 use crate::{media::capture::Screen, protocol::annotation::Stroke};
 use anyhow::{Result, ensure};
+use farwing_client_core::features::host::annotation::{Bitmap, Model};
+use std::sync::Arc;
 use std::{collections::BTreeMap, ptr::null_mut};
 use windows::{
     Win32::{
@@ -148,12 +150,23 @@ impl Overlay {
     pub fn render(
         &mut self,
         screens: &[Screen],
-        strokes: &BTreeMap<(i32, u32), std::sync::Arc<Stroke>>,
-        boards: &BTreeMap<i32, u32>,
-        dirty: &std::collections::BTreeSet<i32>,
-        appended: &std::collections::BTreeSet<(i32, u32)>,
+        model: &Model,
         selected: Option<i32>,
     ) -> Result<()> {
+        let Model {
+            strokes,
+            pictures,
+            boards,
+            dirty,
+            appended,
+            ..
+        } = model;
+        let has_content = |id| {
+            selected == Some(id)
+                || boards.contains_key(&id)
+                || pictures.keys().any(|(screen, _)| *screen == id)
+                || strokes.keys().any(|(screen, _)| *screen == id)
+        };
         // Display notifications are independent of the media inventory timer.
         // Bind by source name AND monitor identity, never nearest-monitor fallback.
         let refresh = self.sources != screens || self.needs_refresh();
@@ -164,26 +177,16 @@ impl Overlay {
         }
         let screens = &self.live;
         self.layers.retain(|id, layer| {
-            screens.iter().any(|s| s.id == *id && layer.matches(s))
-                && (selected == Some(*id)
-                    || boards.contains_key(id)
-                    || strokes.keys().any(|(screen, _)| screen == id))
+            screens.iter().any(|s| s.id == *id && layer.matches(s)) && has_content(*id)
         });
         let total: u64 = screens
             .iter()
-            .filter(|s| {
-                selected == Some(s.id)
-                    || boards.contains_key(&s.id)
-                    || strokes.keys().any(|(id, _)| *id == s.id)
-            })
+            .filter(|s| has_content(s.id))
             .map(|s| u64::from(s.width) * u64::from(s.height))
             .sum();
         ensure!(total <= 64 * 1024 * 1024, "批注覆盖面积超限");
         for screen in screens {
-            if selected != Some(screen.id)
-                && !boards.contains_key(&screen.id)
-                && !strokes.keys().any(|(id, _)| *id == screen.id)
-            {
+            if !has_content(screen.id) {
                 continue;
             }
             let on_screen = || {
@@ -198,6 +201,10 @@ impl Overlay {
             }
             let layer = self.layers.get_mut(&screen.id).unwrap();
             if fresh || dirty.contains(&screen.id) || refresh {
+                layer.pictures = pictures
+                    .range((screen.id, 0)..=(screen.id, u32::MAX))
+                    .map(|(_, bitmap)| Arc::clone(bitmap))
+                    .collect();
                 layer.draw(board, on_screen())?;
                 continue;
             }
@@ -246,6 +253,7 @@ struct Layer {
     graphics: *mut GpGraphics,
     /// The settled strokes and the board.
     settled: Vec<u32>,
+    pictures: Vec<Arc<Bitmap>>,
     settled_image: *mut GpBitmap,
     settled_graphics: *mut GpGraphics,
     /// The strokes in `settled`, and the one drawn over it with its bounds.
@@ -298,6 +306,7 @@ impl Layer {
             graphics: null_mut(),
             settled: vec![0; screen.width as usize * screen.height as usize],
             settled_image: null_mut(),
+            pictures: Vec::new(),
             settled_graphics: null_mut(),
             baked: std::collections::BTreeSet::new(),
             live: None,
@@ -418,6 +427,14 @@ impl Layer {
         let scale = self.scale();
         if let Some(color) = board {
             self.draw_brand(color, scale)?;
+        }
+        for picture in &self.pictures {
+            draw_picture(
+                g,
+                picture,
+                self.screen.width as f32,
+                self.screen.height as f32,
+            )?;
         }
         self.baked.clear();
         for stroke in strokes.filter(|s| Some(s.id) != except) {
@@ -685,6 +702,33 @@ impl Drop for StrokeObjects {
         }
     }
 }
+fn draw_picture(g: *mut GpGraphics, picture: &Bitmap, width: f32, height: f32) -> Result<()> {
+    let [left, top, right, bottom] = picture.bounds;
+    let mut bitmap = null_mut();
+    // The pixel buffer outlives the bitmap. Dispose the native view even
+    // if drawing fails; the model retains the source for later redraws.
+    unsafe {
+        check(GdipCreateBitmapFromScan0(
+            picture.width as i32,
+            picture.height as i32,
+            picture.width as i32 * 4,
+            0x000e200b,
+            Some(picture.pixels.as_ptr()),
+            &mut bitmap,
+        ))?;
+        let result = GdipDrawImageRect(
+            g,
+            bitmap.cast(),
+            left * width,
+            top * height,
+            (right - left) * width,
+            (bottom - top) * height,
+        );
+        GdipDisposeImage(bitmap.cast());
+        check(result)
+    }
+}
+
 fn draw_stroke(
     g: *mut GpGraphics,
     stroke: &Stroke,

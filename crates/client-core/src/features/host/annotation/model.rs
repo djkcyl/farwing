@@ -1,6 +1,8 @@
 //! Bounded normalized strokes, independent of HWNDs and connection transport.
 use super::{Context, Outcome, Refusal};
-use crate::protocol::annotation::{MAX_DRAW_POINTS, MAX_STROKE_POINTS, Op, Stroke};
+use crate::protocol::annotation::{
+    MAX_DRAW_POINTS, MAX_PICTURE_SIDE, MAX_PICTURES, MAX_STROKE_POINTS, Op, Picture, Stroke,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -13,6 +15,7 @@ const MAX_RESTORE: usize = MAX_STROKES;
 pub struct Model {
     pub enabled: bool,
     pub strokes: BTreeMap<(i32, u32), Arc<Stroke>>,
+    pub pictures: BTreeMap<(i32, u32), Arc<Bitmap>>,
     pub revision: u64,
     /// Screens to draw again whole.
     pub dirty: BTreeSet<i32>,
@@ -21,11 +24,55 @@ pub struct Model {
     pub boards: BTreeMap<i32, u32>,
 }
 
+/// The overlay consumes premultiplied BGRA only. Decoding runs on the
+/// annotation worker, after the live participant and owner checks.
+pub struct Bitmap {
+    pub bounds: [f32; 4],
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Bitmap {
+    fn decode(picture: &Picture) -> Result<Self, Refusal> {
+        use image::{ImageFormat, ImageReader, Limits};
+        let mut reader = ImageReader::new(std::io::Cursor::new(&picture.data))
+            .with_guessed_format()
+            .map_err(|_| Refusal::Invalid)?;
+        if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+            return Err(Refusal::Invalid);
+        }
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_PICTURE_SIDE);
+        limits.max_image_height = Some(MAX_PICTURE_SIDE);
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().map_err(|_| Refusal::Invalid)?.into_rgba8();
+        let (width, height) = image.dimensions();
+        let mut pixels = image.into_raw();
+        for p in pixels.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            let a = (u32::from(p[3]) * picture.opacity + 50) / 100;
+            p[3] = a as u8;
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+        Ok(Self {
+            bounds: [picture.left, picture.top, picture.right, picture.bottom],
+            width,
+            height,
+            pixels,
+        })
+    }
+}
+
 /// Whether `op` is a well-formed request (screens and limits are checked
 /// when it is applied).
 pub(super) fn valid(op: &Op) -> bool {
     match op {
         Op::Show(_) | Op::Clear(_) => true,
+        Op::Picture(picture) => picture.valid(),
         Op::Draw(stroke) => stroke.valid(MAX_DRAW_POINTS),
         Op::Put(stroke) => stroke.valid(MAX_STROKE_POINTS),
         Op::Erase(stroke) => stroke.id != 0,
@@ -43,10 +90,15 @@ impl Model {
     pub(super) fn clear(&mut self) {
         self.dirty.extend(self.strokes.keys().map(|(id, _)| *id));
         self.enabled = false;
+        self.clear_pictures();
         self.strokes.clear();
         self.dirty.extend(self.boards.keys().copied());
         self.boards.clear();
         self.changed();
+    }
+    fn clear_pictures(&mut self) {
+        self.dirty.extend(self.pictures.keys().map(|(id, _)| *id));
+        self.pictures.clear();
     }
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -55,6 +107,10 @@ impl Model {
         self.strokes.values().map(|s| s.points.len()).sum()
     }
     pub(super) fn reconcile(&mut self, old: &Context, new: &Context) {
+        if !new.images_allowed && !self.pictures.is_empty() {
+            self.clear_pictures();
+            self.changed();
+        }
         if old.screens == new.screens {
             return;
         }
@@ -69,6 +125,7 @@ impl Model {
             )
         };
         self.strokes.retain(|(id, _), _| same(*id));
+        self.pictures.retain(|(id, _), _| same(*id));
         self.boards.retain(|id, _| same(*id));
         self.dirty
             .extend(old.screens.iter().chain(&new.screens).map(|s| s.id));
@@ -107,11 +164,27 @@ impl Model {
             return Err(Refusal::Off);
         }
         match op {
+            Op::Picture(picture) => {
+                if !context.images_allowed {
+                    return Err(Refusal::NotAllowed);
+                }
+                let screen = Self::screen(context, Some(picture.screen)).ok_or(Refusal::Invalid)?;
+                let key = (screen, picture.id);
+                if self.strokes.contains_key(&key)
+                    || (self.pictures.len() >= MAX_PICTURES && !self.pictures.contains_key(&key))
+                {
+                    return Err(Refusal::Invalid);
+                }
+                let bitmap = Bitmap::decode(picture)?;
+                self.pictures.insert(key, Arc::new(bitmap));
+                self.dirty.insert(screen);
+            }
             Op::Draw(stroke) => {
                 let screen = Self::screen(context, Some(stroke.screen)).ok_or(Refusal::Invalid)?;
                 let key = (screen, stroke.id);
                 let old = self.strokes.get(&key).map_or(0, |s| s.points.len());
-                if old + stroke.points.len() > MAX_STROKE_POINTS
+                if self.pictures.contains_key(&key)
+                    || old + stroke.points.len() > MAX_STROKE_POINTS
                     || self.points() + stroke.points.len() > MAX_POINTS
                     || (!self.strokes.contains_key(&key) && self.strokes.len() >= MAX_STROKES)
                 {
@@ -136,13 +209,15 @@ impl Model {
                 *self = next;
             }
             Op::Erase(stroke) => {
-                if self.strokes.remove(&(stroke.screen, stroke.id)).is_some() {
+                let key = (stroke.screen, stroke.id);
+                if self.strokes.remove(&key).is_some() || self.pictures.remove(&key).is_some() {
                     self.dirty.insert(stroke.screen);
                 }
             }
             Op::Clear(boards) => {
                 self.dirty.extend(self.strokes.keys().map(|(id, _)| *id));
                 self.strokes.clear();
+                self.clear_pictures();
                 if *boards {
                     self.dirty.extend(self.boards.keys().copied());
                     self.boards.clear();
@@ -166,7 +241,8 @@ impl Model {
         let key = (stroke.screen, stroke.id);
         Self::screen(context, Some(key.0)).ok_or(Refusal::Invalid)?;
         let old = self.strokes.get(&key).map_or(0, |s| s.points.len());
-        if self.points() - old + stroke.points.len() > MAX_POINTS
+        if self.pictures.contains_key(&key)
+            || self.points() - old + stroke.points.len() > MAX_POINTS
             || (!self.strokes.contains_key(&key) && self.strokes.len() >= MAX_STROKES)
         {
             return Err(Refusal::Invalid);

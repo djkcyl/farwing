@@ -186,6 +186,9 @@ impl<W: Clone + Default> Lease<W> {
         self.grants.replace(&grants);
         participants::touch();
     }
+    pub fn annotation_images_allowed(&self) -> bool {
+        self.handle.annotation_images_allowed() && self.granted(farwing_protocol::caps::ANNOTATION)
+    }
     pub fn grants(&self) -> Vec<String> {
         self.grants.effective(self.control())
     }

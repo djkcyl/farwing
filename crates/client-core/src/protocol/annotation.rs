@@ -9,6 +9,10 @@ use prost::Message as _;
 
 /// Largest `ANNOTATION` frame.
 pub const MAX_FRAME: usize = 512 * 1024;
+/// A picture fits one SESSION request, with room for its envelope and bounds.
+pub const MAX_PICTURE_BYTES: usize = 480 * 1024;
+pub const MAX_PICTURE_SIDE: u32 = 1600;
+pub const MAX_PICTURES: usize = 4;
 /// Most points one `Draw` carries.
 pub const MAX_DRAW_POINTS: usize = 4096;
 /// Most points one stroke holds.
@@ -16,7 +20,7 @@ pub const MAX_STROKE_POINTS: usize = 32_768;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Annotation {
-    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "Op", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub op: Option<Op>,
 }
 
@@ -46,6 +50,9 @@ pub enum Op {
     /// H→C push: the host dropped its overlay; annotation is off.
     #[prost(message, tag = "8")]
     Reset(Reset),
+    /// A picture behind the ink, gated by both HELLO and owner consent.
+    #[prost(message, tag = "9")]
+    Picture(Picture),
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -63,6 +70,43 @@ pub struct Stroke {
     /// 0xAARRGGBB.
     #[prost(fixed32, tag = "5")]
     pub color: u32,
+}
+
+/// A single still image. Rectangle edges use normalized screen coordinates.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Picture {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(int32, tag = "2")]
+    pub screen: i32,
+    #[prost(float, tag = "3")]
+    pub left: f32,
+    #[prost(float, tag = "4")]
+    pub top: f32,
+    #[prost(float, tag = "5")]
+    pub right: f32,
+    #[prost(float, tag = "6")]
+    pub bottom: f32,
+    /// PNG with alpha or opaque JPEG, no file metadata.
+    #[prost(bytes = "bytes", tag = "7")]
+    pub data: bytes::Bytes,
+    #[prost(uint32, tag = "8")]
+    pub opacity: u32,
+}
+
+impl Picture {
+    pub fn valid(&self) -> bool {
+        self.id != 0
+            && self.screen >= 0
+            && 0.0 <= self.left
+            && self.left < self.right
+            && self.right <= 1.0
+            && 0.0 <= self.top
+            && self.top < self.bottom
+            && self.bottom <= 1.0
+            && (1..=100).contains(&self.opacity)
+            && (1..=MAX_PICTURE_BYTES).contains(&self.data.len())
+    }
 }
 
 /// A point on the screen, 0..=1 on both axes.

@@ -53,14 +53,6 @@ impl annotation::Overlay for Overlay {
     }
 
     fn render(&mut self, context: &Context, model: &Model, selected: Option<i32>) -> Result<()> {
-        Overlay::render(
-            self,
-            &context.screens,
-            &model.strokes,
-            &model.boards,
-            &model.dirty,
-            &model.appended,
-            selected,
-        )
+        Overlay::render(self, &context.screens, model, selected)
     }
 }

@@ -49,14 +49,24 @@ pub struct Permissions {
     /// Session capability names (`farwing_protocol::caps`).
     #[prost(string, repeated, tag = "1")]
     pub grants: Vec<String>,
+    /// Independent of ordinary ink. Missing on older peers means disabled.
+    #[prost(bool, tag = "2")]
+    pub annotation_images: bool,
 }
 
 pub fn encode_permissions(grants: Vec<String>) -> Vec<u8> {
-    peer::message(FrameType::Permissions, &Permissions { grants })
+    encode_access(&Permissions {
+        grants,
+        annotation_images: false,
+    })
 }
 
-pub fn decode_permissions(body: &[u8]) -> Result<Vec<String>> {
-    Ok(farwing_protocol::caps::normalize(
-        &Permissions::decode(body)?.grants,
-    ))
+pub fn encode_access(access: &Permissions) -> Vec<u8> {
+    peer::message(FrameType::Permissions, access)
+}
+
+pub fn decode_permissions(body: &[u8]) -> Result<Permissions> {
+    let mut access = Permissions::decode(body)?;
+    access.grants = farwing_protocol::caps::normalize(&access.grants);
+    Ok(access)
 }

@@ -43,6 +43,7 @@ struct Ownership<W> {
     encoding: EncodingSettings,
     clipboard: clipboard::Settings,
     file_transfer: bool,
+    annotation_images: bool,
     port_mapping: bool,
     remote_power: bool,
     wol: bool,
@@ -87,6 +88,7 @@ impl<W> Ownership<W> {
             audio_quality: self.audio_quality,
             clipboard: self.clipboard,
             file_transfer: self.file_transfer,
+            annotation_images: self.annotation_images,
             port_mapping: self.port_mapping,
             remote_power: self.remote_power,
             wol: self.wol,
@@ -109,6 +111,7 @@ impl<W> Ownership<W> {
         self.audio_quality = settings.audio_quality;
         self.clipboard = settings.clipboard;
         self.file_transfer = settings.file_transfer;
+        self.annotation_images = settings.annotation_images;
         self.port_mapping = settings.port_mapping;
         self.remote_power = settings.remote_power;
         self.wol = settings.wol;
@@ -175,6 +178,7 @@ impl<W: Clone + Default> Handle<W> {
                 encoding: Default::default(),
                 clipboard: Default::default(),
                 file_transfer: true,
+                annotation_images: false,
                 port_mapping: false,
                 remote_power: false,
                 wol: false,

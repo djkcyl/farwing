@@ -35,7 +35,20 @@ impl StreamControlHandle {
         }
         if received.response {
             let result = received.body.map(drop).map_err(|error| error.reason);
-            s.annotation.complete(received.request_id, result);
+            if result
+                .as_ref()
+                .is_err_and(|reason| reason == ann::reason::NOT_ALLOWED.1)
+                && s.annotation
+                    .pending
+                    .get(&received.request_id)
+                    .is_some_and(|p| matches!(p.effect, Pending::Picture))
+            {
+                s.viewer.handshake.annotation_images = false;
+                s.annotation.forget_pictures();
+                s.annotation.error = Some(t().features.annotation_image_disabled.into());
+            } else {
+                s.annotation.complete(received.request_id, result);
+            }
         } else if matches!(
             received.body,
             Ok(ann::Annotation {

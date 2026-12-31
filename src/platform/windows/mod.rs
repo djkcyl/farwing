@@ -25,7 +25,7 @@ pub(crate) mod display_hdr;
 pub(crate) mod drag_drop;
 #[cfg(feature = "publish")]
 pub(crate) mod encoder;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "controller")]
 pub(crate) mod file_dialog;
 pub(crate) mod file_locations;
 #[cfg(feature = "publish")]

@@ -349,11 +349,27 @@ impl StreamControlHandle {
 
     /// Capabilities in effect for this participant (`PERMISSIONS`).
     fn handle_permissions(&self, body: &[u8]) -> Result<()> {
-        let grants = crate::protocol::host_event::decode_permissions(body)?;
+        let crate::protocol::host_event::Permissions {
+            grants,
+            annotation_images,
+        } = crate::protocol::host_event::decode_permissions(body)?;
         tracing::info!(?grants, "session capabilities received");
         self.endpoints.files
             .permit(grants.iter().any(|cap| cap == farwing_protocol::caps::FILES));
         let mut state = lock(&self.shared);
+        let annotation = grants
+            .iter()
+            .any(|cap| cap == farwing_protocol::caps::ANNOTATION);
+        let images = annotation && annotation_images;
+        if state.viewer.handshake.annotation_images && !images {
+            state.annotation.forget_pictures();
+        }
+        state.viewer.handshake.annotation_images = images;
+        if state.annotation.enabled && !annotation {
+            // The host drops the overlay on revocation. Invalidate queued ink
+            // immediately, including any remaining automated strokes.
+            state.annotation.disconnect();
+        }
         let controlling = state.mouse.mode() != crate::features::remote_input::MouseMode::View;
         if let Some(notice) = state.viewer.handshake.permissions(grants, controlling, |cap| self.endpoints.local.capability_label(cap)) {
             state.notify_remote(notice);

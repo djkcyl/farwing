@@ -7,6 +7,7 @@ pub enum AnnotationIcon {
     Arrow,
     Rectangle,
     Ellipse,
+    Stamp,
     Eraser,
     Undo,
     Redo,
@@ -46,6 +47,20 @@ pub fn paint_annotation_icon(p: &egui::Painter, r: Rect, icon: AnnotationIcon, c
         }
         AnnotationIcon::Ellipse => {
             p.circle_stroke(r.center(), r.width() * 0.45, stroke);
+        }
+        AnnotationIcon::Stamp => {
+            p.rect_stroke(r.shrink(1.0), 2, stroke, egui::StrokeKind::Inside);
+            p.circle_filled(at(0.32, 0.32), 1.5, color);
+            p.add(egui::Shape::line(
+                vec![
+                    at(0.10, 0.77),
+                    at(0.36, 0.52),
+                    at(0.50, 0.65),
+                    at(0.71, 0.42),
+                    at(0.91, 0.63),
+                ],
+                stroke,
+            ));
         }
         AnnotationIcon::Eraser => {
             p.add(egui::Shape::closed_line(

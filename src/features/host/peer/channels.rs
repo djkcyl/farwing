@@ -9,6 +9,9 @@ impl channels::Access for Lease {
     async fn ask_control(&self) -> bool {
         self.shared().ask_control().await
     }
+    fn annotation_images_allowed(&self) -> bool {
+        self.shared().annotation_images_allowed()
+    }
     fn grants(&self) -> Vec<String> {
         self.shared().grants()
     }
