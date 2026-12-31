@@ -1,52 +1,82 @@
 use super::{Action, Binding, Editor, RUNTIME, shortcuts};
 use anyhow::{Context, Result};
-use egui::{Context as EguiContext, Event, Key, Modifiers};
-use std::{fs::File, path::Path};
+use egui::{Context as EguiContext, ViewportId};
+use farwing_client_core::features::remote_input::window::{Dispatch, Event, KeyPress, WindowInput};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, Weak},
+};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
-// Use the same persisted codes as the shared shortcut model. Egui does not
-// distinguish every native key (notably keypad digits) on Linux.
-const SPECIAL_KEYS: &[(Key, u16)] = &[
-    (Key::Backspace, 8),
-    (Key::Tab, 9),
-    (Key::Enter, 13),
-    (Key::Escape, 27),
-    (Key::Space, 32),
-    (Key::PageUp, 33),
-    (Key::PageDown, 34),
-    (Key::End, 35),
-    (Key::Home, 36),
-    (Key::ArrowLeft, 37),
-    (Key::ArrowUp, 38),
-    (Key::ArrowRight, 39),
-    (Key::ArrowDown, 40),
-    (Key::Insert, 45),
-    (Key::Delete, 46),
-    (Key::Semicolon, 186),
-    (Key::Equals, 187),
-    (Key::Comma, 188),
-    (Key::Minus, 189),
-    (Key::Period, 190),
-    (Key::Slash, 191),
-    (Key::Backtick, 192),
-    (Key::OpenBracket, 219),
-    (Key::Backslash, 220),
-    (Key::CloseBracket, 221),
-    (Key::Quote, 222),
+// Profile key numbers are distinct from wire HID usages. Recording and
+// execution must use the same physical position, including on non-US layouts.
+const SPECIAL_KEYS: &[(KeyCode, u16, &str)] = &[
+    (KeyCode::Backspace, 8, "Backspace"),
+    (KeyCode::Tab, 9, "Tab"),
+    (KeyCode::Enter, 13, "Enter"),
+    (KeyCode::Escape, 27, "Esc"),
+    (KeyCode::Space, 32, "Space"),
+    (KeyCode::PageUp, 33, "PageUp"),
+    (KeyCode::PageDown, 34, "PageDown"),
+    (KeyCode::End, 35, "End"),
+    (KeyCode::Home, 36, "Home"),
+    (KeyCode::ArrowLeft, 37, "←"),
+    (KeyCode::ArrowUp, 38, "↑"),
+    (KeyCode::ArrowRight, 39, "→"),
+    (KeyCode::ArrowDown, 40, "↓"),
+    (KeyCode::Insert, 45, "Insert"),
+    (KeyCode::Delete, 46, "Delete"),
+    (KeyCode::NumpadMultiply, 106, "Num *"),
+    (KeyCode::NumpadAdd, 107, "Num +"),
+    (KeyCode::NumpadSubtract, 109, "Num -"),
+    (KeyCode::NumpadDecimal, 110, "Num ."),
+    (KeyCode::NumpadDivide, 111, "Num /"),
+    (KeyCode::Semicolon, 186, ";"),
+    (KeyCode::Equal, 187, "="),
+    (KeyCode::Comma, 188, ","),
+    (KeyCode::Minus, 189, "-"),
+    (KeyCode::Period, 190, "."),
+    (KeyCode::Slash, 191, "/"),
+    (KeyCode::Backquote, 192, "`"),
+    (KeyCode::BracketLeft, 219, "["),
+    (KeyCode::Backslash, 220, "\\"),
+    (KeyCode::BracketRight, 221, "]"),
+    (KeyCode::Quote, 222, "'"),
 ];
 
-fn key_code(key: Key) -> Option<u16> {
-    shortcuts::key_code(key.name())
-        .or_else(|| SPECIAL_KEYS.iter().find_map(|&(k, code)| (k == key).then_some(code)))
+fn key_code(key: PhysicalKey) -> Option<u16> {
+    use KeyCode::*;
+    let PhysicalKey::Code(key) = key else {
+        return None;
+    };
+    for (first, last, base) in [
+        (Digit0, Digit9, 48),
+        (KeyA, KeyZ, 65),
+        (Numpad0, Numpad9, 96),
+        (F1, F24, 112),
+    ] {
+        if (first..=last).contains(&key) {
+            return Some(base + (key as u16 - first as u16));
+        }
+    }
+    SPECIAL_KEYS
+        .iter()
+        .find_map(|&(k, code, _)| (k == key).then_some(code))
 }
 
 pub(super) fn supports(code: u16) -> bool {
-    matches!(code, 48..=57 | 65..=90 | 112..=135)
-        || SPECIAL_KEYS.iter().any(|&(_, special)| special == code)
+    matches!(code, 48..=57 | 65..=90 | 96..=105 | 112..=135)
+        || SPECIAL_KEYS.iter().any(|&(_, special, _)| special == code)
 }
 
 pub(super) fn label(binding: Binding) -> String {
-    let local = SPECIAL_KEYS.iter().find(|&&(_, code)| code == binding.key)
-        .map(|(key, _)| key.symbol_or_name().to_owned());
+    let local = match binding.key {
+        96..=105 => Some(format!("Num {}", binding.key - 96)),
+        key => SPECIAL_KEYS
+            .iter()
+            .find_map(|&(_, code, label)| (code == key).then(|| label.to_owned())),
+    };
     binding.label("Super", local)
 }
 
@@ -59,120 +89,124 @@ pub(super) fn lock_settings(path: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(path.with_extension("lock"))?;
-    lock.try_lock().context(crate::i18n::t().viewer.shortcut_saving_elsewhere)?;
+    lock.try_lock()
+        .context(crate::i18n::t().viewer.shortcut_saving_elsewhere)?;
     Ok(lock)
 }
 
-// Egui's `command` aliases Ctrl on Linux, not Super. Track its two physical
-// keys separately so pressing both and releasing one does not clear Super.
-fn track_super(held: &mut u8, key: Key, pressed: bool) {
-    let bit = match key {
-        Key::SuperLeft => 1,
-        Key::SuperRight => 2,
-        _ => return,
-    };
-    if pressed {
-        *held |= bit;
-    } else {
-        *held &= !bit;
-    }
+fn modifiers(state: ModifiersState) -> u8 {
+    shortcuts::modifiers(
+        state.control_key(),
+        state.shift_key(),
+        state.alt_key(),
+        state.super_key(),
+    )
 }
 
-fn modifiers(mods: Modifiers, super_held: u8) -> u8 {
-    shortcuts::modifiers(mods.ctrl, mods.shift, mods.alt, super_held != 0 || mods.mac_cmd)
+pub(crate) fn release_bound() -> bool {
+    RUNTIME.binding(Action::ReleaseMouse).is_some()
+}
+
+pub(crate) fn shortcut(
+    window: &mut WindowInput,
+    key: PhysicalKey,
+    state: ModifiersState,
+    press: KeyPress,
+) -> Dispatch {
+    window.event(Event::Modifiers(modifiers(state)), &RUNTIME, || None);
+    window.event(Event::Press(press), &RUNTIME, || key_code(key))
 }
 
 #[derive(Default)]
-pub(crate) struct WindowShortcuts {
-    consumed: Vec<Key>,
-    super_held: u8,
+struct Recording {
+    press: Option<Option<Binding>>,
+    released: bool,
 }
 
-impl WindowShortcuts {
-    pub(crate) fn take(&mut self, ctx: &EguiContext) -> Vec<Action> {
-        let mut actions = Vec::new();
-        let text_editing = ctx.text_edit_focused();
-        ctx.input_mut(|input| {
-            if !input.focused {
-                self.super_held = 0;
-                self.consumed.clear();
-                return;
-            }
-            input.events.retain(|event| {
-                let Event::Key { key, physical_key, pressed, repeat, modifiers: mods } = *event else {
-                    return true;
-                };
-                let key = physical_key.unwrap_or(key);
-                track_super(&mut self.super_held, key, pressed);
-                if let Some(index) = self.consumed.iter().position(|&held| held == key) {
-                    if !pressed {
-                        self.consumed.swap_remove(index);
-                    }
-                    return false;
-                }
-                if !text_editing && pressed && !repeat
-                    && let Some(action) = key_code(key)
-                        .and_then(|code| RUNTIME.match_key(code, modifiers(mods, self.super_held)))
-                {
-                    self.consumed.push(key);
-                    actions.push(action);
-                    return false;
-                }
-                true
-            });
-        });
-        actions
-    }
-}
-
-pub(super) struct Capture {
-    held_super: u8,
-}
+pub(super) struct Capture(Arc<egui::mutex::Mutex<Recording>>);
 
 impl Capture {
     pub(super) fn begin() -> Self {
-        Self { held_super: 0 }
+        Self(Default::default())
     }
 }
 
+fn recording_id(viewport: ViewportId) -> egui::Id {
+    egui::Id::new(("shortcut-recording", viewport))
+}
+
+// The editor owns the capture. Finishing or cancelling it invalidates the
+// event-loop route even before the next paint of the settings page.
+pub(crate) fn record_key(
+    ctx: &EguiContext,
+    viewport: ViewportId,
+    key: PhysicalKey,
+    state: ModifiersState,
+    fresh: bool,
+    released: bool,
+) -> bool {
+    let Some(capture) = ctx.data(|data| {
+        data.get_temp::<Weak<egui::mutex::Mutex<Recording>>>(recording_id(viewport))?
+            .upgrade()
+    }) else {
+        return false;
+    };
+    let mut recording = capture.lock();
+    use KeyCode::*;
+    if fresh
+        && !matches!(
+            key,
+            PhysicalKey::Code(
+                ControlLeft
+                    | ControlRight
+                    | ShiftLeft
+                    | ShiftRight
+                    | AltLeft
+                    | AltRight
+                    | SuperLeft
+                    | SuperRight
+            )
+        )
+    {
+        recording.press = Some(key_code(key).map(|key| Binding {
+            key,
+            modifiers: modifiers(state),
+        }));
+    }
+    recording.released = released;
+    true
+}
+
 impl Editor {
-    pub(super) fn record(&mut self, ui: &egui::Ui) {
-        let Some((_, capture)) = self.recording.as_mut() else { return };
-        let (events, released) = ui.input_mut(|input| {
-            let mut events = Vec::new();
-            input.events.retain(|event| match event {
-                Event::Key { .. } => {
-                    events.push(event.clone());
-                    false
-                }
-                Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) => false,
-                _ => true,
-            });
-            (events, input.keys_down.is_empty() && input.modifiers.is_none())
-        });
-        for event in events {
-            let Event::Key { key, physical_key, pressed, repeat, modifiers: mods } = event else {
-                continue;
-            };
-            let key = physical_key.unwrap_or(key);
-            track_super(&mut capture.held_super, key, pressed);
-            if !pressed || repeat || matches!(key,
-                Key::SuperLeft | Key::SuperRight | Key::ControlLeft | Key::ControlRight
-                | Key::ShiftLeft | Key::ShiftRight | Key::AltLeft | Key::AltRight)
+    pub(crate) fn draw_native(&mut self, ui: &mut egui::Ui) {
+        self.draw(ui);
+        if let Some((_, capture)) = &self.recording {
+            let id = recording_id(ui.ctx().viewport_id());
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(id, Arc::downgrade(&capture.0)));
+        }
+    }
+
+    pub(super) fn record(&mut self, _ui: &egui::Ui) {
+        let Some((_, capture)) = &self.recording else {
+            return;
+        };
+        let recording = std::mem::take(&mut *capture.0.lock());
+        if let Some(binding) = recording.press {
+            if binding
+                == Some(Binding {
+                    key: 27,
+                    modifiers: 0,
+                })
             {
-                continue;
-            }
-            let mods = modifiers(mods, capture.held_super);
-            if key == Key::Escape && mods == 0 {
                 self.cancel_recording();
                 return;
             }
             self.error = None;
-            self.pending_binding = key_code(key).map(|key| Binding { key, modifiers: mods });
-            self.pending_unsupported = self.pending_binding.is_none();
+            self.pending_binding = binding;
+            self.pending_unsupported = binding.is_none();
         }
-        let released = released && capture.held_super == 0;
-        self.finish_recording(released);
+        self.finish_recording(recording.released);
     }
 }
 
@@ -187,8 +221,17 @@ fn saved_linux_shortcuts_keep_the_four_action_layout() {
         ]}"#,
     )
     .unwrap();
-    shortcuts::Runtime::new(super::check_platform).validate(&saved).unwrap();
-    assert_eq!(label(saved.bindings[Action::Fullscreen.index()].unwrap()), "F11");
+    shortcuts::Runtime::new(super::check_platform)
+        .validate(&saved)
+        .unwrap();
+    assert_eq!(
+        label(saved.bindings[Action::Fullscreen.index()].unwrap()),
+        "F11"
+    );
     assert_eq!(saved.bindings[Action::Performance.index()].unwrap().key, 83);
     assert_eq!(saved.bindings[Action::MiniWindow.index()], None);
+    assert_eq!(key_code(KeyCode::F11.into()), Some(122));
+    assert_eq!(key_code(KeyCode::Digit1.into()), Some(49));
+    assert_eq!(key_code(KeyCode::Numpad1.into()), Some(97));
+    assert_eq!(key_code(KeyCode::NumpadEnter.into()), None);
 }

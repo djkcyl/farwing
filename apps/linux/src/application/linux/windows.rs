@@ -19,7 +19,7 @@ use std::{collections::hash_map::Entry, num::NonZeroU32, sync::Arc, time::Instan
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::WindowEvent,
+    event::{DeviceEvent, DeviceId, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     platform::x11::register_xlib_error_hook,
     raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle},
@@ -101,7 +101,8 @@ impl ApplicationHandler<Repaint<ViewportId>> for Desktop {
             WindowEvent::CloseRequested | WindowEvent::Destroyed if id == ViewportId::ROOT => {
                 event_loop.exit();
             }
-            WindowEvent::CloseRequested => {
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                view.capture.release(&view.window);
                 view.info.events.push(egui::ViewportEvent::Close);
                 view.window.request_redraw();
             }
@@ -131,6 +132,23 @@ impl ApplicationHandler<Repaint<ViewportId>> for Desktop {
         }
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        // XI_RawMotion and Wayland zwp_relative_pointer both arrive without a window id.
+        if matches!(
+            event,
+            DeviceEvent::MouseMotion { .. }
+                | DeviceEvent::Button { .. }
+                | DeviceEvent::MouseWheel { .. }
+        ) && let Some((graphics, _)) = &mut self.running
+            && let Some(view) = graphics
+                .windows
+                .values_mut()
+                .find(|v| v.capture.locked() && v.window.has_focus())
+        {
+            view.capture.device_event(event);
+        }
+    }
+
     fn user_event(&mut self, _: &ActiveEventLoop, repaint: Repaint<ViewportId>) {
         let Some((graphics, _)) = &mut self.running else {
             return;
@@ -147,6 +165,7 @@ impl ApplicationHandler<Repaint<ViewportId>> for Desktop {
         };
         let now = Instant::now();
         for view in graphics.windows.values_mut() {
+            view.capture.dispatch_wayland(&view.window);
             if view.frames.take_due(now) {
                 view.window.request_redraw();
             }
@@ -185,7 +204,7 @@ struct Viewport {
 
 impl Drop for Viewport {
     fn drop(&mut self) {
-        self.capture.set_enabled(&self.window, false);
+        self.capture.release(&self.window);
     }
 }
 
@@ -305,6 +324,7 @@ impl Graphics {
         }
         let size = view.window.inner_size();
         if size.width == 0 || size.height == 0 {
+            view.capture.release(&view.window);
             return Ok(());
         }
         if !view.surface.is_current(&self.context) {
@@ -334,16 +354,20 @@ impl Graphics {
         );
         let view = self.windows.get_mut(&id).unwrap();
         view.info.events.clear();
+        view.capture.before_frame();
         let mut output = ctx.run_ui(input, |ui| match &view.callback {
             Some(draw) => draw(ui),
             None => center.ui(ui),
         });
+        view.capture.sync(&view.input, id, &view.window);
+        if view.capture.locked() {
+            output.platform_output.cursor_icon = egui::CursorIcon::None;
+        }
         view.input.handle_platform_output_with_event_loop(
             &view.window,
             event_loop,
             output.platform_output,
         );
-        view.capture.sync(&view.input, id, &view.window);
         let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
         self.painter.clear(size.into(), [0.0, 0.0, 0.0, 1.0]);
         self.painter.paint_and_update_textures(

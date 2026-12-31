@@ -4,7 +4,7 @@ use crate::desktop::viewer::stream_menu::MenuOptions;
 pub(super) struct Options;
 
 impl MenuOptions for Options {
-    const MOUSE_MODE_MENU: bool = false;
+    const MOUSE_MODE_MENU: bool = true;
     const MICROPHONE_TOGGLE_IN_MENU: bool = true;
     const CLOSE_ON_AUDIO_ONLY_REQUEST: bool = true;
 

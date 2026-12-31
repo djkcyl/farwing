@@ -74,6 +74,7 @@ pub(crate) const MOUSE: &[&str] = &[
     "farwing_client_core::features::remote_cursor",
 ];
 pub(crate) const INPUT: &[&str] = &[
+    "farwing::ui::remote_input",
     "farwing::features::remote_input",
     "farwing_client_core::features::remote_input",
     "farwing::transport::rtc::input",
