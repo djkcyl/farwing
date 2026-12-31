@@ -112,7 +112,7 @@ pub(crate) struct RsFecRecovery {
 
 struct RsFecBlock {
     header: RsFecHeader,
-    sources: BTreeMap<u8, Arc<[u8; MAX_SHARD_SIZE]>>,
+    sources: BTreeMap<u8, Arc<[u8]>>,
     repairs: BTreeMap<u8, Vec<u8>>,
 }
 
@@ -121,7 +121,7 @@ pub(crate) struct RsFecReceiver {
     max_k: u8,
     media_capacity: usize,
     repair_capacity: usize,
-    media_packets: HashMap<u16, Arc<[u8; MAX_SHARD_SIZE]>>,
+    media_packets: HashMap<u16, Arc<[u8]>>,
     media_order: VecDeque<u16>,
     blocks: BTreeMap<u16, RsFecBlock>,
     block_order: VecDeque<u16>,
@@ -258,16 +258,28 @@ impl RsFecReceiver {
         // A duplicate does not retry a block or replace its retained source.
         if !self.media_packets.contains_key(&sequence_number) && raw_rtp.len() <= MAX_SHARD_SIZE - 2
         {
-            let mut shard = Box::new([0u8; MAX_SHARD_SIZE]);
-            shard[..2].copy_from_slice(&(raw_rtp.len() as u16).to_be_bytes());
-            shard[2..2 + raw_rtp.len()].copy_from_slice(raw_rtp);
-            if !zero_mutable_extensions_in_place(
-                &mut shard[2..2 + raw_rtp.len()],
-                &self.mutable_extensions,
-            ) {
+            // Single-allocation exact-size Arc<[u8]> (no Box->Arc copy and no
+            // 1500B zero-fill); CM256 multiply_add implicitly treats bytes past
+            // `shard.len()` as zero.
+            let total_len = 2 + raw_rtp.len();
+            let mut uninit = Arc::<[u8]>::new_uninit_slice(total_len);
+            let slice = Arc::get_mut(&mut uninit).expect("fresh Arc is unique");
+            let len_bytes = (raw_rtp.len() as u16).to_be_bytes();
+            slice[0].write(len_bytes[0]);
+            slice[1].write(len_bytes[1]);
+            // SAFETY: raw_rtp.len() == total_len - 2, writing initialized bytes into slice[2..].
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw_rtp.as_ptr(),
+                    slice.as_mut_ptr().add(2).cast::<u8>(),
+                    raw_rtp.len(),
+                );
+            }
+            let mut shard = unsafe { uninit.assume_init() };
+            let rtp_mut = &mut Arc::get_mut(&mut shard).expect("fresh Arc is unique")[2..];
+            if !zero_mutable_extensions_in_place(rtp_mut, &self.mutable_extensions) {
                 return Err(anyhow::anyhow!("invalid RSFEC source RTP header"));
             }
-            let shard: Arc<[u8; MAX_SHARD_SIZE]> = Arc::from(shard);
             self.media_packets
                 .insert(sequence_number, Arc::clone(&shard));
             insert_sequence_ordered(&mut self.media_order, sequence_number);
@@ -566,9 +578,9 @@ fn same_block(left: &RsFecHeader, right: &RsFecHeader) -> bool {
 pub(crate) trait ByteSlice {
     fn as_bytes(&self) -> &[u8];
 }
-impl ByteSlice for Arc<[u8; MAX_SHARD_SIZE]> {
+impl ByteSlice for Arc<[u8]> {
     fn as_bytes(&self) -> &[u8] {
-        &self[..]
+        self
     }
 }
 impl ByteSlice for Vec<u8> {
@@ -618,19 +630,16 @@ pub(crate) fn cm256_recover_missing<S: ByteSlice>(
             .all(|(_, shard)| shard.len() >= shard_size),
         "short CM256 repair shard"
     );
-    ensure!(
-        sources.values().all(|shard| shard.as_bytes().len() >= shard_size),
-        "short CM256 source shard"
-    );
-
     let rhs: Vec<Vec<u8>> = chosen_repairs
         .iter()
         .map(|&(row, repair)| {
             let mut buf = repair[..shard_size].to_vec();
             for (&col, src) in sources {
+                let src_bytes = src.as_bytes();
+                let take = src_bytes.len().min(shard_size);
                 multiply_add(
-                    &mut buf,
-                    &src.as_bytes()[..shard_size],
+                    &mut buf[..take],
+                    &src_bytes[..take],
                     matrix_element(row, k, col),
                 );
             }
@@ -834,6 +843,81 @@ fn matrix_element(row: u8, first_repair_row: u8, column: u8) -> u8 {
     gf_divide(first_repair_row ^ column, row ^ column)
 }
 
+/// SIMD-accelerated `dst[i] ^= src[i]` over `dst.len().min(src.len())`.
+pub(crate) fn xor_in_place(dst: &mut [u8], src: &[u8]) {
+    let len = dst.len().min(src.len());
+    let dst = &mut dst[..len];
+    let src = &src[..len];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let done = unsafe { xor_avx2(dst, src) };
+            for (o, i) in dst[done..].iter_mut().zip(&src[done..]) {
+                *o ^= *i;
+            }
+            return;
+        }
+        if len >= 16 {
+            let done = unsafe { xor_sse2(dst, src) };
+            for (o, i) in dst[done..].iter_mut().zip(&src[done..]) {
+                *o ^= *i;
+            }
+            return;
+        }
+    }
+    for (o, i) in dst.iter_mut().zip(src) {
+        *o ^= *i;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_avx2(dst: &mut [u8], src: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = dst.len() / 32;
+    unsafe {
+        for c in 0..chunks {
+            let off = c * 32;
+            let a = _mm256_loadu_si256(dst.as_ptr().add(off).cast());
+            let b = _mm256_loadu_si256(src.as_ptr().add(off).cast());
+            _mm256_storeu_si256(dst.as_mut_ptr().add(off).cast(), _mm256_xor_si256(a, b));
+        }
+    }
+    chunks * 32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn xor_sse2(dst: &mut [u8], src: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = dst.len() / 16;
+    unsafe {
+        for c in 0..chunks {
+            let off = c * 16;
+            let a = _mm_loadu_si128(dst.as_ptr().add(off).cast());
+            let b = _mm_loadu_si128(src.as_ptr().add(off).cast());
+            _mm_storeu_si128(dst.as_mut_ptr().add(off).cast(), _mm_xor_si128(a, b));
+        }
+    }
+    chunks * 16
+}
+
+fn simd_luts() -> &'static [([u8; 16], [u8; 16]); 256] {
+    static LUTS: OnceLock<Box<[([u8; 16], [u8; 16]); 256]>> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let table = multiplication_table();
+        let mut luts = Box::new([([0u8; 16], [0u8; 16]); 256]);
+        for coeff in 0..256 {
+            let row = coeff * 256;
+            for i in 0..16 {
+                luts[coeff].0[i] = table[row + i];
+                luts[coeff].1[i] = table[row + (i << 4)];
+            }
+        }
+        luts
+    })
+}
+
 fn multiply_add(output: &mut [u8], input: &[u8], coefficient: u8) {
     let len = output.len().min(input.len());
     let output = &mut output[..len];
@@ -842,44 +926,40 @@ fn multiply_add(output: &mut [u8], input: &[u8], coefficient: u8) {
         return;
     }
     if coefficient == 1 {
-        for (output, input) in output.iter_mut().zip(input) {
-            *output ^= *input;
-        }
+        xor_in_place(output, input);
         return;
     }
-    let table = multiplication_table();
-    let row = usize::from(coefficient) * 256;
     #[cfg(target_arch = "x86_64")]
     {
         if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            let mut low_lut = [0u8; 16];
-            let mut high_lut = [0u8; 16];
-            for i in 0..16 {
-                low_lut[i] = table[row + i];
-                high_lut[i] = table[row + (i << 4)];
-            }
+            let (low_lut, high_lut) = &simd_luts()[usize::from(coefficient)];
             // SAFETY: AVX2 support verified at runtime above.
-            let done = unsafe { multiply_add_avx2(output, input, &low_lut, &high_lut) };
-            for (o, i) in output[done..].iter_mut().zip(&input[done..]) {
-                *o ^= table[row + usize::from(*i)];
+            let done = unsafe { multiply_add_avx2(output, input, low_lut, high_lut) };
+            if done < len {
+                let table = multiplication_table();
+                let row = usize::from(coefficient) * 256;
+                for (o, i) in output[done..].iter_mut().zip(&input[done..]) {
+                    *o ^= table[row + usize::from(*i)];
+                }
             }
             return;
         }
         if len >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-            let mut low_lut = [0u8; 16];
-            let mut high_lut = [0u8; 16];
-            for i in 0..16 {
-                low_lut[i] = table[row + i];
-                high_lut[i] = table[row + (i << 4)];
-            }
+            let (low_lut, high_lut) = &simd_luts()[usize::from(coefficient)];
             // SAFETY: SSSE3 support verified at runtime above.
-            let done = unsafe { multiply_add_ssse3(output, input, &low_lut, &high_lut) };
-            for (o, i) in output[done..].iter_mut().zip(&input[done..]) {
-                *o ^= table[row + usize::from(*i)];
+            let done = unsafe { multiply_add_ssse3(output, input, low_lut, high_lut) };
+            if done < len {
+                let table = multiplication_table();
+                let row = usize::from(coefficient) * 256;
+                for (o, i) in output[done..].iter_mut().zip(&input[done..]) {
+                    *o ^= table[row + usize::from(*i)];
+                }
             }
             return;
         }
     }
+    let table = multiplication_table();
+    let row = usize::from(coefficient) * 256;
     for (output, input) in output.iter_mut().zip(input) {
         *output ^= table[row + usize::from(*input)];
     }

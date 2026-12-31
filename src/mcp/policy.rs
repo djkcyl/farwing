@@ -211,7 +211,7 @@ pub fn read_recent_audit_entries(limit: usize) -> Vec<AuditEntry> {
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(limit)
-        .filter_map(|line| serde_json::from_str::<AuditEntry>(line).ok())
+        .filter_map(|line| serde_json::from_slice::<AuditEntry>(line.as_bytes()).ok())
         .collect();
     // Already newest-first
     entries.truncate(limit);

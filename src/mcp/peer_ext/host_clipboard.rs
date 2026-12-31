@@ -8,7 +8,7 @@ use crate::platform::windows::window_mask;
 use anyhow::{Context, Result, bail};
 
 pub(crate) async fn handle_clipboard_get(policy: Option<WindowProtection>) -> Result<String> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         if let Some(pol) = policy.as_ref()
             && window_mask::is_clipboard_source_protected(pol)
         {
@@ -24,7 +24,7 @@ pub(crate) async fn handle_clipboard_set(
     text: String,
     policy: Option<WindowProtection>,
 ) -> Result<usize> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         if let Some(pol) = policy.as_ref()
             && window_mask::is_foreground_protected(pol)
         {

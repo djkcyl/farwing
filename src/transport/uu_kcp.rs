@@ -202,7 +202,7 @@ impl UuKcpControl {
         let send_failure = Arc::clone(&self.send_failure);
         let progress = Arc::clone(&self.progress);
         *lock(&send_failure) = None;
-        state.task = Some(tokio::spawn(async move {
+        state.task = Some(crate::spawn_boxed(async move {
             // DcKcpTransport::Start configures the KCP object and its task,
             // without waiting for PacketTransport::writable. Do not block
             // the SOAC reader: DTLS needs candidates arriving on that reader.

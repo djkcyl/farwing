@@ -562,7 +562,7 @@ impl StreamControlHandle {
                 let mut error = None;
                 for item in &result.errors {
                     if item.error_code == -5 {
-                        match serde_json::from_str::<serde_json::Value>(&item.error_detail)
+                        match serde_json::from_slice::<serde_json::Value>(item.error_detail.as_bytes())
                             .ok()
                             .and_then(|v| v.get("error_code").and_then(|x| x.as_i64()))
                         {

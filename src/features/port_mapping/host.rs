@@ -193,10 +193,10 @@ pub(crate) async fn run(
                 });
                 let owner=receiver.clone();
                 let stats=stats.clone();
-                jobs.spawn(async move {
+                jobs.spawn(crate::box_fut(async move {
                     serve(owner,request.generation,request.policy,frame,rx,cancel,remote_fin,stats,fault).await;
                     key
-                });
+                }));
             }
         }
     }

@@ -125,7 +125,7 @@ pub(crate) async fn call_persistent(
 ) -> Result<McpPeerResponse> {
     let mut guard = slot.lock().await;
     let existing = guard.take();
-    let result = tokio::task::spawn_blocking(move || -> (Option<UserProxy>, Result<McpPeerResponse>) {
+    let result = crate::spawn_blocking_erased(move || -> (Option<UserProxy>, Result<McpPeerResponse>) {
         let proxy = match existing {
             Some(p) if p.is_healthy() => p,
             Some(stale) => {
@@ -170,7 +170,7 @@ pub(crate) async fn call_dedicated(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<McpPeerResponse> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let proxy = UserProxy::connect(&cancel)?;
         let res = proxy.exchange(
             request,
@@ -230,9 +230,9 @@ pub(crate) fn run(pipe_name: &str, parent: u32) -> Result<()> {
         // Run the async handler on the user-backend Tokio runtime while the current
         // thread watches for parent disconnect / session switch / shutdown so
         // long-running ExecProcess / WaitScreenChange tasks cancel immediately.
-        let handle = rt.spawn(async move {
+        let handle = rt.spawn(crate::box_fut(async move {
             execute_in_user_session(peer_req, wp, iwp, &uia_c, child_cancel).await
-        });
+        }));
 
         while !handle.is_finished() {
             if !permitted() {

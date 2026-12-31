@@ -21,7 +21,7 @@ base64 = "0.22.1"
 bytes = "1.11.1"
 crossbeam-queue = "0.3.14"
 cpal = "0.18.2"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dunce = "1.0"
 egui = { version = "0.36.1", default-features = false, features = ["bytemuck"] }
@@ -32,9 +32,7 @@ openuuyc-amf-sys = { path = "vendor/amf-sys" }
 openuuyc-vpl-sys = { path = "vendor/vpl-sys" }
 hmac = "0.12.1"
 hyper = { version = "1.11.1", default-features = false, features = ["server", "http1"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
-keyring = "4.1.6"
-keyring-core = "=1.0.0"
+image = { version = "0.25.10", default-features = false }
 kcp = { path = "vendor/kcp" }
 opusic-c = "1.6.1"
 qrcode = { version = "0.14.1", default-features = false }
@@ -42,9 +40,8 @@ rand = "0.9"
 prost = "0.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "system-proxy", "gzip"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8.4"
 ring = "0.17.14"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 semver = "1.0"
 sha2 = "0.10.9"
@@ -55,7 +52,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-appender = "0.2.4"
-tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["std", "fmt", "registry", "tracing-log"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 vt100 = "0.18.1"
@@ -64,14 +61,16 @@ webrtc-srtp = "0.17.2"
 yuv = "0.8.17"
 object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
 zip = { version = "8.6.0", default-features = false, features = ["zstd"] }
-regex = "1.13.1"
+zstd = { version = "0.13.3", default-features = false }
+regex-lite = "0.1.9"
+mimalloc = { version = "0.1.52", default-features = false }
 
 [build-dependencies]
 cc = "1.2"
 embed-resource = "3.0.11"
 epaint_default_fonts = "=0.36.1"
-flate2 = "1.1.10"
 sha2 = "0.10.9"
+zstd = { version = "0.13.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 openuuyc-bootstrap = { path = "crates/bootstrap", features = ["extract", "signing"] }
@@ -136,7 +135,6 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Diagnostics_Debug",
-    "Win32_System_SystemInformation",
     "Win32_System_Registry",
     "Win32_System_JobObjects",
     "Win32_System_Environment",
@@ -152,6 +150,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_System_Pipes",
     "Win32_System_Shutdown",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Security_WinTrust",
     "Win32_Security_Cryptography",
     "Win32_UI_Input_Ime",
@@ -175,37 +174,85 @@ webrtc-srtp = { path = "vendor/webrtc-srtp" }
 webrtc-util = { path = "vendor/webrtc-util" }
 
 [profile.release]
-# Keep playback dependencies, including decoder and SIMD kernels, at their original
-# speed settings. Cross-crate LTO changed hot-code layout in decoder comparisons.
-opt-level = 3
-lto = false
+# Optimize non-hot dependencies and application glue for minimal size by default,
+# while explicitly pinning all real-time media, codec, DSP, crypto, transport,
+# allocator, and SIMD-dispatched rendering crates to opt-level = 3 below.
+opt-level = "z"
+lto = "fat"
 # One unit avoids repeated async state machines and their unwind metadata.
 codegen-units = 1
 strip = "debuginfo"
-# Decoder workers rely on unwinding to contain failures and release resources.
-panic = "unwind"
+# Abort on panic in release builds to strip MSVC unwind tables (.xdata/.pdata)
+# and cleanup funclets; synchronous panic.log hook preserves crash diagnostics.
+panic = "abort"
 
-[profile.release.package.openuuyc]
-# Optimize application glue for size without changing decoder/DSP dependencies.
-opt-level = "s"
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
 
-# Preserve the validated code generation of the video/SIMD kernels.
+# Preserve validated speed & code generation of video/audio/SIMD/crypto/transport hot paths.
+[profile.release.package.openuuyc-codec]
+opt-level = 3
+
 [profile.release.package.openuuyc-h264]
+opt-level = 3
 codegen-units = 16
+
+[profile.release.package.openuuyc-av1]
+opt-level = 3
+
+[profile.release.package.openuuyc-h265-syntax]
+opt-level = 3
 
 [profile.release.package.yuv]
+opt-level = 3
 codegen-units = 16
 
-# Startup, HTTP management and certificate parsing are outside the media path.
-# Keep the real-time transport, crypto, rendering and codecs at level 3.
-[profile.release.package.reqwest]
-opt-level = "s"
+[profile.release.package.opusic-c]
+opt-level = 3
 
-[profile.release.package.clap_builder]
-opt-level = "s"
+[profile.release.package.opusic-sys]
+opt-level = 3
 
-[profile.release.package.x509-parser]
-opt-level = "s"
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.webrtc-srtp]
+opt-level = 3
+
+[profile.release.package.webrtc-sctp]
+opt-level = 3
+
+[profile.release.package.rtp]
+opt-level = 3
+
+[profile.release.package.rtcp]
+opt-level = 3
+
+[profile.release.package.kcp]
+opt-level = 3
+
+[profile.release.package.goog_cc]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+# vello_cpu uses fearless_simd multi-dispatch; opt-level = "z" inhibits dead
+# branch folding and bloats vello_cpu/fearless_simd! Keep all three at level 3.
+[profile.release.package.vello_cpu]
+opt-level = 3
+
+[profile.release.package.vello_common]
+opt-level = 3
+
+[profile.release.package.fearless_simd]
+opt-level = 3
 
 [profile.dev.package.yuv]
 opt-level = 3

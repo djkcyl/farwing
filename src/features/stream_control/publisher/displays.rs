@@ -178,7 +178,7 @@ pub(crate) async fn receive_session(
                 let args: serde_json::Value = if action.args.is_empty() {
                     serde_json::Value::Null
                 } else {
-                    serde_json::from_str(&action.args)?
+                    serde_json::from_slice(action.args.as_bytes())?
                 };
                 if action.action == 8
                     && args.get("scene").and_then(|v| v.as_str()) == Some("silent_upgrade")
@@ -531,7 +531,7 @@ pub(crate) async fn receive_session(
                     if errors.iter().all(|e| {
                         matches!(e.error_code, 0 | -3 | -6)
                             || (e.error_code == -5
-                                && serde_json::from_str::<serde_json::Value>(&e.error_detail)
+                                && serde_json::from_slice::<serde_json::Value>(e.error_detail.as_bytes())
                                     .ok()
                                     .is_some_and(|v| {
                                         v.get("error_code").and_then(|c| c.as_i64()) == Some(0)

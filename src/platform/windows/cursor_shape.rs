@@ -1,5 +1,6 @@
 //! Read-only pointer shape sampling, independent of desktop pixel capture.
 use anyhow::{Result, ensure};
+use std::sync::Arc;
 use windows::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -8,7 +9,7 @@ pub(crate) struct Image {
     pub height: u32,
     pub hotspot: [u32; 2],
     pub kind: i32,
-    pub png: String,
+    pub png: Arc<str>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
@@ -58,23 +59,16 @@ impl Sampler {
             return Ok(image.clone());
         }
         use base64::Engine;
-        use image::ImageEncoder;
         let handle = unsafe { LoadCursorW(None, IDC_NO) }?.0 as usize;
         let shape = shape(handle)?;
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png).write_image(
-            &shape.rgba,
-            shape.width,
-            shape.height,
-            image::ExtendedColorType::Rgba8,
-        )?;
+        let png = crate::platform::image_codec::encode_png(&shape.rgba, shape.width, shape.height)?;
         ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
         let image = Image {
             width: shape.width,
             height: shape.height,
             hotspot: shape.hotspot,
             kind: IDC_NO.0 as usize as i32,
-            png: base64::engine::general_purpose::STANDARD.encode(png),
+            png: Arc::from(base64::engine::general_purpose::STANDARD.encode(png)),
         };
         self.forbidden = Some(image.clone());
         Ok(image)
@@ -82,7 +76,6 @@ impl Sampler {
 
     pub fn sample(&mut self) -> Result<Snapshot> {
         use base64::Engine;
-        use image::ImageEncoder;
         let pointer = pointer()?;
         if pointer.showing {
             let static_cached = self
@@ -112,12 +105,10 @@ impl Sampler {
                             && prev.4 == shape.rgba
                     });
                 if !unchanged {
-                    let mut png = Vec::new();
-                    image::codecs::png::PngEncoder::new(&mut png).write_image(
+                    let png = crate::platform::image_codec::encode_png(
                         &shape.rgba,
                         shape.width,
                         shape.height,
-                        image::ExtendedColorType::Rgba8,
                     )?;
                     ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
                     let image = Image {
@@ -125,7 +116,7 @@ impl Sampler {
                         height: shape.height,
                         hotspot: shape.hotspot,
                         kind: shape.kind,
-                        png: base64::engine::general_purpose::STANDARD.encode(png),
+                        png: Arc::from(base64::engine::general_purpose::STANDARD.encode(png)),
                     };
                     if is_static_system_cursor(pointer.handle) {
                         if self.static_cache.len() >= 32 {

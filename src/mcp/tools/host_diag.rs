@@ -1,92 +1,15 @@
 //! Domain 9: Local Controlled-Host Status, Exact Session Disconnect,
 //! Codec Diagnostics Matrix, and Local/Remote Sanitized Diagnostic Bundles.
 
-use super::{RegisteredTool, opt_u64, req_str};
+use super::{opt_u64, req_str};
 use crate::diagnostics::bundle;
 use crate::diagnostics::remote::service as remote_diag;
 use crate::mcp::engine::ToolContext;
-use crate::mcp::policy::PermissionProfile;
-use crate::mcp::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+use crate::mcp::protocol::CallToolResult;
 use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub fn definitions() -> Vec<RegisteredTool> {
-    vec![
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "host_status".into(),
-                description: "Inspect this local machine's controlled-host status: whether remote access is enabled, resident service state, active incoming session (with exact session_id), privacy mode, encoder/capture state, and WoL status.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "host_disconnect_incoming".into(),
-                description: "Disconnect the currently active incoming remote session to this local host using its verified session_id (never modifies the persistent allow-controlled preference). Requires admin profile.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["session_id"],
-                    "properties": {
-                        "session_id": { "type": "string", "description": "Exact session_id from host_status" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::destructive()),
-            },
-            required_profile: PermissionProfile::Admin,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "diag_local_codecs".into(),
-                description: "Inspect local hardware & software video codec capabilities (H.264 / H.265 / AV1 decode support and local D3D11 GPU adapters).".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "diag_export_local".into(),
-                description: "Generate a sanitized, zstd-compressed local diagnostic ZIP bundle (up to 32 MiB, secrets & credentials automatically redacted) and return its file path.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "diag_export_remote".into(),
-                description: "Request and download a sanitized diagnostic ZIP bundle from a remote OpenUUYC Windows device (requires file permission on the remote host; uses a lightweight data-only lease).".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "timeout_secs": { "type": "integer", "minimum": 10, "maximum": 180, "default": 60 }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-    ]
-}
 
 pub async fn dispatch(
     ctx: &ToolContext<'_>,

@@ -84,7 +84,7 @@ pub(crate) async fn handle_exec(
         max_output_bytes.clamp(4096, HARD_MAX_OUTPUT)
     };
 
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let started = Instant::now();
         let mut cmd = Command::new(&resolved_program);
         cmd.args(&resolved_args)

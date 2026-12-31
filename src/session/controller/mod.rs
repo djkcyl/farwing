@@ -719,7 +719,7 @@ impl ControllerConnection {
             })
             .await
         };
-        let signal_task = tokio::spawn(signal.keep_alive_until(
+        let signal_task = crate::spawn_boxed(signal.keep_alive_until(
             shutdown,
             Some(signal_peer),
             Some(signal_control),
@@ -735,7 +735,7 @@ impl ControllerConnection {
         );
         let sync = session.peer.stream_control_handle();
         let ended = session.end_waiter();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             tokio::select! {
                 _ = ended => {}
                 _ = sync.synchronize_entitlements() => {}
@@ -880,9 +880,9 @@ impl ControllerConnection {
         let rt = tokio::runtime::Handle::current();
         let pli_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let p = Arc::clone(&peer);
-            rt.spawn(async move {
+            rt.spawn(crate::box_fut(async move {
                 let _ = p.request_keyframe(ssrc).await;
-            });
+            }));
         });
         let tap = crate::mcp::video_tap::HeadlessVideoTap::start(codec, pli_cb)?;
         conn.forwarder.add_video_sink(tap.video_sink()).await;

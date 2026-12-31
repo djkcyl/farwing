@@ -345,7 +345,7 @@ pub(crate) async fn handle_snapshot(
     grid_overlay: bool,
     policy: Option<WindowProtection>,
 ) -> Result<SnapshotPayload> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let mut tracker = Tracker::default();
         let raw = if let Some(h) = hwnd {
             capture_hwnd_raw(h, policy.as_ref())?
@@ -391,7 +391,7 @@ pub(crate) async fn handle_wait_screen_change(
     let timeout = Duration::from_millis(timeout_ms.clamp(200, 60_000));
     let reg_tuple = region.map(|r| (r.x, r.y, r.width, r.height));
 
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let mut tracker = Tracker::default();
         let baseline = capture_screen_raw(screen_id, policy.as_ref(), &mut tracker)?;
         let deadline = Instant::now() + timeout;

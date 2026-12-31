@@ -276,7 +276,7 @@ pub(crate) fn start(
     let viewport_worker = Arc::clone(&viewport_grid);
     let cancel = stop.clone();
     let service_key = k.clone();
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let _done = done.drop_guard();
         run(
             client,
@@ -443,7 +443,7 @@ async fn run(
                 s.unlock_pending = false;
             }
             request_repaint(&repaint);
-            pending_connect = Some(tokio::spawn(async move {
+            pending_connect = Some(crate::spawn_boxed(async move {
                 let conn = connect(&c, &d, options, &cancel, approval).await?;
                 let ready = tokio::select! {
                     biased;
@@ -465,7 +465,7 @@ async fn run(
                     let rx = wire.subscribe();
                     let (tx, stop_rx) = tokio::sync::oneshot::channel();
                     request_stop = Some(tx);
-                    alive = Some(tokio::spawn(controller.keep_alive(stop_rx)));
+                    alive = Some(crate::spawn_boxed(controller.keep_alive(stop_rx)));
                     active_transport = Some(Arc::clone(&wire));
                     incoming = Some(rx);
                     {

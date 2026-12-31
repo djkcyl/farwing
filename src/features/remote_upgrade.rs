@@ -166,7 +166,7 @@ impl RemoteUpgrade {
         }
         let this = self.clone();
         let ctx = ctx.clone();
-        self.0.runtime.spawn(async move {
+        self.0.runtime.spawn(crate::box_fut(async move {
             let result = tokio::select! {
                 biased;
                 _ = this.0.cancel.cancelled() => return,
@@ -183,7 +183,7 @@ impl RemoteUpgrade {
             // HTTP acceptance is not an installation acknowledgement. Only
             // ReportError(-6) starts the update overlay and reconnect deadline.
             ctx.request_repaint();
-        });
+        }));
     }
 
     pub(crate) fn show(
@@ -227,7 +227,7 @@ impl RemoteUpgrade {
                 let control = control.clone();
                 let this = self.clone();
                 let ctx = ctx.clone();
-                self.0.runtime.spawn(async move {
+                self.0.runtime.spawn(crate::box_fut(async move {
                     let result = tokio::select! {
                         biased;
                         _ = this.0.cancel.cancelled() => return,
@@ -241,7 +241,7 @@ impl RemoteUpgrade {
                         }
                     }
                     ctx.request_repaint();
-                });
+                }));
             }
             ctx.request_repaint_after(Duration::from_millis(200));
         }

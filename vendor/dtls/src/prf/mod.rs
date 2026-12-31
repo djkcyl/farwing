@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod prf_test;
 
-use std::convert::TryInto;
 use std::fmt;
 
 use hmac::{Hmac, Mac};
@@ -86,34 +85,7 @@ fn elliptic_curve_pre_master_secret(
     private_key: &NamedCurvePrivateKey,
     curve: NamedCurve,
 ) -> Result<Vec<u8>> {
-    match curve {
-        NamedCurve::P256 => {
-            let pub_key = p256::EncodedPoint::from_bytes(public_key)?;
-            let public = p256::PublicKey::from_sec1_bytes(pub_key.as_ref())?;
-            if let NamedCurvePrivateKey::EphemeralSecretP256(secret) = private_key {
-                return Ok(secret.diffie_hellman(&public).raw_secret_bytes().to_vec());
-            }
-        }
-        NamedCurve::P384 => {
-            let pub_key = p384::EncodedPoint::from_bytes(public_key)?;
-            let public = p384::PublicKey::from_sec1_bytes(pub_key.as_ref())?;
-            if let NamedCurvePrivateKey::EphemeralSecretP384(secret) = private_key {
-                return Ok(secret.diffie_hellman(&public).raw_secret_bytes().to_vec());
-            }
-        }
-        NamedCurve::X25519 => {
-            if public_key.len() != 32 {
-                return Err(Error::Other("Public key is not 32 len".into()));
-            }
-            let pub_key: [u8; 32] = public_key.try_into().unwrap();
-            let public = x25519_dalek::PublicKey::from(pub_key);
-            if let NamedCurvePrivateKey::StaticSecretX25519(secret) = private_key {
-                return Ok(secret.diffie_hellman(&public).as_bytes().to_vec());
-            }
-        }
-        _ => return Err(Error::ErrInvalidNamedCurve),
-    }
-    Err(Error::ErrNamedCurveAndPrivateKeyMismatch)
+    private_key.agree(curve, public_key)
 }
 
 //  This PRF with the SHA-256 hash function is used for all cipher suites

@@ -25,7 +25,7 @@ pub(crate) async fn handle_system_snapshot(
     include_ports: bool,
     lease: Lease,
 ) -> Result<Value> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let hostname = std::env::var("COMPUTERNAME").unwrap_or_default();
         let username = std::env::var("USERNAME").unwrap_or_default();
         let uptime_secs = unsafe { GetTickCount64() } / 1000;
@@ -88,7 +88,7 @@ pub(crate) async fn handle_system_snapshot(
 }
 
 pub(crate) async fn handle_openuuyc_info(lease: Lease) -> Result<Value> {
-    tokio::task::spawn_blocking(move || Ok(build_openuuyc_info(&lease)))
+    crate::spawn_blocking_erased(move || Ok(build_openuuyc_info(&lease)))
         .await
         .context("读取 OpenUUYC 宿主信息中断")?
 }

@@ -469,7 +469,7 @@ async fn handle_packet(
                     )?;
                     return send_packet(channel, &Packet::Frame(resp)).await;
                 };
-                let outcome = tokio::task::spawn_blocking(move || {
+                let outcome = crate::spawn_blocking_boxed(move || {
                     auth::verify_console_password(&mut payload.password)
                 })
                 .await

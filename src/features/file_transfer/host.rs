@@ -233,8 +233,8 @@ impl Engine {
             let bytes = bytes.to_vec();
             let output = self.output.clone();
             let stop = self.stop.child_token();
-            self.work.spawn(async move {
-                let reply = tokio::task::spawn_blocking(move || metrics::reply(&bytes, true)).await;
+            self.work.spawn(crate::box_fut(async move {
+                let reply = crate::spawn_blocking_erased(move || metrics::reply(&bytes, true)).await;
                 match reply {
                     Ok(Ok(Some(packet))) => {
                         tokio::select! { _=stop.cancelled()=>{}, _=output.send(packet)=>{} }
@@ -242,7 +242,7 @@ impl Engine {
                     error => tracing::warn!(?error, "host file settings unavailable"),
                 }
                 None
-            });
+            }));
             return Ok(());
         }
         let Some(message) = decode(bytes)? else {
@@ -279,10 +279,10 @@ impl Engine {
                 );
                 let output = self.output.clone();
                 let stop = self.stop.child_token();
-                self.work.spawn(async move {
+                self.work.spawn(crate::box_fut(async move {
                     tokio::select! { _ = stop.cancelled() => {}, _ = output.send(reply) => {} }
                     None
-                });
+                }));
                 return Ok(());
             }
         }
@@ -368,7 +368,7 @@ impl Engine {
                 },
             );
             let rate = self.rate.clone();
-            self.work.spawn(async move {
+            self.work.spawn(crate::box_fut(async move {
                 transfer::run(
                     message,
                     rx,
@@ -383,12 +383,12 @@ impl Engine {
                 )
                 .await;
                 Some((id, generation))
-            });
+            }));
         } else {
-            self.work.spawn(async move {
+            self.work.spawn(crate::box_fut(async move {
                 let header = message.header;
                 let sending = stop.clone();
-                let result = tokio::task::spawn_blocking(move || {
+                let result = crate::spawn_blocking_boxed(move || {
                     filesystem::operation(message, &store, &stop, capabilities, power_epoch)
                 })
                 .await;
@@ -402,7 +402,7 @@ impl Engine {
                     }
                 }
                 None
-            });
+            }));
         }
         Ok(())
     }

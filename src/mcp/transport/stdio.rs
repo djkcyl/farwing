@@ -60,7 +60,7 @@ pub async fn run_stdio(
         .context("spawn mcp stdin reader")?;
 
     // Dedicated stdout writer task (serialized writes, flushed per frame).
-    let writer_handle = tokio::task::spawn_blocking(move || {
+    let writer_handle = crate::spawn_blocking_boxed(move || {
         let stdout = std::io::stdout();
         let mut handle = stdout.lock();
         while let Some(msg) = out_rx.blocking_recv() {
@@ -84,7 +84,7 @@ pub async fn run_stdio(
     let mut notif_rx = dispatcher.subscribe_notifications();
     let notif_out = out_tx.clone();
     let notif_stop = shutdown.clone();
-    let notif_task = tokio::spawn(async move {
+    let notif_task = crate::spawn_boxed(async move {
         loop {
             tokio::select! {
                 _ = notif_stop.cancelled() => break,
@@ -115,7 +115,7 @@ pub async fn run_stdio(
             }
         };
 
-        let request: JsonRpcRequest = match serde_json::from_str(&line) {
+        let request: JsonRpcRequest = match serde_json::from_slice(line.as_bytes()) {
             Ok(req) => req,
             Err(err) => {
                 let _ = out_tx.send(OutgoingMessage::Response(JsonRpcResponse::err(
@@ -175,7 +175,7 @@ pub async fn run_stdio(
         let cid = client_id.clone();
         let clabel = client_label.clone();
 
-        tasks.spawn(async move {
+        tasks.spawn(crate::box_fut(async move {
             let progress_tx = out.clone();
             let progress_cb: Arc<dyn Fn(JsonRpcNotification) + Send + Sync> =
                 Arc::new(move |n| {
@@ -196,7 +196,7 @@ pub async fn run_stdio(
             if let Some(resp) = response {
                 let _ = out.send(OutgoingMessage::Response(resp));
             }
-        });
+        }));
     }
 
     // If shutdown was triggered (e.g. Ctrl+C), cancel in-flight requests;

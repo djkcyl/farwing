@@ -96,9 +96,6 @@ features = [
     "x509-parser",
 ]
 
-[dependencies.regex]
-version = "1.9.5"
-
 [dependencies.ring]
 version = "0.17.14"
 
@@ -173,3 +170,6 @@ version = "0.1"
 
 [dev-dependencies.env_logger]
 version = "0.11.3"
+
+[dev-dependencies.regex]
+version = "1.9.5"

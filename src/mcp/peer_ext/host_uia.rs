@@ -259,7 +259,7 @@ pub(crate) async fn handle_list_windows(
     include_minimized: bool,
     policy: Option<WindowProtection>,
 ) -> Result<(Vec<WindowInfo>, u64)> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let screens = crate::features::host::capture::screens().unwrap_or_default();
         let fg = unsafe { GetForegroundWindow() };
         let fg_u64 = fg.0 as isize as u64;
@@ -350,7 +350,7 @@ pub(crate) async fn handle_focus_window(
     action: String,
     policy: Option<WindowProtection>,
 ) -> Result<serde_json::Value> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let hwnd = HWND(hwnd_u64 as isize as *mut std::ffi::c_void);
         ensure!(
             !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool(),
@@ -638,7 +638,7 @@ pub(crate) async fn handle_find_elements(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let _com = ComGuard::init();
         let hwnd = match hwnd_opt {
             Some(h) if h != 0 => HWND(h as isize as *mut std::ffi::c_void),
@@ -995,7 +995,7 @@ pub(crate) async fn handle_inspect_tree(
         max_nodes.clamp(10, 400)
     };
 
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let _com = ComGuard::init();
         let hwnd = match hwnd_opt {
             Some(h) if h != 0 => HWND(h as isize as *mut std::ffi::c_void),
@@ -1144,7 +1144,7 @@ pub(crate) async fn handle_invoke(
         anyhow!("未找到 element_id=`{element_id}`，请先调用 ui_find_elements 或 ui_inspect_tree 获取最新控件")
     })?;
 
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let _com = ComGuard::init();
         let hwnd = HWND(entry.hwnd as isize as *mut std::ffi::c_void);
         ensure!(

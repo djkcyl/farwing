@@ -100,7 +100,7 @@ impl Backend {
         let worker_wake = wake.clone();
         let reported = status.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
-        let worker = tokio::task::spawn_blocking(move || {
+        let worker = crate::spawn_blocking_boxed(move || {
             let _activity = activity;
             let result = worker(
                 platform,

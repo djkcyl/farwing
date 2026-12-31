@@ -221,7 +221,7 @@ impl Inbox {
         if let Some(old) = self.preparing.take() {
             old.abort();
         }
-        self.preparing = Some(tokio::spawn(async move {
+        self.preparing = Some(crate::spawn_boxed(async move {
             let ended = client.ended();
             tokio::select! {biased; _=ended.cancelled()=>anyhow::bail!("账号已退出"),
                 result=tokio::time::timeout(Duration::from_secs(15),prepare(request,&client))=>result.map_err(|_|anyhow::anyhow!("电源准备超时，未执行"))?
@@ -248,7 +248,7 @@ async fn prepare(request: Request, client: &HostClient) -> Result<Request> {
         && client.is_active()
         && client.host.power_permitted();
     let ready = if permitted {
-        tokio::task::spawn_blocking(crate::platform::windows::system_power::probe)
+        crate::spawn_blocking_erased(crate::platform::windows::system_power::probe)
             .await
             .map_err(|_| anyhow::anyhow!("读取关机权限失败"))
             .and_then(|r| r)

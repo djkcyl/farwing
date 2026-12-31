@@ -173,7 +173,7 @@ impl Session {
         let lease = self.lease.clone();
         let closed = self.closed.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let _activity = activity;
             let _serial = display::recovery::Serial::acquire()?;
             let mut state = lock(&state);
@@ -465,7 +465,7 @@ impl Session {
     pub(crate) async fn exit_enhanced_privacy(&self) -> Result<()> {
         let state = self.state.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
-        let res = tokio::task::spawn_blocking(move || {
+        let res = crate::spawn_blocking_erased(move || {
             let _activity = activity;
             let _serial = display::recovery::Serial::acquire()?;
             let mut state = lock(&state);
@@ -561,7 +561,7 @@ impl Session {
         }
         let state = self.state.clone();
         let activity = crate::platform::windows::host_service::activity::Work::new();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let _activity = activity;
             recovery::close_owned(&state)
         })

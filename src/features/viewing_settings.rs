@@ -1,6 +1,6 @@
 //! Per-account, per-publisher viewing choices; never remote physical modes.
 use anyhow::{Context, Result, bail};
-use keyring::{Entry, Error};
+use crate::platform::credentials::{Entry, Error};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -168,7 +168,7 @@ impl ViewingSettingsStore {
 
     pub(crate) async fn load(&self) -> Result<Option<LoadedStreamControl>> {
         let entry = Arc::clone(&self.viewing);
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let bytes = match entry.get_secret() {
                 Ok(bytes) => bytes,
                 Err(Error::NoEntry) => return Ok(None),
@@ -186,7 +186,7 @@ impl ViewingSettingsStore {
 
     async fn save(&self, saved: SavedStreamControl) -> Result<()> {
         let entry = Arc::clone(&self.viewing);
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let record = Record {
                 schema: 1,
                 settings: Some(saved.settings),
@@ -204,7 +204,7 @@ impl ViewingSettingsStore {
 
     pub(crate) async fn load_audio(&self) -> Result<Option<crate::media::audio::AudioSettings>> {
         let entry = Arc::clone(&self.audio);
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let bytes = match entry.get_secret() {
                 Ok(bytes) => bytes,
                 Err(Error::NoEntry) => return Ok(None),
@@ -223,7 +223,7 @@ impl ViewingSettingsStore {
 
     async fn save_audio(&self, settings: crate::media::audio::AudioSettings) -> Result<()> {
         let entry = Arc::clone(&self.audio);
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let bytes = serde_json::to_vec(&AudioRecord {
                 schema: 1,
                 settings,
@@ -238,7 +238,7 @@ impl ViewingSettingsStore {
 
     pub(crate) async fn load_microphone(&self) -> Result<crate::media::audio::encoder::Quality> {
         let entry = self.microphone.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let bytes = match entry.get_secret() {
                 Ok(bytes) => bytes,
                 Err(Error::NoEntry) => return Ok(Default::default()),
@@ -253,7 +253,7 @@ impl ViewingSettingsStore {
     async fn save_microphone(&self, quality: crate::media::audio::encoder::Quality) -> Result<()> {
         quality.validate()?;
         let entry = self.microphone.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             entry
                 .set_secret(&serde_json::to_vec(&quality)?)
                 .map_err(|_| anyhow::anyhow!("无法保存麦克风音质设置"))
@@ -263,7 +263,7 @@ impl ViewingSettingsStore {
     }
     pub(crate) async fn load_device(&self) -> Result<DevicePreferences> {
         let entry = self.device.clone();
-        tokio::task::spawn_blocking(move || -> Result<DevicePreferences> {
+        crate::spawn_blocking_erased(move || -> Result<DevicePreferences> {
             let bytes = match entry.get_secret() {
                 Ok(bytes) => bytes,
                 Err(Error::NoEntry) => return Ok(DevicePreferences::default()),
@@ -303,7 +303,7 @@ impl ViewingSettingsStore {
 
     async fn save_device(&self, preferences: DevicePreferences) -> Result<()> {
         let entry = self.device.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        crate::spawn_blocking_erased(move || -> Result<()> {
             let preferences = preferences.validate()?;
             let bytes = serde_json::to_vec(&DeviceRecord {
                 schema: 1,
@@ -325,7 +325,7 @@ impl ViewingSettingsStore {
         let mut device = handle.device_preference_updates();
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             loop {
                 let mut changed = tokio::select! {
                     _ = cancelled.cancelled() => 0u8,
@@ -399,7 +399,7 @@ impl ViewingSettingsStore {
         let mut updates = handle.preference_updates();
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             loop {
                 let changed = tokio::select! {
                     _ = cancelled.cancelled() => false,
@@ -438,7 +438,7 @@ impl ViewingSettingsStore {
 impl ViewingSettingsStore {
     async fn save_auto_quality(&self, quality: i32) -> Result<()> {
         let entry = Arc::clone(&self.viewing);
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let mut record = match entry.get_secret() {
                 Ok(bytes) => Record::decode(&bytes)?,
                 Err(Error::NoEntry) => Record {

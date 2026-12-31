@@ -76,6 +76,7 @@ impl RenderWorker {
                 let mut presenter = None::<D3D11Presenter>;
                 let mut output_pipeline = OutputPipeline::new(worker_output.clone());
                 let mut current_frame = None::<DecodedVideoFrame>;
+                let mut last_video_size: Option<(u32, u32, u16)> = None;
                 let mut redraw = false;
                 let mut occluded = false;
                 let mut was_hidden = false;
@@ -269,8 +270,11 @@ impl RenderWorker {
                         }
                         let result = (|| {
                             let p = presenter.as_mut().expect("presenter initialized");
-                            p.plugin_state = Some(plugin_state.clone());
-                            if p.effect_revision != plugin_state.revision.load(Ordering::Acquire) {
+                            let rev = plugin_state.revision.load(Ordering::Acquire);
+                            if rev != 0 && p.plugin_state.is_none() {
+                                p.plugin_state = Some(plugin_state.clone());
+                            }
+                            if p.effect_revision != rev {
                                 let fps = performance.snapshot().receive_fps;
                                 p.nominal_fps = if fps >= 15.0 { fps } else { 60.0 };
                             }
@@ -303,11 +307,9 @@ impl RenderWorker {
                                 }
                                 if let Some(frame) = replacement {
                                     let next_size = (frame.width, frame.height, frame.rotation);
-                                    let mut guard = mutex_lock(&worker_video_size);
-                                    let size_changed = *guard != Some(next_size);
-                                    *guard = Some(next_size);
-                                    drop(guard);
-                                    if size_changed {
+                                    if last_video_size != Some(next_size) {
+                                        last_video_size = Some(next_size);
+                                        *mutex_lock(&worker_video_size) = Some(next_size);
                                         first_frame_repaint.request_repaint();
                                     }
                                     current_frame = Some(frame);

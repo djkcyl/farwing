@@ -79,7 +79,7 @@ pub(super) async fn run_viewer_window(
         .as_ref()
         .map(|h| (h.target.clone(), h.target.subscribe()))
         .unwrap_or_else(|| tokio::sync::watch::channel(None));
-    let owner_task = tokio::spawn(async move {
+    let owner_task = crate::spawn_boxed(async move {
         tokio::select! {
             biased;
             _ = owner_cancel.cancelled() => {let _=close_sender.send(ViewerWindowEvent::Close);},
@@ -96,7 +96,7 @@ pub(super) async fn run_viewer_window(
     });
     let task_cancel = cancel.clone();
     let terminal_sender = viewer_sender.clone();
-    let connection_task = tokio::spawn(async move {
+    let connection_task = crate::spawn_boxed(async move {
         let mut reporter = reporter;
         let result = run_viewer_connection_owner(
             task_alias,
@@ -219,7 +219,7 @@ pub(super) async fn run_viewer_connection_owner(
             let stop = presence_stop.clone();
             let cancel = cancel.clone();
             let sender = viewer_sender.clone();
-            presence_task = Some(tokio::spawn(async move {
+            presence_task = Some(crate::spawn_boxed(async move {
                 let ended = client.ended();
                 let presence = crate::session::presence::ActivePresence::start(client);
                 let mut tick = tokio::time::interval(Duration::from_millis(250));

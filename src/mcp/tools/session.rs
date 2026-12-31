@@ -1,121 +1,16 @@
 //! Domain 2: Tiered session lifecycle (`data_only` / `snapshot` / `interactive`),
 //! metrics inspection, and GUI viewer popup coordination.
 
-use super::{RegisteredTool, opt_bool, opt_str, req_str};
+use super::{opt_bool, opt_str, req_str};
 use crate::mcp::engine::{McpDeviceSession, SessionTier, ToolContext};
 use crate::mcp::input_guard::{is_paused_by_user, request_gui_show_viewer};
 use crate::mcp::policy::PermissionProfile;
-use crate::mcp::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+use crate::mcp::protocol::CallToolResult;
 use crate::mcp::video_tap::is_gui_viewer_registered;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub fn definitions() -> Vec<RegisteredTool> {
-    vec![
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "session_open".into(),
-                description: "Open or reuse a remote session to a bound device. Defaults to 'data_only' tier (zero remote video encoding overhead; ready for terminal, files, port forwarding, diagnostics). Pass tier='snapshot' or 'interactive' to also prepare video capture. Passing takeover=true requires admin profile.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "tier": { "type": "string", "enum": ["data_only", "snapshot", "interactive"], "default": "data_only" },
-                        "takeover": { "type": "boolean", "default": false, "description": "Force take over if another controller is currently connected (requires admin profile)" },
-                        "show_gui": { "type": "boolean", "default": false, "description": "When attached to the Control Center GUI, also open the viewer window so the user can watch live" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "session_list".into(),
-                description: "List all active MCP remote sessions, their current tier, GUI viewer/supervision status, and uptime.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "session_status".into(),
-                description: "Get detailed real-time network, media, protocol, and supervision metrics for an active session (RTT, FPS, codec, route, bitrate, capability flags).".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "session_set_tier".into(),
-                description: "Upgrade or downgrade an active session tier (e.g. downgrade from 'interactive'/'snapshot' back to 'data_only' to release remote video encoding immediately).".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "tier"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "tier": { "type": "string", "enum": ["data_only", "snapshot", "interactive"] }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "session_close".into(),
-                description: "Close an active MCP session, automatically releasing held remote inputs, annotations, and video leases. For Remote Assistance sessions, close_gui defaults to true (also closes any open GUI viewer window and disconnects the remote peer). For owned devices, close_gui defaults to false (keeps any user-opened GUI viewer open unless close_gui=true is passed).".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "close_gui": {
-                            "type": "boolean",
-                            "description": "Whether to also close the Control Center GUI viewer window and force-disconnect the underlying remote session (default: true for Remote Assistance, false for owned devices)"
-                        }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "ui_show_viewer".into(),
-                description: "Ask the running OpenUUYC Control Center GUI to open or focus the live viewer window for a device so the user can visually supervise or take over.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-    ]
-}
 
 pub fn session_summary_json(sess: &Arc<McpDeviceSession>) -> Value {
     let sc = sess.stream_control().snapshot();

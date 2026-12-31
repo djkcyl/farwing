@@ -7,6 +7,7 @@ pub(crate) mod audio_thread;
 pub(crate) mod capture;
 pub(crate) mod capture_service;
 pub(crate) mod components;
+pub(crate) mod credentials;
 pub(crate) mod cursor;
 pub(crate) mod cursor_shape;
 pub(crate) mod decoder;
@@ -40,6 +41,7 @@ pub(crate) mod suspend;
 pub(crate) mod system_power;
 pub(crate) mod transfer;
 pub(crate) mod virtual_audio;
+pub(crate) mod wic;
 pub(crate) mod window_mask;
 pub(crate) mod wol;
 

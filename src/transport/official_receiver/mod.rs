@@ -46,6 +46,47 @@ pub(crate) struct VideoSendTiming {
     pub network2_timestamp_delta_ms: u16,
 }
 
+pub(super) enum PacketPayload {
+    Slice(bytes::Bytes),
+    Av1Raw(bytes::Bytes),
+    Owned(Vec<u8>),
+}
+
+impl PacketPayload {
+    #[inline]
+    pub(super) fn wire_len(&self) -> usize {
+        match self {
+            Self::Slice(b) => b.len(),
+            Self::Av1Raw(b) => b.len() + 4,
+            Self::Owned(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn append_to(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Slice(b) => out.extend_from_slice(b),
+            Self::Av1Raw(b) => {
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            Self::Owned(v) => out.extend_from_slice(v),
+        }
+    }
+
+    pub(super) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        if !matches!(self, Self::Owned(_)) {
+            let mut v = Vec::with_capacity(self.wire_len());
+            self.append_to(&mut v);
+            *self = Self::Owned(v);
+        }
+        match self {
+            Self::Owned(v) => v,
+            _ => unreachable!(),
+        }
+    }
+}
+
 pub(crate) struct ParsedVideoPacket {
     codec: VideoCodecKind,
     sequence_number: u16,
@@ -66,7 +107,7 @@ pub(crate) struct ParsedVideoPacket {
     video_timing: Option<VideoSendTiming>,
     playout_delay: Option<PlayoutDelay>,
     nack_count: u8,
-    payload: Vec<u8>,
+    payload: PacketPayload,
     received_at: Instant,
 }
 
@@ -244,54 +285,46 @@ impl OfficialVideoReceiver {
             VideoCodecKind::Av1 => depacketize::depacketize_av1(packet, received_at),
         };
         let mut parsed = parsed?;
-        let color_extension = self
-            .extensions
-            .color_space
-            .and_then(|id| packet.header.get_extension(id));
-        parsed.color_space = if packet.header.marker {
-            color_extension.as_deref().and_then(VideoColorSpace::parse)
-        } else {
-            None
-        };
-        // UU 的发送端在写 CVO 之前会把角度做一次 90↔270 互换（libstreamer 的
-        // streamer::capture::ReverseRotation），它自己的客户端按相反的约定解释，两边自洽。
-        // 我们按 WebRTC 的顺时针方向渲染，照抄上报值会让转过 90° 或 270° 的被控屏画面
-        // 整体差 180°（0° 和 180° 取反后不变），所以这里把角度反过来。
-        parsed.rotation = self
-            .extensions
-            .orientation
-            .and_then(|id| packet.header.get_extension(id))
-            .and_then(|payload| payload.first().copied())
-            .map(|value| (360 - u16::from(value & 0x03) * 90) % 360);
-        parsed.content_type = self
-            .extensions
-            .content_type
-            .and_then(|id| packet.header.get_extension(id))
-            .and_then(|payload| match payload.as_ref() {
-                [value] if value & 0x80 == 0 => Some(value & 0x03),
-                _ => None,
-            });
-        parsed.video_capture_index = self
-            .extensions
-            .capture_index
-            .and_then(|id| packet.header.get_extension(id))
-            .and_then(|payload| match payload.as_ref() {
-                [high, low] => Some(u16::from_be_bytes([*high, *low])),
-                _ => None,
-            });
-        parsed.video_timing = self
-            .extensions
-            .timing
-            .and_then(|id| packet.header.get_extension(id))
-            .and_then(|payload| parse_video_timing(payload.as_ref()));
-        parsed.is_new_picture = self
-            .extensions
-            .is_new_picture
-            .and_then(|id| packet.header.get_extension(id))
-            .and_then(|payload| match payload.as_ref() {
-                [value] => Some(*value != 0),
-                _ => None,
-            });
+        // Single pass over RTP header extensions avoids 6 linear scans + Bytes clones per packet.
+        let ext_color = self.extensions.color_space;
+        let ext_orient = self.extensions.orientation;
+        let ext_content = self.extensions.content_type;
+        let ext_capture = self.extensions.capture_index;
+        let ext_timing = self.extensions.timing;
+        let ext_new = self.extensions.is_new_picture;
+        for ext in &packet.header.extensions {
+            let id = Some(ext.id);
+            let payload = ext.payload.as_ref();
+            if id == ext_color {
+                if packet.header.marker {
+                    parsed.color_space = VideoColorSpace::parse(payload);
+                }
+            } else if id == ext_orient {
+                // UU 的发送端在写 CVO 之前会把角度做一次 90↔270 互换（libstreamer 的
+                // streamer::capture::ReverseRotation），它自己的客户端按相反的约定解释，两边自洽。
+                // 我们按 WebRTC 的顺时针方向渲染，照抄上报值会让转过 90° 或 270° 的被控屏画面
+                // 整体差 180°（0° 和 180° 取反后不变），所以这里把角度反过来。
+                if let Some(&value) = payload.first() {
+                    parsed.rotation = Some((360 - u16::from(value & 0x03) * 90) % 360);
+                }
+            } else if id == ext_content {
+                if let [value] = payload
+                    && value & 0x80 == 0
+                {
+                    parsed.content_type = Some(value & 0x03);
+                }
+            } else if id == ext_capture {
+                if let [high, low] = payload {
+                    parsed.video_capture_index = Some(u16::from_be_bytes([*high, *low]));
+                }
+            } else if id == ext_timing {
+                parsed.video_timing = parse_video_timing(payload);
+            } else if id == ext_new {
+                if let [value] = payload {
+                    parsed.is_new_picture = Some(*value != 0);
+                }
+            }
+        }
         Some(parsed)
     }
 

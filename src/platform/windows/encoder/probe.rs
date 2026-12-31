@@ -377,7 +377,7 @@ fn parse_worker_output(stdout: &str) -> Option<Vec<Capability>> {
         if trimmed == PROBE_DONE_SENTINEL {
             done = true;
         } else if let Some(json) = trimmed.strip_prefix(PROBE_RESULT_PREFIX) {
-            let parsed: Vec<WireCapability> = serde_json::from_str(json).ok()?;
+            let parsed: Vec<WireCapability> = serde_json::from_slice(json.as_bytes()).ok()?;
             result = Some(
                 parsed
                     .into_iter()

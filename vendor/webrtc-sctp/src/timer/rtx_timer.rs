@@ -163,7 +163,7 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
         let timeout_observer = self.timeout_observer.clone();
         let generation = self.generation.clone();
 
-        tokio::spawn(async move {
+        util::spawn_boxed(async move {
             let mut n_rtos = 0;
 
             loop {

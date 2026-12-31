@@ -47,7 +47,19 @@ fn main() {
         sha256: format!("{:x}", Sha256::digest(&bytes)),
     };
     manifest.validate().unwrap();
-    let packed = zstd::stream::encode_all(bytes.as_slice(), 19).expect("compress payload");
+    let packed = {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 22)
+            .expect("create zstd encoder");
+        encoder
+            .set_pledged_src_size(Some(bytes.len() as u64))
+            .expect("set pledged src size");
+        // Keep window_log <= 26 (64 MiB) so older installed OpenUUYC versions using
+        // default zstd::stream::read::Decoder (max 128 MiB window) stay 100% compatible.
+        let _ = encoder.window_log(26);
+        let _ = encoder.long_distance_matching(true);
+        std::io::Write::write_all(&mut encoder, bytes.as_slice()).expect("compress payload");
+        encoder.finish().expect("finish zstd payload")
+    };
     assert_eq!(zstd::stream::decode_all(packed.as_slice()).unwrap(), bytes);
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("payload.zst"), packed).unwrap();

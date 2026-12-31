@@ -161,10 +161,10 @@ impl ConnectionCore {
         self.control.stop();
         let control = self.control.clone();
         let connection = self.connection.clone();
-        Some(self.runtime.spawn(async move {
+        Some(self.runtime.spawn(crate::box_fut(async move {
             control.close().await;
             let _ = connection.close().await;
-        }))
+        })))
     }
 }
 

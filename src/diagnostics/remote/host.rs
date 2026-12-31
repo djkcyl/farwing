@@ -38,7 +38,7 @@ pub(crate) fn bind(
     let weak = Arc::downgrade(&channel);
     let worker_stop = cancel.clone();
     let activity = crate::platform::windows::host_service::activity::Work::new();
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let _activity = activity;
         let cancel = worker_stop;
         let mut last_allowed = None;

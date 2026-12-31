@@ -82,7 +82,7 @@ impl Running {
         let stop = client.ended().child_token();
         let token = stop.clone();
         let worker = handle.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             let mut status = Status::default();
             match client.wol_enabled().await {
                 Ok(enabled) => {
@@ -132,7 +132,7 @@ async fn hardware(
     configure: bool,
     token: CancellationToken,
 ) -> Result<Vec<Adapter>> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         if configure {
             network::setup::configure(key.as_ref().context("未选择网卡")?, &token)
         } else {
@@ -143,7 +143,7 @@ async fn hardware(
     .context("网卡设置任务中断")?
 }
 async fn inventory() -> Result<Vec<network::Interface>> {
-    tokio::task::spawn_blocking(network::inventory).await?
+    crate::spawn_blocking_erased(network::inventory).await?
 }
 fn active(client: &HostClient, stop: &CancellationToken) -> Result<()> {
     ensure!(

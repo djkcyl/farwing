@@ -52,7 +52,7 @@ pub(crate) fn bind(
     let cancel = parent_cancel.child_token();
     let task_cancel = cancel.clone();
 
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         run_host_worker(channel, rx, lease, connected, displays, task_cancel).await;
     });
 
@@ -240,7 +240,7 @@ async fn run_host_worker(
         let act_c = Arc::clone(&active_activities);
         let req_cancel = cancel.child_token();
 
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             let _activity_guard =
                 ActivityGuard::enter(req_id, activity_label(&request), &act_c, &lease_c);
             let resp = dispatch_request(
@@ -262,7 +262,7 @@ async fn run_host_worker(
     // Session ended: clear MCP activity indicator, close user proxy, and auto-reclaim ephemeral virtual displays!
     lease.set_mcp_activity(None);
     if let Some(proxy) = user_proxy.lock().await.take() {
-        let _ = tokio::task::spawn_blocking(move || proxy.close()).await;
+        let _ = crate::spawn_blocking_erased(move || proxy.close()).await;
     }
     let to_remove: Vec<String> = ephemeral_displays
         .lock()

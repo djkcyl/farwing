@@ -163,7 +163,7 @@ pub(crate) fn start(
     let job_info = Arc::clone(&info);
     let info_done = done.clone();
     let handle_target = target_rx.clone();
-    let information = tokio::spawn(async move {
+    let information = crate::spawn_boxed(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {_=info_done.cancelled()=>break,_=tick.tick()=>{}}
@@ -195,7 +195,7 @@ pub(crate) fn start(
         background,
         takeover,
     };
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let _done = done.clone().drop_guard();
         let outcome = super::run_viewer_window(alias, options, id, assist, Some(context)).await;
         *lock(&job_result) = Some(ViewerEnd::from_result(outcome, options.audio_only));

@@ -22,6 +22,7 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 use winit::window::{Window, WindowId};
 
 pub(super) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
+    super::fonts::prewarm();
     let mut builder = EventLoop::<Event>::with_user_event();
     builder.with_msg_hook(crate::application::viewer::desktop_input_message);
     let event_loop = builder.build().context("create desktop event loop")?;
@@ -114,7 +115,6 @@ impl Runner {
             return Ok(());
         }
         let context = egui::Context::default();
-        super::fonts::install(&context);
         context.set_embed_viewports(true);
         // WindowConfig sizes describe page content; the shared caption occupies
         // client space now, so preserve the page's requested and minimum size.
@@ -185,6 +185,7 @@ impl Runner {
                 }));
             }
         });
+        super::fonts::install(&context);
         let factory = self
             .factory
             .take()

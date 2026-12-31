@@ -84,7 +84,7 @@ impl DeviceRuntime {
             startup_retries: 0,
             pending: Pending::new(),
         };
-        let task = tokio::spawn(state.run(incoming, cancel.clone()));
+        let task = crate::spawn_boxed(state.run(incoming, cancel.clone()));
         Ok(Self {
             handle: DeviceHandle {
                 commands,
@@ -281,7 +281,7 @@ impl Initializer {
                             crate::account::reporting::update(|s| {
                                 s.registration = "正在读取本机信息".into()
                             });
-                            let hardware = tokio::task::spawn_blocking(
+                            let hardware = crate::spawn_blocking_boxed(
                                 crate::platform::windows::device_profile::Hardware::read,
                             )
                             .await??;

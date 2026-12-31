@@ -236,7 +236,7 @@ pub(crate) fn call(request: Request) -> Result<Reply> {
     result?.checked()
 }
 pub(crate) async fn request(request: Request) -> Result<Reply> {
-    tokio::task::spawn_blocking(move || call(request))
+    crate::spawn_blocking_erased(move || call(request))
         .await
         .context("被控后台请求中断")?
 }
@@ -244,7 +244,7 @@ pub(crate) async fn request(request: Request) -> Result<Reply> {
 /// A missing pipe is not proof that the host has stopped. Check SCM before
 /// skipping retirement, including when the service stops during the request.
 pub(crate) async fn pause_for_exit() -> Result<()> {
-    tokio::task::spawn_blocking(|| {
+    crate::spawn_blocking_erased(|| {
         if !super::install::running()? {
             return Ok(());
         }
@@ -789,7 +789,7 @@ pub(crate) fn run(parent: u32) -> Result<()> {
         // A later authorized request retries recovery before selecting ours.
         tracing::debug!(%error, "previous virtual microphone defaults not yet restored");
     }
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = crate::build_io_runtime("openuuyc-resident")?;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let stop = tokio_util::sync::CancellationToken::new();
     let alive = || running() && !stop.is_cancelled();
@@ -982,10 +982,10 @@ async fn run_authorized_account(
                     },
                     Request::Initialize { force } => {
                         let handle = device.handle();
-                        initializers.spawn(async move {
+                        initializers.spawn(crate::box_fut(async move {
                             let result = handle.ensure(force).await.map(|v| Reply::Identity(Box::new(v))).unwrap_or_else(Reply::from_error);
                             let _ = reply.send(result);
-                        });
+                        }));
                         continue;
                     }
                     Request::Controllable(value) => device
@@ -1197,7 +1197,7 @@ async fn run_authorized_account(
                         let cancelled = cancel.clone();
                         if !c.is_guest() { preparation = Some((
                             cancel,
-                            tokio::spawn(async move { owner.prepare_startup(cancelled).await }),
+                            crate::spawn_boxed(async move { owner.prepare_startup(cancelled).await }),
                         ));
                         }
                         device_changes.reset();

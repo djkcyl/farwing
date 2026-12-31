@@ -148,8 +148,8 @@ impl Redaction {
         for secret in &self.values {
             text = text.replace(secret, "<redacted>");
         }
-        static FIELDS: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(
+        static FIELDS: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+            regex_lite::Regex::new(
             r#"(?i)([\"']?\b(?:password|passwd|access[-_]?token|refresh[-_]?token|token|client[-_]?secret|private[-_]?key|secret|signature|backup[-_]?sign|x[-_]?param[-_]?sign|sign|verification[-_]?code|verify[-_]?code|connect[-_]?code|auth[-_]?code|sms[-_]?code|captcha|qr[-_]?code[-_]?jump[-_]?url|qr[-_]?code|status[-_]?query[-_]?ticket|credential|ice[-_]?pwd|ice[-_]?ufrag|proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|mobile|phone)[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*(?:\"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;}]+)"#).unwrap()
         });
         FIELDS.replace_all(&text, "$1\"<redacted>\"").into_owned()
@@ -169,7 +169,7 @@ impl Redaction {
         {
             return "<binary body>".into();
         }
-        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(text.as_bytes()) {
             self.json(&mut value, request);
             self.text(&value.to_string())
         } else {

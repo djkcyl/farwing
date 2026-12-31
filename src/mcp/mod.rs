@@ -69,16 +69,12 @@ pub fn run(opts: McpCliOptions) -> Result<()> {
         video_idle_downgrade_secs: opts.video_idle_secs,
     };
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("openuuyc-mcp")
-        .build()
-        .context("创建 MCP Tokio 运行时失败")?;
+    let rt = crate::build_io_runtime("openuuyc-mcp").context("创建 MCP Tokio 运行时失败")?;
 
     rt.block_on(async move {
         let shutdown = CancellationToken::new();
         let ctrl_c_stop = shutdown.clone();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 ctrl_c_stop.cancel();
             }

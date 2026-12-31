@@ -67,7 +67,7 @@ impl AuthenticatedClient {
         let device = self.device.clone();
         let session = self.session.clone();
         let ended = self.ended.clone();
-        sync.task = Some(tokio::spawn(async move {
+        sync.task = Some(crate::spawn_boxed(async move {
             let job = async {
                 let mut source_seen = None;
                 let mut source_error = None;
@@ -79,7 +79,7 @@ impl AuthenticatedClient {
                     // Native collection has no network traffic. Only changed
                     // facts or an explicit refresh submit another init request.
                     let hardware =
-                        tokio::task::spawn_blocking(device_profile::Hardware::read).await?;
+                        crate::spawn_blocking_erased(device_profile::Hardware::read).await?;
                     match hardware {
                         Ok(hardware)
                             if explicit
@@ -116,7 +116,7 @@ impl AuthenticatedClient {
                         }
                     }
                     let source =
-                        tokio::task::spawn_blocking(device_profile::wallpaper_source).await?;
+                        crate::spawn_blocking_erased(device_profile::wallpaper_source).await?;
                     if source.is_ok() {
                         source_error = None;
                     }
@@ -131,7 +131,7 @@ impl AuthenticatedClient {
                                 reporting::update(|s| {
                                     s.wallpaper_file = source.path.display().to_string()
                                 });
-                                let image = tokio::task::spawn_blocking(move || {
+                                let image = crate::spawn_blocking_boxed(move || {
                                     device_profile::wallpaper_image(&capture)
                                 })
                                 .await??;
@@ -211,7 +211,7 @@ async fn verify_owner(
     }
     let expected = expected.clone();
     let session = session.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let saved = KeyringIdentityStore::new()?
             .load_existing()?
             .context("wallpaper identity no longer exists")?
@@ -249,10 +249,10 @@ async fn synchronize(
             .map_err(|_| anyhow::anyhow!("wallpaper receipt store unavailable"))?,
     );
     let reader = Arc::clone(&entry);
-    let receipt = tokio::task::spawn_blocking(move || -> Result<Option<Receipt>> {
+    let receipt = crate::spawn_blocking_erased(move || -> Result<Option<Receipt>> {
         match reader.get_secret() {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(crate::platform::credentials::Error::NoEntry) => Ok(None),
             Err(_) => bail!("wallpaper receipt could not be read"),
         }
     })
@@ -288,7 +288,7 @@ async fn synchronize(
         image_sha256,
         url_sha256: digest(uploaded.url.as_bytes()),
     })?;
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         entry
             .set_secret(&record)
             .map_err(|_| anyhow::anyhow!("wallpaper upload receipt could not be saved"))

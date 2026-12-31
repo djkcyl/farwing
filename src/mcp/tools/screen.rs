@@ -1,9 +1,8 @@
 //! Domain 6: Remote Screen Topology Inspection, Headless/GUI-Shared Capture, and Wait-for-Change.
 
-use super::{RegisteredTool, opt_bool, opt_f64, opt_i64, opt_str, opt_u64, req_str};
+use super::{opt_bool, opt_f64, opt_i64, opt_str, opt_u64, req_str};
 use crate::mcp::engine::{McpDeviceSession, SessionTier, ToolContext};
-use crate::mcp::policy::PermissionProfile;
-use crate::mcp::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+use crate::mcp::protocol::CallToolResult;
 use crate::mcp::video_tap::{
     CaptureOptions, ImageFormatChoice, encode_captured_frame, frame_diff_ratio,
 };
@@ -12,93 +11,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub fn definitions() -> Vec<RegisteredTool> {
-    vec![
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "screen_list".into(),
-                description: "List all remote monitors (physical and virtual), their screen_id, logical & pixel resolution, refresh rate, DPI, primary flag, and virtual/super screen topology support.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "screen_capture".into(),
-                description: "Capture a fresh screenshot from the remote device (reusing the open GUI viewer if present, or decoding headlessly with zero window overhead). Returns an image plus exact screen_id/coordinate mapping metadata.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "screen_id": { "type": "integer", "description": "Optional target monitor screen_id from screen_list" },
-                        "hwnd": { "type": "integer", "description": "Optional single-window HWND from ui_list_windows (OpenUUYC-to-OpenUUYC only; captures that window without starting video streaming)" },
-                        "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
-                        "quality": { "type": "integer", "minimum": 10, "maximum": 100, "default": 85 },
-                        "max_width": { "type": "integer", "minimum": 160, "maximum": 3840, "default": 1280 },
-                        "max_height": { "type": "integer", "minimum": 120, "maximum": 2160 },
-                        "region": {
-                            "type": "object",
-                            "description": "Optional crop rectangle in normalized [0..1] coordinates",
-                            "properties": {
-                                "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                                "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                                "width": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
-                                "height": { "type": "number", "minimum": 0.01, "maximum": 1.0 }
-                            },
-                            "required": ["x", "y", "width", "height"]
-                        },
-                        "grid_overlay": { "type": "boolean", "default": false, "description": "Overlay a 10x10 normalized coordinate grid (0.1..0.9) to improve pointing precision" },
-                        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "screen_wait_change".into(),
-                description: "Wait until the remote screen (or a specific normalized region) visually changes beyond a threshold, then return the new screenshot. Eliminates blind sleeps during GUI automation.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "screen_id": { "type": "integer" },
-                        "region": {
-                            "type": "object",
-                            "properties": {
-                                "x": { "type": "number" },
-                                "y": { "type": "number" },
-                                "width": { "type": "number" },
-                                "height": { "type": "number" }
-                            },
-                            "required": ["x", "y", "width", "height"]
-                        },
-                        "threshold": { "type": "number", "minimum": 0.001, "maximum": 0.5, "default": 0.012, "description": "Mean normalized pixel diff ratio to consider changed" },
-                        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 60, "default": 10 },
-                        "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
-                        "max_width": { "type": "integer", "default": 1280 },
-                        "grid_overlay": { "type": "boolean", "default": false }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-    ]
-}
 
 pub fn screens_json(sess: &Arc<McpDeviceSession>) -> Value {
     let sc = sess.stream_control().snapshot();

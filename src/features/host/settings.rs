@@ -1,7 +1,7 @@
 //! Persistent controlled-device settings, isolated by account and registered device.
 use crate::account::auth::SecretEntry as Entry;
 use anyhow::{Result, bail, ensure};
-use keyring::Error;
+use crate::platform::credentials::Error;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

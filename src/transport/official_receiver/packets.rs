@@ -87,11 +87,18 @@ impl PacketBuffer {
     pub(super) fn prepare_parameters(&mut self, packet: &mut ParsedVideoPacket) -> bool {
         let tracked = match packet.codec {
             VideoCodecKind::Av1 => return true,
-            VideoCodecKind::H264 => self.parameters.h264(
-                &mut packet.nalus,
-                packet.is_first_packet_in_frame,
-                &mut packet.payload,
-            ),
+            VideoCodecKind::H264 => {
+                if packet.is_first_packet_in_frame {
+                    self.parameters.h264(
+                        &mut packet.nalus,
+                        true,
+                        packet.payload.as_mut_vec(),
+                    )
+                } else {
+                    let mut empty = Vec::new();
+                    self.parameters.h264(&mut packet.nalus, false, &mut empty)
+                }
+            }
             VideoCodecKind::H265 => self
                 .parameters
                 .h265(&packet.nalus, packet.is_first_packet_in_frame),
@@ -336,7 +343,8 @@ impl PacketBuffer {
                     if let Some(entry) =
                         self.buffer[validate as usize % self.buffer.len()].as_ref()
                     {
-                        total_payload_len = total_payload_len.saturating_add(entry.packet.payload.len());
+                        total_payload_len =
+                            total_payload_len.saturating_add(entry.packet.payload.wire_len());
                     }
                     validate = validate.wrapping_add(1);
                 }
@@ -408,7 +416,7 @@ impl PacketBuffer {
                             current.max(packet.packet.received_at)
                         }),
                     );
-                    data.extend_from_slice(&packet.packet.payload);
+                    packet.packet.payload.append_to(&mut data);
                     cursor = cursor.wrapping_add(1);
                 }
                 if parameter_failed {

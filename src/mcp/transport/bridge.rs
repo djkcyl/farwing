@@ -280,7 +280,7 @@ fn serve_bridge_connection(
     let notif_tx = write_tx.clone();
     let notif_stop = stop.child_token();
     let notif_stop_worker = notif_stop.clone();
-    let notif_task = runtime.spawn(async move {
+    let notif_task = runtime.spawn(crate::box_fut(async move {
         loop {
             tokio::select! {
                 _ = notif_stop_worker.cancelled() => break,
@@ -295,7 +295,7 @@ fn serve_bridge_connection(
                 }
             }
         }
-    });
+    }));
 
     // Full-duplex pipe pump: drain outbound queue, poll inbound with 5ms `available()`.
     let result = (|| -> Result<()> {
@@ -329,7 +329,7 @@ fn serve_bridge_connection(
                         let label = effective_label.clone();
                         let out = write_tx.clone();
                         let inflight_ref = Arc::clone(&inflight);
-                        runtime.spawn(async move {
+                        runtime.spawn(crate::box_fut(async move {
                             let prog_out = out.clone();
                             let prog_cb: Arc<dyn Fn(JsonRpcNotification) + Send + Sync> =
                                 Arc::new(move |notification| {
@@ -346,7 +346,7 @@ fn serve_bridge_connection(
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&seq);
                             let _ = out.send(ServerFrame::Response { seq, response });
-                        });
+                        }));
                     }
                     ClientFrame::Hello { .. } => {}
                 }
@@ -643,7 +643,7 @@ impl BridgeClientDispatcher {
             return;
         };
         let weak = Arc::downgrade(self);
-        handle.spawn(async move {
+        handle.spawn(crate::box_fut(async move {
             loop {
                 let Some(this) = weak.upgrade() else {
                     break;
@@ -672,7 +672,7 @@ impl BridgeClientDispatcher {
                     .try_reconnect(Duration::from_millis(200), &this.stop, false)
                     .await;
             }
-        });
+        }));
     }
 
     async fn try_reconnect(
@@ -702,7 +702,7 @@ impl BridgeClientDispatcher {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let probe = remaining.min(Duration::from_millis(200)).max(Duration::from_millis(50));
             let this = Arc::clone(self);
-            let outcome = tokio::task::spawn_blocking(move || this.dial_once_blocking(probe))
+            let outcome = crate::spawn_blocking_boxed(move || this.dial_once_blocking(probe))
                 .await
                 .context("MCP 桥接重连任务中断")?;
 

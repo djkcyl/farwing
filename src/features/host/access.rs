@@ -447,7 +447,7 @@ impl Handle {
         if crate::platform::windows::host_service::resident::managed() {
             return Ok(());
         }
-        tokio::task::spawn_blocking(super::displays::recovery::recover_abandoned).await??;
+        crate::spawn_blocking_erased(super::displays::recovery::recover_abandoned).await??;
         let screens = capture::screens()?;
         let Some(screen) = screens
             .iter()
@@ -825,7 +825,7 @@ impl Handle {
     }
     pub(crate) async fn refresh_audio_devices(&self) {
         let result =
-            tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<super::audio::Device>> {
+            crate::spawn_blocking_erased(|| -> anyhow::Result<Vec<super::audio::Device>> {
                 let devices = crate::platform::windows::loopback::Devices::new()?;
                 let mut result: Vec<_> = devices
                     .list()?
@@ -984,7 +984,7 @@ impl Handle {
                 .await
                 .map(|_| ())
             } else if let Some(store) = self.store.clone() {
-                tokio::task::spawn_blocking(move || {
+                crate::spawn_blocking_boxed(move || {
                     store.save(
                         allowed,
                         encoding,

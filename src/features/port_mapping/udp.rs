@@ -30,7 +30,7 @@ pub(super) async fn run_rule(
                         flows.insert(source,tx);
                         let transport=transport.clone();let rule=rule.clone();let socket=socket.clone();
                         let stop=stop.clone();let stats=stats.clone();
-                        jobs.spawn(async move {association(rule,transport,socket,source,rx,stop,stats).await;source});
+                        jobs.spawn(crate::box_fut(async move {association(rule,transport,socket,source,rx,stop,stats).await;source}));
                     }
                     // UDP overload drops a datagram, never truncates or splices it.
                     let _=flows[&source].try_send(Bytes::copy_from_slice(&buffer[..size]));

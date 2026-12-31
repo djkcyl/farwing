@@ -139,12 +139,22 @@ impl Session {
         if self.native_epoch != capture.generation {
             self.native_epoch = capture.generation;
             self.epoch = self.epoch.wrapping_add(1);
+            self.selected = capture.screen.clone();
+            self.device = capture.device.clone();
+            self.screen = capture.screen.clone();
+        } else {
+            if self.device != capture.device {
+                self.device = capture.device.clone();
+            }
+            if self.screen != capture.screen {
+                self.selected = capture.screen.clone();
+                self.screen = capture.screen.clone();
+            }
         }
-        self.selected = capture.screen.clone();
-        self.device = capture.device.clone();
-        self.screen = capture.screen.clone();
         self.available = capture.available;
-        self.cursor = capture.cursor.clone();
+        if self.cursor != capture.cursor {
+            self.cursor = capture.cursor.clone();
+        }
         self.hdr = capture.hdr_available();
         self.backend = capture.backend_name();
         Ok(raw)
@@ -204,12 +214,22 @@ impl Session {
         if self.native_epoch != capture.generation {
             self.native_epoch = capture.generation;
             self.epoch = self.epoch.wrapping_add(1);
+            self.selected = capture.screen.clone();
+            self.device = capture.device.clone();
+            self.screen = capture.screen.clone();
+        } else {
+            if self.device != capture.device {
+                self.device = capture.device.clone();
+            }
+            if self.screen != capture.screen {
+                self.selected = capture.screen.clone();
+                self.screen = capture.screen.clone();
+            }
         }
-        self.selected = capture.screen.clone();
-        self.device = capture.device.clone();
-        self.screen = capture.screen.clone();
         self.available = capture.available;
-        self.cursor = capture.cursor.clone();
+        if self.cursor != capture.cursor {
+            self.cursor = capture.cursor.clone();
+        }
         self.hdr = capture.hdr_available();
         self.backend = capture.backend_name();
         Ok(frame)

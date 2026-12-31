@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use openuuyc::account::api;
@@ -486,10 +489,16 @@ fn main() -> Result<()> {
             })
         }
         Commands::Login => {
-            tokio::runtime::Runtime::new()?.block_on(login::interactive_login())?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(login::interactive_login())?;
             Ok(())
         }
-        Commands::Devices => tokio::runtime::Runtime::new()?.block_on(print_devices()),
+        Commands::Devices => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(print_devices()),
         Commands::Mcp {
             transport,
             http_bind,
@@ -545,7 +554,8 @@ fn main() -> Result<()> {
             if let Some(transport) = transport {
                 options.transport = transport;
             }
-            tokio::runtime::Runtime::new()?.block_on(connect_device(device, options, device_id))
+            openuuyc::build_io_runtime("openuuyc-connect")?
+                .block_on(connect_device(device, options, device_id))
         }
     };
     if let Err(error) = &result {

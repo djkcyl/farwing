@@ -13,7 +13,17 @@ fn main() {
     build_neteq();
     build_fonts();
     bundle_audio_driver();
+    bundle_display_and_input_drivers();
     bundle_vcam_dlls();
+    bundle_text_assets();
+}
+
+fn zstd_compress(bytes: &[u8]) -> Vec<u8> {
+    let mut compressor = zstd::bulk::Compressor::new(22).expect("create zstd compressor");
+    let _ = compressor.long_distance_matching(true);
+    compressor
+        .compress(bytes)
+        .expect("zstd-22 compress bundled asset")
 }
 
 fn bundle_vcam_dlls() {
@@ -22,6 +32,7 @@ fn bundle_vcam_dlls() {
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let dir = PathBuf::from("assets/vcam");
     let mut hasher = Sha256::new();
+    let mut solid = Vec::new();
     for name in ["openuuyc_vcam_x64.dll", "openuuyc_vcam_x86.dll"] {
         let path = dir.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -29,16 +40,47 @@ fn bundle_vcam_dlls() {
             .unwrap_or_else(|e| panic!("read bundled virtual camera DLL {}: {e}", path.display()));
         assert!(!bytes.is_empty(), "bundled virtual camera DLL is empty: {name}");
         hasher.update(&bytes);
-        std::fs::write(output.join(name), &bytes).unwrap();
+        solid.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        solid.extend_from_slice(&bytes);
     }
+    let compressed = zstd_compress(&solid);
+    std::fs::write(output.join("vcam_dlls.zst"), &compressed).unwrap();
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02X}")).collect();
     let generated = format!(
         "pub(super) const BUNDLE_SHA256: &str = \"{hex}\";\n\
-         pub(super) const VCAM_X64_DLL: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/openuuyc_vcam_x64.dll\"));\n\
-         pub(super) const VCAM_X86_DLL: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/openuuyc_vcam_x86.dll\"));\n"
+         const VCAM_DLLS_ZST: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/vcam_dlls.zst\"));\n\
+         pub(super) fn vcam_dlls() -> (Vec<u8>, Vec<u8>) {{\n\
+             let solid = zstd::stream::decode_all(VCAM_DLLS_ZST).expect(\"invalid bundled vcam archive\");\n\
+             let x64_len = u32::from_le_bytes(solid[0..4].try_into().unwrap()) as usize;\n\
+             let x64 = solid[4..4 + x64_len].to_vec();\n\
+             let off = 4 + x64_len;\n\
+             let x86_len = u32::from_le_bytes(solid[off..off + 4].try_into().unwrap()) as usize;\n\
+             let x86 = solid[off + 4..off + 4 + x86_len].to_vec();\n\
+             (x64, x86)\n\
+         }}\n"
     );
     std::fs::write(output.join("vcam_bundle.rs"), generated).unwrap();
+}
+
+fn bundle_display_and_input_drivers() {
+    use std::path::PathBuf;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for (src, dst) in [
+        (
+            "assets/drivers/display/OpenUUYCDisplay.dll",
+            "OpenUUYCDisplay.dll.zst",
+        ),
+        (
+            "assets/drivers/input/OpenUUYCInput.dll",
+            "OpenUUYCInput.dll.zst",
+        ),
+    ] {
+        println!("cargo:rerun-if-changed={src}");
+        let bytes = std::fs::read(src).unwrap_or_else(|e| panic!("read {src}: {e}"));
+        assert!(!bytes.is_empty(), "empty driver binary: {src}");
+        std::fs::write(output.join(dst), zstd_compress(&bytes)).unwrap();
+    }
 }
 
 fn bundle_audio_driver() {
@@ -55,7 +97,10 @@ fn bundle_audio_driver() {
         .chain(inf_source.encode_utf16())
         .flat_map(u16::to_le_bytes)
         .collect();
-    let mut generated = String::from("pub(super) const FILES: &[(&str, &[u8])] = &[\n");
+    let mut generated = String::from(
+        "use crate::platform::windows::components::driver::Payload;\n\
+         pub(super) const FILES: &[(&str, Payload)] = &[\n",
+    );
     for extension in ["inf", "sys", "cat"] {
         let name = format!("OpenUUYCAudio.{extension}");
         let path = directory.join(&name);
@@ -68,35 +113,102 @@ fn bundle_audio_driver() {
         if extension == "inf" {
             assert_eq!(bytes, inf, "audio driver INF differs from source");
         }
-        std::fs::write(output.join(&name), bytes).unwrap();
-        generated.push_str(&format!(
-            "(\"{name}\", include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\"))),\n"
-        ));
+        if extension == "sys" {
+            let zst = format!("{name}.zst");
+            std::fs::write(output.join(&zst), zstd_compress(&bytes)).unwrap();
+            generated.push_str(&format!(
+                "(\"{name}\", Payload::Zstd(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{zst}\")))),\n"
+            ));
+        } else {
+            std::fs::write(output.join(&name), bytes).unwrap();
+            generated.push_str(&format!(
+                "(\"{name}\", Payload::Raw(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\")))),\n"
+            ));
+        }
     }
     generated.push_str("];\n");
     std::fs::write(output.join("audio_driver.rs"), generated).unwrap();
 }
 
 fn build_fonts() {
-    use std::io::Write;
     let directory = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    for (name, bytes) in [
-        ("Hack", epaint_default_fonts::HACK_REGULAR),
-        (
-            "NotoEmoji-Regular",
-            epaint_default_fonts::NOTO_EMOJI_REGULAR,
-        ),
-        ("Ubuntu-Light", epaint_default_fonts::UBUNTU_LIGHT),
-        ("emoji-icon-font", epaint_default_fonts::EMOJI_ICON),
+    let mut solid = Vec::new();
+    for bytes in [
+        epaint_default_fonts::HACK_REGULAR,
+        epaint_default_fonts::UBUNTU_LIGHT,
+        epaint_default_fonts::NOTO_EMOJI_REGULAR,
+        epaint_default_fonts::EMOJI_ICON,
     ] {
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-        encoder.write_all(bytes).expect("compress bundled font");
-        std::fs::write(
-            directory.join(format!("{name}.zlib")),
-            encoder.finish().unwrap(),
-        )
-        .expect("write bundled font");
+        solid.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        solid.extend_from_slice(bytes);
     }
+    std::fs::write(directory.join("fonts.zst"), zstd_compress(&solid))
+        .expect("write bundled fonts archive");
+}
+
+fn bundle_text_assets() {
+    use std::path::PathBuf;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    // Compress MCP tool schema catalog (52 KB raw -> ~7 KB zst).
+    println!("cargo:rerun-if-changed=src/mcp/tools/schemas.json");
+    let schemas = std::fs::read("src/mcp/tools/schemas.json").expect("read schemas.json");
+    std::fs::write(output.join("mcp_schemas.zst"), zstd_compress(&schemas)).unwrap();
+
+    // Compress concatenated third-party legal notices (~80 KB raw -> ~16 KB zst).
+    let parts: &[(&str, &str)] = &[
+        ("", "THIRD_PARTY_NOTICES"),
+        (
+            "\n\nAppendix: SpeexDSP BSD license (Rust resampler adaptation)\n\n",
+            "src/media/audio/COPYING.SpeexDSP",
+        ),
+        (
+            "\n\nAppendix: GNU LGPL 2.1 (covered components are licensed LGPL-2.1-or-later)\n\n",
+            "src/media/decoder/COPYING.FFmpeg",
+        ),
+        (
+            "\n\nAppendix: OpenUUYC Display attribution and Microsoft Public License\n\n",
+            "drivers/display/UPSTREAM.md",
+        ),
+        ("\n\n", "drivers/display/LICENSE"),
+        (
+            "\n\nAppendix: OpenUUYC Audio attribution\n\n",
+            "drivers/audio/UPSTREAM.md",
+        ),
+        (
+            "\n\nAppendix: OxideAV MIT license (retained AVC/HEVC syntax primitives)\n\n",
+            "crates/codec/kernels/h264/COPYING.OxideAV",
+        ),
+        (
+            "\n\nAppendix: AV1 syntax (ChromiumOS adaptation, BSD-3-Clause)\n\n",
+            "crates/codec/kernels/av1/licenses/COPYING.ChromiumOS",
+        ),
+        (
+            "\n\nAppendix: AV1 syntax validation (dav1d adaptation)\n\n",
+            "crates/codec/kernels/av1/licenses/COPYING.dav1d",
+        ),
+        ("\n\n", "crates/codec/kernels/av1/licenses/COPYING.rav1d"),
+        (
+            "\n\nAppendix: AV1 Rust decoder API (MIT)\n\n",
+            "crates/codec/kernels/av1/licenses/COPYING.rust-api",
+        ),
+        (
+            "\n\nAppendix: AV1 decoder SIMD contributions\n\n",
+            "crates/codec/kernels/av1/licenses/COPYING.rav1e",
+        ),
+        ("\n\n", "crates/codec/kernels/av1/licenses/PATENTS.rav1e"),
+        ("\n\n--- Bundled fonts ---\n\n", "assets/fonts/LICENSE"),
+    ];
+    let mut combined = String::new();
+    for (header, path) in parts {
+        println!("cargo:rerun-if-changed={path}");
+        combined.push_str(header);
+        combined.push_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}")));
+    }
+    std::fs::write(
+        output.join("third_party_notices.zst"),
+        zstd_compress(combined.as_bytes()),
+    )
+    .unwrap();
 }
 
 fn build_neteq() {
@@ -115,6 +227,8 @@ fn build_neteq() {
             .define("RTC_DISABLE_TRACE_EVENTS", None)
             .define("WEBRTC_APM_DEBUG_DUMP", "0")
             .define("WEBRTC_OPUS_SUPPORT_120MS_PTIME", "1")
+            .flag_if_supported("/Gy")
+            .flag_if_supported("/Gw")
             .warnings(false);
         build
             .define("WEBRTC_WIN", None)

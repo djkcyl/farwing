@@ -3,13 +3,15 @@ fn main() {
     let mut cpp = cc::Build::new();
     cpp.cpp(true)
         .std("c++17")
-        .opt_level(3)
+        .opt_level_str("s")
         .warnings(false)
         .include("dispatcher/api")
         .include("dispatcher/libvpl")
         .define("MFX_DEPRECATED_OFF", None)
         .define("NDEBUG", None)
         .flag_if_supported("/EHsc")
+        .flag_if_supported("/Gy")
+        .flag_if_supported("/Gw")
         .flag_if_supported("/Zc:__cplusplus");
     for source in [
         "windows/main.cpp",

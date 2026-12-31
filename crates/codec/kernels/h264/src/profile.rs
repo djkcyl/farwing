@@ -5,6 +5,7 @@ use std::{
     time::Instant,
 };
 static NS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static ENC_NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub struct Timer {
     slot: usize,
     start: Instant,
@@ -22,10 +23,35 @@ impl Drop for Timer {
         NS[self.slot].fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
+pub struct EncTimer {
+    slot: usize,
+    start: Instant,
+}
+impl EncTimer {
+    pub fn new(slot: usize) -> Self {
+        Self {
+            slot,
+            start: Instant::now(),
+        }
+    }
+}
+impl Drop for EncTimer {
+    fn drop(&mut self) {
+        ENC_NS[self.slot].fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
 pub fn report() {
     eprintln!(
         "CORE_PHASE_MS total,reconstruct,inter_prediction,planes,filter,parse_headers,pack={:?}",
         NS.each_ref()
+            .map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6)
+    );
+}
+pub fn report_encoder() {
+    eprintln!(
+        "ENC_PHASE_MS analyze,rate_cx,prep_feat,mb_total,nal,filter,ref_copy,mb_skip,mb_me,mb_i4_tq_cavlc={:?}",
+        ENC_NS
+            .each_ref()
             .map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6)
     );
 }

@@ -120,7 +120,7 @@ impl Running {
         handle.change();
         let stop = CancellationToken::new();
         let stopped = stop.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             run(client, rx, stopped).await;
         });
         Some(Self {
@@ -150,7 +150,7 @@ fn allowed(client: &HostClient, revision: u64, stop: &CancellationToken) -> bool
         && client.host.wol.0.online.load(Ordering::Acquire)
 }
 async fn inventory() -> Result<Vec<network::Interface>> {
-    tokio::task::spawn_blocking(network::inventory)
+    crate::spawn_blocking_erased(network::inventory)
         .await
         .map_err(|_| anyhow::anyhow!("网络读取任务中断"))?
 }
@@ -245,7 +245,7 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
                         revision,
                         network_revision,
                         info,
-                        task: tokio::spawn(async move { reporting_client.wol_info(payload).await }),
+                        task: crate::spawn_boxed(async move { reporting_client.wol_info(payload).await }),
                     });
                     Ok::<(), anyhow::Error>(())
                 }
@@ -298,7 +298,7 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
                     let packet=request.target.packet();let destinations=request.target.destinations();
                     let sender=client.clone();let stopped=stop.clone();let network_changes=changes.clone();let room=request.room.clone();let revision=request.revision;
                     let power_epoch=request.power_epoch; let received=request.received;
-                    tokio::task::spawn_blocking(move||network::send(&interface,&packet,&destinations,||{
+                    crate::spawn_blocking_erased(move||network::send(&interface,&packet,&destinations,||{
                         current_awake(power_epoch, received) && sender.host.wol_permitted() && allowed(&sender,revision,&stopped)&&!room.is_cancelled()&&network_changes.revision.load(Ordering::Acquire)==network_revision
                     })).await.map_err(|_|anyhow::anyhow!("唤醒发送任务中断"))?
                 }.await;

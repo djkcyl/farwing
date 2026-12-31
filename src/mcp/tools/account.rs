@@ -1,146 +1,16 @@
 //! Domain 1: Account, devices, Wake-on-LAN / shutdown / reboot, and remote assistance.
 
-use super::{RegisteredTool, opt_bool, opt_str, opt_u64, req_str};
+use super::{opt_bool, opt_str, opt_u64, req_str};
 use crate::account::api::DeviceInfo;
 use crate::account::client::AuthenticatedClient;
 use crate::account::power::PowerAction;
 use crate::mcp::engine::{McpEngine, ToolContext};
 use crate::mcp::policy::{PermissionProfile, PolicyConfig};
-use crate::mcp::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+use crate::mcp::protocol::CallToolResult;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub fn definitions() -> Vec<RegisteredTool> {
-    vec![
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "account_status".into(),
-                description: "Get current OpenUUYC login state, local device ID, active MCP mode (GUI bridge vs standalone), and host service summary.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "device_list".into(),
-                description: "List all devices bound to the current account with their device_id, alias, online status, platform (Windows/macOS/Linux), controllability, WoL support, and active participants.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "only_online": { "type": "boolean", "description": "Filter to currently online devices only" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only_open_world()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "device_get".into(),
-                description: "Get detailed info and negotiated feature policy for a specific bound device by device_id.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string", "description": "Verified device ID from device_list" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only_open_world()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "device_rename".into(),
-                description: "Rename an owned device alias.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "alias"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "alias": { "type": "string", "description": "New display alias for the device" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "device_power".into(),
-                description: "Send a remote power command: 'wake' (Wake-on-LAN, operator profile) or 'shutdown' / 'reboot' (requires admin profile). Optionally waits until the device comes online after wake.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "action"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "action": { "type": "string", "enum": ["wake", "shutdown", "reboot"] },
-                        "wait_online_secs": { "type": "integer", "minimum": 0, "maximum": 300, "description": "For 'wake': seconds to wait for device to appear online" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::destructive()),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "assist_saved_list".into(),
-                description: "List recent and favorite remote assistance targets saved in the account.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only_open_world()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "assist_check".into(),
-                description: "Check a 9-digit remote assistance connect_id and verify whether it is online and accepts remote control.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["connect_id"],
-                    "properties": {
-                        "connect_id": { "type": "string", "description": "9-digit remote assistance ID" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only_open_world()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "assist_connect".into(),
-                description: "Connect to another person's computer via Remote Assistance using a 9-digit connect_id (+ optional connect_code) OR an official `uuremote://` invite_url. Supports confirmation-popup waiting with progress updates. Returns a device_id that works directly with screen_capture, input_*, clipboard_*, clipboard_send_files, annotate_draw, display_set_mode, and remote_system_action (remote terminal and standalone file manager are restricted by remote-assistance protocol boundaries).".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "connect_id": { "type": "string", "description": "9-digit remote assistance ID (spaces allowed)" },
-                        "connect_code": { "type": "string", "description": "Optional verification code (auto-reuses saved code if omitted, or waits for peer popup confirmation)" },
-                        "invite_url": { "type": "string", "description": "Optional official uuremote://external/assistance?... invite link (alternative to connect_id/connect_code)" },
-                        "show_gui": { "type": "boolean", "default": false, "description": "When attached to Control Center GUI, open the live supervision viewer window automatically" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(false)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-    ]
-}
 
 pub async fn account_status_json(engine: &McpEngine) -> Result<Value> {
     let logged_in = engine.has_account();

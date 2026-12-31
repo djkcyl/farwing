@@ -203,7 +203,7 @@ pub(super) fn split_ack_id(input: &str) -> (Option<u64>, &str) {
 }
 
 pub(super) fn parse_json(input: &str, description: &str) -> Result<Value> {
-    serde_json::from_str(input).with_context(|| format!("invalid {description} JSON"))
+    serde_json::from_slice(input.as_bytes()).with_context(|| format!("invalid {description} JSON"))
 }
 
 pub(super) fn parse_array(input: &str, description: &str) -> Result<Vec<Value>> {

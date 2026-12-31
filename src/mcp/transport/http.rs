@@ -177,7 +177,7 @@ pub async fn run_http(
         let pol = Arc::clone(&policy);
         let conn_stop = shutdown.clone();
 
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             let io = TokioIo(stream);
             let service = service_fn(move |req: Request<Incoming>| {
                 let disp = Arc::clone(&disp);
@@ -308,7 +308,7 @@ async fn handle_http_request(
             let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
             let mut notif_rx = dispatcher.subscribe_notifications();
             let stop = shutdown.clone();
-            tokio::spawn(async move {
+            crate::spawn_boxed(async move {
                 let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
                 keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {

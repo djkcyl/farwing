@@ -2,22 +2,29 @@
 use super::virtual_driver::Driver;
 use crate::platform::windows::components::{
     Kind, Operation, Status,
-    driver::{Package, Removal},
+    driver::{Package, Payload, Removal},
 };
 use anyhow::{Context, Result, ensure};
 use windows::core::GUID;
-const FILES: &[(&str, &[u8])] = &[
+const FILES: &[(&str, Payload)] = &[
     (
         "OpenUUYCDisplay.inf",
-        include_bytes!("../../../../assets/drivers/display/OpenUUYCDisplay.inf"),
+        Payload::Raw(include_bytes!(
+            "../../../../assets/drivers/display/OpenUUYCDisplay.inf"
+        )),
     ),
     (
         "OpenUUYCDisplay.dll",
-        include_bytes!("../../../../assets/drivers/display/OpenUUYCDisplay.dll"),
+        Payload::Zstd(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/OpenUUYCDisplay.dll.zst"
+        ))),
     ),
     (
         "OpenUUYCDisplay.cat",
-        include_bytes!("../../../../assets/drivers/display/OpenUUYCDisplay.cat"),
+        Payload::Raw(include_bytes!(
+            "../../../../assets/drivers/display/OpenUUYCDisplay.cat"
+        )),
     ),
 ];
 const PACKAGE: Package = Package {

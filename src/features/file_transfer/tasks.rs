@@ -310,7 +310,7 @@ async fn upload(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()> 
         let source = PathBuf::from(&r.source);
         let stop = rpc.stop.clone();
         let (root, folder, files) =
-            tokio::task::spawn_blocking(move || storage::scan(&source, &stop)).await??;
+            crate::spawn_blocking_erased(move || storage::scan(&source, &stop)).await??;
         r.local_root = Some(root);
         r.folder = folder;
         r.files = files;
@@ -447,7 +447,7 @@ async fn upload(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()> 
         ensure!(confirm.resume_point <= info.size, "远端续传位置超过源文件");
         let source_root = root.clone();
         let item = info.clone();
-        let file = tokio::task::spawn_blocking(move || storage::open_source(&source_root, &item))
+        let file = crate::spawn_blocking_erased(move || storage::open_source(&source_root, &item))
             .await??;
         let mut file = tokio::fs::File::from_std(file);
         file.seek(std::io::SeekFrom::Start(confirm.resume_point))
@@ -617,7 +617,7 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
         let stopped = rpc.stop.clone();
         let gate = rpc.wire.clone();
         r.local_root = Some(
-            tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            crate::spawn_blocking_erased(move || -> Result<PathBuf> {
                 let root = storage::canonical_dir(&dest)?;
                 if folder.is_empty() {
                     return Ok(root);
@@ -679,7 +679,7 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
                 let item = info.clone();
                 let stopped = rpc.stop.clone();
                 let gate = rpc.wire.clone();
-                let prepared = tokio::task::spawn_blocking(move || {
+                let prepared = crate::spawn_blocking_boxed(move || {
                     storage::prepare(&dir, &key, &item, policy, old.as_ref(), || {
                         !stopped.is_cancelled() && gate.allowed() && gate.supported()
                     })

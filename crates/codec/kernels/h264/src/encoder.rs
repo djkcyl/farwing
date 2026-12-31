@@ -192,22 +192,42 @@ impl Encoder {
         self.rate.configure(c);
         Ok(())
     }
-    pub fn encode(
+    /// Mutable padded source planes `(y, u, v, y_stride)` so callers can write
+    /// converted YUV420 directly without an extra full-frame staging buffer.
+    pub fn source_planes_mut(&mut self) -> (&mut [u8], &mut [u8], &mut [u8], usize) {
+        let [y, u, v] = &mut self.source;
+        (y.as_mut_slice(), u.as_mut_slice(), v.as_mut_slice(), self.w)
+    }
+    /// Pads the non-multiple-of-16 right/bottom margins of `source` (if any)
+    /// and encodes the frame already written via `source_planes_mut`.
+    pub fn encode_prepared(
         &mut self,
-        y: &[u8],
-        u: &[u8],
-        v: &[u8],
         timestamp: i64,
         force_idr: bool,
     ) -> Result<Option<AccessUnit>> {
+        for p in 0..3 {
+            let div = if p == 0 { 1 } else { 2 };
+            let iw = self.cfg.width as usize / div;
+            let ih = self.cfg.height as usize / div;
+            let w = self.w / div;
+            let h = self.h / div;
+            let padding = if p == 0 { 0 } else { 128 };
+            if iw < w {
+                for row in 0..ih {
+                    self.source[p][row * w + iw..row * w + w].fill(padding);
+                }
+            }
+            if ih < h {
+                self.source[p][ih * w..h * w].fill(padding);
+            }
+        }
         #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
-        if let Some(result) = accelerated::encode(self, y, u, v, timestamp, force_idr) {
+        if let Some(result) = accelerated::encode_prepared(self, timestamp, force_idr) {
             return result;
         }
-        self.encode_inner(y, u, v, timestamp, force_idr)
+        self.encode_loaded(timestamp, force_idr)
     }
-    #[inline(always)]
-    fn encode_inner(
+    pub fn encode(
         &mut self,
         y: &[u8],
         u: &[u8],
@@ -225,25 +245,45 @@ impl Encoder {
             let ih = self.cfg.height as usize / div;
             let w = self.w / div;
             let h = self.h / div;
-            for row in 0..h {
-                let dst = &mut self.source[p][row * w..][..w];
-                // T 3CFEDA -> 3D0448 pads source geometry with black luma
-                // and neutral chroma. Edge replication belongs to references.
-                let padding = if p == 0 { 0 } else { 128 };
-                if row < ih {
+            let padding = if p == 0 { 0 } else { 128 };
+            if iw == w {
+                self.source[p][..ih * w].copy_from_slice(&input[..ih * w]);
+                if ih < h {
+                    self.source[p][ih * w..h * w].fill(padding);
+                }
+            } else {
+                for row in 0..ih {
+                    let dst = &mut self.source[p][row * w..][..w];
                     dst[..iw].copy_from_slice(&input[row * iw..][..iw]);
                     dst[iw..].fill(padding);
-                } else {
-                    dst.fill(padding);
+                }
+                if ih < h {
+                    self.source[p][ih * w..h * w].fill(padding);
                 }
             }
         }
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+        if let Some(result) = accelerated::encode_prepared(self, timestamp, force_idr) {
+            return result;
+        }
+        self.encode_loaded(timestamp, force_idr)
+    }
+    #[inline(always)]
+    fn encode_loaded(
+        &mut self,
+        timestamp: i64,
+        force_idr: bool,
+    ) -> Result<Option<AccessUnit>> {
         if !self.ready || force_idr {
             self.rate.request_keyframe();
         }
         let forced = !self.ready || force_idr || self.since_idr >= i32::MAX as u32 - 1;
+        #[cfg(feature = "profile")]
+        let _t_an = crate::profile::EncTimer::new(0);
         self.analysis
             .analyze(&self.source[0], &self.previous_luma, !forced);
+        #[cfg(feature = "profile")]
+        drop(_t_an);
         // T C2CB60 overrides the generic 3000-frame GOP with INT_MAX.
         // T 3D1BE3: explicit/period IDR overrides RC skip, scene IDR does not.
         if !self.rate.admit(forced, timestamp) {
@@ -255,10 +295,18 @@ impl Encoder {
                 .analyze(&self.source[0], &self.previous_luma, false);
         }
 
+        #[cfg(feature = "profile")]
+        let _t_rc = crate::profile::EncTimer::new(1);
         self.analysis
             .rate_complexity(&self.source[0], &self.reference[0], idr);
+        #[cfg(feature = "profile")]
+        drop(_t_rc);
+        #[cfg(feature = "profile")]
+        let _t_pf = crate::profile::EncTimer::new(2);
         self.analysis
             .prepare_features(idr, self.rate.reference_qp());
+        #[cfg(feature = "profile")]
+        drop(_t_pf);
 
         // Mark references unavailable until the whole AU has succeeded. A
         // partial error must not produce a P picture against untransmitted data.
@@ -286,6 +334,8 @@ impl Encoder {
         let mut sw = syntax::slice(idr, self.frame, self.id, qp);
         let slice_header_bits = sw.position();
         let mut skips = 0;
+        #[cfg(feature = "profile")]
+        let _t_mb = crate::profile::EncTimer::new(3);
         for my in 0..self.h / 16 {
             for mx in 0..self.w / 16 {
                 let index = my * (self.w / 16) + mx;
@@ -327,7 +377,11 @@ impl Encoder {
             sw.ue(skips);
         }
         sw.rbsp_trailing_bits();
+        #[cfg(feature = "profile")]
+        drop(_t_mb);
         // SetRates retains the initialized SPS; only a new encoder rebuilds it.
+        #[cfg(feature = "profile")]
+        let _t_nal = crate::profile::EncTimer::new(4);
         let mut data = if idr {
             self.headers.clone()
         } else {
@@ -335,7 +389,15 @@ impl Encoder {
         };
         let header_bytes = data.len();
         syntax::nal(&mut data, if idr { 0x65 } else { 0x41 }, sw);
+        #[cfg(feature = "profile")]
+        drop(_t_nal);
+        #[cfg(feature = "profile")]
+        let _t_flt = crate::profile::EncTimer::new(5);
         self.filter()?;
+        #[cfg(feature = "profile")]
+        drop(_t_flt);
+        #[cfg(feature = "profile")]
+        let _t_ref = crate::profile::EncTimer::new(6);
         for p in 0..3 {
             let w = if p == 0 { self.w } else { self.w / 2 };
             for row in 0..self.reference[p].height {
@@ -345,6 +407,8 @@ impl Encoder {
             }
             self.reference[p].extend_edges();
         }
+        #[cfg(feature = "profile")]
+        drop(_t_ref);
         std::mem::swap(&mut self.source[0], &mut self.previous_luma);
         self.analysis.finish();
         // T 296DE8 gives RC the slice bytes, excluding preceding SPS/PPS.
@@ -1409,14 +1473,11 @@ impl Encoder {
             for mx in 0..mw {
                 let index = my * mw + mx;
                 let q = self.mbs[index];
+                let q_uniform = !q.intra && q.nz == 0 && q.mvs == [q.mvs[0]; 4];
                 // Within a non-intra block with no luma residual and one MV,
                 // every internal boundary strength is zero; only outer edges
                 // can depend on neighbouring macroblocks.
-                let edges = if !q.intra && q.nz == 0 && q.mvs == [q.mvs[0]; 4] {
-                    1
-                } else {
-                    4
-                };
+                let edges = if q_uniform { 1 } else { 4 };
                 for vertical in [true, false] {
                     for edge in 0..edges {
                         if edge == 0 && (if vertical { mx == 0 } else { my == 0 }) {
@@ -1427,31 +1488,43 @@ impl Encoder {
                         } else {
                             q
                         };
-                        let mut bs = [0u8; 4];
-                        for (k, s) in bs.iter_mut().enumerate() {
-                            let qi = if vertical { k * 4 + edge } else { edge * 4 + k };
-                            let pi = if edge == 0 {
-                                if vertical { k * 4 + 3 } else { 12 + k }
-                            } else {
-                                if vertical { qi - 1 } else { qi - 4 }
-                            };
-                            *s = if p.intra || q.intra {
-                                if edge == 0 { 4 } else { 3 }
-                            } else if (q.nz >> qi) & 1 != 0 || (p.nz >> pi) & 1 != 0 {
-                                2
-                            } else {
-                                u8::from(
-                                    (p.mvs[(pi / 8) * 2 + (pi % 4) / 2].x as i32
-                                        - q.mvs[(qi / 8) * 2 + (qi % 4) / 2].x as i32)
-                                        .abs()
-                                        >= 4
-                                        || (p.mvs[(pi / 8) * 2 + (pi % 4) / 2].y as i32
-                                            - q.mvs[(qi / 8) * 2 + (qi % 4) / 2].y as i32)
+                        let bs = if p.intra || q.intra {
+                            [if edge == 0 { 4 } else { 3 }; 4]
+                        } else if q_uniform
+                            && p.nz == 0
+                            && p.mvs == [p.mvs[0]; 4]
+                            && (p.mvs[0].x as i32 - q.mvs[0].x as i32).abs() < 4
+                            && (p.mvs[0].y as i32 - q.mvs[0].y as i32).abs() < 4
+                        {
+                            continue;
+                        } else {
+                            let mut bs = [0u8; 4];
+                            for (k, s) in bs.iter_mut().enumerate() {
+                                let qi = if vertical { k * 4 + edge } else { edge * 4 + k };
+                                let pi = if edge == 0 {
+                                    if vertical { k * 4 + 3 } else { 12 + k }
+                                } else if vertical {
+                                    qi - 1
+                                } else {
+                                    qi - 4
+                                };
+                                *s = if (q.nz >> qi) & 1 != 0 || (p.nz >> pi) & 1 != 0 {
+                                    2
+                                } else {
+                                    u8::from(
+                                        (p.mvs[(pi / 8) * 2 + (pi % 4) / 2].x as i32
+                                            - q.mvs[(qi / 8) * 2 + (qi % 4) / 2].x as i32)
                                             .abs()
-                                            >= 4,
-                                )
-                            };
-                        }
+                                            >= 4
+                                            || (p.mvs[(pi / 8) * 2 + (pi % 4) / 2].y as i32
+                                                - q.mvs[(qi / 8) * 2 + (qi % 4) / 2].y as i32)
+                                                .abs()
+                                                >= 4,
+                                    )
+                                };
+                            }
+                            bs
+                        };
                         if bs == [0; 4] {
                             continue;
                         }
@@ -1492,38 +1565,44 @@ impl Encoder {
     }
 }
 fn edges(data: &[u8], stride: usize, x: usize, y: usize, n: usize, top_n: usize) -> Result<Edges> {
-    let mut left = [0u8; 16];
+    let mut top = [128u8; 32];
+    if y > 0 {
+        let row = &data[(y - 1) * stride + x..][..top_n];
+        top[..top_n].copy_from_slice(row);
+        if top_n < 32 {
+            let last = row[top_n - 1];
+            top[top_n..].fill(last);
+        }
+    }
+    let mut left = [128u8; 16];
     if x > 0 {
         for i in 0..n {
             left[i] = data[(y + i) * stride + x - 1];
         }
+        if n < 16 {
+            let last = left[n - 1];
+            left[n..].fill(last);
+        }
     }
-    let top = if y > 0 {
-        &data[(y - 1) * stride + x..][..top_n]
-    } else {
-        &[]
-    };
-    Ok(Edges::new(
-        n,
+    Ok(Edges::from_filled(
         top,
-        if x > 0 { &left[..n] } else { &[] },
+        left,
         if x > 0 && y > 0 {
             Some(data[(y - 1) * stride + x - 1])
         } else {
             None
         },
-    )?)
+        y > 0,
+        x > 0,
+    ))
 }
 
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
 #[allow(unsafe_code)]
 mod accelerated {
     use super::*;
-    pub(super) fn encode(
+    pub(super) fn encode_prepared(
         e: &mut Encoder,
-        y: &[u8],
-        u: &[u8],
-        v: &[u8],
         timestamp: i64,
         idr: bool,
     ) -> Option<Result<Option<AccessUnit>>> {
@@ -1532,7 +1611,7 @@ mod accelerated {
             && std::is_x86_feature_detected!("lzcnt")
         {
             // CPU and OS extended-state support are checked before this target.
-            Some(unsafe { avx2(e, y, u, v, timestamp, idr) })
+            Some(unsafe { avx2(e, timestamp, idr) })
         } else {
             None
         }
@@ -1540,12 +1619,9 @@ mod accelerated {
     #[target_feature(enable = "avx2,popcnt,lzcnt")]
     unsafe fn avx2(
         e: &mut Encoder,
-        y: &[u8],
-        u: &[u8],
-        v: &[u8],
         timestamp: i64,
         idr: bool,
     ) -> Result<Option<AccessUnit>> {
-        e.encode_inner(y, u, v, timestamp, idr)
+        e.encode_loaded(timestamp, idr)
     }
 }

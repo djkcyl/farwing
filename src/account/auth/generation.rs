@@ -1,7 +1,7 @@
 //! Registration/auth format boundary: discard prior records, never migrate them.
 use super::{IDENTITY_ACCOUNT, SERVICE, SESSION_ACCOUNT, SecretEntry, credential_store_lock};
 use anyhow::{Context, Result};
-use keyring::{Entry, Error};
+use crate::platform::credentials::{Entry, Error};
 use std::sync::{LazyLock, Mutex};
 
 pub(super) const ACCOUNT: &str = "registration-generation";

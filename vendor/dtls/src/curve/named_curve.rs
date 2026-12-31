@@ -1,4 +1,7 @@
-use rand_core::OsRng; // requires 'getrandom' feature
+use std::sync::Mutex;
+
+use ring::agreement;
+use ring::rand::SystemRandom;
 
 use crate::error::*;
 
@@ -23,10 +26,64 @@ impl From<u16> for NamedCurve {
     }
 }
 
-pub(crate) enum NamedCurvePrivateKey {
-    EphemeralSecretP256(p256::ecdh::EphemeralSecret),
-    EphemeralSecretP384(p384::ecdh::EphemeralSecret),
-    StaticSecretX25519(x25519_dalek::StaticSecret),
+enum PrivateKeyState {
+    Pending(agreement::EphemeralPrivateKey),
+    Agreed {
+        peer_public_key: Vec<u8>,
+        secret: Vec<u8>,
+    },
+    Consumed,
+}
+
+pub(crate) struct NamedCurvePrivateKey {
+    curve: NamedCurve,
+    inner: Mutex<PrivateKeyState>,
+}
+
+impl NamedCurvePrivateKey {
+    pub(crate) fn agree(&self, curve: NamedCurve, peer_public_key: &[u8]) -> Result<Vec<u8>> {
+        if self.curve != curve {
+            return Err(Error::ErrNamedCurveAndPrivateKeyMismatch);
+        }
+        let alg = match curve {
+            NamedCurve::P256 => &agreement::ECDH_P256,
+            NamedCurve::P384 => &agreement::ECDH_P384,
+            NamedCurve::X25519 => &agreement::X25519,
+            _ => return Err(Error::ErrInvalidNamedCurve),
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, PrivateKeyState::Consumed) {
+            PrivateKeyState::Pending(private_key) => {
+                let peer = agreement::UnparsedPublicKey::new(alg, peer_public_key);
+                let secret = agreement::agree_ephemeral(private_key, &peer, |key_material| {
+                    key_material.to_vec()
+                })
+                .map_err(|_| Error::Other("ECDH key agreement failed".into()))?;
+                *guard = PrivateKeyState::Agreed {
+                    peer_public_key: peer_public_key.to_vec(),
+                    secret: secret.clone(),
+                };
+                Ok(secret)
+            }
+            PrivateKeyState::Agreed {
+                peer_public_key: cached_peer,
+                secret,
+            } => {
+                let matches = cached_peer.as_slice() == peer_public_key;
+                let out = secret.clone();
+                *guard = PrivateKeyState::Agreed {
+                    peer_public_key: cached_peer,
+                    secret,
+                };
+                if matches {
+                    Ok(out)
+                } else {
+                    Err(Error::ErrNamedCurveAndPrivateKeyMismatch)
+                }
+            }
+            PrivateKeyState::Consumed => Err(Error::ErrNamedCurveAndPrivateKeyMismatch),
+        }
+    }
 }
 
 pub struct NamedCurveKeypair {
@@ -36,38 +93,28 @@ pub struct NamedCurveKeypair {
 }
 
 fn elliptic_curve_keypair(curve: NamedCurve) -> Result<NamedCurveKeypair> {
-    let (public_key, private_key) = match curve {
-        NamedCurve::P256 => {
-            let secret_key = p256::ecdh::EphemeralSecret::random(&mut OsRng);
-            let public_key = p256::EncodedPoint::from(secret_key.public_key());
-            (
-                public_key.as_bytes().to_vec(),
-                NamedCurvePrivateKey::EphemeralSecretP256(secret_key),
-            )
-        }
-        NamedCurve::P384 => {
-            let secret_key = p384::ecdh::EphemeralSecret::random(&mut OsRng);
-            let public_key = p384::EncodedPoint::from(secret_key.public_key());
-            (
-                public_key.as_bytes().to_vec(),
-                NamedCurvePrivateKey::EphemeralSecretP384(secret_key),
-            )
-        }
-        NamedCurve::X25519 => {
-            let secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
-            let public_key = x25519_dalek::PublicKey::from(&secret_key);
-            (
-                public_key.as_bytes().to_vec(),
-                NamedCurvePrivateKey::StaticSecretX25519(secret_key),
-            )
-        }
+    let alg = match curve {
+        NamedCurve::P256 => &agreement::ECDH_P256,
+        NamedCurve::P384 => &agreement::ECDH_P384,
+        NamedCurve::X25519 => &agreement::X25519,
         _ => return Err(Error::ErrInvalidNamedCurve),
     };
+    let rng = SystemRandom::new();
+    let private_key = agreement::EphemeralPrivateKey::generate(alg, &rng)
+        .map_err(|_| Error::Other("ECDH keypair generation failed".into()))?;
+    let public_key = private_key
+        .compute_public_key()
+        .map_err(|_| Error::Other("ECDH public key computation failed".into()))?
+        .as_ref()
+        .to_vec();
 
     Ok(NamedCurveKeypair {
         curve,
         public_key,
-        private_key,
+        private_key: NamedCurvePrivateKey {
+            curve,
+            inner: Mutex::new(PrivateKeyState::Pending(private_key)),
+        },
     })
 }
 

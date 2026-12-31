@@ -399,6 +399,10 @@ pub(super) struct Captures {
     entries: Vec<(u64, u64, u64, plugin_capture::Capture)>,
 }
 impl Captures {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn feed(
         &mut self,

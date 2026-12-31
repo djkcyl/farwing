@@ -38,7 +38,7 @@ impl Session {
         if !modes.is_empty() {
             validate_modes(&modes)?;
         }
-        tokio::task::spawn_blocking(recovery::recover_abandoned).await??;
+        crate::spawn_blocking_erased(recovery::recover_abandoned).await??;
         self.run(move |state, lease| state.prepare(options, modes, lease))
             .await
     }

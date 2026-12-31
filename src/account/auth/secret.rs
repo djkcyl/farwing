@@ -1,6 +1,6 @@
 //! Shared account records in portable and explicitly installed modes.
+use crate::platform::credentials::{Entry, Error};
 use crate::platform::windows::host_service::vault;
-use keyring::{Entry, Error};
 
 pub(crate) struct SecretEntry {
     local: Entry,

@@ -42,11 +42,14 @@ fn badge_icon() -> Result<HICON> {
         _ => 16,
     };
     let image = crate::ui::branding::tray_pixmap(size, true);
-    let mut png = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut png, image::ImageFormat::Png)?;
+    let png = crate::platform::image_codec::encode_png(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+    )?;
     let icon = unsafe {
         CreateIconFromResourceEx(
-            png.get_ref(),
+            &png,
             true,
             0x0003_0000,
             size as i32,

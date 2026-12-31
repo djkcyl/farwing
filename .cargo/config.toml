@@ -1,2 +1,5 @@
 [alias]
 dist = ["run", "--quiet", "--locked", "--manifest-path", "xtask/Cargo.toml", "--"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF=10"]

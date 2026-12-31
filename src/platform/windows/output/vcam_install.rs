@@ -315,9 +315,10 @@ pub(crate) fn install(backend: VcamBackend) -> Result<bool> {
     apply_vcam_acl(&dir)?;
 
     let (x64_path, x86_path) = dll_paths();
-    write_dll_atomic(&x64_path, VCAM_X64_DLL)
+    let (x64_dll, x86_dll) = vcam_dlls();
+    write_dll_atomic(&x64_path, &x64_dll)
         .context("写入 64 位虚拟摄像头 DLL 失败（若有软件正在占用摄像头，请先关闭后重试）")?;
-    write_dll_atomic(&x86_path, VCAM_X86_DLL)
+    write_dll_atomic(&x86_path, &x86_dll)
         .context("写入 32 位虚拟摄像头 DLL 失败（若有软件正在占用摄像头，请先关闭后重试）")?;
     apply_vcam_acl(&x64_path)?;
     apply_vcam_acl(&x86_path)?;
@@ -983,8 +984,9 @@ mod tests {
 
     #[test]
     fn bundled_vcam_dlls_and_filter_data_valid() {
-        assert!(VCAM_X64_DLL.starts_with(b"MZ"), "x64 DLL must be valid PE");
-        assert!(VCAM_X86_DLL.starts_with(b"MZ"), "x86 DLL must be valid PE");
+        let (x64_dll, x86_dll) = vcam_dlls();
+        assert!(x64_dll.starts_with(b"MZ"), "x64 DLL must be valid PE");
+        assert!(x86_dll.starts_with(b"MZ"), "x86 DLL must be valid PE");
         assert_eq!(BUNDLE_SHA256.len(), 64);
         let blob = build_dshow_filter_data();
         assert_eq!(&blob[0..4], &2u32.to_le_bytes()); // REGFILTER2 v2

@@ -39,7 +39,7 @@ pub(crate) struct CropRegion {
     pub height: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum McpPeerRequest {
     Hello {
@@ -363,7 +363,7 @@ pub(crate) struct FileStatResult {
     pub sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum McpPeerResponse {
     HelloAck {
@@ -414,6 +414,237 @@ pub(crate) enum McpPeerResponse {
         code: String,
         message: String,
     },
+}
+
+fn take_field<T: serde::de::DeserializeOwned>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> std::result::Result<T, String> {
+    let val = map
+        .remove(key)
+        .ok_or_else(|| format!("missing field `{key}`"))?;
+    serde_json::from_value(val).map_err(|e| format!("invalid field `{key}`: {e}"))
+}
+
+fn take_default<T: serde::de::DeserializeOwned + Default>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> std::result::Result<T, String> {
+    match map.remove(key) {
+        Some(val) => {
+            serde_json::from_value(val).map_err(|e| format!("invalid field `{key}`: {e}"))
+        }
+        None => Ok(T::default()),
+    }
+}
+
+fn parse_peer_request(
+    mut map: serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<McpPeerRequest, String> {
+    let op = map
+        .remove("op")
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| "missing field `op`".to_string())?;
+    match op.as_str() {
+        "hello" => Ok(McpPeerRequest::Hello {
+            protocol_version: take_field(&mut map, "protocol_version")?,
+        }),
+        "capture_snapshot" => Ok(McpPeerRequest::CaptureSnapshot {
+            screen_id: take_default(&mut map, "screen_id")?,
+            hwnd: take_default(&mut map, "hwnd")?,
+            region: take_default(&mut map, "region")?,
+            max_width: take_default(&mut map, "max_width")?,
+            format: take_default(&mut map, "format")?,
+            quality: take_default(&mut map, "quality")?,
+            grid_overlay: take_default(&mut map, "grid_overlay")?,
+        }),
+        "wait_screen_change" => Ok(McpPeerRequest::WaitScreenChange {
+            screen_id: take_default(&mut map, "screen_id")?,
+            region: take_default(&mut map, "region")?,
+            threshold: take_default(&mut map, "threshold")?,
+            timeout_ms: take_default(&mut map, "timeout_ms")?,
+            max_width: take_default(&mut map, "max_width")?,
+            format: take_default(&mut map, "format")?,
+            quality: take_default(&mut map, "quality")?,
+            grid_overlay: take_default(&mut map, "grid_overlay")?,
+        }),
+        "exec_process" => Ok(McpPeerRequest::ExecProcess {
+            program: take_default(&mut map, "program")?,
+            args: take_default(&mut map, "args")?,
+            command: take_default(&mut map, "command")?,
+            shell: take_default(&mut map, "shell")?,
+            cwd: take_default(&mut map, "cwd")?,
+            env: take_default(&mut map, "env")?,
+            timeout_secs: take_default(&mut map, "timeout_secs")?,
+            elevated: take_default(&mut map, "elevated")?,
+            max_output_bytes: take_default(&mut map, "max_output_bytes")?,
+        }),
+        "clipboard_get" => Ok(McpPeerRequest::ClipboardGet),
+        "clipboard_set" => Ok(McpPeerRequest::ClipboardSet {
+            text: take_field(&mut map, "text")?,
+        }),
+        "ui_list_windows" => Ok(McpPeerRequest::UiListWindows {
+            include_minimized: take_default(&mut map, "include_minimized")?,
+        }),
+        "ui_focus_window" => Ok(McpPeerRequest::UiFocusWindow {
+            hwnd: take_field(&mut map, "hwnd")?,
+            action: take_field(&mut map, "action")?,
+        }),
+        "ui_inspect_tree" => Ok(McpPeerRequest::UiInspectTree {
+            hwnd: take_default(&mut map, "hwnd")?,
+            max_depth: take_default(&mut map, "max_depth")?,
+            max_nodes: take_default(&mut map, "max_nodes")?,
+        }),
+        "ui_invoke" => Ok(McpPeerRequest::UiInvoke {
+            element_id: take_field(&mut map, "element_id")?,
+            action: take_field(&mut map, "action")?,
+            value: take_default(&mut map, "value")?,
+        }),
+        "ui_find_elements" => Ok(McpPeerRequest::UiFindElements {
+            hwnd: take_default(&mut map, "hwnd")?,
+            query: take_default(&mut map, "query")?,
+            control_type: take_default(&mut map, "control_type")?,
+            interactive_only: take_default(&mut map, "interactive_only")?,
+            max_results: take_default(&mut map, "max_results")?,
+        }),
+        "ui_ocr" => Ok(McpPeerRequest::UiOcr {
+            hwnd: take_default(&mut map, "hwnd")?,
+            screen_id: take_default(&mut map, "screen_id")?,
+            region: take_default(&mut map, "region")?,
+            query: take_default(&mut map, "query")?,
+            language: take_default(&mut map, "language")?,
+        }),
+        "fs_read_text" => Ok(McpPeerRequest::FsReadText {
+            path: take_field(&mut map, "path")?,
+            start_line: take_default(&mut map, "start_line")?,
+            max_lines: take_default(&mut map, "max_lines")?,
+            tail_lines: take_default(&mut map, "tail_lines")?,
+            max_bytes: take_default(&mut map, "max_bytes")?,
+        }),
+        "fs_write_text" => Ok(McpPeerRequest::FsWriteText {
+            path: take_field(&mut map, "path")?,
+            content: take_field(&mut map, "content")?,
+            append: take_default(&mut map, "append")?,
+            create_dirs: take_default(&mut map, "create_dirs")?,
+        }),
+        "fs_search" => Ok(McpPeerRequest::FsSearch {
+            root: take_field(&mut map, "root")?,
+            name_pattern: take_default(&mut map, "name_pattern")?,
+            content_regex: take_default(&mut map, "content_regex")?,
+            max_depth: take_default(&mut map, "max_depth")?,
+            max_results: take_default(&mut map, "max_results")?,
+        }),
+        "fs_stat" => Ok(McpPeerRequest::FsStat {
+            path: take_field(&mut map, "path")?,
+            compute_sha256: take_default(&mut map, "compute_sha256")?,
+        }),
+        "system_snapshot" => Ok(McpPeerRequest::SystemSnapshot {
+            include_processes: take_default(&mut map, "include_processes")?,
+            include_ports: take_default(&mut map, "include_ports")?,
+        }),
+        "openuuyc_host_info" => Ok(McpPeerRequest::OpenuuycHostInfo),
+        "create_ephemeral_virtual_display" => Ok(McpPeerRequest::CreateEphemeralVirtualDisplay {
+            width: take_field(&mut map, "width")?,
+            height: take_field(&mut map, "height")?,
+        }),
+        "remove_ephemeral_virtual_display" => Ok(McpPeerRequest::RemoveEphemeralVirtualDisplay {
+            screen_id: take_field(&mut map, "screen_id")?,
+        }),
+        other => Err(format!("unknown McpPeerRequest op `{other}`")),
+    }
+}
+
+impl<'de> Deserialize<'de> for McpPeerRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        parse_peer_request(map).map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_peer_response(
+    mut map: serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<McpPeerResponse, String> {
+    let kind = map
+        .remove("kind")
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| "missing field `kind`".to_string())?;
+    match kind.as_str() {
+        "hello_ack" => Ok(McpPeerResponse::HelloAck {
+            capabilities: take_field(&mut map, "capabilities")?,
+        }),
+        "snapshot" => serde_json::from_value(serde_json::Value::Object(map))
+            .map(McpPeerResponse::Snapshot)
+            .map_err(|e| e.to_string()),
+        "exec" => serde_json::from_value(serde_json::Value::Object(map))
+            .map(McpPeerResponse::Exec)
+            .map_err(|e| e.to_string()),
+        "clipboard_text" => Ok(McpPeerResponse::ClipboardText {
+            text: take_field(&mut map, "text")?,
+            length: take_field(&mut map, "length")?,
+        }),
+        "ok" => Ok(McpPeerResponse::Ok {
+            data: take_default(&mut map, "data")?,
+        }),
+        "windows" => Ok(McpPeerResponse::Windows {
+            windows: take_field(&mut map, "windows")?,
+            foreground_hwnd: take_field(&mut map, "foreground_hwnd")?,
+        }),
+        "uia_tree" => Ok(McpPeerResponse::UiaTree {
+            hwnd: take_field(&mut map, "hwnd")?,
+            title: take_field(&mut map, "title")?,
+            screen_id: take_field(&mut map, "screen_id")?,
+            node_count: take_field(&mut map, "node_count")?,
+            truncated: take_field(&mut map, "truncated")?,
+            root: take_field(&mut map, "root")?,
+        }),
+        "uia_elements" => Ok(McpPeerResponse::UiaElements {
+            hwnd: take_field(&mut map, "hwnd")?,
+            title: take_field(&mut map, "title")?,
+            screen_id: take_field(&mut map, "screen_id")?,
+            total_scanned: take_field(&mut map, "total_scanned")?,
+            truncated: take_field(&mut map, "truncated")?,
+            elements: take_field(&mut map, "elements")?,
+        }),
+        "ocr" => serde_json::from_value(serde_json::Value::Object(map))
+            .map(McpPeerResponse::Ocr)
+            .map_err(|e| e.to_string()),
+        "file_read" => serde_json::from_value(serde_json::Value::Object(map))
+            .map(McpPeerResponse::FileRead)
+            .map_err(|e| e.to_string()),
+        "file_search" => Ok(McpPeerResponse::FileSearch {
+            root: take_field(&mut map, "root")?,
+            matches: take_field(&mut map, "matches")?,
+            truncated: take_field(&mut map, "truncated")?,
+        }),
+        "file_stat" => serde_json::from_value(serde_json::Value::Object(map))
+            .map(McpPeerResponse::FileStat)
+            .map_err(|e| e.to_string()),
+        "json" => Ok(McpPeerResponse::Json {
+            data: take_field(&mut map, "data")?,
+        }),
+        "error" => Ok(McpPeerResponse::Error {
+            code: take_field(&mut map, "code")?,
+            message: take_field(&mut map, "message")?,
+        }),
+        other => Err(format!("unknown McpPeerResponse kind `{other}`")),
+    }
+}
+
+impl<'de> Deserialize<'de> for McpPeerResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        parse_peer_response(map).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -547,5 +778,67 @@ impl Reassembler {
         let env: WireEnvelope =
             serde_json::from_slice(&combined).context("解析 OUMCP01 重组消息失败")?;
         Ok(Some((chunk.req_id, env)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_ext_wire_envelope_roundtrip() {
+        let samples = vec![
+            WireEnvelope::Request(McpPeerRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            }),
+            WireEnvelope::Request(McpPeerRequest::ExecProcess {
+                program: Some("cmd.exe".into()),
+                args: vec!["/c".into(), "echo ok".into()],
+                command: None,
+                shell: None,
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_secs: 30,
+                elevated: false,
+                max_output_bytes: 4096,
+            }),
+            WireEnvelope::Request(McpPeerRequest::ClipboardGet),
+            WireEnvelope::Request(McpPeerRequest::OpenuuycHostInfo),
+            WireEnvelope::Request(McpPeerRequest::CreateEphemeralVirtualDisplay {
+                width: 1920,
+                height: 1080,
+            }),
+            WireEnvelope::Response(McpPeerResponse::HelloAck {
+                capabilities: HostCapabilities {
+                    protocol_version: PROTOCOL_VERSION,
+                    openuuyc_version: "1.0.2".into(),
+                    terminal_allowed: true,
+                    ..Default::default()
+                },
+            }),
+            WireEnvelope::Response(McpPeerResponse::Exec(ExecProcessResult {
+                program: "powershell".into(),
+                exit_code: Some(0),
+                timed_out: false,
+                stdout: "OK".into(),
+                stderr: String::new(),
+                truncated: false,
+                elapsed_ms: 12,
+            })),
+            WireEnvelope::Response(McpPeerResponse::Error {
+                code: "denied".into(),
+                message: "nope".into(),
+            }),
+        ];
+        let mut reassembler = Reassembler::default();
+        for (i, sample) in samples.into_iter().enumerate() {
+            let wire_before = serde_json::to_value(&sample).unwrap();
+            let chunks = encode_chunks(i as u64 + 1, &sample).unwrap();
+            assert_eq!(chunks.len(), 1);
+            let (id, decoded) = reassembler.push(&chunks[0]).unwrap().unwrap();
+            assert_eq!(id, i as u64 + 1);
+            let wire_after = serde_json::to_value(&decoded).unwrap();
+            assert_eq!(wire_before, wire_after);
+        }
     }
 }

@@ -59,6 +59,8 @@ pub(crate) struct Converter {
     sampler: ID3D11SamplerState,
     params: ID3D11Buffer,
     mask_params: ID3D11Buffer,
+    last_params: Option<[f32; 12]>,
+    mask_zeroed: bool,
     input: InputTexture,
     borrowed_views: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     output: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
@@ -110,6 +112,8 @@ impl Converter {
                 sampler: sampler.context("采集sampler")?,
                 params: params.context("采集参数buffer")?,
                 mask_params: mask_params.context("采集遮罩参数buffer")?,
+                last_params: None,
+                mask_zeroed: false,
                 input: InputTexture::default(),
                 borrowed_views: Vec::with_capacity(4),
                 output: None,
@@ -325,8 +329,13 @@ impl Converter {
                 values[4..].copy_from_slice(&metadata);
                 view
             });
-            let mut mask_buf = [[0.0f32; 4]; 2 + super::window_mask::MAX_MASK_RECTS];
-            if let Some(m) = mask {
+            if self.last_params != Some(values) {
+                context.UpdateSubresource(&self.params, 0, None, values.as_ptr().cast(), 0, 0);
+                self.last_params = Some(values);
+            }
+            let active_mask = mask.filter(|m| !m.pixel_rects.is_empty());
+            if let Some(m) = active_mask {
+                let mut mask_buf = [[0.0f32; 4]; 2 + super::window_mask::MAX_MASK_RECTS];
                 let norm = m.normalized_rects();
                 mask_buf[0] = [
                     norm.len() as f32,
@@ -341,16 +350,27 @@ impl Converter {
                 for (slot, rect) in mask_buf[2..].iter_mut().zip(norm.into_iter()) {
                     *slot = rect;
                 }
+                context.UpdateSubresource(
+                    &self.mask_params,
+                    0,
+                    None,
+                    mask_buf.as_ptr().cast(),
+                    0,
+                    0,
+                );
+                self.mask_zeroed = false;
+            } else if !self.mask_zeroed {
+                let mask_buf = [[0.0f32; 4]; 2 + super::window_mask::MAX_MASK_RECTS];
+                context.UpdateSubresource(
+                    &self.mask_params,
+                    0,
+                    None,
+                    mask_buf.as_ptr().cast(),
+                    0,
+                    0,
+                );
+                self.mask_zeroed = true;
             }
-            context.UpdateSubresource(&self.params, 0, None, values.as_ptr().cast(), 0, 0);
-            context.UpdateSubresource(
-                &self.mask_params,
-                0,
-                None,
-                mask_buf.as_ptr().cast(),
-                0,
-                0,
-            );
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.IASetInputLayout(None);
             context.VSSetShader(&self.vertex, None);

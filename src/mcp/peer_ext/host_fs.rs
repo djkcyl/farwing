@@ -2,7 +2,7 @@
 
 use super::protocol::{FileReadResult, FileSearchMatch, FileStatResult};
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
+use regex_lite::Regex;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
@@ -22,7 +22,7 @@ pub(crate) async fn handle_read_text(
     tail_lines: Option<usize>,
     max_bytes: Option<usize>,
 ) -> Result<FileReadResult> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let p = Path::new(&path);
         ensure!(p.exists(), "远端文件不存在：{path}");
         let meta = fs::metadata(p).with_context(|| format!("读取文件属性失败：{path}"))?;
@@ -88,7 +88,7 @@ pub(crate) async fn handle_write_text(
     append: bool,
     create_dirs: bool,
 ) -> Result<serde_json::Value> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         ensure!(
             content.len() <= HARD_WRITE_MAX_BYTES,
             "写入内容过大 ({} 字节)，请使用 fs_upload",
@@ -150,7 +150,7 @@ pub(crate) async fn handle_search(
     max_depth: usize,
     max_results: usize,
 ) -> Result<(Vec<FileSearchMatch>, bool)> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let root_path = Path::new(&root);
         ensure!(root_path.exists(), "搜索根目录不存在：{root}");
         let name_needle = name_pattern
@@ -257,7 +257,7 @@ pub(crate) async fn handle_search(
 }
 
 pub(crate) async fn handle_stat(path: String, compute_sha256: bool) -> Result<FileStatResult> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let p = Path::new(&path);
         let Ok(meta) = fs::metadata(p) else {
             return Ok(FileStatResult {

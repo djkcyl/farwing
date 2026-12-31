@@ -7,7 +7,7 @@
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
-use keyring::{Entry, Error as KeyringError};
+use crate::platform::credentials::{Entry, Error as KeyringError};
 mod generation;
 mod secret;
 pub(crate) use secret::SecretEntry;

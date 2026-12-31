@@ -81,18 +81,8 @@ pub(super) fn user() -> Result<()> {
     let directory = folder(&FOLDERID_LocalAppData)?.join("OpenUUYC");
     reject_reparse(&directory)?;
     ensure_recovered(&directory)?;
-    // Use the native keyring's metadata search; never fetch credential secrets.
-    // Match only namespaces actually owned by this product, not arbitrary names
-    // containing its branding or other applications' credential entries.
-    keyring::Entry::store_status()
-        .as_ref()
-        .map_err(|_| anyhow::anyhow!("系统凭据库不可用"))?;
-    let entries = keyring_core::Entry::search(&std::collections::HashMap::from([(
-        "pattern",
-        r"\.com\.openuuyc\.(session|wallpaper|host\.(guest|update-resume)|(assist|viewing|audio|microphone|host|device-preferences)\.[0-9a-f]{64})$",
-    )]))?;
-    for entry in entries {
-        entry.delete_credential()?;
-    }
+    // Enumerate metadata only (scrubbing secret blobs before free) and delete
+    // only namespaces owned by OpenUUYC for the current Windows user.
+    crate::platform::windows::credentials::delete_all_openuuyc_credentials()?;
     remove_tree(&directory)
 }

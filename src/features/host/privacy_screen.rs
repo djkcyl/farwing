@@ -118,13 +118,13 @@ impl Persisted {
     }
 
     async fn load(scope: String) -> Self {
-        tokio::task::spawn_blocking(move || Self::load_sync(&scope))
+        crate::spawn_blocking_boxed(move || Self::load_sync(&scope))
             .await
             .unwrap_or_default()
     }
 
     async fn save(self, scope: String) {
-        let _ = tokio::task::spawn_blocking(move || self.save_sync(&scope)).await;
+        let _ = crate::spawn_blocking_erased(move || self.save_sync(&scope)).await;
     }
 }
 
@@ -291,7 +291,7 @@ impl PrivacyScreen {
         if prev_allow_custom != next_allow_custom {
             self.0.screensaver_generation.fetch_add(1, Ordering::AcqRel);
             let me = self.clone();
-            self.0.runtime.spawn(async move {
+            self.0.runtime.spawn(crate::box_fut(async move {
                 let should_refresh = {
                     let mut guard = me.0.transition.lock().await;
                     if guard.closed || me.0.closed.load(Ordering::Acquire) {
@@ -304,7 +304,7 @@ impl PrivacyScreen {
                 if should_refresh && let Err(error) = me.refresh_screensaver().await {
                     tracing::debug!(%error, "entitlement-triggered screensaver refresh failed");
                 }
-            });
+            }));
         }
     }
 
@@ -317,7 +317,7 @@ impl PrivacyScreen {
             return;
         }
         let me = self.clone();
-        self.0.runtime.spawn(async move {
+        self.0.runtime.spawn(crate::box_fut(async move {
             let guard = me.0.transition.lock().await;
             if !guard.closed
                 && !me.0.closed.load(Ordering::Acquire)
@@ -327,7 +327,7 @@ impl PrivacyScreen {
                 let hide = !me.0.cursor_capture.load(Ordering::Acquire);
                 session.set_cursor_hidden(hide);
             }
-        });
+        }));
     }
 
     /// Weak-backed emergency exit callback for `access::Handle` so registration
@@ -475,7 +475,7 @@ impl PrivacyScreen {
     /// ONLY when privacy screen was actually active AND physical monitors exited cleanly.
     pub(crate) fn disable_and_lock(&self) {
         let me = self.clone();
-        self.0.runtime.spawn(async move {
+        self.0.runtime.spawn(crate::box_fut(async move {
             let mut state = me.0.transition.lock().await;
             let was_active =
                 me.current_type() != PS_NOT_SET || me.0.displays.is_enhanced_privacy_active();
@@ -489,7 +489,7 @@ impl PrivacyScreen {
             me.push_state_change(code, PS_NOT_SET, actual).await;
             if actual == PS_NOT_SET {
                 tracing::info!("host privacy screen exited locally; locking workstation");
-                tokio::task::spawn_blocking(native::lock_workstation);
+                crate::spawn_blocking_boxed(native::lock_workstation);
             } else {
                 tracing::error!(
                     code,
@@ -497,7 +497,7 @@ impl PrivacyScreen {
                     "refusing to lock workstation because enhanced privacy physical monitors could not be restored"
                 );
             }
-        });
+        }));
     }
 
     /// Called on `QUIT_CAPTURE (21)` when viewing stops on a shared peer.
@@ -686,11 +686,11 @@ impl PrivacyScreen {
                         }
                         if !state.screensaver_fetched {
                             let me = self.clone();
-                            self.0.runtime.spawn(async move {
+                            self.0.runtime.spawn(crate::box_fut(async move {
                                 if let Err(error) = me.refresh_screensaver().await {
                                     tracing::debug!(%error, "background screensaver fetch failed; keeping black screen");
                                 }
-                            });
+                            }));
                         }
                         (ERR_OK, PS_NORMAL)
                     }
@@ -790,11 +790,11 @@ impl PrivacyScreen {
                 }
                 if !state.screensaver_fetched {
                     let me = self.clone();
-                    self.0.runtime.spawn(async move {
+                    self.0.runtime.spawn(crate::box_fut(async move {
                         if let Err(error) = me.refresh_screensaver().await {
                             tracing::debug!(%error, "background screensaver fetch failed for enhanced privacy");
                         }
-                    });
+                    }));
                 }
                 (ERR_OK, PS_ENHANCED)
             }
@@ -915,7 +915,7 @@ async fn resolve_image(
         return Ok(Some((cached_url, img)));
     }
     let bytes = download_screensaver_image(&url).await?;
-    let decoded = tokio::task::spawn_blocking(move || decode_screensaver_image(&bytes))
+    let decoded = crate::spawn_blocking_erased(move || decode_screensaver_image(&bytes))
         .await
         .map_err(|_| anyhow::anyhow!("屏保图片解码任务中断"))??;
     Ok(Some((url, Arc::new(decoded))))

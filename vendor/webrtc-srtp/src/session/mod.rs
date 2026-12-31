@@ -196,21 +196,39 @@ impl Session {
         };
 
         let mut buf = &decrypted[..];
-        let (ssrcs, header) = if is_rtp {
+        if is_rtp {
             let header = rtp::header::Header::unmarshal(&mut buf)?;
-            (vec![header.ssrc], Some(header))
-        } else {
-            let pkts = rtcp::packet::unmarshal(&mut buf)?;
-            (destination_ssrc(&pkts), None)
-        };
-
-        if let Some(sender) = incoming_rtp_tx {
-            let _ = sender.send(IncomingRtpPacket {
-                ordinal: arrival_ordinal.fetch_add(1, Ordering::Relaxed),
-                received_at,
-                data: decrypted.clone(),
-            });
+            let ssrc = header.ssrc;
+            if let Some(sender) = incoming_rtp_tx {
+                let _ = sender.send(IncomingRtpPacket {
+                    ordinal: arrival_ordinal.fetch_add(1, Ordering::Relaxed),
+                    received_at,
+                    data: decrypted.clone(),
+                });
+            }
+            let (stream, is_new) =
+                Session::get_or_create_stream(streams_map, close_stream_tx.clone(), true, ssrc)
+                    .await;
+            if is_new {
+                log::trace!("srtp session got new rtp stream {ssrc}");
+                new_stream_tx
+                    .send((Arc::clone(&stream), Some(header)))
+                    .await?;
+            }
+            match stream.write(&decrypted, received_at).await {
+                Ok(_) => {}
+                Err(err) => {
+                    if util::Error::ErrBufferFull != err {
+                        return Err(err.into());
+                    }
+                }
+            }
+            return Ok(());
         }
+
+        let pkts = rtcp::packet::unmarshal(&mut buf)?;
+        let ssrcs = destination_ssrc(&pkts);
+        let header: Option<rtp::header::Header> = None;
 
         for ssrc in ssrcs {
             let (stream, is_new) =

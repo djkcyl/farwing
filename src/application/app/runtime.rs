@@ -27,7 +27,7 @@ impl GuiWorker {
         let (focus, foreground) = watch::channel(false);
         let (event_sender, events) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Runtime::new() {
+            let runtime = match crate::build_io_runtime("openuuyc-gui-io") {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     let _ = event_sender
@@ -216,7 +216,7 @@ pub(super) async fn gui_worker_loop(
             s.http_url = Some(url.clone());
             s.http_error = None;
         });
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             if let Err(err) = crate::mcp::transport::http::run_http(disp, cfg, stop_child).await {
                 tracing::warn!(%err, "GUI-hosted MCP HTTP server exited with error");
                 crate::mcp::engine::update_gui_runtime_status(|s| {
@@ -459,7 +459,7 @@ pub(super) async fn gui_worker_loop(
                             cancel_operation(&mut assist_lists_task).await;
                         }
                         assist_operation_context = (generation, sequence);
-                        assist_operation_task = Some(tokio::spawn(async move {
+                        assist_operation_task = Some(crate::spawn_boxed(async move {
                             (
                                 generation,
                                 sequence,
@@ -515,7 +515,7 @@ pub(super) async fn gui_worker_loop(
                         generation,
                         attempt,
                         phone: phone.clone(),
-                        task: tokio::spawn(login::sms::request_code(
+                        task: crate::spawn_boxed(login::sms::request_code(
                             device_runtime.handle(),
                             phone,
                         )),
@@ -553,7 +553,7 @@ pub(super) async fn gui_worker_loop(
                         generation,
                         attempt,
                         progress: receiver,
-                        task: tokio::spawn(async move {
+                        task: crate::spawn_boxed(async move {
                             let result = login::sms::prepare_login(
                                 device,
                                 gate,
@@ -592,7 +592,7 @@ pub(super) async fn gui_worker_loop(
                         mutation_generation = generation;
                         mutation_is_power = matches!(&change, DeviceMutation::Power { .. });
                         let report = events.clone();
-                        mutation_task = Some(tokio::spawn(async move {
+                        mutation_task = Some(crate::spawn_boxed(async move {
                             match change {
                                 DeviceMutation::Rename { id, alias } => {
                                     let (actual, message) =
@@ -703,7 +703,7 @@ pub(super) async fn gui_worker_loop(
                         generation,
                         attempt,
                         progress: receiver,
-                        task: tokio::spawn(login::prepare_login_with_gate(
+                        task: crate::spawn_boxed(login::prepare_login_with_gate(
                             device_runtime.handle(),
                             commit_gate.clone(),
                             move |event| {
@@ -746,7 +746,7 @@ pub(super) async fn gui_worker_loop(
                     presence_online = false;
                     allow_load = false;
                     if let Some(client) = client.take() {
-                        logout_task = Some(tokio::spawn(async move { client.logout().await }));
+                        logout_task = Some(crate::spawn_boxed(async move { client.logout().await }));
                     } else {
                         let _ = events.send(GuiEvent::LoggedOut(
                             crate::account::client::LogoutOutcome {
@@ -1053,7 +1053,7 @@ pub(super) async fn gui_worker_loop(
                     startup_media = Some(StartupMedia {
                         generation: catalog_generation,
                         cancel,
-                        task: tokio::spawn(async move { host.prepare_startup(task_cancel).await }),
+                        task: crate::spawn_boxed(async move { host.prepare_startup(task_cancel).await }),
                     });
                     startup_last = Some((catalog_generation, StartupStage::Media));
                     let _ = events.send(GuiEvent::Startup(catalog_generation, StartupStage::Media));
@@ -1095,7 +1095,7 @@ pub(super) async fn gui_worker_loop(
                 let client = Arc::clone(active_client);
                 let generation = catalog_generation;
                 assist_lists_generation = generation;
-                assist_lists_task = Some(tokio::spawn(async move {
+                assist_lists_task = Some(crate::spawn_boxed(async move {
                     (generation, client.assist_lists().await)
                 }));
                 next_assist_refresh = None;

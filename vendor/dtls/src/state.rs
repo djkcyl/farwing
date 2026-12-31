@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use portable_atomic::AtomicU16;
-use rkyv::{Archive, Deserialize, Serialize};
 use tokio::sync::Mutex;
 use util::{KeyingMaterialExporter, KeyingMaterialExporterError};
 
@@ -50,7 +49,7 @@ pub struct State {
     //pub(crate) replay_detector: Vec<Box<dyn ReplayDetector + Send + Sync>>,
 }
 
-#[derive(Archive, Deserialize, Serialize, PartialEq, Debug)]
+#[derive(PartialEq, Debug)]
 struct SerializedState {
     local_epoch: u16,
     remote_epoch: u16,
@@ -65,7 +64,7 @@ struct SerializedState {
     is_client: bool,
 }
 
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct KeyLogData {
     pub local_random: Vec<u8>,
     pub remote_random: Vec<u8>,
@@ -235,29 +234,13 @@ impl State {
         }
     }
 
-    // marshal_binary is a binary.BinaryMarshaler.marshal_binary implementation
+    // Session binary serialization removed (unused by WebRTC/OpenUUYC).
     pub async fn marshal_binary(&self) -> Result<Vec<u8>> {
-        let serialized = self.serialize().await?;
-
-        match rkyv::to_bytes::<rkyv::rancor::Error>(&serialized).map(Vec::from) {
-            Ok(enc) => Ok(enc),
-            Err(err) => Err(Error::Other(err.to_string())),
-        }
+        Err(Error::Other("DTLS state binary serialization is disabled".into()))
     }
 
-    // unmarshal_binary is a binary.BinaryUnmarshaler.unmarshal_binary implementation
-    pub async fn unmarshal_binary(&mut self, data: &[u8]) -> Result<()> {
-        let serialized: SerializedState =
-            match rkyv::access::<ArchivedSerializedState, rkyv::rancor::Error>(data)
-                .and_then(rkyv::deserialize)
-            {
-                Ok(dec) => dec,
-                Err(err) => return Err(Error::Other(err.to_string())),
-            };
-        self.deserialize(&serialized).await?;
-        self.init_cipher_suite().await?;
-
-        Ok(())
+    pub async fn unmarshal_binary(&mut self, _data: &[u8]) -> Result<()> {
+        Err(Error::Other("DTLS state binary deserialization is disabled".into()))
     }
 
     /// key_log_data returns the key log data for the current state.

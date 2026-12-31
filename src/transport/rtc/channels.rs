@@ -66,7 +66,7 @@ impl DataChannels {
                 let binary = Arc::clone(channel);
                 let term_low = Arc::clone(&terminal);
                 let mcp_low = Arc::clone(&mcp_ext);
-                workers.spawn(async move {
+                workers.spawn(crate::box_fut(async move {
                     binary
                         .set_buffered_amount_low_threshold(4 * 1024 * 1024)
                         .await;
@@ -77,7 +77,7 @@ impl DataChannels {
                             Box::pin(async {})
                         }))
                         .await;
-                });
+                }));
                 let weak_channel = Arc::downgrade(channel);
                 let kcp = uu_kcp.clone();
                 let term_open = Arc::clone(&terminal);
@@ -121,7 +121,7 @@ impl DataChannels {
                 let binary = Arc::clone(channel);
                 let mapping = Arc::clone(&port_mapping);
                 let files = Arc::clone(stream_control.file_transfer());
-                workers.spawn(async move {
+                workers.spawn(crate::box_fut(async move {
                     binary
                         .set_buffered_amount_low_threshold(4 * 1024 * 1024)
                         .await;
@@ -132,7 +132,7 @@ impl DataChannels {
                             Box::pin(async {})
                         }))
                         .await;
-                });
+                }));
             }
             Self::install_handlers(
                 channel,
@@ -157,9 +157,9 @@ impl DataChannels {
             .clone();
         let clipboard = stream_control.clipboard().clone();
         let clipboard_channel = text_channel.clone();
-        workers.spawn(async move {
+        workers.spawn(crate::box_fut(async move {
             clipboard.run_sender(clipboard_channel).await;
-        });
+        }));
         workers.spawn(send_remote_input(
             control_channel.clone(),
             uu_kcp.clone(),

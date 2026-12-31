@@ -173,7 +173,7 @@ impl Session {
         let (tx, ended) = watch::channel(None);
         let done = CancellationToken::new();
         let finish = done.clone();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             let _finish = finish.drop_guard();
             let result = flatten_signal_task(task.await);
             tx.send_replace(Some(result.err().map(|e| End {

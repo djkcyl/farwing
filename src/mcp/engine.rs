@@ -382,7 +382,7 @@ impl McpEngine {
     fn spawn_idle_watchdog(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let stop = self.stop.clone();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -644,9 +644,9 @@ impl McpEngine {
             Arc::new(move || {
                 if let Some(eng) = weak_engine.upgrade() {
                     let id = did.clone();
-                    rt_handle.spawn(async move {
+                    rt_handle.spawn(crate::box_fut(async move {
                         let _ = eng.close_session(&id, None).await;
-                    });
+                    }));
                 }
             }),
         );
@@ -756,9 +756,9 @@ impl McpEngine {
             Arc::new(move || {
                 if let Some(eng) = weak_engine.upgrade() {
                     let id = did.clone();
-                    rt_handle.spawn(async move {
+                    rt_handle.spawn(crate::box_fut(async move {
                         let _ = eng.close_session(&id, None).await;
-                    });
+                    }));
                 }
             }),
         );

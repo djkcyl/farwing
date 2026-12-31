@@ -244,7 +244,7 @@ impl Endpoint {
             token: 0,
             reported: None,
         };
-        tokio::spawn(actor.run(receiver));
+        crate::spawn_boxed(actor.run(receiver));
         (
             Self {
                 shared,
@@ -574,7 +574,7 @@ impl Actor {
         clipboard.set_enabled(true)?;
         clipboard.policy(true, true);
         let outgoing = self.input.clone();
-        let sender = tokio::spawn(clipboard.sender(move |_, data| {
+        let sender = crate::spawn_boxed(clipboard.sender(move |_, data| {
             let outgoing = outgoing.clone();
             async move {
                 outgoing
@@ -585,10 +585,10 @@ impl Actor {
         }));
         let preparing = if !sending {
             let commands = self.input.clone();
-            Some(tokio::spawn(async move {
+            Some(crate::spawn_boxed(async move {
                 if let Some(offer) = offers.recv().await {
                     let prepared = offer.clone();
-                    let result = tokio::task::spawn_blocking(move || prepared.prepare())
+                    let result = crate::spawn_blocking_boxed(move || prepared.prepare())
                         .await
                         .map_err(|e| e.to_string())
                         .and_then(|v| v.map_err(|e| e.to_string()));
@@ -769,7 +769,7 @@ impl Actor {
                         entry.preserve_source = preserve;
                         let source = entry.clipboard.clone();
                         let commands = self.input.clone();
-                        entry.prepare = Some(tokio::spawn(async move {
+                        entry.prepare = Some(crate::spawn_boxed(async move {
                             let image = selection_image(&paths).await;
                             if commands.send(Command::Image(id, image)).await.is_err() {
                                 return;
@@ -860,7 +860,7 @@ impl Actor {
                 };
                 let source = entry.clipboard.clone();
                 let commands = self.input.clone();
-                entry.prepare = Some(tokio::spawn(async move {
+                entry.prepare = Some(crate::spawn_boxed(async move {
                     let image = selection_image(&paths).await;
                     if commands.send(Command::Image(id, image)).await.is_err() {
                         return;
@@ -1458,7 +1458,7 @@ impl Actor {
 
 async fn selection_image(paths: &[PathBuf]) -> wire::DragImage {
     let paths = paths.to_vec();
-    tokio::task::spawn_blocking(move || native::appearance::selection(&paths))
+    crate::spawn_blocking_erased(move || native::appearance::selection(&paths))
         .await
         .ok()
         .and_then(Result::ok)

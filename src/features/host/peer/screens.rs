@@ -91,7 +91,7 @@ impl Inventory {
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        let mut task = tokio::task::spawn_blocking(move || Self::read(mode_list));
+        let mut task = crate::spawn_blocking_boxed(move || Self::read(mode_list));
         tokio::select! {
             biased;
             _=cancel.cancelled()=>{let _=task.await;Ok(None)},
@@ -707,7 +707,7 @@ impl Screens {
         )?;
         *lock(&self.reports.publications[index]) = Some(rx.clone());
         let reports = self.reports.clone();
-        slot.observer = Some(tokio::spawn(async move {
+        slot.observer = Some(crate::spawn_boxed(async move {
             loop {
                 tokio::select! { _=cancel.cancelled()=>break, result=rx.changed()=>{ if result.is_err() { break; } } }
                 reports.notify();

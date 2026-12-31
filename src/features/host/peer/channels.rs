@@ -254,7 +254,7 @@ pub(super) async fn bind_channel(
         let p_weak = weak.clone();
         let p_target = report_target.clone();
         let p_cancel = channel_cancel.clone();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             loop {
                 let req = tokio::select! {
                     _ = p_cancel.cancelled() => break,
@@ -289,7 +289,7 @@ pub(super) async fn bind_channel(
         let s_weak = weak.clone();
         let s_target = report_target.clone();
         let s_cancel = channel_cancel.clone();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             loop {
                 let req = tokio::select! {
                     _ = s_cancel.cancelled() => break,
@@ -570,7 +570,7 @@ pub(super) async fn bind_channel(
                         if active {
                             system_controls.on_capture_started();
                             let privacy = privacy_screen.clone();
-                            tokio::spawn(async move {
+                            crate::spawn_boxed(async move {
                                 privacy.on_viewing_ready().await;
                             });
                         }
@@ -877,7 +877,7 @@ pub(super) async fn publish_state(
             if initial_viewing && !privacy_restore_triggered {
                 privacy_restore_triggered = true;
                 let privacy = privacy_screen.clone();
-                tokio::spawn(async move {
+                crate::spawn_boxed(async move {
                     privacy.on_viewing_ready().await;
                 });
             }

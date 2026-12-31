@@ -629,7 +629,7 @@ pub(super) fn apply_capture_setting_response(
         match error.error_code {
             0 => {}
             -6 => {
-                match serde_json::from_str::<serde_json::Value>(&error.error_detail)
+                match serde_json::from_slice::<serde_json::Value>(error.error_detail.as_bytes())
                     .ok()
                     .and_then(|v| v.get("error_code").and_then(|n| n.as_i64()))
                 {

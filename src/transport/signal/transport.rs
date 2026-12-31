@@ -86,7 +86,7 @@ impl SignalTransport {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (packets_tx, packets) = mpsc::unbounded_channel();
         let (state_tx, state) = watch::channel(SocketState::Connecting);
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             let mut worker = Worker::new(room, role, commands_rx, packets_tx, state_tx);
             worker.push = push;
             if let Err(error) = worker.run().await {
@@ -277,7 +277,7 @@ impl Worker {
             .iter()
             .map(|endpoint| endpoint.url.clone())
             .collect::<Vec<_>>();
-        let tls = tokio::task::spawn_blocking(move || super::tls::client_config(&endpoint_roster))
+        let tls = crate::spawn_blocking_erased(move || super::tls::client_config(&endpoint_roster))
             .await
             .context("load signaling TLS roots")??;
         let max_retries = self.endpoints.len().saturating_mul(2) as u32;
@@ -367,7 +367,7 @@ impl Worker {
         let (sink, mut reader) = socket.split();
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let (writer_result_tx, mut writer_result) = oneshot::channel();
-        let mut writer = tokio::spawn(async move {
+        let mut writer = crate::spawn_boxed(async move {
             let _ = writer_result_tx.send(write_packets(sink, writer_rx).await);
         });
         let result = self

@@ -1,5 +1,5 @@
 //! RTP payload and header-extension parsing.
-use super::{ParsedVideoPacket, START_CODE, VideoCodecKind, VideoSendTiming};
+use super::{PacketPayload, ParsedVideoPacket, START_CODE, VideoCodecKind, VideoSendTiming};
 use crate::media::codec_parameters::{NaluInfo, h264_nalu_info, h265_nalu_info, rewrite_h264_sps};
 use std::time::Instant;
 use webrtc::rtp::packet::Packet as RtpPacket;
@@ -17,9 +17,9 @@ pub(super) fn depacketize_h265(
         return None;
     }
     let mut first = true;
-    let mut output = Vec::new();
     let mut nalus = Vec::new();
     let mut packet_keyframe = false;
+    let output: PacketPayload;
     if kind == 49 {
         if payload.len() < 3 {
             return None;
@@ -28,35 +28,38 @@ pub(super) fn depacketize_h265(
         let original = payload[2] & 63;
         packet_keyframe = (19..=21).contains(&original);
         if first {
-            output.reserve(START_CODE.len() + 2 + payload.len() - 3);
-            output.extend_from_slice(&START_CODE);
-            output.push((payload[0] & 0x81) | (original << 1));
-            output.push(payload[1]);
-            output.extend_from_slice(&payload[3..]);
-            nalus.push(h265_nalu_info(&output[START_CODE.len()..], true));
+            let mut buf = Vec::with_capacity(START_CODE.len() + 2 + payload.len() - 3);
+            buf.extend_from_slice(&START_CODE);
+            buf.push((payload[0] & 0x81) | (original << 1));
+            buf.push(payload[1]);
+            buf.extend_from_slice(&payload[3..]);
+            nalus.reserve_exact(1);
+            nalus.push(h265_nalu_info(&buf[START_CODE.len()..], true));
+            output = PacketPayload::Owned(buf);
         } else {
-            output = payload[3..].to_vec();
+            output = PacketPayload::Slice(packet.payload.slice(3..));
         }
-    } else {
+    } else if kind == 48 {
+        if payload.len() < 5 {
+            return None;
+        }
         let mut units = Vec::new();
-        if kind == 48 {
-            if payload.len() < 5 {
+        let mut total_bytes = 0usize;
+        let mut offset = 2;
+        while offset < payload.len() {
+            let length =
+                u16::from_be_bytes(payload.get(offset..offset + 2)?.try_into().ok()?) as usize;
+            offset += 2;
+            if length < 2 {
                 return None;
             }
-            let mut offset = 2;
-            while offset < payload.len() {
-                let length =
-                    u16::from_be_bytes(payload.get(offset..offset + 2)?.try_into().ok()?) as usize;
-                offset += 2;
-                if length < 2 {
-                    return None;
-                }
-                units.push(payload.get(offset..offset + length)?);
-                offset += length;
-            }
-        } else {
-            units.push(payload);
+            let unit = payload.get(offset..offset + length)?;
+            total_bytes += START_CODE.len() + unit.len();
+            units.push(unit);
+            offset += length;
         }
+        let mut buf = Vec::with_capacity(total_bytes);
+        nalus.reserve_exact(units.len().min(10));
         for unit in units {
             let info = h265_nalu_info(unit, false);
             if (48..=50).contains(&info.kind) {
@@ -66,9 +69,22 @@ pub(super) fn depacketize_h265(
             if nalus.len() < 10 {
                 nalus.push(info);
             }
-            output.extend_from_slice(&START_CODE);
-            output.extend_from_slice(unit);
+            buf.extend_from_slice(&START_CODE);
+            buf.extend_from_slice(unit);
         }
+        output = PacketPayload::Owned(buf);
+    } else {
+        let info = h265_nalu_info(payload, false);
+        if (48..=50).contains(&info.kind) {
+            return None;
+        }
+        packet_keyframe = (19..=21).contains(&info.kind) || info.kind == 33;
+        nalus.reserve_exact(1);
+        nalus.push(info);
+        let mut buf = Vec::with_capacity(START_CODE.len() + payload.len());
+        buf.extend_from_slice(&START_CODE);
+        buf.extend_from_slice(payload);
+        output = PacketPayload::Owned(buf);
     }
     parsed_packet(
         packet,
@@ -88,7 +104,7 @@ pub(super) fn parsed_packet(
     first: bool,
     packet_keyframe: bool,
     mut nalus: Vec<NaluInfo>,
-    payload: Vec<u8>,
+    payload: PacketPayload,
     received_at: Instant,
 ) -> Option<ParsedVideoPacket> {
     let sps_kind = if codec == VideoCodecKind::H264 { 7 } else { 33 };
@@ -144,9 +160,7 @@ pub(super) fn depacketize_av1(
     if h & 7 != 0 || h & 0x88 == 0x88 || packet.payload.len() < 2 {
         return None;
     }
-    let mut payload = Vec::with_capacity(packet.payload.len() + 4);
-    payload.extend_from_slice(&(packet.payload.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&packet.payload);
+    let payload = PacketPayload::Av1Raw(packet.payload.clone());
     let mut result = parsed_packet(
         packet,
         VideoCodecKind::Av1,
@@ -188,8 +202,8 @@ pub(super) fn depacketize_h264(
     let kind = *payload.first()? & 31;
     let mut first = true;
     let mut nalus = Vec::new();
-    let mut output = Vec::new();
     let mut packet_keyframe = false;
+    let output: PacketPayload;
     if kind == 28 {
         if payload.len() < 2 {
             return None;
@@ -198,35 +212,37 @@ pub(super) fn depacketize_h264(
         let original = payload[1] & 31;
         packet_keyframe = original == 5;
         if first {
-            output.reserve(START_CODE.len() + 1 + payload.len() - 2);
-            output.extend_from_slice(&START_CODE);
-            output.push((payload[0] & 0xe0) | original);
-            output.extend_from_slice(&payload[2..]);
-            nalus.push(h264_nalu_info(&output[START_CODE.len()..], true));
+            let mut buf = Vec::with_capacity(START_CODE.len() + 1 + payload.len() - 2);
+            buf.extend_from_slice(&START_CODE);
+            buf.push((payload[0] & 0xe0) | original);
+            buf.extend_from_slice(&payload[2..]);
+            nalus.reserve_exact(1);
+            nalus.push(h264_nalu_info(&buf[START_CODE.len()..], true));
+            output = PacketPayload::Owned(buf);
         } else {
-            output = payload[2..].to_vec();
+            output = PacketPayload::Slice(packet.payload.slice(2..));
         }
-    } else {
+    } else if kind == 24 {
+        if payload.len() < 4 {
+            return None;
+        }
         let mut units = Vec::new();
-        if kind == 24 {
-            if payload.len() < 4 {
+        let mut total_bytes = 0usize;
+        let mut offset = 1;
+        while offset < payload.len() {
+            let length =
+                u16::from_be_bytes(payload.get(offset..offset + 2)?.try_into().ok()?) as usize;
+            offset += 2;
+            if length == 0 {
                 return None;
             }
-            let mut offset = 1;
-            while offset < payload.len() {
-                let length =
-                    u16::from_be_bytes(payload.get(offset..offset + 2)?.try_into().ok()?) as usize;
-                offset += 2;
-                if length == 0 {
-                    return None;
-                }
-                units.push(payload.get(offset..offset + length)?);
-                offset += length;
-            }
-        } else {
-            units.push(payload);
+            let unit = payload.get(offset..offset + length)?;
+            total_bytes += START_CODE.len() + unit.len();
+            units.push(unit);
+            offset += length;
         }
         let mut last_rewrite = None;
+        nalus.reserve_exact(units.len().min(10));
         for (index, unit) in units.iter().enumerate() {
             let info = h264_nalu_info(unit, false);
             if matches!(info.kind, 24 | 28) {
@@ -242,18 +258,41 @@ pub(super) fn depacketize_h264(
                 nalus.push(info);
             }
         }
+        if let Some((changed, ref bytes)) = last_rewrite {
+            total_bytes = total_bytes - units[changed].len() + bytes.len();
+        }
+        let mut buf = Vec::with_capacity(total_bytes);
         // UU's STAP-A rewrite preserves the original packet prefix and
         // replaces the last SPS needing rewriting; do not chain replacements.
         for (index, unit) in units.iter().enumerate() {
-            output.extend_from_slice(&START_CODE);
+            buf.extend_from_slice(&START_CODE);
             if let Some((changed, bytes)) = last_rewrite.as_ref()
                 && *changed == index
             {
-                output.extend_from_slice(bytes);
+                buf.extend_from_slice(bytes);
             } else {
-                output.extend_from_slice(unit);
+                buf.extend_from_slice(unit);
             }
         }
+        output = PacketPayload::Owned(buf);
+    } else {
+        let info = h264_nalu_info(payload, false);
+        if matches!(info.kind, 24 | 28) {
+            return None;
+        }
+        packet_keyframe = matches!(info.kind, 5 | 7);
+        let rewritten = if info.kind == 7 {
+            rewrite_h264_sps(payload)
+        } else {
+            None
+        };
+        nalus.reserve_exact(1);
+        nalus.push(info);
+        let body = rewritten.as_deref().unwrap_or(payload);
+        let mut buf = Vec::with_capacity(START_CODE.len() + body.len());
+        buf.extend_from_slice(&START_CODE);
+        buf.extend_from_slice(body);
+        output = PacketPayload::Owned(buf);
     }
     parsed_packet(
         packet,

@@ -281,7 +281,7 @@ pub(crate) fn json(bytes: &[u8]) -> Result<Option<Event>> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("组合键格式无效"))?;
             let entries: Vec<Value> =
-                serde_json::from_str(encoded).map_err(|_| anyhow::anyhow!("组合键格式无效"))?;
+                serde_json::from_slice(encoded.as_bytes()).map_err(|_| anyhow::anyhow!("组合键格式无效"))?;
             ensure!(entries.len() <= 64, "组合键过长");
             let mut keys = Vec::with_capacity(entries.len());
             for item in entries {

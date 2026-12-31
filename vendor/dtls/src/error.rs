@@ -155,11 +155,7 @@ pub enum Error {
     #[error("utf8: {0}")]
     Utf8(#[from] FromUtf8Error),
     #[error("{0}")]
-    Sec1(#[source] sec1::Error),
-    #[error("{0}")]
     Aes(#[from] aes::cipher::InvalidLength),
-    #[error("{0}")]
-    P256(#[source] P256Error),
     #[error("{0}")]
     RcGen(#[from] rcgen::Error),
     #[error("mpsc send: {0}")]
@@ -190,28 +186,6 @@ impl PartialEq for IoError {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Error::Io(IoError(e))
-    }
-}
-
-impl From<sec1::Error> for Error {
-    fn from(e: sec1::Error) -> Self {
-        Error::Sec1(e)
-    }
-}
-
-#[derive(Debug, Error)]
-#[error("{0}")]
-pub struct P256Error(#[source] p256::elliptic_curve::Error);
-
-impl PartialEq for P256Error {
-    fn eq(&self, _: &Self) -> bool {
-        false
-    }
-}
-
-impl From<p256::elliptic_curve::Error> for Error {
-    fn from(e: p256::elliptic_curve::Error) -> Self {
-        Error::P256(P256Error(e))
     }
 }
 

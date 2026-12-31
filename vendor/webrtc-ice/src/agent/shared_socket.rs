@@ -90,7 +90,7 @@ impl SharedUdpSocket {
         *self.stun.lock().expect("shared STUN manager poisoned") = Some(stun.clone());
         let agent = Arc::downgrade(agent);
         let port = Arc::downgrade(port);
-        *reader = Some(tokio::spawn(async move {
+        *reader = Some(util::spawn_boxed(async move {
             let mut data = vec![0; 65_556];
             let receive_packets = async {
                 loop {

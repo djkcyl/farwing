@@ -40,16 +40,8 @@ name = "srtp_bench"
 path = "benches/srtp_bench.rs"
 harness = false
 
-[dependencies.aead]
-version = "0.5"
-features = ["std"]
-
 [dependencies.aes]
 version = "0.8"
-
-[dependencies.aes-gcm]
-version = "0.10"
-features = ["std"]
 
 [dependencies.byteorder]
 version = "1"
@@ -70,6 +62,9 @@ version = "0.4"
 [dependencies.openssl]
 version = "0.10.72"
 optional = true
+
+[dependencies.ring]
+version = "0.17.14"
 
 [dependencies.rtcp]
 version = "0.17.1"

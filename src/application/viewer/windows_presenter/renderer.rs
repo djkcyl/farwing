@@ -810,7 +810,12 @@ impl D3D11Presenter {
             self.captures = plugin_video::Captures::default();
             self.input_hdr = hdr;
         }
-        let state = self.plugin_state.clone();
+        let has_plugins = self.plugin_state.is_some();
+        let state = if has_plugins {
+            self.plugin_state.clone()
+        } else {
+            None
+        };
         if let Some(state) = &state
             && state.revision.load(Ordering::Acquire) != self.effect_revision
         {
@@ -850,10 +855,11 @@ impl D3D11Presenter {
                 }
             }
         }
-        let taps = state
-            .as_ref()
-            .and_then(|s| {
-                s.taps.try_lock().ok().map(|t| {
+        let taps = if let Some(s) = state.as_ref() {
+            s.taps
+                .try_lock()
+                .ok()
+                .map(|t| {
                     if t.is_empty() {
                         return Vec::new();
                     }
@@ -864,9 +870,11 @@ impl D3D11Presenter {
                         .cloned()
                         .collect::<Vec<_>>()
                 })
-            })
-            .unwrap_or_default();
-        if self.analysis_new {
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if self.analysis_new && (!taps.is_empty() || !self.captures.is_empty()) {
             self.captures.feed(
                 0,
                 &self.device,

@@ -175,7 +175,7 @@ pub(crate) async fn handle_ocr(
         .map(|s| normalize_ocr_text(s).to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_erased(move || {
         let _com = ComGuard::init();
         let src = capture_for_ocr(screen_id, hwnd, policy.as_ref())?;
         let (mut buf, mut w, mut h, crop_ox, crop_oy) = if let Some(reg) = region {

@@ -448,18 +448,23 @@ impl VideoShaderRenderer {
             self.views_coded_size = Some(coded_size);
         }
         let texture_key = texture.as_raw() as usize;
-        if let Some(index) = self.views.iter().position(|cached| {
+        if let Some(index) = self.views.iter().rposition(|cached| {
             cached.texture_key == texture_key
                 && cached.array_slice == view.array_slice
                 && cached.format == view.input_format
         }) {
-            let cached = self.views.remove(index).expect("checked SRV cache index");
-            let result = (
-                cached.plane_0.clone(),
-                cached.plane_1.clone(),
-                cached.is_array,
-            );
-            self.views.push_back(cached);
+            let result = {
+                let cached = &self.views[index];
+                (
+                    cached.plane_0.clone(),
+                    cached.plane_1.clone(),
+                    cached.is_array,
+                )
+            };
+            if index + 1 != self.views.len() {
+                let cached = self.views.remove(index).expect("checked SRV cache index");
+                self.views.push_back(cached);
+            }
             return Ok(result);
         }
         let (y_format, uv_format) = match view.input_format {

@@ -376,7 +376,7 @@ impl Session {
                     .or_else(|| data_only.then_some(&default_streamer))
                     .context("缺少主控能力参数")?;
                 let streamer = if let Some(text) = streamer.as_str() {
-                    serde_json::from_str::<Value>(text)?
+                    serde_json::from_slice::<Value>(text.as_bytes())?
                 } else {
                     streamer.clone()
                 };
@@ -490,7 +490,7 @@ impl Session {
                     .unwrap_or(false);
                 let network = crate::features::host::network::Policy::from_signal(value);
                 let configuration_client = self.client.clone();
-                let task = tokio::spawn(async move {
+                let task = crate::spawn_boxed(async move {
                     let preparation_started = std::time::Instant::now();
                     let result = async {
                         let mut display_ms = 0;
@@ -527,7 +527,7 @@ impl Session {
                             let capabilities = encoding_settings.select(&media.codecs)?;
                             let restored = if let Some(context) = update_resume.clone() {
                                 let original = options.clone();
-                                match tokio::task::spawn_blocking(move || context.take(&original)).await? {
+                                match crate::spawn_blocking_erased(move || context.take(&original)).await? {
                                     Ok(value) => value,
                                     Err(error) => {
                                         tracing::warn!(%error, "update media handoff unavailable");

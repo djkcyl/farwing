@@ -233,22 +233,22 @@ impl NativePeer {
                 rates.selected_pair(&pair);
                 Box::pin(async {})
             }));
-        data_channels.workers.spawn(async move {
+        data_channels.workers.spawn(crate::box_fut(async move {
             microphone.send(audio_track).await;
-        });
+        }));
         let microphone = data_channels.stream_control.microphone().clone();
         let audio_sender = audio_transceiver.sender().await;
         let reports = data_channels.stream_control.microphone().clone();
         let reports_sender = audio_sender.clone();
         let reports_connection = Arc::downgrade(&connection);
-        data_channels.workers.spawn(async move {
+        data_channels.workers.spawn(crate::box_fut(async move {
             reports
                 .send_reports(reports_connection, reports_sender)
                 .await;
-        });
-        data_channels.workers.spawn(async move {
+        }));
+        data_channels.workers.spawn(crate::box_fut(async move {
             microphone.feedback(audio_sender).await;
-        });
+        }));
         data_channels.workers.spawn(sample_network_performance(
             Arc::clone(&connection),
             performance.clone(),

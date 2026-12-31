@@ -49,7 +49,7 @@ impl UpdateNotice {
                 let screens = self.screens.lock().await;
                 (screens.update_media_intent(), screens.authorization())
             };
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = crate::spawn_blocking_erased(move || {
                 if !lease.requested() {
                     return Ok(());
                 }

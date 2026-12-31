@@ -77,14 +77,14 @@ impl Controller {
             endpoint.set_file_limiter(rate.clone());
         }
         endpoint.enable(binding.enabled);
-        binding.workers.push(tokio::spawn(write(
+        binding.workers.push(crate::spawn_boxed(write(
             text,
             control_rx,
             false,
             Arc::downgrade(&self.0),
             endpoint.clone(),
         )));
-        binding.workers.push(tokio::spawn(write(
+        binding.workers.push(crate::spawn_boxed(write(
             file,
             bulk_rx,
             true,

@@ -1169,14 +1169,8 @@ fn decode_cursor(
     if shape.png.is_empty() {
         return Ok(None);
     }
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(&shape.png), image::ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode()?.into_rgba8();
+    let image =
+        crate::platform::image_codec::decode_png(&shape.png, 2048, 2048, 4 * 1024 * 1024)?;
     anyhow::ensure!(
         image.width() == shape.width && image.height() == shape.height,
         "cursor dimensions mismatch"

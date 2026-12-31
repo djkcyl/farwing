@@ -1,185 +1,20 @@
 //! Domain 8: Remote Display Mode/DPI, Virtual Displays, Super Screen,
 //! Privacy Screen / Monitor Off, Remote System Actions, and Visual Annotations.
 
-use super::{RegisteredTool, opt_bool, opt_f64, opt_i64, opt_u64, req_str};
+use super::{opt_bool, opt_f64, opt_i64, opt_u64, req_str};
 use crate::features::stream_control::annotation::{LaserOptions, Point, Style};
 use crate::features::stream_control::{
     DisplayChangeRequest, DisplayResolution, DisplayTopologyAction, PrivacyScreenMode,
     RemoteDisplayMode,
 };
 use crate::mcp::engine::{SessionTier, ToolContext};
-use crate::mcp::policy::PermissionProfile;
-use crate::mcp::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+use crate::mcp::protocol::CallToolResult;
 use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const MCP_ANNOTATION_OWNER: u64 = 0x4D43_505F_414E_4E4F; // "MCP_ANNO"
 
-pub fn definitions() -> Vec<RegisteredTool> {
-    vec![
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "display_set_mode".into(),
-                description: "Change resolution and/or DPI scale on a specific remote monitor.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "screen_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "screen_id": { "type": "integer" },
-                        "width": { "type": "integer", "minimum": 640, "maximum": 7680 },
-                        "height": { "type": "integer", "minimum": 480, "maximum": 4320 },
-                        "dpi": { "type": "integer", "description": "DPI percentage (e.g. 100, 125, 150, 200)" },
-                        "restore_initial": { "type": "boolean", "default": false }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "display_virtual_create".into(),
-                description: "Create a new dedicated OpenUUYC/UU virtual display on the remote Windows host (ideal for non-intrusive background GUI tasks). On OpenUUYC-to-OpenUUYC peers, ephemeral=true (default) creates a session-bound virtual display with zero video streaming and automatic reclamation if MCP disconnects.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "width": { "type": "integer", "minimum": 800, "maximum": 3840, "default": 1920 },
-                        "height": { "type": "integer", "minimum": 600, "maximum": 2160, "default": 1080 },
-                        "ephemeral": { "type": "boolean", "default": true, "description": "Bind virtual display lifetime to this MCP session on OpenUUYC peers (auto-removed on disconnect)" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(false)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "display_virtual_remove".into(),
-                description: "Remove a UU/OpenUUYC virtual display by its screen_id.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "screen_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "screen_id": { "type": "integer" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "display_super_screen".into(),
-                description: "Enter or exit Super Screen mode on the remote Windows host.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "action"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "action": { "type": "string", "enum": ["enter", "exit"] },
-                        "width": { "type": "integer", "default": 1920 },
-                        "height": { "type": "integer", "default": 1080 },
-                        "dpi": { "type": "integer", "default": 100 }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "remote_privacy_screen".into(),
-                description: "Switch remote privacy screen mode: 'off', 'normal' (privacy screensaver overlay), or 'enhanced' (turn off physical monitors). Requires admin profile.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "mode"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "mode": { "type": "string", "enum": ["off", "normal", "enhanced"] }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::destructive()),
-            },
-            required_profile: PermissionProfile::Admin,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "remote_system_action".into(),
-                description: "Execute a remote system control action: mute / unmute remote speakers, toggle auto-lock on disconnect, lock workstation now, open task manager, show desktop, or open file explorer.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "action"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "action": {
-                            "type": "string",
-                            "enum": [
-                                "lock_screen",
-                                "task_manager",
-                                "show_desktop",
-                                "file_explorer",
-                                "mute_session",
-                                "unmute_session",
-                                "mute_permanent_on",
-                                "mute_permanent_off",
-                                "auto_lock_on",
-                                "auto_lock_off"
-                            ]
-                        }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "annotate_draw".into(),
-                description: "Draw visual annotations on the remote screen so a human watching the remote monitor can see AI guidance: highlight box, arrow/polyline, laser pulse, clear all, or turn off annotations.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "action"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "action": { "type": "string", "enum": ["box", "polyline", "laser", "clear", "off"] },
-                        "screen_id": { "type": "integer" },
-                        "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                        "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                        "width": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
-                        "height": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
-                        "points": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "required": ["x", "y"],
-                                "properties": {
-                                    "x": { "type": "number" },
-                                    "y": { "type": "number" }
-                                }
-                            }
-                        },
-                        "color_argb": { "type": "integer", "description": "32-bit ARGB color (default 0xFFFF3B30 red)" },
-                        "line_width": { "type": "number", "default": 4.0 }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-    ]
-}
 
 pub async fn dispatch(
     ctx: &ToolContext<'_>,

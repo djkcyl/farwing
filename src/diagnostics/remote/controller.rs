@@ -116,7 +116,7 @@ impl Controller {
         };
         let weak = Arc::downgrade(channel);
         let owner = self.clone();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             loop {
                 tokio::select! {
                     _=stop.cancelled()=>break,
@@ -219,7 +219,7 @@ async fn download(
         uuid::Uuid::from_bytes(id).simple()
     ));
     let temporary = path.with_extension("zip.partial");
-    let (partial, file) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (partial, file) = crate::spawn_blocking_erased(move || -> Result<_> {
         std::fs::create_dir_all(&directory)?;
         let file = std::fs::OpenOptions::new()
             .write(true)

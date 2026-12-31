@@ -15,40 +15,41 @@ use crate::mcp::engine::ToolContext;
 use crate::mcp::policy::{PermissionProfile, PolicyConfig};
 use crate::mcp::protocol::{CallToolResult, ToolDefinition};
 use anyhow::{Result, bail};
+use serde::Deserialize;
 use serde_json::Value;
+use std::sync::OnceLock;
 
+#[derive(Deserialize)]
 pub struct RegisteredTool {
+    #[serde(flatten)]
     pub definition: ToolDefinition,
     pub required_profile: PermissionProfile,
 }
 
-fn all_tools() -> Vec<RegisteredTool> {
-    let mut tools = Vec::with_capacity(80);
-    tools.extend(account::definitions());
-    tools.extend(session::definitions());
-    tools.extend(terminal::definitions());
-    tools.extend(files::definitions());
-    tools.extend(port_forward::definitions());
-    tools.extend(screen::definitions());
-    tools.extend(input::definitions());
-    tools.extend(display_system::definitions());
-    tools.extend(host_diag::definitions());
-    tools.extend(native_ext::definitions());
-    tools
+fn all_tools() -> &'static [RegisteredTool] {
+    static TOOLS: OnceLock<Vec<RegisteredTool>> = OnceLock::new();
+    TOOLS
+        .get_or_init(|| {
+            let raw = zstd::stream::decode_all(
+                include_bytes!(concat!(env!("OUT_DIR"), "/mcp_schemas.zst")).as_slice(),
+            )
+            .expect("embedded MCP tool schemas must decompress");
+            serde_json::from_slice(&raw).expect("embedded MCP tool schemas must be valid JSON")
+        })
+        .as_slice()
 }
 
 pub fn list_tools(policy: &PolicyConfig) -> Vec<ToolDefinition> {
     all_tools()
-        .into_iter()
+        .iter()
         .filter(|t| policy.profile.allows(t.required_profile))
-        .map(|t| t.definition)
+        .map(|t| t.definition.clone())
         .collect()
 }
 
 pub async fn call_tool(ctx: &ToolContext<'_>, name: &str, args: Value) -> Result<CallToolResult> {
     // Enforce profile boundary before dispatching to any handler.
-    let tools = all_tools();
-    let Some(meta) = tools.iter().find(|t| t.definition.name == name) else {
+    let Some(meta) = all_tools().iter().find(|t| t.definition.name == name) else {
         bail!("未知 MCP 工具 `{name}`");
     };
     ctx.policy.check_profile(meta.required_profile, name)?;

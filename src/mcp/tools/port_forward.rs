@@ -1,114 +1,18 @@
 //! Domain 5: TCP & Reliable UDP Port Forwarding over the authenticated device session.
 
-use super::{RegisteredTool, opt_bool, opt_str, opt_u64, req_str};
+use super::{opt_bool, opt_str, opt_u64, req_str};
 use crate::features::port_mapping::{
     ProbeStatus, Protocol, Rule,
     service::{self as pm_svc, Command},
 };
 use crate::mcp::engine::{McpDeviceSession, SessionTier, ToolContext};
-use crate::mcp::policy::PermissionProfile;
-use crate::mcp::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
+use crate::mcp::protocol::CallToolResult;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub fn definitions() -> Vec<RegisteredTool> {
-    vec![
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "port_forward_list".into(),
-                description: "List all saved & active TCP/UDP port forwarding rules, listening status, active connections, and byte stats for a device.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id"],
-                    "properties": {
-                        "device_id": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "port_forward_add".into(),
-                description: "Add (or update) and enable a TCP or reliable-UDP port forwarding rule mapping local_addr:local_port to remote target:remote_port.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "name", "local_port", "remote_port"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "name": { "type": "string", "description": "Short descriptive rule name (1-32 chars)" },
-                        "protocol": { "type": "string", "enum": ["tcp", "udp"], "default": "tcp" },
-                        "local_addr": { "type": "string", "default": "127.0.0.1" },
-                        "local_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                        "target": { "type": "string", "default": "127.0.0.1", "description": "Remote target IP (usually 127.0.0.1 or a host on the remote LAN)" },
-                        "remote_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                        "enabled": { "type": "boolean", "default": true }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(false)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "port_forward_toggle".into(),
-                description: "Enable or disable a specific port forwarding rule by rule_id (or toggle the whole forwarding service).".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "enabled"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "rule_id": { "type": "integer", "description": "Omit to toggle the device-wide port forwarding service" },
-                        "enabled": { "type": "boolean" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "port_forward_remove".into(),
-                description: "Delete a port forwarding rule by rule_id.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "rule_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "rule_id": { "type": "integer" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::mutating(true)),
-            },
-            required_profile: PermissionProfile::Operator,
-        },
-        RegisteredTool {
-            definition: ToolDefinition {
-                name: "port_forward_probe".into(),
-                description: "Probe reachability and latency of an enabled port forwarding rule.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["device_id", "rule_id"],
-                    "properties": {
-                        "device_id": { "type": "string" },
-                        "rule_id": { "type": "integer" }
-                    },
-                    "additionalProperties": false
-                }),
-                annotations: Some(ToolAnnotations::read_only()),
-            },
-            required_profile: PermissionProfile::Readonly,
-        },
-    ]
-}
 
 async fn ensure_ports_handle(
     ctx: &ToolContext<'_>,

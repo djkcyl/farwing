@@ -42,7 +42,7 @@ impl ScreenPlayback {
         let capture_lock = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
         let activity_lock = Arc::clone(&capture_lock);
         let tasks = peer.viewing_scope();
-        tasks.spawn(async move {
+        tasks.spawn(crate::box_fut(async move {
             let mut inactive = HashMap::<i32, Instant>::new();
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -73,7 +73,7 @@ impl ScreenPlayback {
                     }
                 }
             }
-        });
+        }));
         Self {
             device_switch: None,
             peer: Arc::downgrade(peer),
@@ -127,7 +127,7 @@ impl ScreenPlayback {
         let factory = self.clone();
         let flag = self.visibility_update.clone();
         let reset = crate::lifecycle::OnDrop::new(move || flag.store(false, Ordering::Release));
-        self.tasks.spawn(async move {
+        self.tasks.spawn(crate::box_fut(async move {
             let _reset = reset;
             let _opening = factory.opening.lock().await;
             let visible = factory.visible.borrow().clone();
@@ -164,7 +164,7 @@ impl ScreenPlayback {
                     }
                 }
             }
-        });
+        }));
     }
 
     pub(crate) fn focus(&self, screen_id: i32) {

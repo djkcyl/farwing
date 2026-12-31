@@ -20,7 +20,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use image::{ImageBuffer, Rgba, RgbaImage};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -260,11 +260,20 @@ pub async fn capture_from_gui_viewer(
 
 pub struct HeadlessVideoTap {
     latest: Arc<Mutex<Option<CapturedFrame>>>,
+    capture_waiters: Arc<AtomicUsize>,
     frame_notify: Arc<tokio::sync::Notify>,
     request_keyframe_cb: Arc<dyn Fn() + Send + Sync>,
     stop: CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
     sink: VideoFrameSink,
+}
+
+struct CaptureWaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for CaptureWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl HeadlessVideoTap {
@@ -274,10 +283,12 @@ impl HeadlessVideoTap {
     ) -> Result<Self> {
         let (frames_tx, mut frames_rx) = mpsc::unbounded_channel::<EncodedVideoFrame>();
         let latest: Arc<Mutex<Option<CapturedFrame>>> = Arc::new(Mutex::new(None));
+        let capture_waiters = Arc::new(AtomicUsize::new(0));
         let frame_notify = Arc::new(tokio::sync::Notify::new());
         let stop = CancellationToken::new();
 
         let worker_latest = Arc::clone(&latest);
+        let worker_waiters = Arc::clone(&capture_waiters);
         let worker_notify = Arc::clone(&frame_notify);
         let worker_pli = Arc::clone(&request_keyframe_cb);
         let worker_stop = stop.clone();
@@ -402,7 +413,11 @@ impl HeadlessVideoTap {
                         );
                         completion
                             .complete(crate::media::decoder_result::VideoDecodeResult::Decoded);
-                        if let Some(decoded) = batch.frames.into_iter().last()
+                        // Keep the decoder reference state warm on every frame, but only
+                        // pay for GPU staging readback + YUV->RGBA8 conversion when a
+                        // capture caller is actually waiting for a frame.
+                        if worker_waiters.load(Ordering::Acquire) > 0
+                            && let Some(decoded) = batch.frames.into_iter().last()
                             && let Ok(surface) =
                                 decoded.surface.prepare(decoded.width, decoded.height, color)
                             && let Ok(rgba) = render_surface_to_rgba8(
@@ -434,6 +449,7 @@ impl HeadlessVideoTap {
 
         Ok(Self {
             latest,
+            capture_waiters,
             frame_notify,
             request_keyframe_cb,
             stop,
@@ -456,11 +472,15 @@ impl HeadlessVideoTap {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<CapturedFrame> {
+        let now = Instant::now();
+        // Reuse a freshly materialized frame if it already satisfies min_timestamp
+        // (and for unconstrained captures, was materialized within the last 100 ms).
+        let required_since = min_timestamp.unwrap_or_else(|| now - Duration::from_millis(100));
         let check = || {
             let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .as_ref()
-                .filter(|f| min_timestamp.is_none_or(|min| f.captured_at >= min))
+                .filter(|f| f.captured_at >= required_since)
                 .cloned()
         };
 
@@ -468,9 +488,24 @@ impl HeadlessVideoTap {
             return Ok(frame);
         }
 
-        // Actively request a fresh IDR frame so static screens deliver promptly.
-        self.request_keyframe();
+        self.capture_waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter_guard = CaptureWaiterGuard(&self.capture_waiters);
+
+        // Actively request a fresh IDR frame when the caller needs a post-action frame
+        // or when no frame arrives promptly (e.g., static desktop).
+        let mut requested_pli = false;
+        if min_timestamp.is_some()
+            || self
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
+            self.request_keyframe();
+            requested_pli = true;
+        }
         let deadline = tokio::time::Instant::now() + timeout;
+        let pli_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
 
         loop {
             let notified = self.frame_notify.notified();
@@ -481,9 +516,13 @@ impl HeadlessVideoTap {
             }
             tokio::select! {
                 _ = cancel.cancelled() => bail!("截屏已取消"),
+                _ = tokio::time::sleep_until(pli_deadline), if !requested_pli => {
+                    self.request_keyframe();
+                    requested_pli = true;
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     // If we have *any* frame at all (e.g. completely static desktop),
-                    // return the latest known frame rather than hard-failing when min_timestamp was set.
+                    // return the latest known frame rather than hard-failing.
                     if let Some(fallback) = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                         return Ok(fallback);
                     }
@@ -635,23 +674,48 @@ fn readback_d3d11_surface_rgba8(
                     std::slice::from_raw_parts(ptr.add(total_y_bytes), pitch * (coded_h as usize / 2))
                 };
                 let mut out = vec![0u8; w * h * 4];
-                let (full_range, matrix) = (color.full_range, color.matrix);
+                let coeff = YuvToRgbCoeff::new(color.full_range, color.matrix);
                 for y in 0..h {
                     let sy = oy + y;
                     let y_row = &y_plane[sy * pitch..];
                     let uv_row = &uv_plane[(sy / 2) * pitch..];
-                    for x in 0..w {
+                    let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
+                    let mut x = 0usize;
+                    // Fast pair path when ox is even (standard 4:2:0 aligned origin).
+                    if ox.is_multiple_of(2) {
+                        while x + 1 < w {
+                            let sx = ox + x;
+                            let u = uv_row[sx] as i32 - 128;
+                            let v = uv_row[sx + 1] as i32 - 128;
+                            let cr = coeff.crv * v;
+                            let cg = coeff.cgu * u + coeff.cgv * v;
+                            let cb = coeff.cbu * u;
+                            let [r0, g0, b0] = coeff.apply_y(y_row[sx] as i32, cr, cg, cb);
+                            let [r1, g1, b1] = coeff.apply_y(y_row[sx + 1] as i32, cr, cg, cb);
+                            let off = x * 4;
+                            dst_row[off] = r0;
+                            dst_row[off + 1] = g0;
+                            dst_row[off + 2] = b0;
+                            dst_row[off + 3] = 255;
+                            dst_row[off + 4] = r1;
+                            dst_row[off + 5] = g1;
+                            dst_row[off + 6] = b1;
+                            dst_row[off + 7] = 255;
+                            x += 2;
+                        }
+                    }
+                    while x < w {
                         let sx = ox + x;
-                        let yv = y_row[sx];
                         let uv_idx = sx & !1;
-                        let u = uv_row[uv_idx];
-                        let v = uv_row[uv_idx + 1];
-                        let [r, g, b] = yuv_to_rgb8(yv as f32, u as f32, v as f32, full_range, matrix);
-                        let idx = (y * w + x) * 4;
-                        out[idx] = r;
-                        out[idx + 1] = g;
-                        out[idx + 2] = b;
-                        out[idx + 3] = 255;
+                        let u = uv_row[uv_idx] as i32 - 128;
+                        let v = uv_row[uv_idx + 1] as i32 - 128;
+                        let [r, g, b] = coeff.convert(y_row[sx] as i32, u, v);
+                        let off = x * 4;
+                        dst_row[off] = r;
+                        dst_row[off + 1] = g;
+                        dst_row[off + 2] = b;
+                        dst_row[off + 3] = 255;
+                        x += 1;
                     }
                 }
                 Ok(out)
@@ -663,11 +727,12 @@ fn readback_d3d11_surface_rgba8(
                     std::slice::from_raw_parts(ptr.add(total_y_bytes), pitch * (coded_h as usize / 2))
                 };
                 let mut out = vec![0u8; w * h * 4];
-                let (full_range, matrix) = (color.full_range, color.matrix);
+                let coeff = YuvToRgbCoeff::new(color.full_range, color.matrix);
                 for y in 0..h {
                     let sy = oy + y;
                     let y_row = &y_plane[sy * pitch..];
                     let uv_row = &uv_plane[(sy / 2) * pitch..];
+                    let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
                     for x in 0..w {
                         let sx = ox + x;
                         let y16 = u16::from_le_bytes([y_row[sx * 2], y_row[sx * 2 + 1]]);
@@ -675,18 +740,16 @@ fn readback_d3d11_surface_rgba8(
                         let u16v = u16::from_le_bytes([uv_row[uv_off], uv_row[uv_off + 1]]);
                         let v16v = u16::from_le_bytes([uv_row[uv_off + 2], uv_row[uv_off + 3]]);
                         // P010 stores 10-bit values in MSB; shift right by 8 to 8-bit domain.
-                        let [r, g, b] = yuv_to_rgb8(
-                            (y16 >> 8) as f32,
-                            (u16v >> 8) as f32,
-                            (v16v >> 8) as f32,
-                            full_range,
-                            matrix,
+                        let [r, g, b] = coeff.convert(
+                            (y16 >> 8) as i32,
+                            (u16v >> 8) as i32 - 128,
+                            (v16v >> 8) as i32 - 128,
                         );
-                        let idx = (y * w + x) * 4;
-                        out[idx] = r;
-                        out[idx + 1] = g;
-                        out[idx + 2] = b;
-                        out[idx + 3] = 255;
+                        let off = x * 4;
+                        dst_row[off] = r;
+                        dst_row[off + 1] = g;
+                        dst_row[off + 2] = b;
+                        dst_row[off + 3] = 255;
                     }
                 }
                 Ok(out)
@@ -701,31 +764,63 @@ fn readback_d3d11_surface_rgba8(
     converted
 }
 
-#[inline]
-fn yuv_to_rgb8(y: f32, u: f32, v: f32, full_range: bool, matrix: ColorMatrix) -> [u8; 3] {
-    let (yn, un, vn) = if full_range {
-        (y / 255.0, (u - 128.0) / 255.0, (v - 128.0) / 255.0)
-    } else {
-        (
-            ((y - 16.0) / 219.0).clamp(0.0, 1.0),
-            (u - 128.0) / 224.0,
-            (v - 128.0) / 224.0,
+#[derive(Clone, Copy)]
+struct YuvToRgbCoeff {
+    y_off: i32,
+    cy: i32,
+    crv: i32,
+    cgu: i32,
+    cgv: i32,
+    cbu: i32,
+}
+
+impl YuvToRgbCoeff {
+    fn new(full_range: bool, matrix: ColorMatrix) -> Self {
+        let (kr, kb) = match matrix {
+            ColorMatrix::Bt601 => (0.299_f64, 0.114_f64),
+            ColorMatrix::Bt2020 => (0.2627_f64, 0.0593_f64),
+            ColorMatrix::Bt709 => (0.2126_f64, 0.0722_f64),
+        };
+        let kg = 1.0 - kr - kb;
+        let (y_off, y_scale, uv_scale) = if full_range {
+            (0, 1.0, 1.0)
+        } else {
+            (16, 255.0 / 219.0, 255.0 / 224.0)
+        };
+        const SHIFT: f64 = 1024.0;
+        let rv = (2.0 - 2.0 * kr) * uv_scale;
+        let bu = (2.0 - 2.0 * kb) * uv_scale;
+        let gu = -(kb * bu) / kg;
+        let gv = -(kr * rv) / kg;
+        Self {
+            y_off,
+            cy: (y_scale * SHIFT).round() as i32,
+            crv: (rv * SHIFT).round() as i32,
+            cgu: (gu * SHIFT).round() as i32,
+            cgv: (gv * SHIFT).round() as i32,
+            cbu: (bu * SHIFT).round() as i32,
+        }
+    }
+
+    #[inline(always)]
+    fn apply_y(self, y: i32, cr: i32, cg: i32, cb: i32) -> [u8; 3] {
+        let y_term = ((y - self.y_off).max(0)) * self.cy + 512;
+        [
+            ((y_term + cr) >> 10).clamp(0, 255) as u8,
+            ((y_term + cg) >> 10).clamp(0, 255) as u8,
+            ((y_term + cb) >> 10).clamp(0, 255) as u8,
+        ]
+    }
+
+    #[inline(always)]
+    fn convert(self, y: i32, u_centered: i32, v_centered: i32) -> [u8; 3] {
+        self.apply_y(
+            y,
+            self.crv * v_centered,
+            self.cgu * u_centered + self.cgv * v_centered,
+            self.cbu * u_centered,
         )
-    };
-    let (kr, kb) = match matrix {
-        ColorMatrix::Bt601 => (0.299_f32, 0.114_f32),
-        ColorMatrix::Bt2020 => (0.2627_f32, 0.0593_f32),
-        ColorMatrix::Bt709 => (0.2126_f32, 0.0722_f32),
-    };
-    let kg = 1.0 - kr - kb;
-    let r = yn + (2.0 - 2.0 * kr) * vn;
-    let b = yn + (2.0 - 2.0 * kb) * un;
-    let g = (yn - kr * r - kb * b) / kg;
-    [
-        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
-    ]
+    }
 }
 
 // ============================================================================
@@ -736,8 +831,12 @@ pub fn encode_captured_frame(
     frame: &CapturedFrame,
     options: &CaptureOptions,
 ) -> Result<EncodedSnapshot> {
-    let img: RgbaImage = ImageBuffer::from_raw(frame.width, frame.height, frame.rgba.clone())
-        .context("构造 RGBA 图像缓冲失败")?;
+    let view = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        frame.rgba.as_slice(),
+    )
+    .context("构造 RGBA 图像缓冲失败")?;
 
     let (crop_x, crop_y, crop_w, crop_h) = if let Some((rx, ry, rw, rh)) = options.region {
         let x = ((rx.clamp(0.0, 1.0)) * frame.width as f64).floor() as u32;
@@ -757,63 +856,73 @@ pub fn encode_captured_frame(
         (0, 0, frame.width, frame.height)
     };
 
-    let mut working = if crop_x == 0 && crop_y == 0 && crop_w == frame.width && crop_h == frame.height
-    {
-        img
-    } else {
-        image::imageops::crop_imm(&img, crop_x, crop_y, crop_w, crop_h).to_image()
-    };
-
-    // Scale down proportionally if max_width or max_height is specified.
-    let (cur_w, cur_h) = (working.width(), working.height());
+    let cropped = !(crop_x == 0 && crop_y == 0 && crop_w == frame.width && crop_h == frame.height);
     let mut scale = 1.0_f64;
     if let Some(mw) = options.max_width
         && mw > 0
-        && cur_w > mw
+        && crop_w > mw
     {
-        scale = scale.min(mw as f64 / cur_w as f64);
+        scale = scale.min(mw as f64 / crop_w as f64);
     }
     if let Some(mh) = options.max_height
         && mh > 0
-        && cur_h > mh
+        && crop_h > mh
     {
-        scale = scale.min(mh as f64 / cur_h as f64);
-    }
-    if scale < 1.0 {
-        let nw = ((cur_w as f64 * scale).round() as u32).max(1);
-        let nh = ((cur_h as f64 * scale).round() as u32).max(1);
-        working = image::imageops::resize(&working, nw, nh, image::imageops::FilterType::Triangle);
+        scale = scale.min(mh as f64 / crop_h as f64);
     }
 
-    if options.grid_overlay {
-        draw_normalized_grid(&mut working);
-    }
-
-    let (out_w, out_h) = (working.width(), working.height());
-    let mut encoded = Vec::new();
-    match options.format {
-        ImageFormatChoice::Png => {
-            let encoder = image::codecs::png::PngEncoder::new(&mut encoded);
-            image::ImageEncoder::write_image(
-                encoder,
-                working.as_raw(),
-                out_w,
-                out_h,
-                image::ExtendedColorType::Rgba8,
-            )
-            .context("编码 PNG 截图失败")?;
+    // Avoid cloning the full 2K/4K RGBA buffer when we can resize/crop directly
+    // from the borrowed view or encode it as-is.
+    let owned_working: Option<RgbaImage> = if scale < 1.0 {
+        let nw = ((crop_w as f64 * scale).round() as u32).max(1);
+        let nh = ((crop_h as f64 * scale).round() as u32).max(1);
+        let mut resized = if cropped {
+            let sub = image::imageops::crop_imm(&view, crop_x, crop_y, crop_w, crop_h);
+            image::imageops::resize(&*sub, nw, nh, image::imageops::FilterType::Triangle)
+        } else {
+            image::imageops::resize(&view, nw, nh, image::imageops::FilterType::Triangle)
+        };
+        if options.grid_overlay {
+            draw_normalized_grid(&mut resized);
         }
+        Some(resized)
+    } else if cropped || options.grid_overlay {
+        let mut img = if cropped {
+            let src_stride = (frame.width as usize) * 4;
+            let dst_stride = (crop_w as usize) * 4;
+            let x_off = (crop_x as usize) * 4;
+            let mut buf = vec![0u8; dst_stride * (crop_h as usize)];
+            for row in 0..(crop_h as usize) {
+                let s0 = (crop_y as usize + row) * src_stride + x_off;
+                buf[row * dst_stride..(row + 1) * dst_stride]
+                    .copy_from_slice(&frame.rgba[s0..s0 + dst_stride]);
+            }
+            ImageBuffer::from_raw(crop_w, crop_h, buf).context("构造裁剪 RGBA 缓冲失败")?
+        } else {
+            ImageBuffer::from_raw(frame.width, frame.height, frame.rgba.clone())
+                .context("构造 RGBA 图像缓冲失败")?
+        };
+        if options.grid_overlay {
+            draw_normalized_grid(&mut img);
+        }
+        Some(img)
+    } else {
+        None
+    };
+
+    let (raw_rgba, out_w, out_h): (&[u8], u32, u32) = match owned_working.as_ref() {
+        Some(img) => (img.as_raw().as_slice(), img.width(), img.height()),
+        None => (frame.rgba.as_slice(), frame.width, frame.height),
+    };
+
+    let encoded = match options.format {
+        ImageFormatChoice::Png => crate::platform::image_codec::encode_png(raw_rgba, out_w, out_h)
+            .context("编码 PNG 截图失败")?,
         ImageFormatChoice::Jpeg => {
-            let rgb = image::DynamicImage::ImageRgba8(working).to_rgb8();
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut encoded,
-                options.quality.clamp(10, 100),
-            );
-            encoder
-                .encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
-                .context("编码 JPEG 截图失败")?;
+            crate::platform::image_codec::encode_jpeg(raw_rgba, out_w, out_h, options.quality)
+                .context("编码 JPEG 截图失败")?
         }
-    }
+    };
 
     Ok(EncodedSnapshot {
         mime_type: options.format.mime_type(),

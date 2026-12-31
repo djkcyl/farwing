@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Cursor;
 use windows::{
     Win32::System::DataExchange::{GetClipboardFormatNameW, RegisterClipboardFormatW},
     core::PCWSTR,
@@ -196,28 +195,14 @@ pub(super) fn convert(data: Vec<u8>, f: &Format, platform: i32, outbound: bool) 
             }
         }
         "public.tiff" => {
-            let (bytes, kind) = if outbound {
-                (dib_to_bmp(&data)?, image::ImageFormat::Bmp)
-            } else {
-                (data, image::ImageFormat::Tiff)
-            };
-            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), kind);
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(MAX_DATA as u64);
-            limits.max_image_width = Some(32768);
-            limits.max_image_height = Some(32768);
-            reader.limits(limits);
-            let image = reader.decode()?;
-            let mut out = Cursor::new(Vec::new());
-            image.write_to(
-                &mut out,
-                if outbound {
-                    image::ImageFormat::Tiff
-                } else {
-                    image::ImageFormat::Bmp
-                },
+            let input = if outbound { dib_to_bmp(&data)? } else { data };
+            let data = crate::platform::image_codec::transcode_bmp_tiff(
+                &input,
+                outbound,
+                32768,
+                32768,
+                (MAX_DATA / 4) as u64,
             )?;
-            let data = out.into_inner();
             if outbound {
                 data
             } else {

@@ -48,7 +48,7 @@ impl ActivePresence {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let (events, receiver) = mpsc::channel();
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             let ended = client.ended();
             let presence = async {
                 if crate::platform::windows::host_service::resident::managed() {
@@ -364,7 +364,7 @@ async fn run_remote(
             continue;
         }
         let store = Arc::clone(&sessions);
-        let saved = match tokio::task::spawn_blocking(move || store.load()).await {
+        let saved = match crate::spawn_blocking_erased(move || store.load()).await {
             Ok(Ok(session)) => session.map(|s| s.generation()),
             Ok(Err(error)) => {
                 tracing::warn!(%error, "transient credential read failure during remote presence poll");

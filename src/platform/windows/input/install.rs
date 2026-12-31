@@ -1,19 +1,29 @@
 //! Independent optional HID driver; does not deploy or modify the host service.
-use crate::platform::windows::components::{Kind, Status, driver::Package};
+use crate::platform::windows::components::{
+    Kind, Status,
+    driver::{Package, Payload},
+};
 use anyhow::Result;
 use windows::core::GUID;
-const FILES: &[(&str, &[u8])] = &[
+const FILES: &[(&str, Payload)] = &[
     (
         "OpenUUYCInput.inf",
-        include_bytes!("../../../../assets/drivers/input/OpenUUYCInput.inf"),
+        Payload::Raw(include_bytes!(
+            "../../../../assets/drivers/input/OpenUUYCInput.inf"
+        )),
     ),
     (
         "OpenUUYCInput.dll",
-        include_bytes!("../../../../assets/drivers/input/OpenUUYCInput.dll"),
+        Payload::Zstd(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/OpenUUYCInput.dll.zst"
+        ))),
     ),
     (
         "OpenUUYCInput.cat",
-        include_bytes!("../../../../assets/drivers/input/OpenUUYCInput.cat"),
+        Payload::Raw(include_bytes!(
+            "../../../../assets/drivers/input/OpenUUYCInput.cat"
+        )),
     ),
 ];
 

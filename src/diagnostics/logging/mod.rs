@@ -11,7 +11,9 @@ use std::{
     time::Duration,
 };
 use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
-use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    Layer, filter::Targets, layer::SubscriberExt, util::SubscriberInitExt,
+};
 mod files;
 pub use files::{MAX_FILE_MIB, MAX_TOTAL_MIB, RETENTION_DAYS};
 
@@ -115,7 +117,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    fn filter(&self) -> Result<EnvFilter> {
+    fn filter(&self) -> Result<Targets> {
         for id in self.modules.keys() {
             if !MODULES.iter().any(|m| m.id == id) {
                 bail!("未知日志模块：{id}");
@@ -133,10 +135,10 @@ impl Settings {
                 }
             }
         }
-        EnvFilter::try_new(directives).context("解析日志级别")
+        directives.parse::<Targets>().context("解析日志级别")
     }
 }
-type FilterHandle = tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>;
+type FilterHandle = tracing_subscriber::reload::Handle<Targets, tracing_subscriber::Registry>;
 struct State {
     settings: Settings,
     override_filter: Option<String>,
@@ -247,6 +249,55 @@ fn decode_settings(bytes: Option<&[u8]>) -> Result<Settings> {
     Settings::filter(&settings)?;
     Ok(settings)
 }
+fn install_panic_hook() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic>");
+            tracing::error!(
+                thread = thread_name,
+                location = %location,
+                message,
+                "fatal panic"
+            );
+            if let Some(rt) = RUNTIME.get() {
+                use std::io::Write;
+                let crash_path = rt.directory.join("panic.log");
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(crash_path)
+                {
+                    let _ = writeln!(
+                        file,
+                        "{} pid={} session={} thread={} location={} message={}",
+                        chrono::Utc::now().to_rfc3339(),
+                        std::process::id(),
+                        rt.session,
+                        thread_name,
+                        location,
+                        message
+                    );
+                    let _ = file.flush();
+                }
+            }
+            previous(info);
+        }));
+    });
+}
+
 pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
     let (config_directory, default_directory) = files::directories()?;
     std::fs::create_dir_all(&config_directory).context("创建日志设置目录")?;
@@ -267,7 +318,7 @@ pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
         ),
     };
     let filter = if let Some(level) = level {
-        EnvFilter::try_new(level).context("无效的 --log-level")?
+        level.parse::<Targets>().context("无效的 --log-level")?
     } else {
         settings.filter()?
     };
@@ -349,6 +400,7 @@ pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
     RUNTIME
         .set(runtime.clone())
         .map_err(|_| anyhow::anyhow!("日志系统已初始化"))?;
+    install_panic_hook();
     let (stop, rx) = mpsc::channel();
     let watcher = std::thread::Builder::new()
         .name("log-settings".into())

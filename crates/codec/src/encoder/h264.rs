@@ -5,7 +5,6 @@ use openuuyc_h264::encoder::{Config as CoreConfig, Encoder as Core};
 pub(super) struct Encoder {
     core: Core,
     size: (u32, u32),
-    planar: Vec<u8>,
 }
 impl Encoder {
     pub fn new(config: Config) -> Result<Self> {
@@ -17,7 +16,6 @@ impl Encoder {
                 bitrate: config.bitrate,
             })?,
             size: (config.width, config.height),
-            planar: vec![0; config.width as usize * config.height as usize * 3 / 2],
         })
     }
     pub fn configure(&mut self, fps: u32, bitrate: u32) -> Result<()> {
@@ -34,17 +32,15 @@ impl Encoder {
                         .ok_or_else(|| anyhow::anyhow!("BGRA size overflow"))?,
             "invalid BGRA input"
         );
-        let luma = width as usize * height as usize;
-        let (y, uv) = self.planar.split_at_mut(luma);
-        let (u, v) = uv.split_at_mut(luma / 4);
+        let (y, u, v, y_stride) = self.core.source_planes_mut();
         yuv::bgra_to_yuv420(
             &mut yuv::YuvPlanarImageMut {
                 y_plane: yuv::BufferStoreMut::Borrowed(y),
-                y_stride: width,
+                y_stride: u32::try_from(y_stride)?,
                 u_plane: yuv::BufferStoreMut::Borrowed(u),
-                u_stride: width / 2,
+                u_stride: u32::try_from(y_stride / 2)?,
                 v_plane: yuv::BufferStoreMut::Borrowed(v),
-                v_stride: width / 2,
+                v_stride: u32::try_from(y_stride / 2)?,
                 width,
                 height,
             },
@@ -57,16 +53,9 @@ impl Encoder {
         Ok(())
     }
     pub fn encode(&mut self, timestamp: i64, key: bool) -> Result<Option<Packet>> {
-        let luma = self.size.0 as usize * self.size.1 as usize;
         Ok(self
             .core
-            .encode(
-                &self.planar[..luma],
-                &self.planar[luma..luma + luma / 4],
-                &self.planar[luma + luma / 4..],
-                timestamp,
-                key,
-            )?
+            .encode_prepared(timestamp, key)?
             .map(|unit| Packet {
                 data: unit.data,
                 keyframe: unit.keyframe,
