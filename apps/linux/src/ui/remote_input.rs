@@ -2,6 +2,7 @@
 //! egui can turn physical keys into text, navigation or clipboard commands.
 mod keyboard;
 mod pointer;
+mod touch;
 mod xwayland;
 
 use crate::application::viewer_shortcuts::{self, Action};
@@ -59,6 +60,7 @@ pub(crate) struct ViewerInput {
     control: StreamControlHandle,
     owner: u64,
     picture: Option<Picture>,
+    touches: touch::Touches,
     pub(crate) editing: bool,
     pub(crate) actions: Vec<Action>,
     pub(crate) neutral: bool,
@@ -79,6 +81,7 @@ impl ViewerInput {
             control: control.clone(),
             owner: viewport.0.value(),
             picture: None,
+            touches: touch::Touches::default(),
             editing: false,
             actions: Vec::new(),
             neutral: true,
@@ -90,6 +93,11 @@ impl ViewerInput {
 
     pub(crate) fn pause(&mut self) {
         self.picture = None;
+        self.pause_owner();
+    }
+
+    fn pause_owner(&mut self) {
+        self.touches = touch::Touches::default();
         self.control.mouse().pause_owner(self.owner);
     }
 
@@ -210,7 +218,7 @@ impl Keys {
             ) {
                 viewer.pause();
             } else {
-                mouse.pause_owner(viewer.owner);
+                viewer.pause_owner();
             }
             viewer.actions.push(action);
             route.consumed = true;
@@ -400,6 +408,11 @@ impl Capture {
                     self.target(&viewer)
                         .report(viewer.control.mouse(), viewer.owner, None, []);
                 }
+                WindowEvent::Touch(touch) if self.armed && self.grab.is_none() => {
+                    if viewer.touch(*touch) {
+                        return true;
+                    }
+                }
                 WindowEvent::MouseInput { state, button, .. } => {
                     if self.button(&viewer, *button, state.is_pressed()) {
                         return true;
@@ -499,9 +512,19 @@ impl Capture {
         if picture.is_none() {
             self.armed = false;
             self.keys.routes.block_held();
-            viewer.control.mouse().pause_owner(viewer.owner);
+            viewer.pause_owner();
         } else if self.keys.neutral() {
             self.armed = true;
+        }
+        if viewer.control.mouse().relative_mode() {
+            if !viewer.touches.is_empty() {
+                viewer.pause_owner();
+            }
+        } else if self.armed {
+            viewer.touches.update_overlays(
+                input.egui_ctx(),
+                egui_winit::pixels_per_point(input.egui_ctx(), window),
+            );
         }
         self.sync_pointer(window, &mut viewer, picture);
         self.set_enabled(
