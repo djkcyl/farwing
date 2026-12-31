@@ -325,9 +325,7 @@ impl D3D11SurfaceWriter {
         use crate::platform::decoder::{WindowsCpuFormat as F, WindowsCpuVideoFrame};
         let (format, len) = match (chroma, depth) {
             (1, 8) => (F::Nv12, 6),
-            (1, 10) => (F::P010, 12),
             (3, 8) => (F::Ayuv, 16),
-            (3, 10) => (F::Y410, 16),
             _ => return false,
         };
         self.upload_cpu(&WindowsCpuVideoFrame {

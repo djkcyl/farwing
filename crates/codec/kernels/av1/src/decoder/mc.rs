@@ -2167,53 +2167,56 @@ impl Rav1dMCDSPContext {
             self.emu_edge = bd_fn!(emu_edge::decl_fn, BD, emu_edge, avx2);
             self.resize = bd_fn!(resize::decl_fn, BD, resize, avx2);
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
+            #[cfg(feature = "avx512")]
+            {
+                if !flags.contains(CpuFlags::AVX512ICL) {
+                    return self;
+                }
 
-            self.mc = enum_map!(Filter2d => mc::Fn; match key {
-                Regular8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_regular, avx512icl),
-                RegularSmooth8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_regular_smooth, avx512icl),
-                RegularSharp8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_regular_sharp, avx512icl),
-                SmoothRegular8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_smooth_regular, avx512icl),
-                Smooth8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_smooth, avx512icl),
-                SmoothSharp8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_smooth_sharp, avx512icl),
-                SharpRegular8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_sharp_regular, avx512icl),
-                SharpSmooth8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_sharp_smooth, avx512icl),
-                Sharp8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_sharp, avx512icl),
-                Bilinear => bd_fn!(mc::decl_fn, BD, put_bilin, avx512icl),
-            });
-            self.mct = enum_map!(Filter2d => mct::Fn; match key {
-                Regular8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_regular, avx512icl),
-                RegularSmooth8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_regular_smooth, avx512icl),
-                RegularSharp8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_regular_sharp, avx512icl),
-                SmoothRegular8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_smooth_regular, avx512icl),
-                Smooth8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_smooth, avx512icl),
-                SmoothSharp8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_smooth_sharp, avx512icl),
-                SharpRegular8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_sharp_regular, avx512icl),
-                SharpSmooth8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_sharp_smooth, avx512icl),
-                Sharp8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_sharp, avx512icl),
-                Bilinear => bd_fn!(mct::decl_fn, BD, prep_bilin, avx512icl),
-            });
+                self.mc = enum_map!(Filter2d => mc::Fn; match key {
+                    Regular8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_regular, avx512icl),
+                    RegularSmooth8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_regular_smooth, avx512icl),
+                    RegularSharp8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_regular_sharp, avx512icl),
+                    SmoothRegular8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_smooth_regular, avx512icl),
+                    Smooth8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_smooth, avx512icl),
+                    SmoothSharp8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_smooth_sharp, avx512icl),
+                    SharpRegular8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_sharp_regular, avx512icl),
+                    SharpSmooth8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_sharp_smooth, avx512icl),
+                    Sharp8Tap => bd_fn!(mc::decl_fn, BD, put_8tap_sharp, avx512icl),
+                    Bilinear => bd_fn!(mc::decl_fn, BD, put_bilin, avx512icl),
+                });
+                self.mct = enum_map!(Filter2d => mct::Fn; match key {
+                    Regular8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_regular, avx512icl),
+                    RegularSmooth8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_regular_smooth, avx512icl),
+                    RegularSharp8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_regular_sharp, avx512icl),
+                    SmoothRegular8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_smooth_regular, avx512icl),
+                    Smooth8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_smooth, avx512icl),
+                    SmoothSharp8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_smooth_sharp, avx512icl),
+                    SharpRegular8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_sharp_regular, avx512icl),
+                    SharpSmooth8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_sharp_smooth, avx512icl),
+                    Sharp8Tap => bd_fn!(mct::decl_fn, BD, prep_8tap_sharp, avx512icl),
+                    Bilinear => bd_fn!(mct::decl_fn, BD, prep_bilin, avx512icl),
+                });
 
-            self.avg = bd_fn!(avg::decl_fn, BD, avg, avx512icl);
-            self.w_avg = bd_fn!(w_avg::decl_fn, BD, w_avg, avx512icl);
-            self.mask = bd_fn!(mask::decl_fn, BD, mask, avx512icl);
+                self.avg = bd_fn!(avg::decl_fn, BD, avg, avx512icl);
+                self.w_avg = bd_fn!(w_avg::decl_fn, BD, w_avg, avx512icl);
+                self.mask = bd_fn!(mask::decl_fn, BD, mask, avx512icl);
 
-            self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
-                I420 => bd_fn!(w_mask::decl_fn, BD, w_mask_420, avx512icl),
-                I422 => bd_fn!(w_mask::decl_fn, BD, w_mask_422, avx512icl),
-                I444 => bd_fn!(w_mask::decl_fn, BD, w_mask_444, avx512icl),
-            });
+                self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
+                    I420 => bd_fn!(w_mask::decl_fn, BD, w_mask_420, avx512icl),
+                    I422 => bd_fn!(w_mask::decl_fn, BD, w_mask_422, avx512icl),
+                    I444 => bd_fn!(w_mask::decl_fn, BD, w_mask_444, avx512icl),
+                });
 
-            self.blend = bd_fn!(blend::decl_fn, BD, blend, avx512icl);
-            self.blend_v = bd_fn!(blend_dir::decl_fn, BD, blend_v, avx512icl);
-            self.blend_h = bd_fn!(blend_dir::decl_fn, BD, blend_h, avx512icl);
+                self.blend = bd_fn!(blend::decl_fn, BD, blend, avx512icl);
+                self.blend_v = bd_fn!(blend_dir::decl_fn, BD, blend_v, avx512icl);
+                self.blend_h = bd_fn!(blend_dir::decl_fn, BD, blend_h, avx512icl);
 
-            if !flags.contains(CpuFlags::SLOW_GATHER) {
-                self.resize = bd_fn!(resize::decl_fn, BD, resize, avx512icl);
-                self.warp8x8 = bd_fn!(warp8x8::decl_fn, BD, warp_affine_8x8, avx512icl);
-                self.warp8x8t = bd_fn!(warp8x8t::decl_fn, BD, warp_affine_8x8t, avx512icl);
+                if !flags.contains(CpuFlags::SLOW_GATHER) {
+                    self.resize = bd_fn!(resize::decl_fn, BD, resize, avx512icl);
+                    self.warp8x8 = bd_fn!(warp8x8::decl_fn, BD, warp_affine_8x8, avx512icl);
+                    self.warp8x8t = bd_fn!(warp8x8t::decl_fn, BD, warp_affine_8x8t, avx512icl);
+                }
             }
         }
 

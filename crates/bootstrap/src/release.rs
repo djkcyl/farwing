@@ -9,7 +9,6 @@
 //! single release `.exe` file with zero external `.sig` files.
 use crate::{MAX_IMAGE, Manifest, valid_hash};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -40,8 +39,7 @@ pub fn official_public_key() -> Option<[u8; 32]> {
     (EMBEDDED_PUBLIC_KEY != [0u8; 32]).then_some(EMBEDDED_PUBLIC_KEY)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseEnvelope {
     pub schema: u32,
     pub version: String,
@@ -123,7 +121,7 @@ pub fn decode_key_file(content: &str) -> Result<Vec<u8>> {
 
 pub fn hash_prefix(file: &mut File, byte_len: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
-    let mut digest = crate::FastSha256::new();
+    let mut digest = crate::FastSha256::new()?;
     let mut remaining = byte_len;
     let mut buffer = [0u8; 262_144];
     while remaining > 0 {
@@ -206,7 +204,7 @@ pub fn sign_package(
         payload_sha256: manifest.sha256.clone(),
     };
     envelope.validate()?;
-    let envelope_bytes = serde_json::to_vec(&envelope)?;
+    let envelope_bytes = envelope.to_json_vec();
     ensure!(
         !envelope_bytes.is_empty() && envelope_bytes.len() <= MAX_ENVELOPE_LEN,
         "签名信封长度无效"
@@ -261,8 +259,8 @@ pub fn verify_package_file(file: &mut File, public_key: &[u8; 32]) -> Result<Rel
         .verify(envelope_bytes, sig_bytes)
         .map_err(|_| anyhow::anyhow!("更新包数字签名校验失败，已拒绝安装"))?;
 
-    let envelope: ReleaseEnvelope =
-        serde_json::from_slice(envelope_bytes).context("解析更新包签名信封失败")?;
+    let envelope =
+        ReleaseEnvelope::from_json_slice(envelope_bytes).context("解析更新包签名信封失败")?;
     envelope.validate()?;
     ensure!(
         envelope.launcher_bytes == footer_start,
@@ -296,7 +294,7 @@ pub fn decompress_verified(
         .with_context(|| format!("创建解压目标文件失败：{}", destination.display()))?;
     let result = (|| -> Result<()> {
         let mut decoder = zstd::stream::read::Decoder::new(payload)?;
-        let mut digest = crate::FastSha256::new();
+        let mut digest = crate::FastSha256::new()?;
         let mut buf = [0u8; 262_144];
         let mut written = 0u64;
         loop {

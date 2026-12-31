@@ -57,3 +57,20 @@ fn lock<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) mod graphics;
 pub(crate) mod swapchain;
 pub(crate) mod video_shader;
+
+/// Pins the process-wide Windows COM Multi-Threaded Apartment (MTA) via
+/// `CoIncrementMTAUsage` so that `windows-rs` static WinRT `FactoryCache`
+/// pointers (`DataReader`, `BitmapEncoder`, `OcrEngine`, `DisplayManager`,
+/// `ToastNotificationManager`, etc.) are never invalidated when individual
+/// worker threads call `CoUninitialize()` or `RoUninitialize()`.
+///
+/// Safe to call from any thread (including STA GUI threads): `CoIncrementMTAUsage`
+/// does not initialize COM on the calling thread.
+pub(crate) fn pin_mta() {
+    static PINNED: std::sync::Once = std::sync::Once::new();
+    PINNED.call_once(|| {
+        // Intentionally retained for process lifetime: process-wide WinRT
+        // FactoryCache statics live until process exit.
+        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    });
+}

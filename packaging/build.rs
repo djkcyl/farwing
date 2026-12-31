@@ -1,4 +1,3 @@
-use sha2::{Digest, Sha256};
 use std::{os::windows::process::CommandExt, path::PathBuf};
 fn main() {
     assert_eq!(
@@ -39,12 +38,14 @@ fn main() {
         .trim()
         .strip_prefix("OpenUUYC ")
         .expect("OpenUUYC payload");
+    let mut hasher = openuuyc_bootstrap::FastSha256::new().expect("init sha256");
+    hasher.update(&bytes);
     let manifest = openuuyc_bootstrap::Manifest {
         schema: 1,
         version: version.into(),
         architecture: "x86_64".into(),
         bytes: bytes.len() as u64,
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: openuuyc_bootstrap::release::encode_hex(&hasher.finalize().expect("sha256")),
     };
     manifest.validate().unwrap();
     let packed = {
@@ -63,11 +64,7 @@ fn main() {
     assert_eq!(zstd::stream::decode_all(packed.as_slice()).unwrap(), bytes);
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("payload.zst"), packed).unwrap();
-    std::fs::write(
-        out.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(out.join("manifest.json"), manifest.to_json_vec()).unwrap();
     let manifest_rc = out
         .join("manifest.json")
         .to_string_lossy()

@@ -1,28 +1,54 @@
-//! The complete egui fonts, compressed at build time and shared by all windows.
-use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
+//! Native system fonts shared by all egui windows (zero bundled font payload).
+use egui::{FontData, FontDefinitions, FontFamily};
 use std::{
     path::PathBuf,
     sync::{Arc, LazyLock},
 };
 
-/// Where the system keeps a font that covers Chinese, best first.
-fn system_cjk_candidates() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        let directory = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("Fonts");
-        ["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"]
-            .into_iter()
-            .map(|name| directory.join(name))
-            .collect()
-    }
-    // Distributions place CJK fonts under a few well-known names; fontconfig
-    // is not linked in, so the list is walked directly.
-    #[cfg(not(windows))]
-    {
-        [
+fn load_first_path(candidates: &[PathBuf]) -> Option<(PathBuf, Vec<u8>)> {
+    candidates
+        .iter()
+        .find_map(|path| std::fs::read(path).ok().map(|bytes| (path.clone(), bytes)))
+}
+
+#[cfg(windows)]
+fn font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let dir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    let map = |names: &[&str]| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>();
+    (
+        map(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]),
+        map(&["consola.ttf", "lucon.ttf", "cour.ttf"]),
+        map(&["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"]),
+        map(&["seguisym.ttf"]),
+    )
+}
+
+#[cfg(not(windows))]
+fn font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let map = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+    (
+        map(&[
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ]),
+        map(&[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+            "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        ]),
+        map(&[
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -31,73 +57,70 @@ fn system_cjk_candidates() -> Vec<PathBuf> {
             "/usr/share/fonts/truetype/arphic/uming.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
             "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect()
-    }
+        ]),
+        map(&[
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]),
+    )
 }
 
 pub(crate) fn definitions() -> FontDefinitions {
     static FONTS: LazyLock<FontDefinitions> = LazyLock::new(|| {
         let mut fonts = FontDefinitions::empty();
-        // Keep egui 0.36.1's exact font set, fallback order and emoji metrics.
-        // Font sources and licenses come from epaint_default_fonts of that version.
-        let solid = zstd::stream::decode_all(
-            include_bytes!(concat!(env!("OUT_DIR"), "/fonts.zst")).as_slice(),
-        )
-        .expect("invalid bundled fonts archive");
-        let mut offset = 0usize;
-        for (name, scale) in [
-            ("Hack", 1.0),
-            ("Ubuntu-Light", 1.0),
-            ("NotoEmoji-Regular", 0.81),
-            ("emoji-icon-font", 0.90),
-        ] {
-            let len = u32::from_le_bytes(solid[offset..offset + 4].try_into().unwrap()) as usize;
-            offset += 4;
-            let bytes = solid[offset..offset + len].to_vec();
-            offset += len;
-            fonts.font_data.insert(
-                name.into(),
-                Arc::new(FontData::from_owned(bytes).tweak(FontTweak {
-                    scale,
-                    ..Default::default()
-                })),
-            );
-        }
-        fonts.families.insert(
-            FontFamily::Monospace,
-            [
-                "Hack",
-                "Ubuntu-Light",
-                "NotoEmoji-Regular",
-                "emoji-icon-font",
-            ]
-            .map(String::from)
-            .into(),
-        );
-        fonts.families.insert(
-            FontFamily::Proportional,
-            ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"]
-                .map(String::from)
-                .into(),
-        );
-        let system = system_cjk_candidates()
-            .into_iter()
-            .find_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)));
-        if let Some((path, bytes)) = system {
-            let name = "system-cjk".to_owned();
+        let (ui_paths, mono_paths, cjk_paths, sym_paths) = font_candidates();
+
+        let mut proportional = Vec::new();
+        let mut monospace = Vec::new();
+
+        if let Some((path, bytes)) = load_first_path(&ui_paths) {
             fonts
                 .font_data
-                .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
-            for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push(name.clone());
-            }
+                .insert("system-ui".into(), Arc::new(FontData::from_owned(bytes)));
+            proportional.push("system-ui".to_owned());
+            tracing::debug!(path = %path.display(), "installed system UI font");
+        }
+
+        if let Some((path, bytes)) = load_first_path(&mono_paths) {
+            fonts
+                .font_data
+                .insert("system-mono".into(), Arc::new(FontData::from_owned(bytes)));
+            monospace.push("system-mono".to_owned());
+            tracing::debug!(path = %path.display(), "installed system monospace font");
+        }
+
+        if let Some((path, bytes)) = load_first_path(&cjk_paths) {
+            fonts
+                .font_data
+                .insert("system-cjk".into(), Arc::new(FontData::from_owned(bytes)));
+            proportional.push("system-cjk".to_owned());
+            monospace.push("system-cjk".to_owned());
             tracing::debug!(path = %path.display(), "installed system CJK font");
         } else {
             tracing::warn!("no system CJK font found; non-Latin labels may be unavailable");
         }
+
+        if let Some((path, bytes)) = load_first_path(&sym_paths) {
+            fonts
+                .font_data
+                .insert("system-sym".into(), Arc::new(FontData::from_owned(bytes)));
+            proportional.push("system-sym".to_owned());
+            monospace.push("system-sym".to_owned());
+            tracing::debug!(path = %path.display(), "installed system symbol font");
+        }
+
+        if monospace.is_empty() {
+            monospace.clone_from(&proportional);
+        }
+        if proportional.is_empty() {
+            proportional.clone_from(&monospace);
+        }
+
+        fonts
+            .families
+            .insert(FontFamily::Proportional, proportional);
+        fonts.families.insert(FontFamily::Monospace, monospace);
         fonts
     });
     FONTS.clone()

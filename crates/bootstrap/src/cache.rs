@@ -1,6 +1,7 @@
 use super::*;
 const OWNER: &str = "OpenUUYC native runtime cache v1\n";
 struct Cache {
+    #[allow(dead_code)]
     root: PathBuf,
     _parents: Vec<File>,
     _lock: File,
@@ -69,6 +70,7 @@ impl Cache {
             _lock: lock,
         })
     }
+    #[cfg(feature = "collect")]
     fn entries(&self) -> Result<Vec<PathBuf>> {
         let mut entries = Vec::new();
         for (index, entry) in std::fs::read_dir(&self.root)?.take(257).enumerate() {
@@ -123,7 +125,7 @@ fn extract_at(root: &Path, manifest: &Manifest, payload: &[u8]) -> Result<Image>
             exclusive
                 .try_lock()
                 .map_err(|e| anyhow::anyhow!("运行文件被占用，请先退出该版本：{e}"))?;
-            write_json(&folder.join(RECORD), manifest)?;
+            write_record_bytes(&folder.join(RECORD), &manifest.to_json_vec())?;
             let partial = folder.join("OpenUUYC.partial");
             no_reparse(&partial)?;
             if partial.exists() {
@@ -137,7 +139,7 @@ fn extract_at(root: &Path, manifest: &Manifest, payload: &[u8]) -> Result<Image>
             let mut decoder = zstd::stream::read::Decoder::new(payload)?.take(manifest.bytes + 1);
             // Hash on-the-fly during decompression so first-run extraction does not
             // re-read the entire 35-50 MiB partial image before renaming.
-            let mut digest = FastSha256::new();
+            let mut digest = FastSha256::new()?;
             let mut buf = [0u8; 262_144];
             let mut written = 0u64;
             loop {
@@ -157,7 +159,7 @@ fn extract_at(root: &Path, manifest: &Manifest, payload: &[u8]) -> Result<Image>
                 "解包摘要校验失败"
             );
             replace(&partial, &path)?;
-            write_json(&folder.join(RECORD), manifest)?;
+            write_record_bytes(&folder.join(RECORD), &manifest.to_json_vec())?;
             drop(exclusive);
             verify(&path, manifest)?
         }
@@ -165,8 +167,13 @@ fn extract_at(root: &Path, manifest: &Manifest, payload: &[u8]) -> Result<Image>
     // Repair missing or stale metadata only from the embedded, verified manifest
     // (avoiding a full FlushFileBuffers + MOVEFILE_WRITE_THROUGH fsync on every cache-hit launch).
     let record_path = folder.join(RECORD);
-    if read_json::<Manifest>(&record_path).ok().as_ref() != Some(manifest) {
-        write_json(&record_path, manifest)?;
+    if read_record_bytes(&record_path)
+        .and_then(|b| Manifest::from_json_slice(&b))
+        .ok()
+        .as_ref()
+        != Some(manifest)
+    {
+        write_record_bytes(&record_path, &manifest.to_json_vec())?;
     }
     image._lease = Some(lease(&use_path)?);
     Ok(image)
@@ -214,7 +221,7 @@ impl Runtime {
         }
         let _cache = Cache::open(actual_root, true)?;
         let _directory = directory(folder)?;
-        let manifest: Manifest = read_json(&folder.join(RECORD))?;
+        let manifest = Manifest::from_json_slice(&read_record_bytes(&folder.join(RECORD))?)?;
         ensure!(
             folder
                 .file_name()
@@ -226,7 +233,8 @@ impl Runtime {
         let mut image = verify(image, &manifest)?;
         image._lease = Some(lease(&folder.join("in-use"))?);
         let origin = std::env::var_os(ORIGIN_ENV).map(PathBuf::from).or_else(|| {
-            read_json::<Vec<u16>>(&folder.join("origin.json"))
+            read_record_bytes(&folder.join("origin.json"))
+                .and_then(|b| json::parse_u16_array(&b))
                 .ok()
                 .filter(|v| v.len() <= 32767)
                 .map(|v| PathBuf::from(std::ffi::OsString::from_wide(&v)))
@@ -237,6 +245,7 @@ impl Runtime {
             _image: image,
         }))
     }
+    #[cfg(feature = "collect")]
     pub fn collect(&self) -> Result<()> {
         collect_at(self.folder.parent().unwrap())
     }
@@ -244,22 +253,25 @@ impl Runtime {
         let _cache = Cache::open(self.folder.parent().unwrap(), true)?;
         if let Some(origin) = &self.origin {
             let context: Vec<u16> = origin.as_os_str().encode_wide().collect();
-            write_json(&self.folder.join("origin.json"), &context)?;
+            write_record_bytes(&self.folder.join("origin.json"), &json::encode_u16_array(&context))?;
         }
         no_reparse(&self.folder.join("ready"))?;
-        write_json(&self.folder.join("ready"), &1)?;
+        write_record_bytes(&self.folder.join("ready"), b"1")?;
         Ok(())
     }
 }
 
 /// Best-effort, bounded maintenance away from streaming/input execution.
+#[cfg(feature = "collect")]
 pub fn collect() -> Result<()> {
     collect_at(&root()?)
 }
+#[cfg(feature = "collect")]
 fn collect_at(root: &Path) -> Result<()> {
     let registered = super::references::live()?;
     collect_referenced(root, &registered)
 }
+#[cfg(feature = "collect")]
 fn collect_referenced(root: &Path, registered: &[String]) -> Result<()> {
     if !root.exists() {
         return Ok(());
@@ -270,7 +282,8 @@ fn collect_referenced(root: &Path, registered: &[String]) -> Result<()> {
         if no_reparse(&path).is_err() {
             continue;
         }
-        let Ok(m) = read_json::<Manifest>(&path.join(RECORD)) else {
+        let Ok(m) = read_record_bytes(&path.join(RECORD)).and_then(|b| Manifest::from_json_slice(&b))
+        else {
             continue;
         };
         if m.validate().is_err() || path.file_name() != Some(std::ffi::OsStr::new(&m.sha256)) {

@@ -8,6 +8,217 @@ use anyhow::Context as _;
 mod displays;
 pub(crate) use displays::{DeferredCaptureSetting, receive_session, screen_states};
 
+pub(crate) enum Incoming {
+    Ignored,
+    Clipboard,
+    InputAction(crate::features::host::input::wire::Event),
+    SystemControl(i32, Option<u32>),
+    Draw(DrawRequest),
+    PrivateScreen(PrivateScreenRequest),
+    UpdateScreenSaver(UpdateScreenSaverRequest),
+    MicrophonePolicy(MicrophonePolicy),
+    Control(Received),
+    Session {
+        operation: &'static str,
+        quit_capture: bool,
+    },
+}
+
+/// Single-pass classifier for host-bound `gv_pb::Message` envelopes shared by
+/// `CONTROL_DATA_CHANNEL` (SCTP / mixed-KCP) and `TEXT_DATA_CHANNEL`.
+pub(crate) fn classify(bytes: &[u8]) -> Result<Incoming> {
+    if bytes.first() == Some(&b'{') {
+        return Ok(Incoming::Ignored);
+    }
+    let message = PbControlMessage::decode(bytes)?;
+    let seq = message.seq;
+    let timestamp = message.timestamp;
+    match message.payload {
+        Some(PbPayload::ClipboardChange(_)) => Ok(Incoming::Clipboard),
+        Some(PbPayload::QuerySystemState(query_bytes)) => {
+            #[derive(Clone, PartialEq, prost::Message)]
+            struct Query {
+                #[prost(int32, tag = "1")]
+                id: i32,
+            }
+            Ok(Incoming::Control(Received {
+                refresh_secure: Query::decode(query_bytes.as_slice())?.id == 1,
+                ..Default::default()
+            }))
+        }
+        Some(PbPayload::SimpleAction(action)) => match action.action {
+            0 | 1 => {
+                tracing::debug!(
+                    action = action.action,
+                    sequence = seq,
+                    "host PB handshake received"
+                );
+                Ok(Incoming::Control(Received {
+                    handshake_complete: action.action == 1,
+                    handshake_request: action.action == 0,
+                    messages: if action.action == 0 {
+                        vec![echo(seq, timestamp, false)]
+                    } else {
+                        Vec::new()
+                    },
+                    clipboard: match &action.params {
+                        Some(PbSimpleActionParams::FeatureFlag(flags)) => Some(flags.clipboard),
+                        _ => None,
+                    },
+                    private_screen_level: match &action.params {
+                        Some(PbSimpleActionParams::FeatureFlag(flags)) => {
+                            Some(flags.private_screen)
+                        }
+                        _ => None,
+                    },
+                    files: match &action.params {
+                        Some(PbSimpleActionParams::FeatureFlag(flags)) => Some(
+                            crate::features::file_transfer::host::Capabilities::from_levels(
+                                flags.file_transfer_ftp,
+                                flags.file_transfer_ftp2,
+                            ),
+                        ),
+                        _ => None,
+                    },
+                    control_screen_reports: match action.params {
+                        Some(PbSimpleActionParams::FeatureFlag(flags)) => {
+                            Some(flags.capture_setting >= 1)
+                        }
+                        _ if action.action == 1 => Some(false),
+                        _ => None,
+                    },
+                    ..Default::default()
+                }))
+            }
+            2 | 3 | 10 | 11 | 13 => {
+                anyhow::ensure!(
+                    bytes.len() <= crate::features::host::input::wire::MAX_MESSAGE,
+                    "快捷输入消息过大"
+                );
+                Ok(Incoming::InputAction(decode_input_action(action)?))
+            }
+            14 | 16 | 17 | 18 | 19 => {
+                let value = match action.params {
+                    Some(PbSimpleActionParams::Value(v)) => Some(v),
+                    _ => None,
+                };
+                Ok(Incoming::SystemControl(action.action, value))
+            }
+            7 => Ok(Incoming::Session {
+                operation: "StopCapture",
+                quit_capture: false,
+            }),
+            8 => Ok(Incoming::Session {
+                operation: "RestartCapture",
+                quit_capture: false,
+            }),
+            20 => Ok(Incoming::Session {
+                operation: "StopAcquireUpdate",
+                quit_capture: false,
+            }),
+            21 => Ok(Incoming::Session {
+                operation: "QuitCapture",
+                quit_capture: true,
+            }),
+            22 => Ok(Incoming::Session {
+                operation: "AcquireSystemInfo",
+                quit_capture: false,
+            }),
+            _ => Ok(Incoming::Ignored),
+        },
+        Some(PbPayload::RpcRequest(rpc_bytes)) => {
+            let request = PbRpcRequest::decode(rpc_bytes.as_slice())?;
+            let header = request.request_header;
+            match request.payload {
+                Some(PbRpcRequestPayload::Draw(draw)) => {
+                    if bytes.len() > 128 * 1024 {
+                        return Ok(Incoming::Ignored);
+                    }
+                    let command = draw.payload.context("批注请求缺少操作")?;
+                    let header = header.context("批注请求缺少标识")?;
+                    Ok(Incoming::Draw(DrawRequest {
+                        command,
+                        sequence: seq,
+                        timestamp,
+                        request: header.request_id,
+                    }))
+                }
+                Some(PbRpcRequestPayload::PrivateScreenSetting(setting)) => {
+                    let header = header.context("隐私屏请求缺少标识")?;
+                    // Official fallback: legacy controllers with ff_private_screen < 2 set only `enable`.
+                    let privacy_type = if setting.privacy_type == 0 {
+                        if setting.enable { 2 } else { 1 }
+                    } else {
+                        setting.privacy_type
+                    };
+                    Ok(Incoming::PrivateScreen(PrivateScreenRequest {
+                        privacy_type,
+                        setting_source: setting.setting_source,
+                        sequence: seq,
+                        timestamp,
+                        request: header.request_id,
+                    }))
+                }
+                Some(PbRpcRequestPayload::UpdateScreenSaver(_)) => {
+                    let header = header.context("刷新屏保请求缺少标识")?;
+                    Ok(Incoming::UpdateScreenSaver(UpdateScreenSaverRequest {
+                        sequence: seq,
+                        timestamp,
+                        request: header.request_id,
+                    }))
+                }
+                Some(PbRpcRequestPayload::VirtualAudioDriverPolicy(policy)) => {
+                    let header = header.context("麦克风请求缺少标识")?;
+                    Ok(Incoming::MicrophonePolicy(MicrophonePolicy {
+                        enabled: policy.policy & 1 != 0,
+                        sequence: seq,
+                        timestamp,
+                        request: header.request_id,
+                    }))
+                }
+                Some(PbRpcRequestPayload::UserEntitlementSync(_)) => Ok(Incoming::Session {
+                    operation: "UserEntitlementSync",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::CaptureSetting(_)) => Ok(Incoming::Session {
+                    operation: "CaptureSetting",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::CreateVirtualDisplay(_)) => Ok(Incoming::Session {
+                    operation: "CreateVirtualDisplay",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::RemoveVirtualDisplay(_)) => Ok(Incoming::Session {
+                    operation: "RemoveVirtualDisplay",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::EnterSuperScreen(_)) => Ok(Incoming::Session {
+                    operation: "EnterSuperScreen",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::QuitSuperScreen(_)) => Ok(Incoming::Session {
+                    operation: "QuitSuperScreen",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::SendVideoTrack(_)) => Ok(Incoming::Session {
+                    operation: "SendVideoTrack",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::MouseSwitch(_)) => Ok(Incoming::Session {
+                    operation: "MouseSwitch",
+                    quit_capture: false,
+                }),
+                Some(PbRpcRequestPayload::FlipScreen(_)) => Ok(Incoming::Session {
+                    operation: "FlipScreen",
+                    quit_capture: false,
+                }),
+                _ => Ok(Incoming::Ignored),
+            }
+        }
+        _ => Ok(Incoming::Ignored),
+    }
+}
+
 pub(crate) struct DrawRequest {
     pub command: super::annotation::wire::PbDrawRequestKind,
     sequence: i64,
@@ -60,63 +271,12 @@ impl DrawRequest {
     }
 }
 
-/// Session RPCs received on CONTROL share the TEXT response path.
-pub(crate) fn session_request(bytes: &[u8]) -> Result<Option<&'static str>> {
-    if bytes.first() == Some(&b'{') {
-        return Ok(None);
-    }
-    let Some(PbPayload::RpcRequest(bytes)) = PbControlMessage::decode(bytes)?.payload else {
-        return Ok(None);
-    };
-    Ok(match PbRpcRequest::decode(bytes.as_slice())?.payload {
-        Some(PbRpcRequestPayload::UserEntitlementSync(_)) => Some("UserEntitlementSync"),
-        Some(PbRpcRequestPayload::CaptureSetting(_)) => Some("CaptureSetting"),
-        Some(PbRpcRequestPayload::PrivateScreenSetting(_)) => Some("PrivateScreenSetting"),
-        Some(PbRpcRequestPayload::CreateVirtualDisplay(_)) => Some("CreateVirtualDisplay"),
-        Some(PbRpcRequestPayload::RemoveVirtualDisplay(_)) => Some("RemoveVirtualDisplay"),
-        Some(PbRpcRequestPayload::EnterSuperScreen(_)) => Some("EnterSuperScreen"),
-        Some(PbRpcRequestPayload::QuitSuperScreen(_)) => Some("QuitSuperScreen"),
-        Some(PbRpcRequestPayload::SendVideoTrack(_)) => Some("SendVideoTrack"),
-        Some(PbRpcRequestPayload::MouseSwitch(_)) => Some("MouseSwitch"),
-        Some(PbRpcRequestPayload::FlipScreen(_)) => Some("FlipScreen"),
-        Some(PbRpcRequestPayload::UpdateScreenSaver(_)) => Some("UpdateScreenSaver"),
-        _ => None,
-    })
-}
-
 pub(crate) struct PrivateScreenRequest {
     pub privacy_type: i32,
     pub setting_source: String,
     sequence: i64,
     timestamp: i64,
     request: i64,
-}
-pub(crate) fn private_screen_request(bytes: &[u8]) -> Result<Option<PrivateScreenRequest>> {
-    if bytes.first() == Some(&b'{') {
-        return Ok(None);
-    }
-    let message = PbControlMessage::decode(bytes)?;
-    let Some(PbPayload::RpcRequest(bytes)) = message.payload else {
-        return Ok(None);
-    };
-    let request = PbRpcRequest::decode(bytes.as_slice())?;
-    let Some(PbRpcRequestPayload::PrivateScreenSetting(setting)) = request.payload else {
-        return Ok(None);
-    };
-    let header = request.request_header.context("隐私屏请求缺少标识")?;
-    // Official fallback: legacy controllers with ff_private_screen < 2 set only `enable`.
-    let privacy_type = if setting.privacy_type == 0 {
-        if setting.enable { 2 } else { 1 }
-    } else {
-        setting.privacy_type
-    };
-    Ok(Some(PrivateScreenRequest {
-        privacy_type,
-        setting_source: setting.setting_source,
-        sequence: message.seq,
-        timestamp: message.timestamp,
-        request: header.request_id,
-    }))
 }
 impl PrivateScreenRequest {
     pub fn response(
@@ -149,40 +309,6 @@ pub(crate) struct UpdateScreenSaverRequest {
     sequence: i64,
     timestamp: i64,
     request: i64,
-}
-pub(crate) fn is_quit_capture(bytes: &[u8]) -> bool {
-    if bytes.first() == Some(&b'{') {
-        return false;
-    }
-    let Ok(message) = PbControlMessage::decode(bytes) else {
-        return false;
-    };
-    matches!(
-        message.payload,
-        Some(PbPayload::SimpleAction(action)) if action.action == 21
-    )
-}
-
-pub(crate) fn update_screen_saver_request(
-    bytes: &[u8],
-) -> Result<Option<UpdateScreenSaverRequest>> {
-    if bytes.first() == Some(&b'{') {
-        return Ok(None);
-    }
-    let message = PbControlMessage::decode(bytes)?;
-    let Some(PbPayload::RpcRequest(bytes)) = message.payload else {
-        return Ok(None);
-    };
-    let request = PbRpcRequest::decode(bytes.as_slice())?;
-    let Some(PbRpcRequestPayload::UpdateScreenSaver(_)) = request.payload else {
-        return Ok(None);
-    };
-    let header = request.request_header.context("刷新屏保请求缺少标识")?;
-    Ok(Some(UpdateScreenSaverRequest {
-        sequence: message.seq,
-        timestamp: message.timestamp,
-        request: header.request_id,
-    }))
 }
 impl UpdateScreenSaverRequest {
     pub fn response(&self, error_code: i32) -> Vec<u8> {
@@ -229,26 +355,6 @@ pub(crate) struct MicrophonePolicy {
     sequence: i64,
     timestamp: i64,
     request: i64,
-}
-pub(crate) fn microphone_policy(bytes: &[u8]) -> Result<Option<MicrophonePolicy>> {
-    if bytes.first() == Some(&b'{') {
-        return Ok(None);
-    }
-    let message = PbControlMessage::decode(bytes)?;
-    let Some(PbPayload::RpcRequest(bytes)) = message.payload else {
-        return Ok(None);
-    };
-    let request = PbRpcRequest::decode(bytes.as_slice())?;
-    let Some(PbRpcRequestPayload::VirtualAudioDriverPolicy(policy)) = request.payload else {
-        return Ok(None);
-    };
-    let header = request.request_header.context("麦克风请求缺少标识")?;
-    Ok(Some(MicrophonePolicy {
-        enabled: policy.policy & 1 != 0,
-        sequence: message.seq,
-        timestamp: message.timestamp,
-        request: header.request_id,
-    }))
 }
 impl MicrophonePolicy {
     pub fn response(&self, error_code: i32) -> Vec<u8> {
@@ -738,14 +844,11 @@ pub(crate) fn input_event(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         _ => None,
     })
 }
-pub(crate) fn input_action(
-    bytes: &[u8],
-) -> Result<Option<crate::features::host::input::wire::Event>> {
+fn decode_input_action(
+    action: PbSimpleAction,
+) -> Result<crate::features::host::input::wire::Event> {
     use crate::features::host::input::wire::{Command, Event};
-    let Some(PbPayload::SimpleAction(action)) = PbControlMessage::decode(bytes)?.payload else {
-        return Ok(None);
-    };
-    Ok(Some(match action.action {
+    Ok(match action.action {
         2 => Event::Command(Command::Desktop),
         3 => Event::Command(Command::TaskView),
         10 => Event::Command(Command::Lock),
@@ -775,25 +878,8 @@ pub(crate) fn input_action(
                 toggle: Some(toggle.state == 2),
             }
         }
-        _ => return Ok(None),
-    }))
-}
-
-pub(crate) fn system_control_action(bytes: &[u8]) -> Result<Option<(i32, Option<u32>)>> {
-    if bytes.first() == Some(&b'{') {
-        return Ok(None);
-    }
-    let Some(PbPayload::SimpleAction(action)) = PbControlMessage::decode(bytes)?.payload else {
-        return Ok(None);
-    };
-    if !matches!(action.action, 14 | 16 | 17 | 18 | 19) {
-        return Ok(None);
-    }
-    let value = match action.params {
-        Some(PbSimpleActionParams::Value(v)) => Some(v),
-        _ => None,
-    };
-    Ok(Some((action.action, value)))
+        _ => anyhow::bail!("不支持的快捷输入类型"),
+    })
 }
 
 pub(crate) fn receive_control(bytes: &[u8]) -> Result<Received> {
@@ -1061,4 +1147,133 @@ pub(crate) fn clipboard_permission(enabled: bool) -> Vec<u8> {
         ..Default::default()
     }
     .encode_to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::host::input::wire::{Command, Event};
+
+    fn encode_simple_action(action: i32, params: Option<PbSimpleActionParams>) -> Vec<u8> {
+        PbControlMessage {
+            seq: 42,
+            timestamp: 1234,
+            payload: Some(PbPayload::SimpleAction(PbSimpleAction {
+                action,
+                args: String::new(),
+                params,
+            })),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn classify_routes_mobile_quick_actions_and_lock_keys() {
+        for (opcode, expected) in [
+            (2, Command::Desktop),
+            (3, Command::TaskView),
+            (10, Command::Lock),
+            (13, Command::TaskManager),
+        ] {
+            let bytes = encode_simple_action(opcode, None);
+            match classify(&bytes).expect("quick action should decode") {
+                Incoming::InputAction(Event::Command(cmd)) => assert_eq!(cmd, expected),
+                _ => panic!("expected InputAction for opcode {opcode}"),
+            }
+        }
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct KeyTogglePayload {
+            #[prost(int32, tag = "1")]
+            key: i32,
+            #[prost(int32, tag = "2")]
+            state: i32,
+        }
+        let toggle = KeyTogglePayload { key: 1, state: 2 }.encode_to_vec();
+        let bytes = encode_simple_action(11, Some(PbSimpleActionParams::KeyToggle(toggle)));
+        match classify(&bytes).expect("key toggle should decode") {
+            Incoming::InputAction(Event::Key {
+                key: 20,
+                down: false,
+                toggle: Some(true),
+                ..
+            }) => {}
+            _ => panic!("expected CapsLock toggle=true"),
+        }
+
+        // Power reboot (9) and shutdown (12) must remain off the data channel.
+        for blocked in [9, 12] {
+            let bytes = encode_simple_action(blocked, None);
+            assert!(matches!(classify(&bytes).unwrap(), Incoming::Ignored));
+        }
+    }
+
+    #[test]
+    fn classify_routes_system_controls_session_and_clipboard_uniformly() {
+        assert!(matches!(
+            classify(&encode_simple_action(14, None)).unwrap(),
+            Incoming::SystemControl(14, None)
+        ));
+        assert!(matches!(
+            classify(&encode_simple_action(16, None)).unwrap(),
+            Incoming::SystemControl(16, None)
+        ));
+        assert!(matches!(
+            classify(&encode_simple_action(
+                19,
+                Some(PbSimpleActionParams::Value(2))
+            ))
+            .unwrap(),
+            Incoming::SystemControl(19, Some(2))
+        ));
+        assert!(matches!(
+            classify(&encode_simple_action(7, None)).unwrap(),
+            Incoming::Session {
+                operation: "StopCapture",
+                quit_capture: false
+            }
+        ));
+        assert!(matches!(
+            classify(&encode_simple_action(8, None)).unwrap(),
+            Incoming::Session {
+                operation: "RestartCapture",
+                quit_capture: false
+            }
+        ));
+        assert!(matches!(
+            classify(&encode_simple_action(21, None)).unwrap(),
+            Incoming::Session {
+                operation: "QuitCapture",
+                quit_capture: true
+            }
+        ));
+        assert!(matches!(
+            classify(&encode_simple_action(22, None)).unwrap(),
+            Incoming::Session {
+                operation: "AcquireSystemInfo",
+                quit_capture: false
+            }
+        ));
+
+        let clip = PbControlMessage {
+            payload: Some(PbPayload::ClipboardChange(vec![1, 2, 3])),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(matches!(classify(&clip).unwrap(), Incoming::Clipboard));
+
+        let echo_req = echo(7, 99, true);
+        match classify(&echo_req).unwrap() {
+            Incoming::Control(received) => {
+                assert!(received.handshake_request);
+                assert_eq!(received.messages.len(), 1);
+            }
+            _ => panic!("expected ECHO request to classify as Control"),
+        }
+
+        assert!(matches!(
+            classify(br#"{"action":"kbd_key_down"}"#).unwrap(),
+            Incoming::Ignored
+        ));
+    }
 }

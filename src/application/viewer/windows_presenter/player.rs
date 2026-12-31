@@ -599,7 +599,8 @@ impl ThreadedWindowsApp {
         {
             return Ok(());
         }
-        let response = self.egui_winit.on_window_event(window, event);
+        let response =
+            crate::ui::windows::on_egui_window_event(&mut self.egui_winit, window, event);
         if let WindowEvent::Focused(focused) = event {
             tracing::debug!(focused, mouse_mode = ?self.stream_control.mouse().mode(),
                 "viewer input focus changed");
@@ -1186,8 +1187,11 @@ impl ThreadedWindowsApp {
                     .iter()
                     .any(|cmd| matches!(cmd, egui::ViewportCommand::Close))
             });
-        self.egui_winit
-            .handle_platform_output(window, platform_output);
+        crate::ui::windows::handle_egui_platform_output(
+            &mut self.egui_winit,
+            window,
+            platform_output,
+        );
         let layout_elapsed = started.elapsed();
         let presented = self.ui_presenter.render_or_recover(
             window,

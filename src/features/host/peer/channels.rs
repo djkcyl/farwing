@@ -14,7 +14,6 @@ use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelSta
 
 pub(super) async fn bind_channel(
     channel: Arc<RTCDataChannel>,
-    screens: Arc<tokio::sync::Mutex<super::screens::Screens>>,
     cancel: CancellationToken,
     kcp: crate::transport::uu_kcp::UuKcpControl,
     report_target: ReportTarget,
@@ -25,9 +24,8 @@ pub(super) async fn bind_channel(
     files: crate::features::host::files::Receiver,
     ports: crate::features::port_mapping::host::Receiver,
     annotation: crate::features::host::annotation::Receiver,
-    system_controls: crate::features::host::system_controls::SystemControls,
-    privacy_screen: crate::features::host::privacy_screen::PrivacyScreen,
     control_ingress: crate::transport::uu_kcp::ControlReceiver,
+    text_ingress: super::ingress::TextPbReceiver,
 ) {
     if cancel.is_cancelled() {
         return;
@@ -95,10 +93,7 @@ pub(super) async fn bind_channel(
     let closing_clipboard = clipboard.clone();
     let closing_ports = ports.clone();
     let closing_annotation = annotation.clone();
-    let channel_cancel = cancel.child_token();
-    let closing_channel_cancel = channel_cancel.clone();
     channel.on_close(Box::new(move || {
-        closing_channel_cancel.cancel();
         if text {
             closing_text_closed.store(true, Ordering::Release);
         }
@@ -243,102 +238,17 @@ pub(super) async fn bind_channel(
         })
     }));
     let weak = Arc::downgrade(&channel);
-    let (text_privacy_tx, text_screensaver_tx) = if text {
-        let (p_tx, mut p_rx) = tokio::sync::mpsc::channel::<
-            crate::features::stream_control::publisher::PrivateScreenRequest,
-        >(4);
-        let (s_tx, mut s_rx) = tokio::sync::mpsc::channel::<
-            crate::features::stream_control::publisher::UpdateScreenSaverRequest,
-        >(8);
-        let p_privacy = privacy_screen.clone();
-        let p_weak = weak.clone();
-        let p_target = report_target.clone();
-        let p_cancel = channel_cancel.clone();
-        crate::spawn_boxed(async move {
-            loop {
-                let req = tokio::select! {
-                    _ = p_cancel.cancelled() => break,
-                    req = p_rx.recv() => req,
-                };
-                let Some(req) = req else {
-                    break;
-                };
-                // Never drop an in-flight display transition mid-CCD-switch;
-                // handle_setting_request checks `closed` after each await and rolls back cleanly.
-                let (code, req_type, cur_type) = p_privacy
-                    .handle_setting_request(req.privacy_type, &req.setting_source)
-                    .await;
-                if p_cancel.is_cancelled()
-                    || !p_target
-                        .borrow()
-                        .text
-                        .as_ref()
-                        .is_some_and(|current| current.ptr_eq(&p_weak))
-                {
-                    continue;
-                }
-                if let Some(channel) = p_weak.upgrade() {
-                    let response = req.response(code, req_type, cur_type);
-                    if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
-                        tracing::debug!(%error, "host privacy screen response failed");
-                    }
-                }
-            }
-        });
-        let s_privacy = privacy_screen.clone();
-        let s_weak = weak.clone();
-        let s_target = report_target.clone();
-        let s_cancel = channel_cancel.clone();
-        crate::spawn_boxed(async move {
-            loop {
-                let req = tokio::select! {
-                    _ = s_cancel.cancelled() => break,
-                    req = s_rx.recv() => req,
-                };
-                let Some(req) = req else {
-                    break;
-                };
-                let code = tokio::select! {
-                    _ = s_cancel.cancelled() => break,
-                    code = s_privacy.handle_update_screensaver() => code,
-                };
-                if s_cancel.is_cancelled()
-                    || !s_target
-                        .borrow()
-                        .text
-                        .as_ref()
-                        .is_some_and(|current| current.ptr_eq(&s_weak))
-                {
-                    continue;
-                }
-                if let Some(channel) = s_weak.upgrade() {
-                    let response = req.response(code);
-                    if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
-                        tracing::debug!(%error, "host update screensaver response failed");
-                    }
-                }
-            }
-        });
-        (Some(p_tx), Some(s_tx))
-    } else {
-        (None, None)
-    };
     channel.on_message(Box::new(move |message| {
         let weak = weak.clone();
-        let text_privacy_tx = text_privacy_tx.clone();
-        let text_screensaver_tx = text_screensaver_tx.clone();
         let control_ingress = control_ingress.clone();
-        let screens = screens.clone();
+        let text_ingress = text_ingress.clone();
         let cancel = cancel.clone();
         let report_target = report_target.clone();
         let input = input.clone();
-        let microphone = microphone.clone();
         let audio = audio.clone();
         let files = files.clone();
         let ports = ports.clone();
         let annotation = annotation.clone();
-        let system_controls = system_controls.clone();
-        let privacy_screen = privacy_screen.clone();
         let clipboard = clipboard.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
@@ -369,32 +279,28 @@ pub(super) async fn bind_channel(
                 return;
             }
             if text && crate::protocol::annotation::is_packet(&message.data) {
-                if let Some(channel) = weak.upgrade() {
-                    if let Err(error) = annotation.receive(&channel, &message.data).await {
-                        tracing::warn!(%error,"native annotation packet rejected");
-                    }
+                if let Err(error) = annotation.receive(&channel, &message.data).await {
+                    tracing::warn!(%error,"native annotation packet rejected");
                 }
                 return;
             }
             if text || file {
-                if let Some(channel) = weak.upgrade() {
-                    if file {
-                        match ports.receive(&channel, &message.data).await {
-                            Ok(true) => return,
-                            Ok(false) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, "host port message rejected");
-                                return;
-                            }
-                        }
-                    }
-                    match files.receive(&channel, &message.data).await {
+                if file {
+                    match ports.receive(&channel, &message.data).await {
                         Ok(true) => return,
                         Ok(false) => {}
                         Err(error) => {
-                            tracing::warn!(%error, "host file message rejected");
+                            tracing::warn!(%error, "host port message rejected");
                             return;
                         }
+                    }
+                }
+                match files.receive(&channel, &message.data).await {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "host file message rejected");
+                        return;
                     }
                 }
                 if file {
@@ -405,9 +311,6 @@ pub(super) async fn bind_channel(
             if cancel.is_cancelled() {
                 return;
             }
-            let Some(channel) = weak.upgrade() else {
-                return;
-            };
             if text
                 && !report_target
                     .borrow()
@@ -418,22 +321,6 @@ pub(super) async fn bind_channel(
                 return;
             }
             if text {
-                match annotation.receive(&channel, &message.data).await {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "host annotation request rejected");
-                        return;
-                    }
-                }
-                match clipboard.receive(clipboard_generation.unwrap(), &message.data) {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "rejected host clipboard message");
-                        return;
-                    }
-                }
                 match audio.quality_request(&message.data) {
                     Ok(Some(response)) => {
                         let _ = channel.send_text_bytes(&Bytes::from(response)).await;
@@ -445,167 +332,14 @@ pub(super) async fn bind_channel(
                     }
                     Ok(None) => {}
                 }
-                match input.receive_action(&message.data) {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%error,"rejected malformed host input action");
-                        return;
-                    }
-                }
-                match crate::features::stream_control::publisher::system_control_action(
+                if let Err(error) = text_ingress.receive(
+                    text_generation.unwrap_or(0),
+                    clipboard_generation.unwrap(),
+                    &channel,
                     &message.data,
                 ) {
-                    Ok(Some((action, value))) => {
-                        let _ = system_controls.handle_action(action, value).await;
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "rejected malformed host system control action");
-                        return;
-                    }
+                    tracing::warn!(%error, "rejected malformed host TEXT message");
                 }
-                match crate::features::stream_control::publisher::private_screen_request(
-                    &message.data,
-                ) {
-                    Ok(Some(req)) => {
-                        if let Some(tx) = &text_privacy_tx
-                            && let Err(error) = tx.try_send(req)
-                        {
-                            tracing::warn!(%error, "host TEXT privacy screen queue full or closed");
-                        }
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "invalid privacy screen request envelope");
-                        return;
-                    }
-                }
-                match crate::features::stream_control::publisher::update_screen_saver_request(
-                    &message.data,
-                ) {
-                    Ok(Some(req)) => {
-                        if let Some(tx) = &text_screensaver_tx
-                            && let Err(error) = tx.try_send(req)
-                        {
-                            tracing::warn!(%error, "host TEXT screensaver queue full or closed");
-                        }
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "invalid update screensaver envelope");
-                        return;
-                    }
-                }
-                match crate::features::stream_control::publisher::microphone_policy(&message.data) {
-                    Ok(Some(policy)) => {
-                        let result = microphone.policy(policy.enabled).await;
-                        if let Err(error) = &result {
-                            tracing::warn!(%error,"host microphone request failed");
-                        }
-                        if let Some(channel) = weak.upgrade() {
-                            if !cancel.is_cancelled() {
-                                let response = policy.response(
-                                    result
-                                        .as_ref()
-                                        .err()
-                                        .map_or(0, crate::features::host::microphone::error_code),
-                                );
-                                if let Err(error) =
-                                    channel.send_text_bytes(&Bytes::from(response)).await
-                                {
-                                    microphone.transport_lost();
-                                    tracing::debug!(%error,"host microphone response failed");
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(%error,"invalid microphone envelope");
-                        return;
-                    }
-                }
-            }
-            tracing::debug!(
-                control,
-                bytes = message.data.len(),
-                tag = message.data.first().copied(),
-                "host business message received"
-            );
-            if crate::features::stream_control::publisher::is_quit_capture(&message.data) {
-                // Exit privacy screen BEFORE receive_session invokes screens.quit_capture()
-                // / displays.rollback_preparation() so overlays and physical monitors tear down in order.
-                privacy_screen.on_capture_quit().await;
-            }
-            let (responses, cursor_capture, latest_entitlements) = {
-                let mut guard = screens.lock().await;
-                let responses = crate::features::stream_control::publisher::receive_session(
-                    &mut guard,
-                    &message.data,
-                    false,
-                )
-                .await;
-                (
-                    responses,
-                    guard.cursor_capture(),
-                    guard.current_entitlements(),
-                )
-            };
-            privacy_screen.on_cursor_capture_changed(cursor_capture);
-            privacy_screen.update_entitlements(latest_entitlements);
-            match responses {
-                Ok(responses) => {
-                    if let Some(caps) = responses.files {
-                        files.capabilities(caps);
-                    }
-                    if let Some(level) = responses.private_screen_level {
-                        privacy_screen.set_peer_level(level);
-                    }
-                    if let Some(active) = responses.media_active {
-                        audio.set_media_allowed(active);
-                        annotation.viewing(active);
-                        microphone.set_viewing(active);
-                        privacy_screen.set_viewing_active(active);
-                        if active {
-                            system_controls.on_capture_started();
-                            let privacy = privacy_screen.clone();
-                            crate::spawn_boxed(async move {
-                                privacy.on_viewing_ready().await;
-                            });
-                        }
-                    }
-                    if responses.video_paused {
-                        // Video -> Audio-Only (STOP_CAPTURE -1): exit active privacy screen
-                        // without muting audio, and reset auto_restored so returning to Video re-syncs.
-                        annotation.viewing(false);
-                        privacy_screen.on_capture_quit().await;
-                    }
-                    if responses.quit_capture {
-                        microphone.set_viewing(false);
-                        microphone.transport_lost();
-                        input.transport_lost();
-                        privacy_screen.on_capture_quit().await;
-                        system_controls.on_capture_quit();
-                    }
-                    report_target.send_if_modified(|routes| routes.received(&responses));
-                    if let Some(channel) = weak.upgrade() {
-                        for response in responses.messages {
-                            if cancel.is_cancelled() {
-                                break;
-                            }
-                            let result = channel.send_text_bytes(&Bytes::from(response)).await;
-                            if let Err(error) = result {
-                                tracing::warn!(%error,control,"host business response failed");
-                            }
-                        }
-                    }
-                }
-                Err(error) => tracing::warn!(%error,"rejected malformed host business message"),
             }
         })
     }));

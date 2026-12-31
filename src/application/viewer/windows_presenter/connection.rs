@@ -755,7 +755,8 @@ impl WindowsConnectionApp {
         window: &Window,
         event: &WindowEvent,
     ) -> Result<()> {
-        let response = self.egui_winit.on_window_event(window, event);
+        let response =
+            crate::ui::windows::on_egui_window_event(&mut self.egui_winit, window, event);
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             window.request_redraw();
         }
@@ -822,8 +823,11 @@ impl WindowsConnectionApp {
                     .iter()
                     .any(|cmd| matches!(cmd, egui::ViewportCommand::Close))
             });
-        self.egui_winit
-            .handle_platform_output(window, platform_output);
+        crate::ui::windows::handle_egui_platform_output(
+            &mut self.egui_winit,
+            window,
+            platform_output,
+        );
         let layout_elapsed = started.elapsed();
         let presented =
             self.presenter

@@ -1,9 +1,5 @@
 //! Signed release package verification, pure-Rust PE RCDATA extraction, and download cache management.
 use anyhow::{Context, Result, bail, ensure};
-use object::{
-    LittleEndian as LE,
-    read::pe::{PeFile64, ResourceDirectoryEntryData, ResourceNameOrId},
-};
 use openuuyc_bootstrap::release::{
     MAX_PACKAGE_BYTES, RESOURCE_MANIFEST_ID, RESOURCE_PAYLOAD_ID, ReleaseEnvelope,
     decompress_verified, official_public_key, verify_package_file,
@@ -122,8 +118,8 @@ pub(crate) fn verify_and_extract_native_payload(
     drop(file);
 
     let manifest_bytes = read_pe_rcdata(&launcher, RESOURCE_MANIFEST_ID)?;
-    let manifest: openuuyc_bootstrap::Manifest =
-        serde_json::from_slice(manifest_bytes).context("解析更新包内嵌清单失败")?;
+    let manifest = openuuyc_bootstrap::Manifest::from_json_slice(manifest_bytes)
+        .context("解析更新包内嵌清单失败")?;
     manifest.validate()?;
     ensure!(
         manifest == envelope.payload_manifest(),
@@ -136,55 +132,106 @@ pub(crate) fn verify_and_extract_native_payload(
 }
 
 fn read_pe_rcdata(pe_bytes: &[u8], resource_id: u16) -> Result<&[u8]> {
-    let pe = PeFile64::parse(pe_bytes).context("更新包不是有效的 64 位 PE 文件")?;
-    let sections = pe.section_table();
-    let dir = pe
-        .data_directories()
-        .resource_directory(pe_bytes, &sections)
-        .context("解析更新包 PE 资源目录失败")?
-        .context("更新包缺少 PE 资源目录")?;
-    let root = dir.root().context("读取 PE 资源根目录失败")?;
+    let u16_at = |off: usize| -> Result<u16> {
+        let s = pe_bytes.get(off..off + 2).context("更新包 PE 数据截断")?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let u32_at = |off: usize| -> Result<u32> {
+        let s = pe_bytes.get(off..off + 4).context("更新包 PE 数据截断")?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    ensure!(
+        pe_bytes.len() >= 64 && &pe_bytes[0..2] == b"MZ",
+        "更新包不是有效的 64 位 PE 文件"
+    );
+    let pe_off = u32_at(60)? as usize;
+    ensure!(
+        pe_bytes.get(pe_off..pe_off + 4) == Some(b"PE\0\0"),
+        "更新包不是有效的 64 位 PE 文件"
+    );
+    let section_count = usize::from(u16_at(pe_off + 6)?);
+    let opt_size = usize::from(u16_at(pe_off + 20)?);
+    let opt_off = pe_off + 24;
+    ensure!(
+        opt_size >= 136 && u16_at(opt_off)? == 0x20B, // PE32+ (64-bit)
+        "更新包不是有效的 64 位 PE 文件"
+    );
+    let num_dirs = u32_at(opt_off + 108)?;
+    ensure!(num_dirs > 2, "更新包缺少 PE 资源目录");
+    // DataDirectory[2] = IMAGE_DIRECTORY_ENTRY_RESOURCE (at opt_off + 112 + 2*8).
+    let rsrc_rva = u32_at(opt_off + 128)?;
+    let rsrc_size = u32_at(opt_off + 132)? as usize;
+    ensure!(rsrc_rva != 0 && rsrc_size >= 16, "更新包缺少 PE 资源目录");
 
-    let type_entry = root
-        .entries
-        .iter()
-        .find(|e| matches!(e.name_or_id(), ResourceNameOrId::Id(id) if id == RT_RCDATA_ID))
-        .context("更新包缺少 RCDATA 资源段")?;
-    let ResourceDirectoryEntryData::Table(name_table) =
-        type_entry.data(dir).context("读取 RCDATA 目录表失败")?
-    else {
-        bail!("更新包 RCDATA 资源结构无效");
+    let sec_table_off = opt_off + opt_size;
+    let rva_to_slice = |rva: u32, len: usize| -> Result<&[u8]> {
+        for i in 0..section_count {
+            let sh = sec_table_off + i * 40;
+            let vsize = u32_at(sh + 8)?;
+            let vaddr = u32_at(sh + 12)?;
+            let rsize = u32_at(sh + 16)?;
+            let rptr = u32_at(sh + 20)?;
+            let span = vsize.max(rsize);
+            if rva >= vaddr && rva - vaddr < span {
+                let delta = (rva - vaddr) as usize;
+                let file_off = (rptr as usize)
+                    .checked_add(delta)
+                    .context("PE RVA 偏移溢出")?;
+                let file_end = file_off.checked_add(len).context("PE RVA 长度溢出")?;
+                ensure!(
+                    delta.saturating_add(len) <= rsize as usize && file_end <= pe_bytes.len(),
+                    "更新包 PE 资源数据截断"
+                );
+                return Ok(&pe_bytes[file_off..file_end]);
+            }
+        }
+        bail!("定位更新包内嵌资源 RVA 失败");
     };
 
-    let name_entry = name_table
-        .entries
-        .iter()
-        .find(|e| matches!(e.name_or_id(), ResourceNameOrId::Id(id) if id == resource_id))
-        .with_context(|| format!("更新包缺少内嵌资源 {resource_id}"))?;
-    let ResourceDirectoryEntryData::Table(lang_table) =
-        name_entry.data(dir).context("读取资源语言表失败")?
-    else {
-        bail!("更新包资源语言表结构无效");
+    let rsrc = rva_to_slice(rsrc_rva, rsrc_size).context("解析更新包 PE 资源目录失败")?;
+    let find_id_entry = |dir_off: usize, target_id: Option<u16>| -> Result<u32> {
+        let dir = rsrc
+            .get(dir_off..dir_off + 16)
+            .context("读取 PE 资源目录失败")?;
+        let named = usize::from(u16::from_le_bytes([dir[12], dir[13]]));
+        let id_cnt = usize::from(u16::from_le_bytes([dir[14], dir[15]]));
+        let entries_off = dir_off + 16;
+        let total = named + id_cnt;
+        ensure!(entries_off + total * 8 <= rsrc.len(), "PE 资源目录项越界");
+        match target_id {
+            Some(want) => {
+                for i in named..total {
+                    let e = &rsrc[entries_off + i * 8..entries_off + (i + 1) * 8];
+                    let id = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+                    let val = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+                    if id == u32::from(want) {
+                        return Ok(val);
+                    }
+                }
+                bail!("更新包缺少内嵌资源 {want}");
+            }
+            None => {
+                ensure!(total > 0, "更新包资源语言表为空");
+                let e = &rsrc[entries_off..entries_off + 8];
+                Ok(u32::from_le_bytes([e[4], e[5], e[6], e[7]]))
+            }
+        }
     };
 
-    let lang_entry = lang_table
-        .entries
-        .first()
-        .with_context(|| format!("更新包内嵌资源 {resource_id} 语言项为空"))?;
-    let ResourceDirectoryEntryData::Data(data_entry) =
-        lang_entry.data(dir).context("读取资源数据项失败")?
-    else {
-        bail!("更新包资源数据项结构无效");
-    };
-
-    let rva = data_entry.offset_to_data.get(LE);
-    let size = data_entry.size.get(LE) as usize;
+    let type_val = find_id_entry(0, Some(RT_RCDATA_ID)).context("更新包缺少 RCDATA 资源段")?;
+    ensure!(type_val & 0x8000_0000 != 0, "更新包 RCDATA 资源结构无效");
+    let name_val = find_id_entry((type_val & 0x7FFF_FFFF) as usize, Some(resource_id))?;
+    ensure!(name_val & 0x8000_0000 != 0, "更新包资源语言表结构无效");
+    let data_off = find_id_entry((name_val & 0x7FFF_FFFF) as usize, None)?;
+    ensure!(data_off & 0x8000_0000 == 0, "更新包资源数据项结构无效");
+    let data_entry = rsrc
+        .get(data_off as usize..data_off as usize + 16)
+        .context("读取资源数据项失败")?;
+    let rva = u32::from_le_bytes([data_entry[0], data_entry[1], data_entry[2], data_entry[3]]);
+    let size =
+        u32::from_le_bytes([data_entry[4], data_entry[5], data_entry[6], data_entry[7]]) as usize;
     ensure!(size > 0, "更新包内嵌资源 {resource_id} 为空");
-    let slice = sections
-        .pe_data_at(pe_bytes, rva)
-        .with_context(|| format!("定位更新包内嵌资源 {resource_id} 数据失败"))?;
-    ensure!(slice.len() >= size, "更新包内嵌资源 {resource_id} 数据截断");
-    Ok(&slice[..size])
+    rva_to_slice(rva, size).with_context(|| format!("定位更新包内嵌资源 {resource_id} 数据失败"))
 }
 
 /// Removes stale partial files and already-installed (<= current) update packages

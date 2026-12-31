@@ -8,13 +8,13 @@ OpenUUYC 是用 Rust 编写的 UU 远程第三方客户端，支持 Windows 与 
 
 - **下载**：Windows x64 从 [Releases](https://github.com/djkcyl/farwing/releases) 下载单文件客户端，Linux 从对应 `v*-linux.*` Release（deb / 压缩包）或本地 AUR 配方安装。支持扫码/短信登录并与官方端互通；无需登录也可在登录页开启“接受远程协助”。
 - **最新稳定版**：[v1.0.1](https://github.com/djkcyl/farwing/releases/tag/v1.0.1)
-- **最新测试版**：[v1.0.2-beta.24](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.24) — 对齐官方 4.51 协议，大幅缩减可执行文件与单文件分发包体积并提升启动与运行期性能，新增主控端画面共享输出（Windows：Spout2 零拷贝、NDI 音视频与用户态虚拟摄像头）、原生 MCP 服务端与双端扩展（stdio / 本地 HTTP、GUI 监看、Windows OUMCP01 UIA/OCR 控制、远程协助临时授权与 Agent Skill）、被控端敏感窗口保护与自身窗口防远程篡改（Windows）、内置多标签远程终端及可选管理员权限隔离守护进程（Windows，开启需密码验证、更新不断连、512 KiB 历史回滚与多 Shell 自动发现）、签名自更新与后台静默下载（Windows，含自动退避重试）、多设备共享窗口与跨机剪贴板按需中继、主被控隐私屏保与关闭显示屏、远端静音与断连锁屏、主控 PC 触摸透传及 DXGI 游戏捕获兼容/编解码传输低延迟优化等。
+- **最新测试版**：[v1.0.2-beta.25](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.25) — 对齐官方 4.51 协议，进一步缩减可执行文件与单文件分发包体积（改用系统原生字体、去除冗余依赖）并统一被控通道路由，包含主控端画面共享输出（Windows：Spout2 零拷贝、NDI 音视频与用户态虚拟摄像头）、原生 MCP 服务端与双端扩展（stdio / 本地 HTTP、GUI 监看、Windows OUMCP01 UIA/OCR 控制、远程协助临时授权与 Agent Skill）、被控端敏感窗口保护与自身窗口防远程篡改（Windows）、内置多标签远程终端及可选管理员权限隔离守护进程（Windows，开启需密码验证、更新不断连、512 KiB 历史回滚与多 Shell 自动发现）、签名自更新与后台静默下载（Windows，含自动退避重试）、多设备共享窗口与跨机剪贴板按需中继、主被控隐私屏保与关闭显示屏、远端静音与断连锁屏、主控 PC 触摸透传及 DXGI 游戏捕获兼容/编解码传输低延迟优化等。
 - **更新设置**：在「关于」中可开启“允许测试版”（默认关闭）以接收测试版更新；Windows 端“静默下载新版本”默认开启，下载并校验签名后提示重启更新（Linux 仅检查提醒并打开发布页）。
 - **兼容性提示**：协议基线已升级至 `4.51.0.7252` / SDK `V5.1.6`。旧构建连接官方端若提示“客户端版本太低”，请更新到新版并完全退出旧进程后重启。从 `alpha.6` 或更早版本升级需重新登录，并手动删除旧设备条目。
 
 ## Windows / Linux 功能矩阵
 
-对应本分支（[v1.0.2-beta.24](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.24) + Linux 移植）在各平台与角色下的能力。实际可用功能取决于双方能力、权限与当前账号权益（会员购买与续费仍通过 UU 远程官方客户端办理）。
+对应本分支（[v1.0.2-beta.25](https://github.com/djkcyl/farwing/releases/tag/v1.0.2-beta.25) + Linux 移植）在各平台与角色下的能力。实际可用功能取决于双方能力、权限与当前账号权益（会员购买与续费仍通过 UU 远程官方客户端办理）。
 
 图例：✅ 支持，⚠️ 部分支持或有前提，❌ 不支持，— 不涉及。Linux 的安装、权限与运行前提见 [构建 → Linux](#linux)。
 

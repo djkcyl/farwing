@@ -209,13 +209,13 @@ fn stack(icons: &[DragImage], count: usize) -> Result<DragImage> {
                 p[c] = (u32::from(p[c]) * u32::from(p[3]) / 255) as u8;
             }
         }
-        let source = image::RgbaImage::from_raw(icon.width, icon.height, source)
-            .ok_or_else(|| anyhow::anyhow!("多选图标无效"))?;
         let source =
-            image::imageops::resize(&source, 64, 64, image::imageops::FilterType::Triangle);
+            crate::platform::image_codec::RgbaImage::from_raw(icon.width, icon.height, source)
+                .ok_or_else(|| anyhow::anyhow!("多选图标无效"))?;
+        let source = source.resize_bilinear(64, 64);
         for y in 0..64usize {
             for x in 0..64usize {
-                let p = source.get_pixel(x as u32, y as u32).0;
+                let p = source.pixel(x as u32, y as u32);
                 let dx = x + layer * 7;
                 let dy = y + layer * 5;
                 let at = (dy * SIZE as usize + dx) * 4;

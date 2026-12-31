@@ -30,8 +30,7 @@ impl Format {
             && match self.codec {
                 Codec::H264 => self.depth == 8,
                 Codec::Av1 => {
-                    cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-                        && matches!(self.depth, 8 | 10)
+                    cfg!(any(target_arch = "x86", target_arch = "x86_64")) && self.depth == 8
                 }
                 Codec::H265 => false,
             }

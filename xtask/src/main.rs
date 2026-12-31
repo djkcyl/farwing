@@ -224,6 +224,10 @@ fn release_encoded_rustflags(root: &Path) -> OsString {
         OsString::from("-C"),
         OsString::from("link-arg=/OPT:ICF=10"),
     ];
+    if std::env::var_os("OPENUUYC_LINK_MAP").is_some_and(|v| !v.is_empty()) {
+        flags.push(OsString::from("-C"));
+        flags.push(OsString::from("link-arg=/MAP"));
+    }
     let mut add_remap = |from: PathBuf, to: &str| {
         if let Ok(canon) = dunce::canonicalize(&from) {
             let mut arg = OsString::from("--remap-path-prefix=");

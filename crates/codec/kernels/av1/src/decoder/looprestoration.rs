@@ -998,43 +998,46 @@ impl Rav1dLoopRestorationDSPContext {
                 self.sgr[2] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_mix, avx2);
             }
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
-
-            self.wiener[0] = bd_fn!(
-                loop_restoration_filter::decl_fn,
-                BD,
-                wiener_filter7,
-                avx512icl
-            );
-            self.wiener[1] = match BD::BPC {
-                // With VNNI we don't need a 5-tap version.
-                BPC::BPC8 => self.wiener[0],
-                BPC::BPC16 => {
-                    bpc_fn!(loop_restoration_filter::decl_fn, 16 bpc, wiener_filter5, avx512icl)
+            #[cfg(feature = "avx512")]
+            {
+                if !flags.contains(CpuFlags::AVX512ICL) {
+                    return self;
                 }
-            };
 
-            if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
-                self.sgr[0] = bd_fn!(
+                self.wiener[0] = bd_fn!(
                     loop_restoration_filter::decl_fn,
                     BD,
-                    sgr_filter_5x5,
+                    wiener_filter7,
                     avx512icl
                 );
-                self.sgr[1] = bd_fn!(
-                    loop_restoration_filter::decl_fn,
-                    BD,
-                    sgr_filter_3x3,
-                    avx512icl
-                );
-                self.sgr[2] = bd_fn!(
-                    loop_restoration_filter::decl_fn,
-                    BD,
-                    sgr_filter_mix,
-                    avx512icl
-                );
+                self.wiener[1] = match BD::BPC {
+                    // With VNNI we don't need a 5-tap version.
+                    BPC::BPC8 => self.wiener[0],
+                    BPC::BPC16 => {
+                        bpc_fn!(loop_restoration_filter::decl_fn, 16 bpc, wiener_filter5, avx512icl)
+                    }
+                };
+
+                if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
+                    self.sgr[0] = bd_fn!(
+                        loop_restoration_filter::decl_fn,
+                        BD,
+                        sgr_filter_5x5,
+                        avx512icl
+                    );
+                    self.sgr[1] = bd_fn!(
+                        loop_restoration_filter::decl_fn,
+                        BD,
+                        sgr_filter_3x3,
+                        avx512icl
+                    );
+                    self.sgr[2] = bd_fn!(
+                        loop_restoration_filter::decl_fn,
+                        BD,
+                        sgr_filter_mix,
+                        avx512icl
+                    );
+                }
             }
         }
 

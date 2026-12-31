@@ -565,13 +565,16 @@ impl Rav1dCdefDSPContext {
             self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx2);
             self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx2);
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
+            #[cfg(feature = "avx512")]
+            {
+                if !flags.contains(CpuFlags::AVX512ICL) {
+                    return self;
+                }
 
-            self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx512icl);
-            self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx512icl);
-            self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx512icl);
+                self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx512icl);
+                self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx512icl);
+                self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx512icl);
+            }
         }
 
         self

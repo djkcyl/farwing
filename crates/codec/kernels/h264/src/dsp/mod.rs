@@ -2,6 +2,7 @@
 //! Byte-plane DSP interface. All kernels share checked geometry and operate
 //! directly on coded planes; 4:4:4 uses the same luma kernels on three planes.
 use crate::{Error, Result};
+pub mod color;
 pub mod filter;
 pub mod intra;
 pub mod motion;

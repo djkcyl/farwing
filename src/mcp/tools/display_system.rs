@@ -308,20 +308,7 @@ pub async fn dispatch(
                 super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
             let control = sess.stream_control();
-            // Align with official 4.51 SimpleAction opcodes verified in status.md
-            let (code, value) = match action {
-                "lock_screen" => (10, None),
-                "task_manager" => (2, None),
-                "show_desktop" => (3, None),
-                "file_explorer" => (13, None),
-                "mute_session" => (14, Some(1)),
-                "unmute_session" => (14, Some(0)),
-                "mute_permanent_on" => (16, Some(1)),
-                "mute_permanent_off" => (17, Some(0)),
-                "auto_lock_on" => (18, Some(1)),
-                "auto_lock_off" => (19, Some(0)),
-                other => bail!("未知系统快捷动作 `{other}`"),
-            };
+            let (code, value) = system_action_opcode(action)?;
             control.send_simple_action(code, value)?;
             Ok(Some(CallToolResult::json(json!({
                 "ok": true,
@@ -461,5 +448,55 @@ pub async fn dispatch(
             }))))
         }
         _ => Ok(None),
+    }
+}
+
+/// Official 4.51 `gv_pb.SimpleAction.ActionType` enum values:
+/// 2=SHOW_DESKTOP, 3=SHOW_WINDOWS (Task View), 10=LOCK_SYSTEM,
+/// 13=SHOW_TASKMGR, 14=MUTE_SYSTEM, 16=MUTE_RESTORE,
+/// 17=MUTE_PERMANENT, 18=MUTE_TEMPORARY, 19=SET_AUTO_LOCK (2=on, 1=off).
+fn system_action_opcode(action: &str) -> Result<(i32, Option<u32>)> {
+    Ok(match action {
+        "show_desktop" => (2, None),
+        "task_view" | "show_windows" => (3, None),
+        "lock_screen" => (10, None),
+        "task_manager" => (13, None),
+        "mute_session" => (14, None),
+        "unmute_session" => (16, None),
+        "mute_permanent_on" => (17, None),
+        "mute_permanent_off" => (18, None),
+        "auto_lock_on" => (19, Some(2)),
+        "auto_lock_off" => (19, Some(1)),
+        other => bail!("未知系统快捷动作 `{other}`"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::system_action_opcode;
+
+    #[test]
+    fn remote_system_action_opcodes_match_official_enum() {
+        assert_eq!(system_action_opcode("show_desktop").unwrap(), (2, None));
+        assert_eq!(system_action_opcode("task_view").unwrap(), (3, None));
+        assert_eq!(system_action_opcode("show_windows").unwrap(), (3, None));
+        assert_eq!(system_action_opcode("lock_screen").unwrap(), (10, None));
+        assert_eq!(system_action_opcode("task_manager").unwrap(), (13, None));
+        assert_eq!(system_action_opcode("mute_session").unwrap(), (14, None));
+        assert_eq!(system_action_opcode("unmute_session").unwrap(), (16, None));
+        assert_eq!(
+            system_action_opcode("mute_permanent_on").unwrap(),
+            (17, None)
+        );
+        assert_eq!(
+            system_action_opcode("mute_permanent_off").unwrap(),
+            (18, None)
+        );
+        assert_eq!(system_action_opcode("auto_lock_on").unwrap(), (19, Some(2)));
+        assert_eq!(
+            system_action_opcode("auto_lock_off").unwrap(),
+            (19, Some(1))
+        );
+        assert!(system_action_opcode("file_explorer").is_err());
     }
 }

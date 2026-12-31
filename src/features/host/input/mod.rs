@@ -254,15 +254,8 @@ impl Receiver {
         self.enqueue(Some(stream), event);
         Ok(true)
     }
-    pub fn receive_action(&self, bytes: &[u8]) -> Result<bool> {
-        if bytes.len() > wire::MAX_MESSAGE || bytes.first() == Some(&b'{') {
-            return Ok(false);
-        }
-        let Some(event) = crate::features::stream_control::publisher::input_action(bytes)? else {
-            return Ok(false);
-        };
-        self.enqueue(None, event);
-        Ok(true)
+    pub fn enqueue_action(&self, stream: Option<u16>, event: wire::Event) {
+        self.enqueue(stream, event);
     }
     fn enqueue(&self, stream: Option<u16>, event: wire::Event) {
         let mut gate = lock(&self.shared.gate);

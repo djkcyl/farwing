@@ -6,6 +6,7 @@ publish = false
 license-file = "../../LICENSE"
 
 [features]
+collect = []
 extract = ["dep:zstd"]
 signing = ["dep:ring"]
 
@@ -13,8 +14,5 @@ signing = ["dep:ring"]
 anyhow = "1.0"
 dunce = "1.0"
 ring = { version = "0.17.14", optional = true }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10.9"
 zstd = { version = "0.13.3", optional = true, default-features = false }
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_Security", "Win32_Security_Cryptography"] }

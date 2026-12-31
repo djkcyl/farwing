@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 
 use paste::paste;
 use strum::EnumCount;
@@ -372,39 +373,47 @@ const fn build_master() -> [[[u8; 64]; 64]; WedgeDirectionType::COUNT] {
     master
 }
 
-pub static DAV1D_WEDGE_MASKS: [[[[&'static [u8]; 16]; 2]; 3]; BlockSize::COUNT] = {
-    use BlockSize::*;
+/// Lazily computed once on first AV1 wedge-masked block decode (~0.1 ms),
+/// saving 145 KB of static `.rdata` while preserving 64-byte alignment for SIMD.
+pub static DAV1D_WEDGE_MASKS: LazyLock<[[[[&'static [u8]; 16]; 2]; 3]; BlockSize::COUNT]> =
+    LazyLock::new(|| {
+        use BlockSize::*;
 
-    const MASTER: [[[u8; 64]; 64]; WedgeDirectionType::COUNT] = build_master();
-    const WEDGE_CODEBOOK_16: WedgeCodeBook = WedgeCodeBook::build();
+        let master = Box::new(build_master());
+        let codebook = WedgeCodeBook::build();
+        let mut masks = [[[[&[] as &'static [u8]; 16]; 2]; 3]; BlockSize::COUNT];
 
-    let mut masks = [[[[&[] as &'static [u8]; 16]; 2]; 3]; BlockSize::COUNT];
+        macro_rules! fill {
+            ($w:literal x $h:literal, $signs:expr) => {{
+                let leaked: &'static WedgeMasks<
+                    { $w * $h },
+                    { ($w / 2) * $h },
+                    { ($w / 2) * ($h / 2) },
+                > = Box::leak(Box::new(WedgeMasks::fill2d_16x2(
+                    $w,
+                    $h,
+                    &master,
+                    codebook.get($w, $h),
+                    $signs,
+                )));
+                paste! {
+                    masks[[<Bs $w x $h>] as usize] = leaked.slice();
+                }
+            }};
+        }
 
-    macro_rules! fill {
-        ($w:literal x $h:literal, $signs:expr) => {{
-            static WEDGE_MASKS: WedgeMasks<
-                { $w * $h },
-                { ($w / 2) * $h },
-                { ($w / 2) * ($h / 2) },
-            > = WedgeMasks::fill2d_16x2($w, $h, &MASTER, WEDGE_CODEBOOK_16.get($w, $h), $signs);
-            paste! {
-                masks[[<Bs $w x $h>] as usize] = WEDGE_MASKS.slice();
-            }
-        }};
-    }
+        fill!(32 x 32, 0x7bfb);
+        fill!(32 x 16, 0x7beb);
+        fill!(32 x  8, 0x6beb);
+        fill!(16 x 32, 0x7beb);
+        fill!(16 x 16, 0x7bfb);
+        fill!(16 x  8, 0x7beb);
+        fill!( 8 x 32, 0x7aeb);
+        fill!( 8 x 16, 0x7beb);
+        fill!( 8 x  8, 0x7bfb);
 
-    fill!(32 x 32, 0x7bfb);
-    fill!(32 x 16, 0x7beb);
-    fill!(32 x  8, 0x6beb);
-    fill!(16 x 32, 0x7beb);
-    fill!(16 x 16, 0x7bfb);
-    fill!(16 x  8, 0x7beb);
-    fill!( 8 x 32, 0x7aeb);
-    fill!( 8 x 16, 0x7beb);
-    fill!( 8 x  8, 0x7bfb);
-
-    masks
-};
+        masks
+    });
 
 static II_DC_MASK: Align64<[u8; 32 * 32]> = Align64([32; 32 * 32]);
 

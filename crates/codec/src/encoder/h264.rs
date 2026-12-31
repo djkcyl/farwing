@@ -24,32 +24,24 @@ impl Encoder {
     }
     pub fn prepare(&mut self, bgra: &[u8], pitch: usize) -> Result<()> {
         let (width, height) = self.size;
+        let w = width as usize;
+        let h = height as usize;
         ensure!(
-            pitch >= width as usize * 4
+            w > 0
+                && h > 0
+                && w.is_multiple_of(2)
+                && h.is_multiple_of(2)
+                && pitch >= w * 4
                 && bgra.len()
                     >= pitch
-                        .checked_mul(height as usize)
+                        .checked_mul(h)
                         .ok_or_else(|| anyhow::anyhow!("BGRA size overflow"))?,
             "invalid BGRA input"
         );
         let (y, u, v, y_stride) = self.core.source_planes_mut();
-        yuv::bgra_to_yuv420(
-            &mut yuv::YuvPlanarImageMut {
-                y_plane: yuv::BufferStoreMut::Borrowed(y),
-                y_stride: u32::try_from(y_stride)?,
-                u_plane: yuv::BufferStoreMut::Borrowed(u),
-                u_stride: u32::try_from(y_stride / 2)?,
-                v_plane: yuv::BufferStoreMut::Borrowed(v),
-                v_stride: u32::try_from(y_stride / 2)?,
-                width,
-                height,
-            },
-            bgra,
-            u32::try_from(pitch)?,
-            yuv::YuvRange::Limited,
-            yuv::YuvStandardMatrix::Bt601,
-            yuv::YuvConversionMode::Balanced,
-        )?;
+        openuuyc_h264::dsp::color::bgra_to_i420_bt601_limited(
+            bgra, pitch, y, u, v, y_stride, w, h,
+        );
         Ok(())
     }
     pub fn encode(&mut self, timestamp: i64, key: bool) -> Result<Option<Packet>> {

@@ -14,7 +14,6 @@ fn main() {
             .expect("compile Windows application icon");
     }
     build_neteq(windows);
-    build_fonts();
     // Driver packages and virtual camera DLLs are Windows-only.
     if windows {
         bundle_audio_driver();
@@ -139,22 +138,6 @@ fn bundle_audio_driver() {
     std::fs::write(output.join("audio_driver.rs"), generated).unwrap();
 }
 
-fn build_fonts() {
-    let directory = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let mut solid = Vec::new();
-    for bytes in [
-        epaint_default_fonts::HACK_REGULAR,
-        epaint_default_fonts::UBUNTU_LIGHT,
-        epaint_default_fonts::NOTO_EMOJI_REGULAR,
-        epaint_default_fonts::EMOJI_ICON,
-    ] {
-        solid.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        solid.extend_from_slice(bytes);
-    }
-    std::fs::write(directory.join("fonts.zst"), zstd_compress(&solid))
-        .expect("write bundled fonts archive");
-}
-
 fn bundle_text_assets() {
     use std::path::PathBuf;
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -205,7 +188,6 @@ fn bundle_text_assets() {
             "crates/codec/kernels/av1/licenses/COPYING.rav1e",
         ),
         ("\n\n", "crates/codec/kernels/av1/licenses/PATENTS.rav1e"),
-        ("\n\n--- Bundled fonts ---\n\n", "assets/fonts/LICENSE"),
     ];
     let mut combined = String::new();
     for (header, path) in parts {
@@ -229,9 +211,12 @@ fn build_neteq(windows: bool) {
     let sources = std::fs::read_to_string(root.join("sources.txt")).expect("NetEq source manifest");
     let mut cpp = cc::Build::new();
     let mut c = cc::Build::new();
+    // NetEq C++ control plane runs at 100 Hz (per 10 ms frame) -> optimize for size;
+    // keep the C DSP math kernels (`openuuyc_neteq_dsp`) at full -O3.
+    cpp.opt_level_str("s");
+    c.opt_level(3);
     for build in [&mut cpp, &mut c] {
         build
-            .opt_level(3)
             .include(root)
             .define("NDEBUG", None)
             .define("RTC_DISABLE_LOGGING", None)
@@ -254,7 +239,8 @@ fn build_neteq(windows: bool) {
     }
     cpp.cpp(true).std("c++17");
     if windows {
-        cpp.flag_if_supported("/EHsc")
+        cpp.define("_HAS_EXCEPTIONS", "0")
+            .flag_if_supported("/EHs-c-")
             .flag_if_supported("/Zc:__cplusplus");
     }
     cpp.file("src/media/audio/neteq_bridge.cc");

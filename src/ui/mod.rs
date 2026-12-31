@@ -27,7 +27,7 @@ pub(crate) mod shutdown;
 pub(crate) mod relaunch;
 
 pub(crate) mod window_manager;
-mod windows;
+pub(crate) mod windows;
 
 mod app;
 pub(crate) mod branding;

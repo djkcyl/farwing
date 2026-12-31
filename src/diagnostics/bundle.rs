@@ -3,7 +3,7 @@ mod redact;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -12,7 +12,6 @@ use std::{
     },
     time::SystemTime,
 };
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 const CHUNK_BYTES: u64 = 4 * 1024 * 1024; // Working memory, not an inclusion limit.
 pub(crate) const ARCHIVE_LIMIT: u64 = 32 * 1024 * 1024;
@@ -156,40 +155,162 @@ fn plain(m: &fs::Metadata) -> bool {
 fn regular(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && plain(&m))
 }
-fn compressed_entry(name: &str, data: &[u8]) -> Result<Vec<u8>> {
-    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    zip.start_file(
-        name,
-        SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Zstd)
-            .compression_level(Some(3)),
-    )?;
-    zip.write_all(data)?;
-    Ok(zip.finish()?.into_inner())
+struct CompressedEntry {
+    name: Vec<u8>,
+    crc32: u32,
+    uncompressed_len: u32,
+    compressed: Vec<u8>,
 }
-struct Archive {
-    zip: ZipWriter<File>,
-    charged: u64,
+
+impl CompressedEntry {
+    fn archive_overhead(&self) -> u64 {
+        // Local header (30 + name) + data + central directory header (46 + name).
+        76 + (self.name.len() as u64) * 2 + self.compressed.len() as u64
+    }
+}
+
+fn compressed_entry(name: &str, data: &[u8]) -> Result<CompressedEntry> {
+    let uncompressed_len = u32::try_from(data.len()).context("诊断条目超过 ZIP 32 位长度限制")?;
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    let crc32 = crc.sum();
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data)?;
+    let compressed = encoder.finish()?;
+    ensure!(
+        u32::try_from(compressed.len()).is_ok(),
+        "诊断压缩条目超过 ZIP 32 位长度限制"
+    );
+    Ok(CompressedEntry {
+        name: name.as_bytes().to_vec(),
+        crc32,
+        uncompressed_len,
+        compressed,
+    })
+}
+
+fn dos_datetime_utc() -> (u16, u16) {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Utc::now();
+    let year = (now.year().clamp(1980, 2107) - 1980) as u16;
+    let date = (year << 9) | ((now.month() as u16) << 5) | (now.day() as u16);
+    let time =
+        ((now.hour() as u16) << 11) | ((now.minute() as u16) << 5) | ((now.second() as u16) / 2);
+    (time, date)
+}
+
+struct CentralRecord {
+    name: Vec<u8>,
+    crc32: u32,
+    compressed_len: u32,
+    uncompressed_len: u32,
+    local_offset: u32,
+}
+
+struct Archive<W: Write> {
+    writer: W,
+    written: u64,
+    central_bytes: u64,
+    records: Vec<CentralRecord>,
     limit: u64,
+    dos_time: u16,
+    dos_date: u16,
 }
-impl Archive {
-    fn append(&mut self, encoded: Vec<u8>, reserve: u64) -> Result<bool> {
-        // Sum of self-contained entries includes their central directories and end records;
-        // merged archive removes the redundant records, so this is a conservative exact-byte budget.
-        if self.charged + encoded.len() as u64 + reserve > self.limit {
+
+impl<W: Write> Archive<W> {
+    fn new(writer: W, limit: u64) -> Self {
+        let (dos_time, dos_date) = dos_datetime_utc();
+        Self {
+            writer,
+            written: 0,
+            central_bytes: 0,
+            records: Vec::new(),
+            limit,
+            dos_time,
+            dos_date,
+        }
+    }
+
+    fn append(&mut self, entry: CompressedEntry, reserve: u64) -> Result<bool> {
+        // Exact final archive size = local data + central directory + 22-byte EOCD.
+        const EOCD_LEN: u64 = 22;
+        if self.records.len() >= u16::MAX as usize
+            || self.written + self.central_bytes + EOCD_LEN + entry.archive_overhead() + reserve
+                > self.limit
+        {
             return Ok(false);
         }
-        self.charged += encoded.len() as u64;
-        self.zip
-            .merge_archive(zip::ZipArchive::new(std::io::Cursor::new(encoded))?)?;
+        let local_offset = u32::try_from(self.written).context("诊断包偏移超过 ZIP32 限制")?;
+        let name_len = u16::try_from(entry.name.len()).context("诊断条目名过长")?;
+        let compressed_len = entry.compressed.len() as u32;
+        // Local file header (PK\x03\x04): version 2.0, UTF-8 flag 0x0800, method 8 (Deflate).
+        let mut header = [0u8; 30];
+        header[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+        header[4..6].copy_from_slice(&20u16.to_le_bytes());
+        header[6..8].copy_from_slice(&0x0800u16.to_le_bytes());
+        header[8..10].copy_from_slice(&8u16.to_le_bytes());
+        header[10..12].copy_from_slice(&self.dos_time.to_le_bytes());
+        header[12..14].copy_from_slice(&self.dos_date.to_le_bytes());
+        header[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
+        header[18..22].copy_from_slice(&compressed_len.to_le_bytes());
+        header[22..26].copy_from_slice(&entry.uncompressed_len.to_le_bytes());
+        header[26..28].copy_from_slice(&name_len.to_le_bytes());
+        self.writer.write_all(&header)?;
+        self.writer.write_all(&entry.name)?;
+        self.writer.write_all(&entry.compressed)?;
+        self.written += 30 + entry.name.len() as u64 + entry.compressed.len() as u64;
+        self.central_bytes += 46 + entry.name.len() as u64;
+        self.records.push(CentralRecord {
+            name: entry.name,
+            crc32: entry.crc32,
+            compressed_len,
+            uncompressed_len: entry.uncompressed_len,
+            local_offset,
+        });
         Ok(true)
     }
+
     fn required(&mut self, name: &str, data: &[u8]) -> Result<()> {
         ensure!(
             self.append(compressed_entry(name, data)?, 0)?,
             "诊断元数据超过压缩包容量"
         );
         Ok(())
+    }
+
+    fn finish(mut self) -> Result<W> {
+        let central_offset =
+            u32::try_from(self.written).context("诊断包目录偏移超过 ZIP32 限制")?;
+        let central_size =
+            u32::try_from(self.central_bytes).context("诊断包目录大小超过 ZIP32 限制")?;
+        let count = u16::try_from(self.records.len()).context("诊断条目数量超过 ZIP32 限制")?;
+        for rec in &self.records {
+            let mut hdr = [0u8; 46];
+            hdr[0..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+            hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+            hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+            hdr[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+            hdr[10..12].copy_from_slice(&8u16.to_le_bytes());
+            hdr[12..14].copy_from_slice(&self.dos_time.to_le_bytes());
+            hdr[14..16].copy_from_slice(&self.dos_date.to_le_bytes());
+            hdr[16..20].copy_from_slice(&rec.crc32.to_le_bytes());
+            hdr[20..24].copy_from_slice(&rec.compressed_len.to_le_bytes());
+            hdr[24..28].copy_from_slice(&rec.uncompressed_len.to_le_bytes());
+            hdr[28..30].copy_from_slice(&(rec.name.len() as u16).to_le_bytes());
+            hdr[42..46].copy_from_slice(&rec.local_offset.to_le_bytes());
+            self.writer.write_all(&hdr)?;
+            self.writer.write_all(&rec.name)?;
+        }
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+        eocd[8..10].copy_from_slice(&count.to_le_bytes());
+        eocd[10..12].copy_from_slice(&count.to_le_bytes());
+        eocd[12..16].copy_from_slice(&central_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&central_offset.to_le_bytes());
+        self.writer.write_all(&eocd)?;
+        self.writer.flush()?;
+        Ok(self.writer)
     }
 }
 fn export(
@@ -339,13 +460,9 @@ fn export(
             }
         }
         let _partial = Partial(temporary.clone());
-        let mut archive = Archive {
-            zip: ZipWriter::new(file),
-            charged: 0,
-            limit: ARCHIVE_LIMIT,
-        };
+        let mut archive = Archive::new(file, ARCHIVE_LIMIT);
         archive.required("summary.json", &serde_json::to_vec_pretty(&input.summary)?)?;
-        archive.required("README.txt","本诊断包在日志所在设备生成，ZIP条目使用Zstandard（zstd）压缩，可用支持Zstandard ZIP的解压工具打开。\n日志按源文件编号与原始字节偏移分段，按段名从小到大拼接恢复顺序。最新日志优先，最终包不超过32MiB；没有压缩前总量、文件数或时间范围限制。\n不含配置文件、凭据、剪贴板、截图、壁纸或转储；脱敏与容量省略见manifest.json。分享前可自行查看。\n".as_bytes())?;
+        archive.required("README.txt","本诊断包在日志所在设备生成，ZIP条目使用标准 Deflate 压缩，可用系统自带解压工具直接打开。\n日志按源文件编号与原始字节偏移分段，按段名从小到大拼接恢复顺序。最新日志优先，最终包不超过32MiB；没有压缩前总量、文件数或时间范围限制。\n不含配置文件、凭据、剪贴板、截图、壁纸或转储；脱敏与容量省略见manifest.json。分享前可自行查看。\n".as_bytes())?;
         let mut logs = 0;
         let mut segments = Vec::new();
         let mut coverage = Vec::new();
@@ -446,8 +563,8 @@ fn export(
             completed: 0,
             total: 0,
         };
-        archive.required("manifest.json",&serde_json::to_vec_pretty(&json!({"created_utc":chrono::Utc::now().to_rfc3339(),"sources":coverage,"segments":segments,"warnings":warnings,"compression":"zstd","compressed_limit":ARCHIVE_LIMIT,"snapshot":"导出开始时的文件长度与界面状态；其他进程仍可能继续写入。","redaction":"脱敏别名仅本包关联；原始协议/认证与非结构化或超长内容不包含。"}))?)?;
-        let file = archive.zip.finish()?;
+        archive.required("manifest.json",&serde_json::to_vec_pretty(&json!({"created_utc":chrono::Utc::now().to_rfc3339(),"sources":coverage,"segments":segments,"warnings":warnings,"compression":"deflate","compressed_limit":ARCHIVE_LIMIT,"snapshot":"导出开始时的文件长度与界面状态；其他进程仍可能继续写入。","redaction":"脱敏别名仅本包关联；原始协议/认证与非结构化或超长内容不包含。"}))?)?;
+        let file = archive.finish()?;
         ensure!(
             file.metadata()?.len() <= ARCHIVE_LIMIT,
             "诊断包超过压缩后容量限制"
@@ -478,4 +595,60 @@ pub(crate) fn output_directory() -> Result<PathBuf> {
         .parent()
         .context("诊断输出目录无效")?
         .join("diagnostics"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_deflate_zip_roundtrip_and_budget() {
+        let mut archive = Archive::new(Vec::<u8>::new(), 4096);
+        archive.required("summary.json", br#"{"ok":true}"#).unwrap();
+        archive
+            .required(
+                "logs/0001/00000000000000000000.log",
+                "你好 OpenUUYC\n".as_bytes(),
+            )
+            .unwrap();
+        let big = compressed_entry("too_big.bin", &vec![0x5Au8; 4096]).unwrap();
+        assert!(archive.append(big, 4096).unwrap() == false);
+        let bytes = archive.finish().unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        let eocd = &bytes[bytes.len() - 22..];
+        assert_eq!(&eocd[0..4], b"PK\x05\x06");
+        let count = u16::from_le_bytes([eocd[8], eocd[9]]);
+        assert_eq!(count, 2);
+
+        // Verify local entries decompress bit-exact with matching CRC-32.
+        let mut pos = 0usize;
+        let expected = [
+            ("summary.json", br#"{"ok":true}"#.as_slice()),
+            (
+                "logs/0001/00000000000000000000.log",
+                "你好 OpenUUYC\n".as_bytes(),
+            ),
+        ];
+        for (exp_name, exp_data) in expected {
+            assert_eq!(&bytes[pos..pos + 4], b"PK\x03\x04");
+            let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+            let crc = u32::from_le_bytes(bytes[pos + 14..pos + 18].try_into().unwrap());
+            let clen = u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;
+            let ulen = u32::from_le_bytes(bytes[pos + 22..pos + 26].try_into().unwrap()) as usize;
+            let nlen = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+            let name = std::str::from_utf8(&bytes[pos + 30..pos + 30 + nlen]).unwrap();
+            assert_eq!(method, 8);
+            assert_eq!(name, exp_name);
+            let mut dec =
+                flate2::read::DeflateDecoder::new(&bytes[pos + 30 + nlen..pos + 30 + nlen + clen]);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out.len(), ulen);
+            assert_eq!(out.as_slice(), exp_data);
+            let mut check = flate2::Crc::new();
+            check.update(&out);
+            assert_eq!(check.sum(), crc);
+            pos += 30 + nlen + clen;
+        }
+    }
 }

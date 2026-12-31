@@ -143,6 +143,7 @@ impl Drop for ComGuard {
 }
 
 fn init_com_mta() -> ComGuard {
+    crate::platform::windows::pin_mta();
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     // S_OK (0) or S_FALSE (1) both require a matching CoUninitialize; RPC_E_CHANGED_MODE does not.
     ComGuard(hr.is_ok())

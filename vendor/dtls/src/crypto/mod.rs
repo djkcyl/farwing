@@ -10,9 +10,6 @@ pub mod padding;
 use std::convert::TryFrom;
 use std::sync::Arc;
 
-use der_parser::oid;
-use der_parser::oid::Oid;
-
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::danger::ClientCertVerifier;
@@ -293,9 +290,66 @@ pub(crate) fn generate_key_signature(
     Ok(signature)
 }
 
-// add OID_ED25519 which is not defined in x509_parser
-pub const OID_ED25519: Oid<'static> = oid!(1.3.101 .112);
-pub const OID_ECDSA: Oid<'static> = oid!(1.2.840 .10045 .2 .1);
+/// Minimal RFC 5280 ASN.1 DER reader that extracts the raw public key bytes from
+/// `Certificate.tbsCertificate.subjectPublicKeyInfo.subjectPublicKey` (BIT STRING),
+/// avoiding the 184 KB `x509-parser`/`der-parser`/`oid-registry`/`nom` dependency subtree.
+fn der_read_tlv(input: &[u8], expected_tag: Option<u8>) -> Result<(u8, &[u8], &[u8])> {
+    let &tag = input.first().ok_or(Error::ErrInvalidCertificate)?;
+    if let Some(want) = expected_tag {
+        if tag != want {
+            return Err(Error::ErrInvalidCertificate);
+        }
+    }
+    let &len_byte = input.get(1).ok_or(Error::ErrInvalidCertificate)?;
+    let (len, hdr_len) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), 2usize)
+    } else {
+        let num_bytes = usize::from(len_byte & 0x7F);
+        if num_bytes == 0 || num_bytes > 4 {
+            return Err(Error::ErrInvalidCertificate);
+        }
+        let len_slice = input
+            .get(2..2 + num_bytes)
+            .ok_or(Error::ErrInvalidCertificate)?;
+        let mut len = 0usize;
+        for &b in len_slice {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, 2 + num_bytes)
+    };
+    let end = hdr_len
+        .checked_add(len)
+        .ok_or(Error::ErrInvalidCertificate)?;
+    if end > input.len() {
+        return Err(Error::ErrInvalidCertificate);
+    }
+    Ok((tag, &input[hdr_len..end], &input[end..]))
+}
+
+pub(crate) fn extract_x509_spki_key(cert_der: &[u8]) -> Result<&[u8]> {
+    // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, ... }
+    let (_, cert_body, _) = der_read_tlv(cert_der, Some(0x30))?;
+    let (_, mut tbs, _) = der_read_tlv(cert_body, Some(0x30))?;
+    // Optional explicit [0] version (tag 0xA0).
+    if tbs.first() == Some(&0xA0) {
+        let (_, _, rest) = der_read_tlv(tbs, Some(0xA0))?;
+        tbs = rest;
+    }
+    // Skip: serialNumber, signature, issuer, validity, subject (5 elements).
+    for _ in 0..5 {
+        let (_, _, rest) = der_read_tlv(tbs, None)?;
+        tbs = rest;
+    }
+    // SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
+    let (_, spki, _) = der_read_tlv(tbs, Some(0x30))?;
+    let (_, _, rest) = der_read_tlv(spki, Some(0x30))?;
+    let (_, bit_string, _) = der_read_tlv(rest, Some(0x03))?;
+    // First byte of ASN.1 BIT STRING is number of unused bits in last octet (must be 0 for keys).
+    if bit_string.len() < 2 || bit_string[0] != 0 {
+        return Err(Error::ErrInvalidCertificate);
+    }
+    Ok(&bit_string[1..])
+}
 
 fn verify_signature(
     message: &[u8],
@@ -308,8 +362,7 @@ fn verify_signature(
         return Err(Error::ErrLengthMismatch);
     }
 
-    let (_, certificate) = x509_parser::parse_x509_certificate(&raw_certificates[0])
-        .map_err(|e| Error::Other(e.to_string()))?;
+    let spki_key = extract_x509_spki_key(&raw_certificates[0])?;
 
     let verify_alg: &dyn ring::signature::VerificationAlgorithm = match hash_algorithm.signature {
         SignatureAlgorithm::Ed25519 => &ring::signature::ED25519,
@@ -344,14 +397,7 @@ fn verify_signature(
 
     log::trace!("Picked an algorithm {verify_alg:?}");
 
-    let public_key = ring::signature::UnparsedPublicKey::new(
-        verify_alg,
-        certificate
-            .tbs_certificate
-            .subject_pki
-            .subject_public_key
-            .data,
-    );
+    let public_key = ring::signature::UnparsedPublicKey::new(verify_alg, spki_key);
 
     public_key
         .verify(message, remote_key_signature)

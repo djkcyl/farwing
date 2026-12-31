@@ -1782,12 +1782,15 @@ impl Rav1dRefmvsDSPContext {
             self.save_tmvs = save_tmvs::decl_fn!(fn dav1d_save_tmvs_avx2);
             self.splat_mv = splat_mv::decl_fn!(fn dav1d_splat_mv_avx2);
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
+            #[cfg(feature = "avx512")]
+            {
+                if !flags.contains(CpuFlags::AVX512ICL) {
+                    return self;
+                }
 
-            self.save_tmvs = save_tmvs::decl_fn!(fn dav1d_save_tmvs_avx512icl);
-            self.splat_mv = splat_mv::decl_fn!(fn dav1d_splat_mv_avx512icl);
+                self.save_tmvs = save_tmvs::decl_fn!(fn dav1d_save_tmvs_avx512icl);
+                self.splat_mv = splat_mv::decl_fn!(fn dav1d_splat_mv_avx512icl);
+            }
         }
 
         self

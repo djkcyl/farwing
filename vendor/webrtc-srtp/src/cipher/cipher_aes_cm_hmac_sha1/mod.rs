@@ -1,9 +1,8 @@
 use byteorder::{BigEndian, ByteOrder};
-use hmac::{Hmac, Mac};
-use sha1::Sha1;
+use ring::hmac;
 
 use super::{Cipher, Kdf};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::key_derivation::*;
 use crate::protection_profile::*;
 
@@ -19,16 +18,14 @@ pub(crate) use ctrcipher::CipherAesCmHmacSha1;
 #[cfg(feature = "openssl")]
 pub(crate) use opensslcipher::CipherAesCmHmacSha1;
 
-type HmacSha1 = Hmac<Sha1>;
-
 pub const CIPHER_AES_CM_HMAC_SHA1AUTH_TAG_LEN: usize = 10;
 
 pub(crate) struct CipherInner {
     profile: ProtectionProfile,
     srtp_session_salt: Vec<u8>,
-    srtp_session_auth: HmacSha1,
+    srtp_session_auth: hmac::Key,
     srtcp_session_salt: Vec<u8>,
-    srtcp_session_auth: HmacSha1,
+    srtcp_session_auth: hmac::Key,
 }
 
 impl CipherInner {
@@ -69,10 +66,10 @@ impl CipherInner {
             auth_key_len,
         )?;
 
-        let srtp_session_auth = HmacSha1::new_from_slice(&srtp_session_auth_tag)
-            .map_err(|e| Error::Other(e.to_string()))?;
-        let srtcp_session_auth = HmacSha1::new_from_slice(&srtcp_session_auth_tag)
-            .map_err(|e| Error::Other(e.to_string()))?;
+        let srtp_session_auth =
+            hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &srtp_session_auth_tag);
+        let srtcp_session_auth =
+            hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &srtcp_session_auth_tag);
 
         Ok(Self {
             profile,
@@ -84,47 +81,19 @@ impl CipherInner {
     }
 
     /// https://tools.ietf.org/html/rfc3711#section-4.2
-    /// In the case of SRTP, M SHALL consist of the Authenticated
-    /// Portion of the packet (as specified in Figure 1) concatenated with
-    /// the roc, M = Authenticated Portion || roc;
-    ///
-    /// The pre-defined authentication transform for SRTP is HMAC-SHA1
-    /// [RFC2104].  With HMAC-SHA1, the SRTP_PREFIX_LENGTH (Figure 3) SHALL
-    /// be 0.  For SRTP (respectively SRTCP), the HMAC SHALL be applied to
-    /// the session authentication key and M as specified above, i.e.,
-    /// HMAC(k_a, M).  The HMAC output SHALL then be truncated to the n_tag
-    /// left-most bits.
-    /// - Authenticated portion of the packet is everything BEFORE MKI
-    /// - k_a is the session message authentication key
-    /// - n_tag is the bit-length of the output authentication tag
     fn generate_srtp_auth_tag(&self, buf: &[u8], roc: u32) -> [u8; 20] {
-        let mut signer = self.srtp_session_auth.clone();
-
-        signer.update(buf);
-
+        let mut ctx = hmac::Context::with_key(&self.srtp_session_auth);
+        ctx.update(buf);
         // For SRTP only, we need to hash the rollover counter as well.
-        signer.update(&roc.to_be_bytes());
-
-        signer.finalize().into_bytes().into()
+        ctx.update(&roc.to_be_bytes());
+        let tag = ctx.sign();
+        tag.as_ref().try_into().expect("HMAC-SHA1 tag is 20 bytes")
     }
 
     /// https://tools.ietf.org/html/rfc3711#section-4.2
-    ///
-    /// The pre-defined authentication transform for SRTP is HMAC-SHA1
-    /// [RFC2104].  With HMAC-SHA1, the SRTP_PREFIX_LENGTH (Figure 3) SHALL
-    /// be 0.  For SRTP (respectively SRTCP), the HMAC SHALL be applied to
-    /// the session authentication key and M as specified above, i.e.,
-    /// HMAC(k_a, M).  The HMAC output SHALL then be truncated to the n_tag
-    /// left-most bits.
-    /// - Authenticated portion of the packet is everything BEFORE MKI
-    /// - k_a is the session message authentication key
-    /// - n_tag is the bit-length of the output authentication tag
     fn generate_srtcp_auth_tag(&self, buf: &[u8]) -> [u8; 20] {
-        let mut signer = self.srtcp_session_auth.clone();
-
-        signer.update(buf);
-
-        signer.finalize().into_bytes().into()
+        let tag = hmac::sign(&self.srtcp_session_auth, buf);
+        tag.as_ref().try_into().expect("HMAC-SHA1 tag is 20 bytes")
     }
 
     fn get_rtcp_index(&self, input: &[u8]) -> usize {

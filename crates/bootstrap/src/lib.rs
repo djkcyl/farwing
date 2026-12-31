@@ -1,7 +1,5 @@
 //! One native executable identity behind the optional compressed distribution.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
     fs::{MetadataExt, OpenOptionsExt},
@@ -14,11 +12,15 @@ use std::{
 };
 
 mod cache;
+mod json;
+#[cfg(feature = "collect")]
 mod references;
 pub mod release;
 #[cfg(feature = "extract")]
 pub use cache::extract;
-pub use cache::{Runtime, collect};
+#[cfg(feature = "collect")]
+pub use cache::collect;
+pub use cache::Runtime;
 
 pub const READY_ENV: &str = "OPENUUYC_BOOT_READY";
 pub const ORIGIN_ENV: &str = "OPENUUYC_BOOT_ORIGIN";
@@ -26,8 +28,7 @@ pub const IMAGE: &str = "OpenUUYC.exe";
 const RECORD: &str = "manifest.json";
 const MAX_IMAGE: u64 = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub schema: u32,
     pub version: String,
@@ -68,31 +69,23 @@ fn same_directory(a: &Path, b: &Path) -> bool {
                 .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
         })
 }
-/// Hardware-accelerated SHA-256 using Windows CNG (`bcrypt.dll`, uses SHA-NI / AVX2),
-/// falling back to software `sha2` if CNG is unavailable.
-pub struct FastSha256(FastSha256Inner);
-
-enum FastSha256Inner {
-    Cng {
-        alg: windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE,
-        hash: windows::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE,
-    },
-    Soft(Sha256),
+/// Hardware-accelerated SHA-256 using Windows CNG (`bcrypt.dll`, uses SHA-NI / AVX2).
+pub struct FastSha256 {
+    alg: windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE,
+    hash: windows::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE,
 }
 
 impl Drop for FastSha256 {
     fn drop(&mut self) {
-        if let FastSha256Inner::Cng { alg, hash } = &self.0 {
-            unsafe {
-                let _ = windows::Win32::Security::Cryptography::BCryptDestroyHash(*hash);
-                let _ = windows::Win32::Security::Cryptography::BCryptCloseAlgorithmProvider(*alg, 0);
-            }
+        unsafe {
+            let _ = windows::Win32::Security::Cryptography::BCryptDestroyHash(self.hash);
+            let _ = windows::Win32::Security::Cryptography::BCryptCloseAlgorithmProvider(self.alg, 0);
         }
     }
 }
 
 impl FastSha256 {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self> {
         use windows::Win32::Security::Cryptography::{
             BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
             BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptCreateHash,
@@ -100,59 +93,62 @@ impl FastSha256 {
         };
         unsafe {
             let mut alg = BCRYPT_ALG_HANDLE::default();
-            if BCryptOpenAlgorithmProvider(
+            BCryptOpenAlgorithmProvider(
                 &mut alg,
                 BCRYPT_SHA256_ALGORITHM,
                 None,
                 BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
             )
-            .is_ok()
-            {
-                let mut hash = BCRYPT_HASH_HANDLE::default();
-                if BCryptCreateHash(alg, &mut hash, None, None, 0).is_ok() {
-                    return Self(FastSha256Inner::Cng { alg, hash });
-                }
+            .ok()
+            .context("打开 Windows CNG SHA-256 提供程序失败")?;
+            let mut hash = BCRYPT_HASH_HANDLE::default();
+            if let Err(err) = BCryptCreateHash(alg, &mut hash, None, None, 0).ok() {
                 let _ = BCryptCloseAlgorithmProvider(alg, 0);
+                return Err(err).context("创建 Windows CNG SHA-256 上下文失败");
             }
+            Ok(Self { alg, hash })
         }
-        Self(FastSha256Inner::Soft(Sha256::new()))
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        match &mut self.0 {
-            FastSha256Inner::Cng { hash, .. } => {
-                // CNG takes u32 chunk lengths; split only for >4 GiB slices.
-                for chunk in bytes.chunks(u32::MAX as usize) {
-                    let status = unsafe {
-                        windows::Win32::Security::Cryptography::BCryptHashData(*hash, chunk, 0)
-                    };
-                    debug_assert!(status.is_ok(), "BCryptHashData failed");
-                }
-            }
-            FastSha256Inner::Soft(soft) => soft.update(bytes),
+        // CNG takes u32 chunk lengths; split only for >4 GiB slices.
+        for chunk in bytes.chunks(u32::MAX as usize) {
+            let status = unsafe {
+                windows::Win32::Security::Cryptography::BCryptHashData(self.hash, chunk, 0)
+            };
+            debug_assert!(status.is_ok(), "BCryptHashData failed");
         }
     }
 
     pub fn finalize(self) -> Result<[u8; 32]> {
-        match &self.0 {
-            FastSha256Inner::Cng { hash, .. } => {
-                let mut out = [0u8; 32];
-                let status = unsafe {
-                    windows::Win32::Security::Cryptography::BCryptFinishHash(*hash, &mut out, 0)
-                };
-                ensure!(status.is_ok(), "SHA-256 计算失败");
-                Ok(out)
-            }
-            FastSha256Inner::Soft(soft) => Ok(soft.clone().finalize().into()),
-        }
+        let mut out = [0u8; 32];
+        let status = unsafe {
+            windows::Win32::Security::Cryptography::BCryptFinishHash(self.hash, &mut out, 0)
+        };
+        ensure!(status.is_ok(), "SHA-256 计算失败");
+        Ok(out)
     }
 }
 
+/// Generates 128 bits of CSPRNG entropy encoded as 32 lowercase hex characters via Windows CNG.
+pub fn random_hex_16() -> Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0u8; 16];
+    unsafe {
+        BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            .ok()
+            .context("生成随机数失败")?;
+    }
+    Ok(release::encode_hex(&bytes))
+}
+
 pub fn hash(mut file: &File) -> Result<String> {
-    let mut digest = FastSha256::new();
+    let mut digest = FastSha256::new()?;
     let mut bytes = [0u8; 262_144];
     loop {
         let n = file.read(&mut bytes)?;
@@ -210,20 +206,19 @@ fn directory(path: &Path) -> Result<File> {
     );
     Ok(f)
 }
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+fn read_record_bytes(path: &Path) -> Result<Vec<u8>> {
     no_reparse(path)?;
     let mut f = OpenOptions::new().read(true).share_mode(1).open(path)?;
     ensure!(f.metadata()?.len() <= 16384, "运行记录过大");
     let mut bytes = Vec::new();
     Read::by_ref(&mut f).take(16385).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 16384, "运行记录过大");
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn write_record_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = path.with_extension("partial");
     no_reparse(path)?;
     no_reparse(&temporary)?;
-    let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= 16384, "运行记录过大");
     if temporary.exists() {
         std::fs::remove_file(&temporary)?;
@@ -233,7 +228,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         .create_new(true)
         .share_mode(0)
         .open(&temporary)?;
-    f.write_all(&bytes)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     replace(&temporary, path)

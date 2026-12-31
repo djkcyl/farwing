@@ -1,6 +1,6 @@
 [package]
 name = "openuuyc"
-version = "1.0.2-beta.24"
+version = "1.0.2-beta.25"
 edition = "2024"
 description = "Third-party Rust client for UU Remote protocol interoperability"
 license-file = "LICENSE"
@@ -84,9 +84,7 @@ futures-util = "0.3.34"
 goog_cc = { path = "vendor/goog_cc" }
 # NVENC hardware encoding for the host role (driver library loaded at run time).
 openuuyc-nvenc-sys = { path = "vendor/nvenc-sys" }
-hmac = "0.12.1"
 hyper = { version = "1.11.1", default-features = false, features = ["server", "http1"] }
-image = { version = "0.25.10", default-features = false }
 kcp = { path = "vendor/kcp" }
 opusic-c = "1.6.1"
 qrcode = { version = "0.14.1", default-features = false }
@@ -109,17 +107,12 @@ tracing-appender = "0.2.4"
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["std", "fmt", "registry", "tracing-log"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4", "v5"] }
-vt100 = "0.18.1"
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
-yuv = "0.8.17"
-object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
 openuuyc-plugin-api = { path = "plugins/sdk" }
 libloading = "0.8.9"
 openuuyc-codec = { path = "crates/codec" }
-egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
-zip = { version = "8.6.0", default-features = false, features = ["zstd"] }
 zstd = { version = "0.13.3", default-features = false }
 regex-lite = "0.1.9"
 mimalloc = { version = "0.1.52", default-features = false }
@@ -131,12 +124,11 @@ mimalloc = { version = "0.1.52", default-features = false }
 [build-dependencies]
 cc = "1.2"
 embed-resource = "3.0.11"
-epaint_default_fonts = "=0.36.1"
 sha2 = "0.10.9"
 zstd = { version = "0.13.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-openuuyc-bootstrap = { path = "crates/bootstrap", features = ["extract", "signing"] }
+openuuyc-bootstrap = { path = "crates/bootstrap", features = ["collect", "extract", "signing"] }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
 windows-collections = "0.3.2"
@@ -145,6 +137,7 @@ openuuyc-amf-sys = { path = "vendor/amf-sys" }
 openuuyc-vpl-sys = { path = "vendor/vpl-sys" }
 openuuyc-vcam-protocol = { path = "crates/vcam-protocol" }
 egui-directx11 = { path = "vendor/egui-directx11" }
+egui-winit = { version = "0.36.1", default-features = false }
 windows = { version = "0.62.2", default-features = false, features = [
     "Devices_Display",
     "Devices_Display_Core",
@@ -224,8 +217,9 @@ windows = { version = "0.62.2", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Windows uses native Credential Manager and WIC; Linux keeps keyring + image codecs.
+# Windows uses native Credential Manager and WIC; Linux keeps keyring + image codecs + yuv.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
+yuv = "0.8.17"
 keyring = "4.1.6"
 keyring-core = "=1.0.0"
 rustls-native-certs = "0.8.4"
@@ -292,6 +286,7 @@ dtls = { path = "vendor/dtls" }
 interceptor = { path = "vendor/interceptor" }
 rtcp = { path = "vendor/rtcp" }
 turn = { path = "vendor/turn" }
+vello_cpu = { path = "vendor/vello_cpu" }
 webrtc-ice = { path = "vendor/webrtc-ice" }
 webrtc-sctp = { path = "vendor/webrtc-sctp" }
 webrtc-srtp = { path = "vendor/webrtc-srtp" }
@@ -326,10 +321,6 @@ opt-level = 3
 
 [profile.release.package.openuuyc-h265-syntax]
 opt-level = 3
-
-[profile.release.package.yuv]
-opt-level = 3
-codegen-units = 16
 
 [profile.release.package.opusic-c]
 opt-level = 3
@@ -366,22 +357,6 @@ opt-level = 3
 
 [profile.release.package.flate2]
 opt-level = 3
-
-# vello_cpu uses fearless_simd multi-dispatch; opt-level = "z" inhibits dead
-# branch folding and bloats vello_cpu/fearless_simd! Keep all three at level 3.
-[profile.release.package.vello_cpu]
-opt-level = 3
-
-[profile.release.package.vello_common]
-opt-level = 3
-
-[profile.release.package.fearless_simd]
-opt-level = 3
-
-[profile.dev.package.yuv]
-opt-level = 3
-debug-assertions = false
-overflow-checks = false
 
 [profile.dev.package.openuuyc-h264]
 opt-level = 3

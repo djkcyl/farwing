@@ -91,10 +91,7 @@ version = "0.9.1"
 
 [dependencies.rcgen]
 version = "0.13"
-features = [
-    "pem",
-    "x509-parser",
-]
+features = ["pem"]
 
 [dependencies.ring]
 version = "0.17.14"

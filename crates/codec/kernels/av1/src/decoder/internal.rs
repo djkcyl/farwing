@@ -20,7 +20,9 @@ use crate::decoder::disjoint_mut::{
 };
 use crate::decoder::env::BlockContext;
 use crate::decoder::error::Rav1dError;
-use crate::decoder::include::common::bitdepth::{BitDepth, BitDepth16, BitDepth8, BPC};
+#[cfg(feature = "bitdepth_16")]
+use crate::decoder::include::common::bitdepth::BitDepth16;
+use crate::decoder::include::common::bitdepth::{BitDepth, BitDepth8, BPC};
 use crate::decoder::include::dav1d::common::Rav1dDataProps;
 use crate::decoder::include::dav1d::data::Rav1dData;
 use crate::decoder::include::dav1d::dav1d::{
@@ -128,12 +130,14 @@ impl Rav1dBitDepthDSPContext {
 
     pub fn get(bpc: u8) -> Option<&'static Self> {
         static BPC8: OnceLock<Rav1dBitDepthDSPContext> = OnceLock::new();
+        #[cfg(feature = "bitdepth_16")]
         static BPC10: OnceLock<Rav1dBitDepthDSPContext> = OnceLock::new();
         Some(match bpc {
             8 => BPC8.get_or_init(|| {
                 let flags = rav1d_get_cpu_flags();
                 Self::new::<BitDepth8>(flags, bpc)
             }),
+            #[cfg(feature = "bitdepth_16")]
             10 => BPC10.get_or_init(|| {
                 let flags = rav1d_get_cpu_flags();
                 Self::new::<BitDepth16>(flags, bpc)
@@ -426,10 +430,14 @@ impl Rav1dFrameContextBdFn {
 
     pub const fn get(bpc: BPC) -> &'static Self {
         const BPC8: Rav1dFrameContextBdFn = Rav1dFrameContextBdFn::new::<BitDepth8>();
+        #[cfg(feature = "bitdepth_16")]
         const BPC16: Rav1dFrameContextBdFn = Rav1dFrameContextBdFn::new::<BitDepth16>();
         match bpc {
             BPC::BPC8 => &BPC8,
+            #[cfg(feature = "bitdepth_16")]
             BPC::BPC16 => &BPC16,
+            #[cfg(not(feature = "bitdepth_16"))]
+            BPC::BPC16 => unreachable!(),
         }
     }
 }
