@@ -8,7 +8,7 @@ use crate::features::stream_control::{
 };
 use crate::i18n::t;
 use crate::ui::controls::{ViewerCaptionIcon as Icon, viewer_caption_button as button};
-use crate::ui::{branding, controls, theme};
+use crate::ui::{branding, controls, remote_input, theme};
 use anyhow::Result;
 use egui::{
     Align, Event, Layout, MouseWheelUnit, PointerButton, Rect, RichText, Sense,
@@ -455,7 +455,7 @@ struct Pane {
     fullscreen: FullscreenChrome,
     annotation: AnnotationUi,
     control: StreamControlHandle,
-    remote_input_region: Arc<Mutex<Option<egui_winit::RemoteInputRegion>>>,
+    remote_input_region: Arc<Mutex<Option<remote_input::RemoteInputRegion>>>,
     annotating: bool,
     presence: participants::Presence,
     modifiers: [bool; 3],
@@ -482,7 +482,7 @@ impl Pane {
             error: None,
             closed: false,
             control: control.clone(),
-            remote_input_region: egui_winit::remote_input_region(ctx, viewport),
+            remote_input_region: remote_input::remote_input_region(ctx, viewport),
             menu: Default::default(),
             fullscreen: FullscreenChrome::default(),
             annotation: AnnotationUi::new(control, owner),
@@ -972,7 +972,7 @@ impl Pane {
             mouse.fail(error.to_string());
         }
         let rect = rect.filter(|_| mouse.mode() != MouseMode::View);
-        *mutex_lock(&self.remote_input_region) = rect.map(|rect| egui_winit::RemoteInputRegion {
+        *mutex_lock(&self.remote_input_region) = rect.map(|rect| remote_input::RemoteInputRegion {
             rect,
             intercept_shortcuts: intercept_shortcuts && mouse.keyboard_supported(),
         });

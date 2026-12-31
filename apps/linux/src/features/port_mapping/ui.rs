@@ -1,13 +1,13 @@
 use super::window;
 use crate::account::{api::DeviceInfo, client::AuthenticatedClient};
 use crate::media::ConnectionMediaOptions;
-use crate::ui::controls;
+use crate::ui::show_tool;
 use anyhow::Result;
 use std::sync::Arc;
 
 pub(crate) struct PortWindow {
     id: egui::ViewportId,
-    content: window::PortWindow,
+    content: Arc<egui::mutex::Mutex<Option<window::PortWindow>>>,
 }
 
 impl PortWindow {
@@ -19,7 +19,9 @@ impl PortWindow {
         crate::account::api::validate_device_id(&device.device_id)?;
         Ok(Self {
             id: egui::ViewportId::from_hash_of(("ports", client.device_id(), &device.device_id)),
-            content: window::PortWindow::new(client, device, options),
+            content: Arc::new(egui::mutex::Mutex::new(Some(window::PortWindow::new(
+                client, device, options,
+            )))),
         })
     }
 
@@ -27,24 +29,13 @@ impl PortWindow {
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Focus);
     }
 
-    pub(crate) fn show(&mut self, ctx: &egui::Context) -> bool {
-        if !self.content.client.is_active() {
-            return false;
-        }
-        let viewport = window::viewport(&self.content.alias);
-        let open = ctx.show_viewport_immediate(self.id, viewport, |ui, class| {
-            if class == egui::ViewportClass::EmbeddedWindow
-                || ui.input(|i| i.viewport().close_requested())
-            {
-                return false;
-            }
-            self.content.draw(ui);
-            controls::show_notices(ui.ctx());
-            true
-        });
-        if !open {
-            ctx.request_repaint();
-        }
-        open
+    pub(crate) fn show(&self, ctx: &egui::Context) -> bool {
+        show_tool(
+            ctx,
+            self.id,
+            &self.content,
+            |w| w.client.is_active().then(|| window::viewport(&w.alias)),
+            window::PortWindow::draw,
+        )
     }
 }
