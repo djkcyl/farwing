@@ -49,7 +49,7 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
     pub(in crate::application::viewer) stream_control_ui: StreamControlUi,
     pub(in crate::application::viewer) plugin_menu_open: bool,
     pub(in crate::application::viewer) display_transition_visible: bool,
-    room_notices: crate::application::viewer::room_notices::RoomNotices,
+    room_notices: crate::desktop::viewer::room_notices::RoomNotices,
     pub(in crate::application::viewer) bound_screen: u64,
     pub(in crate::application::viewer) shutdown: Arc<AtomicBool>,
     pub(in crate::application::viewer) fatal_error: Arc<Mutex<Option<String>>>,
@@ -90,6 +90,7 @@ impl ThreadedWindowsApp {
         )?);
         self.annotation.bind(&session.stream_control);
         self.stream_control_ui.reset_for_screen();
+        self.room_notices.reset_picture();
         self.mouse.release(window);
         self.mouse = crate::application::viewer::windows_mouse::WindowMouse::new(
             window,
@@ -177,7 +178,7 @@ impl ThreadedWindowsApp {
             stream_control_ui: StreamControlUi::default(),
             plugin_menu_open: false,
             display_transition_visible: false,
-            room_notices: Default::default(),
+            room_notices: crate::desktop::viewer::room_notices::RoomNotices::new(None),
             bound_screen: session.screen_binding(),
             shutdown,
             fatal_error,

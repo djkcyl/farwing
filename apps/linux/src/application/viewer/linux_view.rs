@@ -25,6 +25,8 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::desktop::viewer::room_notices::RoomNotices;
+
 pub(crate) enum Playback {
     Video(Box<Screens>),
     Audio(AudioView),
@@ -458,6 +460,7 @@ struct Pane {
     input_rect: Option<Rect>,
     annotating: bool,
     presence: participants::Presence,
+    room_notices: RoomNotices,
     mini: Option<NormalWindow>,
     cursor: Option<(Arc<CursorImage>, Option<egui::TextureHandle>)>,
     _repaint: Arc<dyn Fn() + Send + Sync>,
@@ -487,6 +490,7 @@ impl Pane {
             annotation: AnnotationUi::new(control, owner),
             annotating: false,
             presence: participants::Presence::new(control, ctx),
+            room_notices: RoomNotices::new(Some(egui::LayerId::background())),
             mini: None,
             cursor: None,
             _repaint: control
@@ -541,10 +545,19 @@ impl Pane {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::BLACK))
             .show(root, |ui| {
-                if let Some(picture) = &mut self.picture
-                    && let Err(error) = picture.paint(ui, &self.control, self.screen)
-                {
-                    self.error = Some(format!("{error:#}"));
+                if let Some(picture) = &mut self.picture {
+                    match picture.paint(ui, &self.control, self.screen) {
+                        Ok(Some(_)) => {
+                            self.room_notices.show(
+                                &ctx,
+                                &self.control,
+                                &picture.decoder.performance,
+                                ui.max_rect(),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.error = Some(format!("{error:#}")),
+                    }
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(theme::RED, error);
@@ -605,6 +618,7 @@ impl Pane {
             task.abort();
         }
         self.picture = None;
+        self.room_notices.reset_picture();
     }
 
     fn load(
@@ -875,17 +889,11 @@ impl Pane {
                 .map(|e| format!("{e:#}"));
         }
 
-        if let Some((_, message, _)) = &state.remote_notice {
-            egui::Panel::top("viewer-remote-notice")
-                .frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(8))
-                .show(root, |ui| {
-                    ui.label(message);
-                });
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::BLACK))
             .show(root, |ui| {
                 let mut blocked = true;
+                let mut hint_top = ui.max_rect().top();
                 let rect = if let Some(picture) = &mut self.picture {
                     blocked = control.display_input_blocked(picture.decoder.track, picture.binding);
                     let rect = picture
@@ -894,18 +902,22 @@ impl Pane {
                             self.error = Some(format!("{error:#}"));
                             None
                         });
-                    if let Some(rect) = rect
-                        && !camera
-                    {
-                        hud::show_performance_overlay(
-                            &ctx,
-                            &picture.decoder.performance,
-                            &control.audio(),
-                            options.performance_mode,
-                            options.performance_always_visible,
-                            rect,
-                            "linux-performance",
-                        );
+                    if let Some(rect) = rect {
+                        let performance = &picture.decoder.performance;
+                        hint_top = self
+                            .room_notices
+                            .show(&ctx, control, performance, ui.max_rect());
+                        if !camera {
+                            hud::show_performance_overlay(
+                                &ctx,
+                                performance,
+                                &control.audio(),
+                                options.performance_mode,
+                                options.performance_always_visible,
+                                rect,
+                                "linux-performance",
+                            );
+                        }
                     }
                     rect
                 } else if self.error.is_none() {
@@ -943,8 +955,9 @@ impl Pane {
                         rect,
                         focused && !blocked && !overlay,
                     );
-                    if let Some(rect) = rect {
+                    if let Some(mut rect) = rect {
                         participants::paint_pointers(&ctx, control, self.screen, rect);
+                        rect.min.y = rect.top().max(hint_top);
                         participants::paint_turn_hint(&ctx, control, rect);
                     }
                 }
@@ -1163,6 +1176,89 @@ fn remote_typing_does_not_activate_caption() {
     assert!(!frame(Key::Tab, false));
     assert!(frame(Key::Enter, false));
     assert!(!frame(Key::Space, true));
+}
+
+#[tokio::test]
+async fn room_changes_follow_the_pane_across_screen_switches() {
+    use crate::diagnostics::performance::PerformanceMonitor;
+    use crate::features::stream_control::NativeEndpoints;
+    use crate::features::stream_control::wire::{self, MediaForward, SessionBody};
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+    use crate::protocol::participants::{Participant, Participants, encode_participants};
+    use crate::protocol::peer;
+
+    let performance = PerformanceMonitor::new("");
+    let (control, _outgoing, _echo) = StreamControlHandle::new(
+        ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap(),
+        performance.clone(),
+        NativeEndpoints::native(),
+        peer::hello(&[]),
+    );
+    let ctx = egui::Context::default();
+    let mut pane = Pane::new(&control, &ctx, ViewportId::ROOT, 1);
+    let draw = |pane: &mut Pane| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            pane.room_notices
+                .show(&ctx, &control, &performance, ui.max_rect());
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut list = Participants {
+        participants: vec![Participant {
+            id: 1,
+            you: true,
+            ..Default::default()
+        }],
+        controlling: 0,
+    };
+    let receive = |frame: Vec<u8>| control.handle_protocol_message(&frame).unwrap();
+    receive(encode_participants(&list));
+    assert!(draw(&mut pane).is_empty());
+    list.participants.push(Participant {
+        id: 2,
+        nickname: "Sam".into(),
+        control: true,
+        ..Default::default()
+    });
+    list.controlling = 2;
+    receive(encode_participants(&list));
+    let viewer = &t().viewer;
+    let changes = [
+        (viewer.room_joined)("Sam"),
+        (viewer.room_control_taken)("Sam"),
+    ];
+    assert_eq!(draw(&mut pane), changes);
+    pane.select(2);
+    receive(encode_participants(&list));
+    assert_eq!(draw(&mut pane), changes);
+    let mut second = Pane::new(&control, &ctx, ViewportId::from_hash_of("other"), 1);
+    assert!(draw(&mut second).is_empty());
+
+    list.participants.pop();
+    list.controlling = 0;
+    receive(encode_participants(&list));
+    receive(wire::push(SessionBody::Forward(MediaForward {
+        room: "shared".into(),
+        mode: "e2ee".into(),
+        ..Default::default()
+    })));
+    let left = (viewer.room_left)("Sam");
+    let route = viewer.participants_forwarded_e2ee.to_owned();
+    assert_eq!(
+        draw(&mut pane),
+        [changes[1].clone(), left.clone(), route.clone()]
+    );
+    assert_eq!(draw(&mut second), [left, route]);
 }
 
 #[tokio::test]

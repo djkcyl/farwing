@@ -9,6 +9,7 @@ pub(crate) mod participants;
 mod performance_alerts;
 mod performance_panel;
 pub(crate) mod present_queue;
+pub(crate) mod room_notices;
 pub(crate) mod stream_menu;
 
 use frames::{DecodedVideoFrame, FrameQueue, mutex_lock};
