@@ -559,7 +559,7 @@ mod tests {
         s.remote.path = r"C:\Inbox".into();
         let mut policy = 3;
         let mut dialog = None;
-        let _ = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             let files = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
             if !files.is_empty() {
                 assert!(dialog.is_none());
@@ -570,6 +570,7 @@ mod tests {
                 (false, false)
             );
         });
+        output.textures_delta.clear();
         let Some(Dialog::Transfer(records)) = dialog else {
             panic!("missing transfer prompt")
         };
