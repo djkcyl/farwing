@@ -44,6 +44,11 @@ use winit::{
     window::Window,
 };
 use x11_dl::xlib;
+use x11rb::{
+    connection::Connection as _,
+    protocol::xproto::{ConnectionExt as _, GrabMode, GrabStatus},
+    rust_connection::RustConnection,
+};
 
 #[derive(Clone, Copy)]
 struct Picture {
@@ -450,6 +455,21 @@ impl Capture {
     pub(crate) fn dispatch_wayland(&mut self, window: &Window) {
         if let Some((state, queue)) = &mut self.wayland {
             let was = state.lock.as_ref().and_then(|lock| lock.confirmed);
+            for seat in &mut state.seats {
+                if let Some(conn) = &seat.xwayland {
+                    loop {
+                        match conn.poll_for_event() {
+                            Ok(Some(_)) => continue,
+                            Ok(None) => break,
+                            Err(error) => {
+                                tracing::warn!(%error, "XWayland shortcut capture lost");
+                                seat.xwayland = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if let Err(error) = queue.dispatch_pending(state) {
                 tracing::warn!(%error, "Wayland input dispatch failed");
                 self.release(window);
@@ -562,6 +582,7 @@ struct Seat {
     seat: WlSeat,
     has_pointer: bool,
     inhibitor: Option<Inhibitor>,
+    xwayland: Option<RustConnection>,
 }
 
 impl Wayland {
@@ -574,6 +595,7 @@ impl Wayland {
                     manager.inhibit_shortcuts(&self.surface, &seat.seat, qh, ())
                 });
             } else if let Some(inhibitor) = seat.inhibitor.take() {
+                seat.xwayland = None;
                 inhibitor.destroy();
             }
         }
@@ -639,6 +661,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
                     seat: registry.bind(name, version.min(5), qh, ()),
                     has_pointer: false,
                     inhibitor: None,
+                    xwayland: None,
                 });
             }
             wl_registry::Event::GlobalRemove { name } => {
@@ -674,16 +697,64 @@ impl Dispatch<WlSeat, ()> for Wayland {
         }
     }
 }
+
+// KWin can forward a second copy of modified keys to XWayland even while
+// Wayland shortcuts are inhibited. Keep that copy away from passive X grabs.
+// Closing this dedicated connection releases the grab; winit owns the real keys.
+fn grab_xwayland() -> anyhow::Result<Option<RustConnection>> {
+    let Some(display) = std::env::var_os("DISPLAY") else {
+        return Ok(None);
+    };
+    if !display.as_encoded_bytes().starts_with(b":") {
+        return Ok(None);
+    }
+    let (conn, screen) = x11rb::connect(None)?;
+    if !conn.query_extension(b"XWAYLAND")?.reply()?.present {
+        return Ok(None);
+    }
+    let root = conn.setup().roots[screen].root;
+    let status = conn
+        .grab_keyboard(
+            false,
+            root,
+            x11rb::CURRENT_TIME,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )?
+        .reply()?
+        .status;
+    anyhow::ensure!(
+        status == GrabStatus::SUCCESS,
+        "XGrabKeyboard returned {status:?}"
+    );
+    Ok(Some(conn))
+}
+
 impl Dispatch<Inhibitor, ()> for Wayland {
     fn event(
-        _: &mut Self,
-        _: &Inhibitor,
+        state: &mut Self,
+        inhibitor: &Inhibitor,
         event: inhibitor::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         tracing::debug!(?event, "Wayland shortcut inhibitor");
+        let Some(seat) = state
+            .seats
+            .iter_mut()
+            .find(|s| s.inhibitor.as_ref() == Some(inhibitor))
+        else {
+            return;
+        };
+        match event {
+            inhibitor::Event::Active if seat.xwayland.is_none() => match grab_xwayland() {
+                Ok(conn) => seat.xwayland = conn,
+                Err(error) => tracing::warn!(%error, "cannot capture XWayland shortcuts"),
+            },
+            inhibitor::Event::Inactive => seat.xwayland = None,
+            _ => {}
+        }
     }
 }
 
