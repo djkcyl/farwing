@@ -1,5 +1,5 @@
 //! Shared bundle limits and progress labels for local exports and remote downloads.
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "controller"))]
 pub mod export;
 
 pub const ARCHIVE_LIMIT: u64 = 32 * 1024 * 1024;

@@ -122,10 +122,11 @@ Source: https://github.com/gimli-rs/object
 The complete Hack, Ubuntu-Light, NotoEmoji-Regular and emoji-icon-font
 fonts from epaint_default_fonts 0.36.1 are embedded with lossless compression.
 Their original font licenses and attributions are in assets/fonts/LICENSE.
-Diagnostic archives use zip-rs/zip (MIT), with Zstandard compression through
-the zstd Rust bindings (MIT) and linked zstd-sys/Zstandard library
-(BSD-3-Clause). Full notices are preserved in assets/licenses/zip-MIT.txt,
-assets/licenses/zstd-rs-MIT.txt and assets/licenses/zstd-BSD-3-Clause.txt.
+Windows and Linux diagnostic archives use zip-rs/zip (MIT) with Deflate
+compression via flate2 (MIT OR Apache-2.0). The zip license is preserved in
+assets/licenses/zip-MIT.txt. The distribution retains the zstd Rust bindings
+(MIT) and Zstandard (BSD-3-Clause) notices in assets/licenses/zstd-rs-MIT.txt
+and assets/licenses/zstd-BSD-3-Clause.txt.
 Sources: https://github.com/zip-rs/zip2 and https://github.com/facebook/zstd
 Device wallpapers are encoded as WebP with libwebp 1.3.1 (Copyright (c) 2010,
 Google Inc., BSD-3-Clause, with Google's additional patent grant), linked

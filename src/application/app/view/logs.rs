@@ -14,6 +14,6 @@ impl DeviceCenterApp {
 
     pub(super) fn logs_page(&mut self, ui: &mut egui::Ui) {
         let LogUi { settings, export } = &mut self.center_ui.logs;
-        settings.show_with_header(ui, |ui| export.status(ui));
+        settings.show_with_header(ui, |ui| export.status(ui, false));
     }
 }

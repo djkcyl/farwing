@@ -14,6 +14,8 @@ use std::{
 use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 mod files;
+#[cfg(target_os = "linux")]
+pub(crate) use files::managed_name;
 pub use files::{MAX_FILE_MIB, MAX_TOTAL_MIB, RETENTION_DAYS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -242,6 +244,15 @@ pub struct Snapshot {
     pub dropped: usize,
     pub error: Option<String>,
     pub managed: bool,
+}
+impl Snapshot {
+    pub(crate) fn diagnostics_directory(&self) -> Result<PathBuf> {
+        Ok(self
+            .directory
+            .parent()
+            .context(crate::i18n::t().session.diag_output_folder_invalid)?
+            .join("diagnostics"))
+    }
 }
 pub fn snapshot() -> Option<Snapshot> {
     let r = RUNTIME.get()?;
