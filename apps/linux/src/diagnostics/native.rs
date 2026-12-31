@@ -38,6 +38,7 @@ pub(crate) const APP: &[&str] = &[
     "farwing::desktop::updates",
     "farwing_client_core::features::chat",
     "farwing::features::chat",
+    "farwing::platform::linux::network::wol",
     "farwing_net::chat",
 ];
 pub(crate) const HOST: &[&str] = &[

@@ -1595,6 +1595,7 @@ dependencies = [
  "keyring-core",
  "libc",
  "memmap2",
+ "nix 0.29.0",
  "semver",
  "serde",
  "serde_json",
@@ -3023,6 +3024,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset 0.9.1",
 ]
 
 [[package]]

@@ -329,6 +329,7 @@ pub struct Session {
     pub power_action_unsupported: &'static str,
     pub power_online_only: &'static str,
     pub power_accepted: &'static str,
+    pub wake_register_lan: &'static str,
     pub wake_same_network_send_failed: &'static str,
     /// Packets
     pub wake_packets_sent: fn(u32) -> String,
@@ -975,6 +976,7 @@ pub const ZH_CN: Session = Session {
     power_action_unsupported: "该设备不支持此电源操作",
     power_online_only: "仅在线设备可以关机或重启",
     power_accepted: "请求已受理，等待设备状态变化",
+    wake_register_lan: "确认后会向服务器登记本机网卡的 MAC 地址、内网 IP 和子网掩码，用于判断能否从本机唤醒。",
     wake_same_network_send_failed: "与本机同网（本机发送失败）",
     wake_packets_sent: |count| format!("本机已发送 {count} 个唤醒包"),
     wake_same_network: "与本机同网",
@@ -1603,6 +1605,7 @@ pub const EN: Session = Session {
     power_action_unsupported: "This device doesn't support this power action",
     power_online_only: "Only online devices can be shut down or restarted",
     power_accepted: "Request accepted; waiting for the device",
+    wake_register_lan: "If you confirm, this computer will register its MAC address, local IP and subnet mask with the server to check whether it can send the wake packet.",
     wake_same_network_send_failed: "Same network as this device (sending failed)",
     wake_packets_sent: |count| format!("This device sent {count} wake packets"),
     wake_same_network: "Same network as this device",

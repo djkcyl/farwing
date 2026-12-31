@@ -367,7 +367,9 @@ impl DeviceCenter {
                         device.platform_label(),
                         self.device_status(device).label()
                     ));
-                    if *action != PowerAction::Wake {
+                    if *action == PowerAction::Wake {
+                        ui.label(text.session.wake_register_lan);
+                    } else {
                         ui.colored_label(theme::AMBER, text.settings.power_warning);
                         if device.participant_count() > 0 {
                             ui.label((text.settings.power_people_connected)(
@@ -433,11 +435,8 @@ impl DeviceCenter {
             (Some(true), Dialog::Power(device, action)) => {
                 self.center.power_pending = Some(device.device_id.clone());
                 self.request_center(move |client| async move {
-                    let mut receipt = client.power_owned_device(&device, action, || {}).await?;
-                    // The server can route Wake-on-LAN through helpers. This build
-                    // does not send a local broadcast, even if the target shares its LAN.
-                    receipt.current_device_in_same_network = None;
-                    Ok(Update::Message(receipt.summary(action)))
+                    let summary = crate::session::controller::power_owned_device(&client, &device, action).await?;
+                    Ok(Update::Message(summary))
                 })
             }
             _ => {}
