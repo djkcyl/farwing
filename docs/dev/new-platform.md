@@ -561,7 +561,7 @@ cargo build --locked --manifest-path apps/linux/Cargo.toml --bin Farwing
 cargo test --locked --manifest-path apps/linux/Cargo.toml --lib
 ```
 
-有 DRM render node 访问权限时，按 `vainfo` 中实际支持的解码格式运行 VA-API 设备测试。例如 H.264 使用 `cargo test --locked --manifest-path apps/linux/Cargo.toml --lib vaapi_h264 -- --ignored`，H.265 用 `vaapi_hevc` 筛选。设备支持两种格式时可在上面的测试命令后追加 `-- --include-ignored`。桌面验收还需在 X11、Wayland 下连接真实被控端，检查全屏工具栏的输入归属、多屏切换和断线恢复。
+有 DRM render node 访问权限时，按 `vainfo` 中实际支持的解码格式运行 VA-API 设备测试。例如 H.264 使用 `cargo test --locked --manifest-path apps/linux/Cargo.toml --lib vaapi_h264 -- --ignored`，H.265 和 AV1 分别用 `vaapi_hevc` 和 `vaapi_av1` 筛选。设备支持三种格式时可在上面的测试命令后追加 `-- --include-ignored`。桌面验收还需在 X11、Wayland 下连接真实被控端，检查全屏工具栏的输入归属、多屏切换和断线恢复。
 
 仅被控测试用来发现对主控代码的意外依赖。全特性套件才包含[直连配对回环](../../crates/client-core/src/transport/direct/host/tests.rs)和[双端 RTC 回环](../../crates/client-core/src/session/host/peer/rtc/tests.rs)。单独排查 ICE 重启时可以运行以下命令。
 

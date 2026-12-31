@@ -22,7 +22,7 @@ pub(super) fn pack_planes<'a>(
         || image.num_planes != 2
         || rect.width == 0
         || rect.height == 0
-        || (rect.x | rect.y | rect.width | rect.height) & 1 != 0
+        || (rect.x | rect.y) & 1 != 0
         || rect
             .x
             .checked_add(rect.width)
@@ -42,7 +42,7 @@ pub(super) fn pack_planes<'a>(
     );
     // Validate both source planes before copying; pitches, offsets and byte
     // count are supplied by the driver and need not be tightly packed.
-    let region = |plane: usize, first_row: usize, rows: usize| {
+    let region = |plane: usize, first_row: usize, width: usize, rows: usize| {
         let stride = image.pitches[plane] as usize;
         if stride < x + width {
             return None;
@@ -57,22 +57,29 @@ pub(super) fn pack_planes<'a>(
             .checked_add(width)?;
         (end <= byte_count).then_some((start, stride))
     };
-    let (y_start, y_stride) = region(0, y, height).ok_or(DecodeError::HardwareFailure)?;
-    let (uv_start, uv_stride) = region(1, y / 2, height / 2).ok_or(DecodeError::HardwareFailure)?;
-    let len = width
-        .checked_mul(height + height / 2)
+    // AV1 metadata may crop a single luma pixel; the corresponding UV sample
+    // still occupies a complete pair on the last row and column.
+    let pitch = width.next_multiple_of(2);
+    let uv_rows = height.div_ceil(2);
+    let (y_start, y_stride) = region(0, y, width, height).ok_or(invalid.clone())?;
+    let (uv_start, uv_stride) = region(1, y / 2, pitch, uv_rows).ok_or(invalid)?;
+    let len = pitch
+        .checked_mul(height + uv_rows)
         .ok_or(DecodeError::HardwareFailure)?;
     let mut packed = Vec::new();
     packed
         .try_reserve_exact(len)
         .map_err(|_| DecodeError::Backend)?;
-    for (start, stride, rows) in [
-        (y_start, y_stride, height),
-        (uv_start, uv_stride, height / 2),
+    for (start, stride, rows, samples) in [
+        (y_start, y_stride, height, width),
+        (uv_start, uv_stride, uv_rows, pitch),
     ] {
         for row in 0..rows {
             let at = start + row * stride;
-            packed.extend_from_slice(read_row(at, width));
+            packed.extend_from_slice(read_row(at, samples));
+            if samples != pitch {
+                packed.push(0);
+            }
         }
     }
     Ok(packed)
@@ -119,8 +126,19 @@ mod tests {
         info.pitches[1] = 3;
         assert_eq!(pack(&data, &info, rect), Err(DecodeError::HardwareFailure));
         info.pitches[1] = 8;
+        data[25] = 24;
+        data[57..59].copy_from_slice(&[124, 125]);
+        let odd = VisibleRect {
+            width: 3,
+            height: 1,
+            ..rect
+        };
         assert_eq!(
-            pack(&data, &info, VisibleRect { width: 3, ..rect }),
+            pack(&data, &info, odd).unwrap(),
+            [22, 23, 24, 0, 122, 123, 124, 125]
+        );
+        assert_eq!(
+            pack(&data[..58], &info, odd),
             Err(DecodeError::HardwareFailure)
         );
     }
