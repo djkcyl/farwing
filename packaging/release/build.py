@@ -95,6 +95,8 @@ def main():
         client = built('apps/linux/target/release/Farwing', linux_client_src)
         write_archive(out, folder, [
             ('Farwing', client, 0o755),
+            ('install.sh', text('linux-client-install.sh'), 0o755),
+            ('farwing.png', (root / 'assets/icon-256.png').read_bytes(), 0o644),
             ('README.md', text('linux-client-README.md', version=VERSION, commit=commit), 0o644),
             ('LICENSE', (root / 'LICENSE').read_bytes(), 0o644),
             ('licenses/openh264-algorithms.txt', (root / 'licenses/openh264-algorithms.txt').read_bytes(), 0o644),

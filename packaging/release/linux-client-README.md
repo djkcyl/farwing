@@ -8,6 +8,15 @@ sha256sum -c SHA256SUMS.txt
 ./Farwing
 ```
 
+也可以只为当前用户安装，无需 sudo。安装后可从应用菜单启动，解压目录可以删除。升级时退出 Farwing，在新版解压目录重新安装。
+
+```sh
+./install.sh              # 安装或升级 / Install or upgrade
+./install.sh --uninstall  # 卸载，保留用户数据 / Uninstall, keeping user data
+```
+
+程序安装在 `~/.local/bin/Farwing`，菜单项和图标放在 `$XDG_DATA_HOME`（默认 `~/.local/share`）下。卸载时从任一带安装脚本的客户端解压目录运行上述卸载命令。
+
 聊天文件选择使用 XDG Desktop Portal，门户不可用时尝试 Zenity。附件优先保存到系统配置的下载目录。
 
 图形界面需要 X11 或 Wayland 和 OpenGL。声音使用 ALSA，凭据存储使用 Secret Service。中文显示需要 CJK 字体。剪贴板接收文件需要 FUSE。
