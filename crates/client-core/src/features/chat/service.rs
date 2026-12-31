@@ -138,10 +138,6 @@ impl<B: Frontend> Clone for ChatService<B> {
 impl<B: Frontend> ChatService<B> {
     pub fn start(client: Arc<B::Client>, runtime: tokio::runtime::Handle, frontend: B) -> Self {
         let (outgoing, rx) = mpsc::unbounded_channel();
-        let cache = client
-            .account()
-            .server_config()
-            .and_then(|s| frontend.cache(&s.url("/"), client.account().user_id()));
         let inner = Arc::new(Inner {
             state: Mutex::new(Arc::new(ChatState::default())),
             client,
@@ -150,7 +146,7 @@ impl<B: Frontend> ChatService<B> {
             stop: CancellationToken::new(),
             take_over: Notify::new(),
             outgoing,
-            cache: Mutex::new(cache),
+            cache: Mutex::new(None),
             images: Mutex::new(HashMap::new()),
             notices: Mutex::new(Vec::new()),
             uploads: Mutex::new(HashMap::new()),
@@ -161,6 +157,19 @@ impl<B: Frontend> ChatService<B> {
             members_loading: Mutex::new(std::collections::HashSet::new()),
             counter: AtomicU64::new(1),
         });
+        // Opening the local keyring can prompt for an unlock. Neither the window
+        // loop nor the chat connection should wait for an optional cache.
+        if let Some(server) = inner.client.account().server_config() {
+            let server = server.url("/");
+            let inner = Arc::clone(&inner);
+            runtime.spawn_blocking(move || {
+                let cache = inner.frontend.cache(&server, inner.client.account().user_id());
+                let mut slot = lock(&inner.cache);
+                if !inner.stop.is_cancelled() {
+                    *slot = cache;
+                }
+            });
+        }
         runtime.spawn(run(Arc::clone(&inner), rx));
         runtime.spawn(tick(Arc::clone(&inner)));
         runtime.spawn({
