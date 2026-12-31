@@ -22,7 +22,7 @@ const NORMAL: u32 = 0x80;
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 
-pub(super) fn file_paths(mime: &str, data: &[u8]) -> Result<Vec<PathBuf>> {
+pub(crate) fn file_paths(mime: &str, data: &[u8]) -> Result<Vec<PathBuf>> {
     ensure!(data.len() <= MAX_DATA, "clipboard URI list is too large");
     let mut lines = std::str::from_utf8(data)?.lines();
     match mime {

@@ -1,5 +1,6 @@
 //! The presenter publishes its unobstructed picture. Route winit edges before
 //! egui can turn physical keys into text, navigation or clipboard commands.
+mod file_drop;
 mod keyboard;
 mod pointer;
 mod xwayland;
@@ -571,26 +572,7 @@ impl Capture {
             }
             (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) => {
                 if self.wayland.is_none() {
-                    // winit owns the display for the lifetime of the event loop. Our queue and
-                    // proxies belong to this viewport; never disconnect the shared display.
-                    let backend =
-                        unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-                    let conn = Connection::from_backend(backend);
-                    let mut queue = conn.new_event_queue();
-                    conn.display().get_registry(&queue.handle(), ());
-                    // The surface is borrowed from this viewport's live Wayland window.
-                    let id = unsafe {
-                        ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast())
-                    }?;
-                    let mut state = Wayland {
-                        surface: WlSurface::from_id(&conn, id)?,
-                        enabled: false,
-                        manager: None,
-                        relative_pointer: None,
-                        constraints: None,
-                        lock: None,
-                        seats: Vec::new(),
-                    };
+                    let (mut state, mut queue) = Wayland::new(display, handle)?;
                     queue.roundtrip(&mut state)?;
                     self.wayland = Some((state, queue));
                 }
@@ -611,6 +593,7 @@ impl Capture {
 }
 
 struct Wayland {
+    drops: file_drop::Drops,
     manager: Option<Manager>,
     relative_pointer: Option<u32>,
     constraints: Option<ZwpPointerConstraintsV1>,
@@ -621,6 +604,7 @@ struct Wayland {
 }
 
 struct Seat {
+    device: Option<file_drop::Device>,
     name: u32,
     seat: WlSeat,
     has_pointer: bool,
@@ -629,7 +613,34 @@ struct Seat {
 }
 
 impl Wayland {
+    fn new(
+        display: winit::raw_window_handle::WaylandDisplayHandle,
+        handle: winit::raw_window_handle::WaylandWindowHandle,
+    ) -> Result<(Self, EventQueue<Self>), Box<dyn std::error::Error>> {
+        // winit owns the display for the lifetime of the event loop. Our queue and
+        // proxies belong to this viewport; never disconnect the shared display.
+        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+        let conn = Connection::from_backend(backend);
+        let queue = conn.new_event_queue();
+        conn.display().get_registry(&queue.handle(), ());
+        // The surface is borrowed from this viewport's live Wayland window.
+        let id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }?;
+        let state = Wayland {
+            surface: WlSurface::from_id(&conn, id)?,
+            enabled: false,
+            drops: file_drop::Drops::default(),
+            manager: None,
+            relative_pointer: None,
+            constraints: None,
+            lock: None,
+            seats: Vec::new(),
+        };
+        Ok((state, queue))
+    }
+
     fn sync(&mut self, qh: &QueueHandle<Self>) {
+        self.drops.sync(&mut self.seats, qh);
         for seat in &mut self.seats {
             if self.enabled
                 && let Some(manager) = &self.manager
@@ -647,6 +658,7 @@ impl Wayland {
 
 impl Drop for Seat {
     fn drop(&mut self) {
+        self.device.take();
         if let Some(inhibitor) = self.inhibitor.take() {
             inhibitor.destroy();
         }
@@ -680,6 +692,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
     ) {
         match event {
             wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wl_data_device_manager" && version >= 3 => {
+                state.drops.registry = Some((registry.clone(), name));
+            }
+            wl_registry::Event::Global {
                 name, interface, ..
             } if interface == Manager::interface().name => {
                 state.manager = Some(registry.bind(name, 1, qh, ()));
@@ -700,6 +719,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
                 version,
             } if interface == WlSeat::interface().name => {
                 state.seats.push(Seat {
+                    device: None,
                     name,
                     seat: registry.bind(name, version.min(5), qh, ()),
                     has_pointer: false,

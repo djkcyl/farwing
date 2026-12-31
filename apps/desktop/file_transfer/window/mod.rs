@@ -103,7 +103,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui, dropped: &[egui::DroppedFileHandle]) {
         let s = self.handle.snapshot();
         if s.connected && (!self.ready || self.connection_generation != s.connection_generation) {
             self.ready = true;
@@ -269,6 +269,12 @@ impl Window {
                 }
                 ui.allocate_rect(area, egui::Sense::hover());
             });
+        if self.dialog.is_none() && !dropped.is_empty() {
+            match dropped_upload(dropped, &s, self.policy) {
+                Ok(dialog) => self.dialog = dialog,
+                Err(error) => self.error = Some(error.into()),
+            }
+        }
         self.dialog(ui.ctx());
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(150));
@@ -314,38 +320,18 @@ impl Window {
                 } else {
                     &s.local.entries
                 };
-                let target = if remote {
-                    &self.local.path
-                } else {
-                    &self.remote.path
-                };
-                let destination = if remote { &s.local } else { &s.remote };
-                if destination.busy || destination.error.is_some() || destination.path.is_empty() {
-                    self.error = Some(t().features.transfer_destination_unavailable.into());
-                    return;
-                }
-                if target == ":/" {
-                    self.error = Some(t().features.transfer_destination_not_open.into());
-                    return;
-                }
-                let records = entries
+                let sources = entries
                     .iter()
                     .filter(|e| pane.selection.contains(&e.full_path))
-                    .map(|e| {
-                        Record::new(
-                            if remote {
-                                Direction::Download
-                            } else {
-                                Direction::Upload
-                            },
-                            e.full_path.clone(),
-                            target.clone(),
-                            self.policy,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if !records.is_empty() {
-                    self.dialog = Some(Dialog::Transfer(records));
+                    .map(|e| e.full_path.clone());
+                let direction = if remote {
+                    Direction::Download
+                } else {
+                    Direction::Upload
+                };
+                match transfer_dialog(s, direction, sources, self.policy) {
+                    Ok(dialog) => self.dialog = dialog,
+                    Err(error) => self.error = Some(error.into()),
                 }
             }
         }
@@ -374,6 +360,54 @@ impl Window {
         }
     }
 }
+
+fn dropped_upload(
+    files: &[egui::DroppedFileHandle],
+    s: &Snapshot,
+    policy: i32,
+) -> Result<Option<Dialog>, &'static str> {
+    let mut sources = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.path();
+        if !path.is_absolute() {
+            return Err(t().features.transfer_local_absolute_only);
+        }
+        let source = path
+            .to_str()
+            .ok_or(t().features.transfer_file_name_invalid)?;
+        sources.push(source.to_owned());
+    }
+    transfer_dialog(s, Direction::Upload, sources.into_iter(), policy)
+}
+
+fn transfer_dialog(
+    s: &Snapshot,
+    direction: Direction,
+    sources: impl Iterator<Item = String>,
+    policy: i32,
+) -> Result<Option<Dialog>, &'static str> {
+    if !s.connected {
+        return Err(t().features.transfer_device_not_connected);
+    }
+    if s.operation_busy {
+        return Err(t().features.transfer_operation_busy);
+    }
+    let destination = match direction {
+        Direction::Upload => &s.remote,
+        Direction::Download => &s.local,
+    };
+    if destination.busy || destination.error.is_some() || destination.path.is_empty() {
+        return Err(t().features.transfer_destination_unavailable);
+    }
+    if destination.path == ":/" {
+        return Err(t().features.transfer_destination_not_open);
+    }
+    let records: Vec<_> = sources
+        .map(|source| Record::new(direction, source, destination.path.clone(), policy))
+        .collect();
+    Ok((!records.is_empty()).then_some(Dialog::Transfer(records)))
+}
+
 fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (bool, bool) {
     let mut yes = false;
     let mut no = false;
@@ -484,5 +518,86 @@ fn size(n: u64) -> String {
         format!("{:.1} KiB", n as f64 / 1024.)
     } else {
         format!("{n} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("an upload must not read files in the UI")
+        }
+    }
+
+    #[test]
+    fn dropped_files_prompt_once_for_the_open_remote_folder() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(farwing_ui::fonts::bundled());
+        theme::configure(&ctx);
+        let paths = ["a b.txt", "资料"].map(|name| std::env::temp_dir().join(name));
+        let input = egui::RawInput {
+            dropped_files: paths
+                .iter()
+                .map(|p| Arc::new(Dropped(p.clone())) as egui::DroppedFileHandle)
+                .collect(),
+            ..Default::default()
+        };
+        let mut s = Snapshot {
+            connected: true,
+            ..Default::default()
+        };
+        s.remote.path = r"C:\Inbox".into();
+        let mut policy = 3;
+        let mut dialog = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let files = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+            if !files.is_empty() {
+                assert!(dialog.is_none());
+                dialog = dropped_upload(&files, &s, policy).unwrap();
+            }
+            assert_eq!(
+                operation_prompt(ui.ctx(), dialog.as_mut().unwrap(), &mut policy),
+                (false, false)
+            );
+        });
+        output.textures_delta.clear();
+        let Some(Dialog::Transfer(records)) = dialog else {
+            panic!("missing transfer prompt")
+        };
+        assert_eq!(records.len(), paths.len());
+        for (record, path) in records.iter().zip(paths) {
+            assert_eq!(Path::new(&record.source), path);
+            assert_eq!(record.destination, s.remote.path);
+            assert!(record.direction == Direction::Upload);
+            assert_eq!(record.policy, 3);
+        }
+    }
+
+    #[test]
+    fn dropped_upload_requires_a_connected_and_ready_destination() {
+        let files: [egui::DroppedFileHandle; 1] =
+            [Arc::new(Dropped(std::env::temp_dir().join("file")))];
+        let mut s = Snapshot::default();
+        s.remote.path = r"C:\Inbox".into();
+        assert!(dropped_upload(&files, &s, 2).is_err());
+        s.connected = true;
+        s.operation_busy = true;
+        assert!(dropped_upload(&files, &s, 2).is_err());
+        s.operation_busy = false;
+        s.remote.busy = true;
+        assert!(dropped_upload(&files, &s, 2).is_err());
+        s.remote.busy = false;
+        s.remote.path = ":/".into();
+        assert!(dropped_upload(&files, &s, 2).is_err());
     }
 }

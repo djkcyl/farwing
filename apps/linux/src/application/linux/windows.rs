@@ -184,9 +184,32 @@ impl ApplicationHandler<Repaint<ViewportId>> for Desktop {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some((graphics, _)) = &mut self.running else {
+        let Some((graphics, center)) = &mut self.running else {
             return;
         };
+        let targets = center
+            .file_viewports()
+            .filter_map(|id| {
+                let view = graphics.windows.get(&id)?;
+                let winit::raw_window_handle::RawWindowHandle::Wayland(handle) =
+                    view.window.window_handle().ok()?.as_raw()
+                else {
+                    return None;
+                };
+                Some((handle.surface.as_ptr() as usize, id))
+            })
+            .collect();
+        if let Some(root) = graphics.windows.get_mut(&ViewportId::ROOT)
+            && let Some((id, paths)) = root.capture.file_drop(&root.window, targets)
+            && let Some(view) = graphics.windows.get_mut(&id)
+        {
+            for path in paths {
+                let _ = view
+                    .input
+                    .on_window_event(&view.window, &WindowEvent::DroppedFile(path));
+            }
+            view.window.request_redraw();
+        }
         let now = Instant::now();
         for view in graphics.windows.values_mut() {
             view.capture.dispatch_wayland(&view.window);

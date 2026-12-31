@@ -20,7 +20,7 @@ fn default_directory() -> Option<String> {
 }
 
 pub(crate) struct Window {
-    id: egui::ViewportId,
+    pub(crate) id: egui::ViewportId,
     content: Arc<egui::mutex::Mutex<Option<window::Window>>>,
 }
 
@@ -32,7 +32,8 @@ impl Window {
     ) -> Result<Self> {
         crate::account::api::validate_device_id(&device.device_id)?;
         Ok(Self {
-            id: egui::ViewportId::from_hash_of(("files", client.device_id(), &device.device_id)),
+            // A pending native drop must not reach a reopened window of the same device.
+            id: egui::ViewportId::from_hash_of(("files", uuid::Uuid::new_v4())),
             content: Arc::new(egui::mutex::Mutex::new(Some(window::Window::new(
                 client, device, options, BROWSER,
             )))),
@@ -49,7 +50,10 @@ impl Window {
             self.id,
             &self.content,
             |w| w.client.is_active().then(|| window::viewport(&w.alias)),
-            window::Window::draw,
+            |window, ui| {
+                let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+                window.draw(ui, &dropped);
+            },
         )
     }
 }

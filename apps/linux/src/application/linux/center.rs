@@ -294,6 +294,10 @@ impl DeviceCenter {
         }
     }
 
+    pub(super) fn file_viewports(&self) -> impl Iterator<Item = egui::ViewportId> + '_ {
+        self.center.files.values().map(|window| window.id)
+    }
+
     pub(super) fn show_center_tools(&mut self, ctx: &egui::Context) {
         self.center.files.retain(|_, window| window.show(ctx));
         self.center.ports.retain(|_, window| window.show(ctx));

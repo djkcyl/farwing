@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 #[path = "linux_files.rs"]
 mod files;
+pub(crate) use files::file_paths;
 #[path = "linux_formats.rs"]
 mod formats;
 #[path = "linux_mount.rs"]
