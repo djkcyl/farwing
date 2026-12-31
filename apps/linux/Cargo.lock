@@ -1608,6 +1608,7 @@ dependencies = [
  "uuid",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-plasma",
  "webrtc",
  "winit",
  "wl-clipboard-rs",
