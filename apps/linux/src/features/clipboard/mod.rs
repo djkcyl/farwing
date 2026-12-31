@@ -1,6 +1,6 @@
 //! Linux desktop clipboard on the shared controller exchange.
 mod linux;
-pub(crate) use linux::paste_image;
+pub(crate) use linux::{file_paths, paste_image};
 
 use crate::i18n::t;
 use anyhow::{Result, anyhow, bail, ensure};
