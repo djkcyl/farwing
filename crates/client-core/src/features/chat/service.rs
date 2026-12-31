@@ -69,7 +69,7 @@ pub enum ImageKey {
     Emoji(String),
     Avatar(String, String),
     Icon(Id, String),
-    Thumb(Id),
+    Thumb { channel: Id, attachment: Id },
     Full(Id, String),
 }
 
@@ -86,7 +86,7 @@ impl ImageKey {
         Some(match self {
             Self::Avatar(user, v) => format!("/media/avatars/{user}?v={v}&t={token}"),
             Self::Icon(group, v) => format!("/media/icons/{group}?v={v}&t={token}"),
-            Self::Thumb(id) => format!("/media/thumbs/{id}?t={token}"),
+            Self::Thumb { attachment, .. } => format!("/media/thumbs/{attachment}?t={token}"),
             Self::Full(id, name) => {
                 format!("/media/attachments/{id}/{}?t={token}", urlencode(name))
             }
@@ -96,6 +96,7 @@ impl ImageKey {
 }
 
 enum Slot<I> {
+    WaitingForToken,
     Loading,
     Ready(I),
     Failed,
@@ -109,7 +110,7 @@ pub(super) struct Inner<B: Frontend> {
     pub(super) stop: CancellationToken,
     take_over: Notify,
     pub(super) outgoing: mpsc::UnboundedSender<Envelope>,
-    cache: Option<Cache>,
+    cache: Mutex<Option<Cache>>,
     images: Mutex<HashMap<ImageKey, Slot<B::Image>>>,
     notices: Mutex<Vec<Notice>>,
     uploads: Mutex<HashMap<Id, Vec<Upload>>>,
@@ -149,7 +150,7 @@ impl<B: Frontend> ChatService<B> {
             stop: CancellationToken::new(),
             take_over: Notify::new(),
             outgoing,
-            cache,
+            cache: Mutex::new(cache),
             images: Mutex::new(HashMap::new()),
             notices: Mutex::new(Vec::new()),
             uploads: Mutex::new(HashMap::new()),
@@ -190,6 +191,8 @@ impl<B: Frontend> ChatService<B> {
     }
     pub fn stop(&self) {
         self.inner.stop.cancel();
+        // Wait for an in-flight write and prevent late replies from refilling a cleared cache.
+        lock(&self.inner.cache).take();
         self.inner.frontend.stopped(self);
     }
 
@@ -282,7 +285,7 @@ impl<B: Frontend> ChatService<B> {
         let cached = if view.messages.contains_key(&channel) {
             None
         } else {
-            self.inner.cache.as_ref().and_then(|c| c.load(channel))
+            lock(&self.inner.cache).as_ref().and_then(|c| c.load(channel))
         };
         update(&self.inner, |s| {
             let b = s.messages.entry(channel).or_default();
@@ -296,9 +299,6 @@ impl<B: Frontend> ChatService<B> {
             let path = format!("/api/v2/chat/channels/{channel}/messages?limit={PAGE}");
             match get::<MessagePage, _>(&inner, &path).await {
                 Ok(page) => {
-                    if let Some(cache) = &inner.cache {
-                        cache.store(channel, &page.messages);
-                    }
                     let full = page.messages.len() == PAGE as usize;
                     update(&inner, |s| {
                         let b = s.messages.entry(channel).or_default();
@@ -313,6 +313,7 @@ impl<B: Frontend> ChatService<B> {
                         b.newer = false;
                         b.loading = false;
                         b.cached = false;
+                        s.changed_history = Some(channel);
                     });
                 }
                 Err(e) => update(&inner, |s| {
@@ -792,17 +793,22 @@ impl<B: Frontend> ChatService<B> {
         let mut images = lock(&self.inner.images);
         match images.get(key) {
             Some(Slot::Ready(t)) => return Some(t.clone()),
+            Some(Slot::WaitingForToken) if self.view().token.is_some() => {}
             Some(_) => return None,
             None => {}
         }
-        let token = self.view().token.as_ref().map(|t| t.token.clone());
-        let path = key.path(token.as_deref())?;
+        // A cached thumbnail is available even before the media token arrives.
+        let path = key.path(self.view().token.as_ref().map(|t| t.token.as_str()));
+        if path.is_none() && !matches!(key, ImageKey::Thumb { .. }) {
+            return None;
+        }
         images.insert(key.clone(), Slot::Loading);
         drop(images);
         let key = key.clone();
         self.spawn(move |inner| async move {
-            let slot = match fetch_image(&inner, &key, &path).await {
+            let slot = match fetch_image(&inner, &key, path.as_deref()).await {
                 Some(t) => Slot::Ready(t),
+                None if path.is_none() => Slot::WaitingForToken,
                 None => Slot::Failed,
             };
             lock(&inner.images).insert(key, slot);
@@ -836,11 +842,31 @@ fn absorb(s: &mut ChatState, v: &Value) {
 }
 
 pub(super) fn update<B: Frontend>(inner: &Inner<B>, f: impl FnOnce(&mut ChatState)) {
-    {
-        let mut guard = lock(&inner.state);
-        f(Arc::make_mut(&mut guard));
-    }
+    update_state(&inner.state, &inner.cache, f);
     inner.frontend.repaint();
+}
+
+fn update_state(
+    state: &Mutex<Arc<ChatState>>,
+    cache: &Mutex<Option<Cache>>,
+    f: impl FnOnce(&mut ChatState),
+) {
+    let changed = {
+        let mut guard = lock(state);
+        let state = Arc::make_mut(&mut guard);
+        f(state);
+        state.changed_history.take()
+    };
+    if let Some(channel) = changed
+        && let Some(cache) = lock(cache).as_ref()
+    {
+        // Read the current snapshot after serializing writers so concurrent
+        // pushes and send responses cannot write an older view last.
+        let state = Arc::clone(&lock(state));
+        if let Some(history) = state.messages.get(&channel) {
+            cache.store_history(channel, history);
+        }
+    }
 }
 
 /// A failure in the interface's words (a server's failure is translated by
@@ -937,7 +963,7 @@ pub fn mime_of(name: &str) -> &'static str {
 async fn fetch_image<B: Frontend>(
     inner: &Inner<B>,
     key: &ImageKey,
-    path: &str,
+    path: Option<&str>,
 ) -> Option<B::Image> {
     // Emoji images are public and kept on disk.
     let disk = match key {
@@ -947,19 +973,32 @@ async fn fetch_image<B: Frontend>(
             .map(|d| d.join("cache").join("emoji").join(format!("{k}.png"))),
         _ => None,
     };
-    let bytes = match disk.as_ref().and_then(|p| std::fs::read(p).ok()) {
+    let cached = match key {
+        ImageKey::Thumb { channel, attachment } => lock(&inner.cache)
+            .as_ref()
+            .and_then(|cache| cache.thumbnail(*channel, *attachment)),
+        _ => disk.as_ref().and_then(|p| std::fs::read(p).ok()),
+    };
+    let bytes = match cached {
         Some(b) => b,
         None => {
             let b = inner
                 .client
                 .account()
-                .media_get(path, MAX_IMAGE)
+                .media_get(path?, MAX_IMAGE)
                 .await
                 .ok()?
                 .to_vec();
             if let Some(p) = &disk {
                 let _ = std::fs::create_dir_all(p.parent()?);
                 let _ = std::fs::write(p, &b);
+            } else if let ImageKey::Thumb { channel, attachment } = key
+                && let Some(cache) = lock(&inner.cache).as_ref()
+            {
+                let state = Arc::clone(&lock(&inner.state));
+                if let Some(history) = state.messages.get(channel) {
+                    cache.store_thumbnail(*channel, *attachment, history, &b);
+                }
             }
             b
         }
@@ -1142,6 +1181,96 @@ async fn load_member_pages<B: Frontend>(
 mod tests {
     use super::*;
     use farwing_protocol::chat::{Presence, ReadState, Snapshot};
+
+    #[test]
+    fn cache_tracks_confirmations_and_pushes_only_for_the_latest_history() {
+        use farwing_protocol::chat::types;
+
+        let channel = Id(7);
+        let state = Arc::new(Mutex::new(Arc::new(ChatState::default())));
+        let writes = Arc::new(AtomicU64::new(0));
+        let dir = std::env::temp_dir().join(format!("farwing-history-{}", uuid::Uuid::new_v4()));
+        let disk = Cache::with_channel_protection(&dir, "https://example", "user", {
+            let state = state.clone();
+            let writes = writes.clone();
+            move |_, bytes, encrypt| {
+                assert!(state.try_lock().is_ok());
+                if encrypt {
+                    writes.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(bytes.to_vec())
+            }
+        });
+        let cache = Mutex::new(Some(disk.clone()));
+        let message = |id| Message {
+            id: Id(id),
+            channel_id: channel,
+            ..Default::default()
+        };
+        update_state(&state, &cache, |s| {
+            let rows = &mut s.messages.entry(channel).or_default().list;
+            rows.extend((1..=200).map(|id| entry(message(id))));
+            rows.push(Entry {
+                sending: true,
+                ..entry(message(999))
+            });
+            rows.push(Entry {
+                failed: Some("failed".into()),
+                ..entry(message(998))
+            });
+        });
+        let mut sent = message(201);
+        sent.content = "confirmed".into();
+        sent.attachments.push(Attachment {
+            id: Id(9),
+            thumb: true,
+            ..Default::default()
+        });
+        update_state(&state, &cache, |s| {
+            s.add_message(sent.clone(), false);
+        });
+        let rows = disk.load(channel).unwrap();
+        assert_eq!(rows.len(), 200);
+        assert_eq!(rows[0].id, Id(2));
+        assert_eq!(rows.last(), Some(&sent));
+        let save_preview = || {
+            let current = Arc::clone(&lock(&state));
+            disk.store_thumbnail(channel, Id(9), &current.messages[&channel], b"preview");
+        };
+        save_preview();
+        assert_eq!(disk.thumbnail(channel, Id(9)).unwrap(), b"preview");
+
+        let push = |kind, data| {
+            update_state(&state, &cache, |s| {
+                s.apply(kind, data, false);
+            });
+        };
+        let before = writes.load(Ordering::Relaxed);
+        push(types::MESSAGE, json!(sent));
+        push(types::MESSAGE, json!({"channel_id": "8", "id": "1"}));
+        assert_eq!(writes.load(Ordering::Relaxed), before);
+        push(types::MESSAGE, json!(message(202)));
+        assert_eq!(disk.load(channel).unwrap().last().unwrap().id, Id(202));
+        sent.content = "edited".into();
+        push(types::MESSAGE_UPDATED, json!(sent));
+        assert!(disk.load(channel).unwrap().contains(&sent));
+        assert_eq!(disk.thumbnail(channel, Id(9)).unwrap(), b"preview");
+        push(types::MESSAGE_DELETED, json!({"channel_id": "7", "id": "201"}));
+        let rows = disk.load(channel).unwrap();
+        let deleted = rows.iter().find(|m| m.id == sent.id).unwrap();
+        assert!(deleted.deleted && deleted.content.is_empty() && deleted.attachments.is_empty());
+        save_preview(); // A download that finished after the withdrawal.
+        assert!(disk.thumbnail(channel, Id(9)).is_none());
+
+        update_state(&state, &cache, |s| {
+            s.messages.get_mut(&channel).unwrap().newer = true;
+        });
+        push(types::MESSAGE_UPDATED, json!(sent));
+        save_preview();
+        assert_eq!(disk.load(channel).unwrap(), rows);
+        assert!(disk.thumbnail(channel, Id(9)).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reconnect_keeps_cached_rows_and_replaces_presence_and_reads() {

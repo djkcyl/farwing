@@ -121,6 +121,7 @@ impl Devices {
             }
             if ended.is_cancelled() {
                 crate::transport::direct::store::clear_own_devices();
+                crate::features::chat::cache::clear();
             }
         });
         Self { commands, task }

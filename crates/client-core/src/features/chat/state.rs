@@ -72,6 +72,9 @@ pub struct ChatState {
     pub presences: HashMap<String, Status>,
     pub reads: HashMap<Id, ReadState>,
     pub messages: HashMap<Id, ChannelMessages>,
+    /// Each history response or push updates at most one channel. The service
+    /// takes this before publishing the state, independently of notifications.
+    pub(super) changed_history: Option<Id>,
     pub typing: HashMap<Id, HashMap<String, Instant>>,
     pub members: HashMap<Id, Vec<Member>>,
     pub focus: Option<Id>,
@@ -267,9 +270,18 @@ impl ChatState {
         if let Some(box_) = self.messages.get_mut(&m.channel_id)
             && !box_.newer
         {
+            let mut changed = true;
             box_.list.retain(|e| {
-                e.message.id != m.id && !(own && !m.nonce.is_empty() && e.message.nonce == m.nonce)
+                if e.message.id == m.id {
+                    // The send response and the sender's push can confirm the same row.
+                    changed = e.message != m;
+                    return false;
+                }
+                !(own && !m.nonce.is_empty() && e.message.nonce == m.nonce)
             });
+            if changed {
+                self.changed_history = Some(m.channel_id);
+            }
             box_.list.push(Entry {
                 message: m.clone(),
                 sending: false,
@@ -359,8 +371,9 @@ impl ChatState {
     pub fn replace_message(&mut self, m: Message) {
         if let Some(b) = self.messages.get_mut(&m.channel_id) {
             for e in &mut b.list {
-                if e.message.id == m.id {
+                if e.message.id == m.id && e.message != m {
                     e.message = m.clone();
+                    self.changed_history = Some(m.channel_id);
                 }
             }
         }
@@ -414,7 +427,8 @@ impl ChatState {
                 let d: farwing_protocol::chat::MessageDeleted = body(data)?;
                 if let Some(b) = self.messages.get_mut(&d.channel_id) {
                     for e in &mut b.list {
-                        if e.message.id == d.id {
+                        if e.message.id == d.id && !e.message.deleted {
+                            self.changed_history = Some(d.channel_id);
                             e.message.deleted = true;
                             e.message.content.clear();
                             e.message.attachments.clear();

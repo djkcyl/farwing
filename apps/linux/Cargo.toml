@@ -25,6 +25,7 @@ farwing-ui = { path = "../../crates/ui", optional = true }
 farwing-protocol = { path = "../../crates/protocol", features = ["peer", "crypto"] }
 anyhow = "1.0"
 bytes = "1.11.1"
+chacha20poly1305 = { version = "0.10.1", features = ["std"] }
 clap = { version = "4.6.7", features = ["derive"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dunce = "1.0"
@@ -46,6 +47,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4"] }
 webrtc = { path = "../../vendor/webrtc" }
+zeroize = "1.9"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

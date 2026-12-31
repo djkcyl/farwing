@@ -270,7 +270,7 @@ enum Action {
     Delete(Id),
     User(String, Pos2),
     Link(String),
-    Image(Attachment),
+    Image(Id, Attachment),
     Download(Attachment),
     Jump(Id, Id),
     Resend(Id, Entry),
@@ -391,7 +391,7 @@ fn message(
                 ui.label(parts::muted(format!("({})", t().chat.edited)));
             }
             for a in &m.attachments {
-                attachment(ui, chat, a, actions);
+                attachment(ui, chat, m.channel_id, a, actions);
             }
             if let Some(why) = &e.failed {
                 ui.horizontal(|ui| {
@@ -461,12 +461,12 @@ fn toolbar(ui: &mut egui::Ui, row: Rect, m: &farwing_protocol::chat::Message, ch
     }
 }
 
-fn attachment(ui: &mut egui::Ui, chat: &ChatService, a: &Attachment, actions: &mut Vec<Action>) {
+fn attachment(ui: &mut egui::Ui, chat: &ChatService, channel: Id, a: &Attachment, actions: &mut Vec<Action>) {
     if a.thumb && a.width > 0 {
         let scale = (400.0 / a.width as f32).min(300.0 / a.height as f32).min(1.0);
         let size = vec2(a.width as f32 * scale, a.height as f32 * scale).min(vec2(ui.available_width(), 300.0));
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-        match chat.image(&ImageKey::Thumb(a.id)) {
+        match chat.image(&ImageKey::Thumb { channel, attachment: a.id }) {
             Some(t) => {
                 egui::Image::new(&t).corner_radius(8.0).paint_at(ui, rect);
             }
@@ -475,7 +475,7 @@ fn attachment(ui: &mut egui::Ui, chat: &ChatService, a: &Attachment, actions: &m
             }
         }
         if response.on_hover_text(&a.name).clicked() {
-            actions.push(Action::Image(a.clone()));
+            actions.push(Action::Image(channel, a.clone()));
         }
         return;
     }
@@ -528,9 +528,9 @@ fn act(ctx: &egui::Context, chat: &ChatService, chat_ui: &mut ChatUi, a: Action)
                 chat_ui.dialog = Some(Dialog::Link { href, trust: false });
             }
         }
-        Action::Image(a) => {
+        Action::Image(channel, a) => {
             chat_ui.zoom = 1.0;
-            chat_ui.image = Some(a);
+            chat_ui.image = Some((channel, a));
         }
         Action::Download(a) => chat.download(&a),
         Action::Jump(channel, id) => chat.jump(channel, id),

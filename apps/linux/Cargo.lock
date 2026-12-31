@@ -1574,6 +1574,7 @@ version = "0.2.7"
 dependencies = [
  "anyhow",
  "bytes",
+ "chacha20poly1305",
  "chrono",
  "clap",
  "dunce",
@@ -1617,6 +1618,7 @@ dependencies = [
  "x11-dl",
  "x11rb",
  "yuv",
+ "zeroize",
  "zip",
 ]
 
