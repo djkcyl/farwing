@@ -252,6 +252,47 @@ fn key_slot(key: PhysicalKey) -> Option<u8> {
         .filter(|s| (1..=247).contains(s))
 }
 
+// egui-winit consumes paste even when it found no clipboard text. Only the
+// device center needs this fallback; the composer checks attachment permission.
+fn preserve_image_paste(
+    input: &mut egui::RawInput,
+    before: usize,
+    logical: &winit::keyboard::Key,
+    physical: PhysicalKey,
+    modifiers: ModifiersState,
+) -> bool {
+    use egui::Key;
+    use winit::keyboard::{KeyCode, NamedKey};
+
+    if !input.focused || input.events.len() != before {
+        return false;
+    }
+    let ctrl = modifiers.control_key();
+    let key = if *logical == NamedKey::Paste || physical == KeyCode::Paste {
+        Key::Paste
+    } else {
+        let logical = logical.to_text().and_then(Key::from_name);
+        if !ctrl || !(logical == Some(Key::V) || (logical.is_none() && physical == KeyCode::KeyV)) {
+            return false;
+        }
+        Key::V
+    };
+    input.events.push(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            alt: modifiers.alt_key(),
+            ctrl,
+            shift: modifiers.shift_key(),
+            command: ctrl,
+            ..Default::default()
+        },
+    });
+    true
+}
+
 impl Capture {
     fn over_picture(&self, picture: Picture) -> bool {
         self.pointer
@@ -395,7 +436,27 @@ impl Capture {
                 return true;
             }
         }
-        input.on_window_event(window, event).repaint
+        let before = input.egui_input().events.len();
+        let response = input.on_window_event(window, event);
+        if id == ViewportId::ROOT
+            && let WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } = event
+            && event.state.is_pressed()
+            && !event.repeat
+            && preserve_image_paste(
+                input.egui_input_mut(),
+                before,
+                &event.logical_key,
+                event.physical_key,
+                self.keys.modifiers,
+            )
+        {
+            return true;
+        }
+        response.repaint
     }
 
     pub(crate) fn release(&mut self, window: &Window) {
@@ -787,4 +848,52 @@ fn native_keys_stay_with_the_first_owner_until_release() {
         assert!(keys.key(&mut viewer, Numpad1.into(), false, press, pass, true));
         assert!(keys.neutral());
     }
+}
+
+#[test]
+fn local_image_paste_respects_text_focus_and_keyboard_layout() {
+    use egui::{Event, Key};
+    use winit::keyboard::{Key as NativeKey, KeyCode, NamedKey};
+
+    let mut input = egui::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    let paste = |input: &mut egui::RawInput, logical: &str, physical: KeyCode| {
+        preserve_image_paste(
+            input,
+            0,
+            &NativeKey::Character(logical.into()),
+            physical.into(),
+            ModifiersState::CONTROL,
+        )
+    };
+    input.events.push(Event::Paste("text".into()));
+    assert!(!paste(&mut input, "v", KeyCode::KeyV));
+    assert_eq!(input.events.len(), 1);
+    input.events.clear();
+    input.focused = false;
+    assert!(!paste(&mut input, "v", KeyCode::KeyV));
+    input.focused = true;
+    assert!(!paste(&mut input, "k", KeyCode::KeyV));
+    assert!(paste(&mut input, "v", KeyCode::KeyW));
+    assert!(
+        matches!(input.events.pop(), Some(Event::Key { key: Key::V, modifiers, .. }) if modifiers.command && modifiers.ctrl)
+    );
+    assert!(paste(&mut input, "м", KeyCode::KeyV));
+    input.events.clear();
+    assert!(preserve_image_paste(
+        &mut input,
+        0,
+        &NativeKey::Named(NamedKey::Paste),
+        KeyCode::Paste.into(),
+        ModifiersState::empty()
+    ));
+    assert!(matches!(
+        input.events.pop(),
+        Some(Event::Key {
+            key: Key::Paste,
+            ..
+        })
+    ));
 }

@@ -1,4 +1,4 @@
-//! File selection for chat and viewer windows.
+//! Image path entry for viewer annotations.
 use std::path::PathBuf;
 
 pub(crate) struct FilePicker {
@@ -8,18 +8,12 @@ pub(crate) struct FilePicker {
 }
 
 impl FilePicker {
-    pub(crate) const MODAL: bool = true;
-
-    pub(crate) fn open(title: &'static str) -> Self {
+    pub(crate) fn image(title: &'static str) -> Self {
         Self {
             title,
             path: String::new(),
             invalid: false,
         }
-    }
-
-    pub(crate) fn image(title: &'static str) -> Self {
-        Self::open(title)
     }
 
     /// None while open, Some(empty) when cancelled.

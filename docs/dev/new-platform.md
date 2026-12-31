@@ -361,7 +361,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 3. [历史缓存](../../crates/client-core/src/features/chat/cache.rs) 可选。按服务器和账号隔离，每个频道保留最近 200 条。接入时提供保护和解保护字节的函数，无法安全保存时让 `cache()` 返回 `None`。应用在退出时清理缓存。参见 [Windows 的 DPAPI 适配](../../src/features/chat/cache.rs)。
 4. [消息列表](../../crates/client-core/src/features/chat/list.rs) 的 `Heights` 可以计算可见行范围。控件绘制、字体和纹理生命周期仍由应用管理。
 
-桌面聊天使用 [`Media`](../../apps/desktop/chat/mod.rs) 分别接入语音和图片粘贴。[Windows](../../src/application/app/view/chat/mod.rs) 提供两项能力，[Linux](../../apps/linux/src/application/linux/chat.rs) 当前仅提供文字交互和语音频道提示。提供图片来源后，聊天输入框仍会先检查当前频道的附件权限。
+桌面聊天使用 [`Media`](../../apps/desktop/chat/mod.rs) 分别接入语音和图片粘贴。[Windows](../../src/application/app/view/chat/mod.rs) 提供两项能力，[Linux](../../apps/linux/src/application/linux/chat.rs) 提供图片粘贴和语音频道提示。图片读取可以立即完成，也可以返回一个待完成的本机选择器。聊天输入框会先检查当前频道的附件权限，异步选择完成时再核对目标频道。
 
 ### 语音频道和私信通话
 

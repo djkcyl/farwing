@@ -1,5 +1,6 @@
 //! Text chat in the Linux device center.
-use crate::application::file_picker;
+#[path = "chat/file_picker.rs"]
+mod file_picker;
 #[path = "../../../../desktop/chat/mod.rs"]
 mod page;
 
@@ -19,7 +20,7 @@ type VoiceUi = ();
 type ShareDraft = std::convert::Infallible;
 
 const MEDIA: page::Media = page::Media {
-    clipboard_png: None,
+    paste_image: Some(file_picker::FilePicker::paste),
     voice_channel: |_, _, _, _, _, response| {
         response.on_hover_text(voice_hint());
     },

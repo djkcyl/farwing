@@ -7,6 +7,31 @@ use wl_clipboard_rs::{
     watch::{ClipboardEvent, ClipboardType, Offer, Watcher},
 };
 
+pub(super) fn paste_image() -> Result<Option<Vec<u8>>> {
+    let mut watcher = match Watcher::new(ClipboardType::Regular, Seat::Unspecified) {
+        Ok(watcher) => watcher,
+        Err(wl_clipboard_rs::paste::Error::MissingProtocol { .. })
+            if std::env::var_os("DISPLAY").is_some() =>
+        {
+            return x11::paste_image();
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(ClipboardEvent::Changed {
+        mime_types,
+        mut offer,
+        ..
+    }) = watcher.next_event()?
+        && !mime_types.iter().any(|mime| mime == SECRET_MIME)
+        && let Some(mime) = IMAGE_TYPES
+            .into_iter()
+            .find(|&mime| mime_types.iter().any(|ty| ty == mime))
+    {
+        return contents(&mut offer, mime, MAX_DATA).map(Some);
+    }
+    Ok(None)
+}
+
 pub(super) fn watch(changes: watch::Sender<Arc<DesktopChange>>) -> Result<()> {
     let mut watcher = Watcher::new(ClipboardType::Regular, Seat::Unspecified)?;
     // The watcher initially reports the pre-existing selection. Only copies

@@ -99,6 +99,8 @@ Linux 主控的剪贴板支持纯文本、HTML、RTF、图片和文件。自动�
 
 排查 Linux 主控问题时，在「设置 → 日志 → 导出诊断包」保存本机的脱敏日志和诊断摘要。
 
+聊天支持粘贴图片和多选附件，文件选择使用桌面门户（XDG Desktop Portal），门户不可用时尝试 Zenity。下载附件优先使用系统的 XDG 下载目录。
+
 服务端是独立的 Cargo 工作区，构建方法见 [server/README.md](server/README.md)。
 
 ## 用 GitHub Actions 打包
