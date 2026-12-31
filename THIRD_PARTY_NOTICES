@@ -33,6 +33,8 @@ Linux VA-API bindings:
 vendor/libva-sys/ contains allowlisted Rust ABI declarations generated from
 Intel libva 2.24.1 va.h and va_drm.h. Their MIT notices are retained in
 vendor/libva-sys/LICENSE; see generate.sh there for regeneration.
+The Linux build generates additional HEVC decode structures from
+the system libva headers (Intel Corporation, MIT) using rust-bindgen.
 Source: https://github.com/intel/libva/tree/2.24.1
 libva, libva-drm and GPU drivers are loaded from the system, not bundled.
 
@@ -45,8 +47,8 @@ Source: https://github.com/kixelated/goog_cc
 
 FFmpeg-derived Rust decoding and DXVA parameter implementations:
 LGPL-2.1-or-later.
-Principal locations: crates/codec/kernels/h264/ and
-src/platform/windows/decoder/rust_dxva/.
+Principal locations: crates/codec/kernels/h264/, crates/codec/src/syntax/hevc.rs,
+src/platform/windows/decoder/rust_dxva/ and apps/linux/src/media/decoder/linux/vaapi/hevc/.
 Retained original author attributions include Michael Niedermayer, Loren
 Merritt, Daniel Kang, Laurent Aimar, and Hendrik Leppkes. File-specific
 sources and attributions must also be preserved. Rust ports, SIMD
@@ -72,7 +74,7 @@ no longer runtime Cargo dependencies; unused codec/extension implementations
 were not imported. Original MIT texts are retained as COPYING.OxideAV in
 both crates. Their license does not replace the LGPL applicable to
 FFmpeg-derived decoding implementations.
-The reference-list implementation in src/media/decoder/linux/vaapi/ref_list.rs
+The reference-list implementation in apps/linux/src/media/decoder/linux/vaapi/h264/ref_list.rs
 also retains the oxideav-h264 0.1.8 copyright and MIT license.
 
 2. Audio

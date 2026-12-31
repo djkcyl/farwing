@@ -50,6 +50,9 @@ webrtc = { path = "../../vendor/webrtc" }
 zeroize = "1.9"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 
+[build-dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13.13", optional = true, default-features = false, features = ["async-io", "file_chooser"] }
 dirs = { version = "7", optional = true }

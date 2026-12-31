@@ -14,5 +14,5 @@ pub mod syntax {
         pub use farwing_h264::{Error, headers, syntax::*};
     }
     pub use farwing_av1::bitstream as av1;
-    pub use farwing_h265_syntax as hevc;
+    pub mod hevc;
 }

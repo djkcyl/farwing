@@ -9,6 +9,7 @@ impl MenuOptions for Options {
     const CLOSE_ON_AUDIO_ONLY_REQUEST: bool = true;
 
     fn codec_preferences() -> impl Iterator<Item = CodecPreference> {
-        decoder::codec_preferences().filter(|choice| !choice.restricted())
+        decoder::codec_preferences(crate::media::selection::ProcessingMode::Automatic)
+            .filter(|choice| !choice.restricted())
     }
 }

@@ -73,7 +73,7 @@ cargo fast-test --lib          # 本地迭代的单元测试
 
 在 [Package Farwing](https://github.com/djkcyl/farwing/actions/workflows/package.yml) 中选 `linux-client` 可直接下载 Linux x86_64 主控压缩包。解压后进入目录，运行 `sha256sum -c SHA256SUMS.txt` 校验文件，再运行 `./Farwing`。发布包在 Ubuntu 24.04 构建。
 
-在 x86-64 Linux 上使用 Rust stable、C/C++ 工具链、CMake、NASM、`pkg-config` 和 ALSA 开发库构建：
+在 x86-64 Linux 上使用 Rust stable、C/C++ 工具链、CMake、NASM、`pkg-config`、libclang、libva 头文件和 ALSA 开发库构建。Ubuntu 24.04 对应的开发包见 [Linux 构建工作流](.github/workflows/linux.yml)。
 
 ```sh
 cd apps/linux
@@ -89,7 +89,7 @@ cargo build --locked --release --bin Farwing
 
 在设备详情中确认唤醒离线设备后，主控可通过同一局域网的网卡发送 Wake-on-LAN 广播。
 
-Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。登录后可在设备详情打开「文件传输」，浏览本机和被控端目录，上传、下载并管理传输队列。支持通过 VA-API 硬解 H.264 8-bit 4:2:0；需要可访问的 DRM render node 和对应显卡驱动。x86-64 仍提供 H.264 / AV1 的 8-bit 4:2:0 或 4:4:4 软件解码，软解协商上限为 1080p。Linux 被控、H.265 和 HDR 待移植。
+Linux 主控支持桌面和声音、键鼠、串流设置及多屏观看。登录后可在设备详情打开「文件传输」，浏览本机和被控端目录，上传、下载并管理传输队列。VA-API 支持 H.264 和 H.265 Main 的 8-bit 4:2:0 硬解，需要可访问的 DRM render node 和对应显卡驱动。x86-64 还提供 H.264 / AV1 的 8-bit 4:2:0 或 4:4:4 软件解码，软解协商上限为 1080p。Linux 被控和 HDR 待移植。
 
 设备中心会同步在线状态、设备分组和详情。全屏工具栏悬浮在画面上方，移到顶部手柄可展开。切换设备时，原窗口保留到新窗口开始显示画面；切换失败或取消时可以继续使用原设备。首次使用默认按活动屏幕的最高刷新率自动选择帧率。
 

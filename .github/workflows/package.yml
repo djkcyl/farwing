@@ -79,7 +79,7 @@ jobs:
       - name: Install Linux client build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libasound2-dev nasm pkg-config
+          sudo apt-get install -y build-essential cmake libasound2-dev libclang-dev libva-dev nasm pkg-config
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Build the Linux controller
         run: |

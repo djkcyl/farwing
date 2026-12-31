@@ -715,6 +715,8 @@ pub struct SliceSegmentHeader {
     pub slice_pic_order_cnt_lsb: Option<u32>,
     pub short_term_ref_pic_set_sps_flag: Option<bool>,
     pub inline_short_term_ref_pic_set: Option<ShortTermRefPicSet>,
+    /// RBSP bits consumed by the inline RPS, excluding the preceding SPS flag.
+    pub inline_rps_bits: usize,
     pub short_term_ref_pic_set_idx: Option<u32>,
     pub num_long_term_sps: Option<u32>,
     pub num_long_term_pics: Option<u32>,
@@ -802,6 +804,7 @@ impl SliceSegmentHeader {
         let mut slice_pic_order_cnt_lsb: Option<u32> = None;
         let mut short_term_ref_pic_set_sps_flag: Option<bool> = None;
         let mut inline_short_term_ref_pic_set: Option<ShortTermRefPicSet> = None;
+        let mut inline_rps_bits = 0;
         let mut short_term_ref_pic_set_idx: Option<u32> = None;
         let mut num_long_term_sps: Option<u32> = None;
         let mut num_long_term_pics: Option<u32> = None;
@@ -851,8 +854,10 @@ impl SliceSegmentHeader {
                 }
 
                 if !st_sps_flag {
-                    let inline = ShortTermRefPicSet::parse_slice_inline(&mut br, sps)?;
-                    inline_short_term_ref_pic_set = Some(inline);
+                    let start = br.bit_pos();
+                    inline_short_term_ref_pic_set =
+                        Some(ShortTermRefPicSet::parse_slice_inline(&mut br, sps)?);
+                    inline_rps_bits = br.bit_pos() - start;
                 } else if sps.num_short_term_ref_pic_sets > 1 {
                     let idx_bits = ceil_log2(sps.num_short_term_ref_pic_sets);
                     let idx = br.u(idx_bits)?;
@@ -917,6 +922,7 @@ impl SliceSegmentHeader {
                 slice_pic_order_cnt_lsb: None,
                 short_term_ref_pic_set_sps_flag: None,
                 inline_short_term_ref_pic_set: None,
+                inline_rps_bits: 0,
                 short_term_ref_pic_set_idx: None,
                 num_long_term_sps: None,
                 num_long_term_pics: None,
@@ -1111,6 +1117,7 @@ impl SliceSegmentHeader {
                         slice_pic_order_cnt_lsb,
                         short_term_ref_pic_set_sps_flag,
                         inline_short_term_ref_pic_set,
+                        inline_rps_bits,
                         short_term_ref_pic_set_idx,
                         num_long_term_sps,
                         num_long_term_pics,
@@ -1423,6 +1430,7 @@ impl SliceSegmentHeader {
             slice_pic_order_cnt_lsb,
             short_term_ref_pic_set_sps_flag,
             inline_short_term_ref_pic_set,
+            inline_rps_bits,
             short_term_ref_pic_set_idx,
             num_long_term_sps,
             num_long_term_pics,

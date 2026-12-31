@@ -5,21 +5,16 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use farwing_codec::syntax::hevc::{
-    bitreader::BitReader,
-    dpb::{LongTermEntry, build_rps_poc_lists},
-    nal::{NalHeader, strip_emulation_prevention},
+    Headers,
     poc::{NalKind, PocState},
     pps::PicParameterSet,
     scaling_list::ScalingListData,
-    slice::{SliceLongTermRefPicSource, SliceSegmentHeader, SliceType},
-    sps::{MaterializedShortTermRefPicSet, SeqParameterSet, ShortTermRefPicSet},
+    slice::SliceType,
+    sps::SeqParameterSet,
 };
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 struct Reference {
@@ -30,8 +25,7 @@ struct Reference {
 pub struct Hevc {
     device: ID3D11Device,
     pool: Option<Arc<Pool>>,
-    sps: HashMap<u8, SeqParameterSet>,
-    pps: HashMap<u8, PicParameterSet>,
+    headers: Headers,
     refs: Vec<Reference>,
     poc: PocState,
     fresh: bool,
@@ -43,8 +37,7 @@ impl Hevc {
         Self {
             device,
             pool: None,
-            sps: HashMap::new(),
-            pps: HashMap::new(),
+            headers: Headers::default(),
             refs: vec![],
             poc: PocState::new(),
             fresh: true,
@@ -67,71 +60,17 @@ impl Hevc {
     }
     fn decode_inner(&mut self, data: &[u8], cancel: &AtomicBool) -> Result<Option<Picture>> {
         ensure!(!cancel.load(Ordering::Acquire), "decode cancelled");
-        let mut first: Option<(
-            NalHeader,
-            SliceSegmentHeader,
-            SeqParameterSet,
-            PicParameterSet,
-            u16,
-        )> = None;
-        let mut slices = vec![];
+        let mut first = None;
+        let mut slices = Vec::new();
         for nal in farwing_codec::syntax::h264::nal::AnnexBSplitter::new(data) {
-            let header = NalHeader::parse(nal)?;
-            ensure!(header.nuh_layer_id == 0, "layered HEVC unsupported");
-            match header.nal_unit_type {
-                33 => {
-                    let rbsp = strip_emulation_prevention(&nal[2..]);
-                    let s = SeqParameterSet::parse(&rbsp)?;
-                    self.sps.insert(s.sps_id, s);
-                }
-                34 => {
-                    let rbsp = strip_emulation_prevention(&nal[2..]);
-                    let p = PicParameterSet::parse(&rbsp)?;
-                    self.pps.insert(p.pps_id, p);
-                }
-                0..=31 => {
-                    let (sh, s, p, rps_bits) = parse_slice_header(&nal[2..], |rbsp| {
-                        let mut bits = BitReader::new(rbsp);
-                        bits.u1()?;
-                        if (16..=23).contains(&header.nal_unit_type) {
-                            bits.u1()?;
-                        }
-                        let id = bits.ue()?;
-                        ensure!(id <= 63, "invalid HEVC PPS id");
-                        let p = self.pps.get(&(id as u8)).context("missing HEVC PPS")?;
-                        let s = self.sps.get(&p.sps_id).context("missing HEVC SPS")?;
-                        let sh = SliceSegmentHeader::parse(rbsp, header.nal_unit_type, s, p)?;
-                        let rps_bits = if first.is_none() {
-                            ensure!(
-                                sh.first_slice_segment_in_pic_flag,
-                                "missing first HEVC slice"
-                            );
-                            inline_rps_bits(rbsp, header.nal_unit_type, s, p)?
-                        } else {
-                            0
-                        };
-                        Ok((sh, s, p, rps_bits))
-                    })?;
-                    if let Some((old_nal, old, old_sps, old_pps, _)) = &first {
-                        ensure!(
-                            !sh.first_slice_segment_in_pic_flag
-                                && old_sps == s
-                                && old_pps == p
-                                && old_nal.nal_unit_type == header.nal_unit_type
-                                && old_nal.temporal_id == header.temporal_id
-                                && (sh.dependent_slice_segment_flag
-                                    || old.slice_pic_order_cnt_lsb == sh.slice_pic_order_cnt_lsb),
-                            "AU contains different HEVC pictures or parameter sets"
-                        );
-                    } else {
-                        first = Some((header, sh, s.clone(), p.clone(), rps_bits));
-                    }
-                    slices.push(nal);
-                }
-                _ => {}
+            if let Some(slice) = self.headers.process(nal, first.as_ref())? {
+                first.get_or_insert(slice);
+                slices.push(nal);
             }
         }
-        let (nal, sh, s, p, rps_bits) = first.context("no HEVC slices")?;
+        let first = first.context("no HEVC slices")?;
+        let (nal, sh) = (first.nal, &first.header);
+        let (s, p) = (first.sps.as_ref(), first.pps.as_ref());
         let kind = NalKind::new(nal.nal_unit_type);
         // Leading RASL pictures at a fresh CRA/BLA may reference pictures
         // before the entry point. Discard them without invalidating recovery.
@@ -201,65 +140,14 @@ impl Hevc {
                 .map_err(|e| e.context(Failure::HardwareFailure))?,
             );
         }
-        let max_lsb = 1u32 << (s.log2_max_pic_order_cnt_lsb_minus4 + 4);
+        let max_lsb = s.max_pic_order_cnt_lsb();
         let poc = self.poc.derive(
             kind,
             no_rasl,
             sh.slice_pic_order_cnt_lsb.unwrap_or(0),
             max_lsb,
         );
-        let sets = s.materialize_short_term_ref_pic_sets()?;
-        let mut delta_count = 0;
-        let rps = if kind.is_idr() {
-            MaterializedShortTermRefPicSet::default()
-        } else if let Some(inline) = &sh.inline_short_term_ref_pic_set {
-            let source = if inline.inter_ref_pic_set_prediction_flag {
-                let index = sets
-                    .len()
-                    .checked_sub(inline.delta_idx_minus1 as usize + 1)
-                    .context("invalid predicted RPS index")?;
-                delta_count = sets[index].num_delta_pocs();
-                Some(&sets[index])
-            } else {
-                None
-            };
-            inline.materialize(source)?
-        } else {
-            sets.get(sh.short_term_ref_pic_set_idx.unwrap_or(0) as usize)
-                .context("invalid SPS RPS index")?
-                .clone()
-        };
-        let mut cycle = 0u32;
-        let mut long = vec![];
-        for (i, entry) in sh.long_term_ref_pics.iter().enumerate() {
-            cycle = if i == 0 || i == sh.num_long_term_sps.unwrap_or(0) as usize {
-                entry.delta_poc_msb_cycle_lt
-            } else {
-                cycle
-                    .checked_add(entry.delta_poc_msb_cycle_lt)
-                    .context("HEVC long-term MSB cycle overflow")?
-            };
-            let (lsb, used) = match entry.source {
-                SliceLongTermRefPicSource::Sps { lt_idx_sps } => {
-                    let e = s
-                        .long_term_ref_pics
-                        .get(lt_idx_sps as usize)
-                        .context("invalid SPS long term index")?;
-                    (e.poc_lsb, e.used_by_curr_pic)
-                }
-                SliceLongTermRefPicSource::InSlice {
-                    poc_lsb_lt,
-                    used_by_curr_pic_lt_flag,
-                } => (poc_lsb_lt, used_by_curr_pic_lt_flag),
-            };
-            long.push(LongTermEntry {
-                poc_lsb_lt: lsb,
-                used_by_curr_pic_lt: used,
-                delta_poc_msb_present: entry.delta_poc_msb_present_flag,
-                delta_poc_msb_cycle_lt: cycle,
-            });
-        }
-        let lists = build_rps_poc_lists(kind.is_idr(), poc.val, max_lsb, &rps, &long);
+        let (lists, delta_count) = first.references(poc.val)?;
         // Positions of RefPicListTemp0 (before, after, long-term) that this
         // P slice actually predicts from. A recovery frame after a loss keeps
         // the lost picture in its RPS but only selects a long-term reference
@@ -361,15 +249,15 @@ impl Hevc {
         let current = Arc::new(pool.lease(false)?);
         self.report = self.report.wrapping_add(1).max(1);
         let mut v = parameters(
-            &s,
-            &p,
+            s,
+            p,
             nal.nal_unit_type,
             poc.val,
             self.report,
             current.index,
         )?;
-        v.wNumBitsForShortTermRPSInSlice = rps_bits;
-        v.ucNumDeltaPocsOfRefRpsIdx = delta_count as u8;
+        v.wNumBitsForShortTermRPSInSlice = sh.inline_rps_bits.try_into()?;
+        v.ucNumDeltaPocsOfRefRpsIdx = delta_count;
         for (i, r) in self.refs.iter().enumerate() {
             ensure!(i < 15, "too many HEVC references");
             v.RefPicList[i] = r.frame.index as u8 | if r.long { 128 } else { 0 };
@@ -389,8 +277,8 @@ impl Hevc {
         v.RefPicSetStCurrBefore = indices(&before, &self.refs)?;
         v.RefPicSetStCurrAfter = indices(&after, &self.refs)?;
         v.RefPicSetLtCurr = indices(&lt, &self.refs)?;
-        let matrix = matrix(&s, &p);
-        let range = range_parameters(v, &s, &p)?;
+        let matrix = matrix(s, p);
+        let range = range_parameters(v, s, p)?;
         let parameter_len = if s.chroma_format_idc == 3 {
             std::mem::size_of::<HevcRangeParams>()
         } else {
@@ -431,44 +319,6 @@ impl Hevc {
     }
 }
 
-// DXVA consumes the original NAL. Only unescape the header unless a long
-// extension or reference list actually needs more input.
-fn parse_slice_header<T>(payload: &[u8], parse: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
-    const PREFIX: usize = 1024;
-    if payload.len() > PREFIX
-        && let Ok(header) = parse(&strip_emulation_prevention(&payload[..PREFIX]))
-    {
-        return Ok(header);
-    }
-    parse(&strip_emulation_prevention(payload))
-}
-
-fn inline_rps_bits(rbsp: &[u8], kind: u8, s: &SeqParameterSet, p: &PicParameterSet) -> Result<u16> {
-    if kind == 19 || kind == 20 {
-        return Ok(0);
-    }
-    let mut b = BitReader::new(rbsp);
-    ensure!(b.u1()? != 0, "expected first slice");
-    if (16..=23).contains(&kind) {
-        b.u1()?;
-    }
-    b.ue()?;
-    b.skip(p.num_extra_slice_header_bits as usize)?;
-    b.ue()?;
-    if p.output_flag_present_flag {
-        b.u1()?;
-    }
-    if s.separate_colour_plane_flag {
-        b.u(2)?;
-    }
-    b.u(s.log2_max_pic_order_cnt_lsb_minus4 + 4)?;
-    if b.u1()? != 0 {
-        return Ok(0);
-    }
-    let start = b.bit_pos();
-    ShortTermRefPicSet::parse_slice_inline(&mut b, s)?;
-    Ok((b.bit_pos() - start).try_into()?)
-}
 fn range_parameters(
     base: HevcParams,
     s: &SeqParameterSet,
@@ -638,61 +488,6 @@ fn matrix(s: &SeqParameterSet, p: &PicParameterSet) -> Vec<u8> {
         out.push(m.lists[3][i].dc_coef as u8);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hevc_prefix_matches_full_slice_headers() -> Result<()> {
-        let samples: [&[u8]; 2] = [
-            include_bytes!("../../../../media/decoder/fixtures/matrix/hevc_3840x2160.annexb"),
-            include_bytes!(
-                "../../../../media/decoder/fixtures/matrix/hevc_444_10_3840x2160.annexb"
-            ),
-        ];
-        for sample in samples {
-            let mut sps = None;
-            let mut pps = None;
-            let mut checked = false;
-            for nal in farwing_codec::syntax::h264::nal::AnnexBSplitter::new(sample) {
-                let kind = NalHeader::parse(nal)?.nal_unit_type;
-                let rbsp = strip_emulation_prevention(&nal[2..]);
-                match kind {
-                    33 => sps = Some(SeqParameterSet::parse(&rbsp)?),
-                    34 => pps = Some(PicParameterSet::parse(&rbsp)?),
-                    0..=31 => {
-                        let s = sps.as_ref().context("missing fixture SPS")?;
-                        let p = pps.as_ref().context("missing fixture PPS")?;
-                        let expected = SliceSegmentHeader::parse(&rbsp, kind, s, p)?;
-                        let actual = parse_slice_header(&nal[2..], |prefix| {
-                            assert!(prefix.len() < rbsp.len());
-                            Ok(SliceSegmentHeader::parse(prefix, kind, s, p)?)
-                        })?;
-                        assert_eq!(actual, expected);
-                        checked = true;
-                    }
-                    _ => {}
-                }
-            }
-            assert!(checked);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn hevc_long_header_retries_across_an_escape_sequence() -> Result<()> {
-        let mut payload = vec![0x55; 1022];
-        payload.extend_from_slice(&[0, 0, 3, 1, 0xa5]);
-        let value = parse_slice_header(&payload, |rbsp| {
-            let mut reader = BitReader::new(rbsp);
-            reader.skip(1024 * 8)?;
-            Ok(reader.u(16)?)
-        })?;
-        assert_eq!(value, 0x01a5);
-        Ok(())
-    }
 }
 
 #[cfg(all(test, feature = "publish"))]

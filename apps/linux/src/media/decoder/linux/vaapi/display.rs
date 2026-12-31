@@ -9,17 +9,18 @@ use std::sync::{Arc, LazyLock, atomic::AtomicBool};
 use farwing_libva_sys::*;
 
 use super::output::{VisibleRect, pack_planes};
-use super::{DecodeError, check_cancel};
-use crate::media::geometry::fits_within;
+use super::{DecodeError, Frame, abi, check_cancel};
+use crate::media::{VideoCodec, geometry::fits_within};
 
-pub(super) const PROFILES: [VAProfile::Type; 4] = [
+pub(super) const H264: [VAProfile::Type; 4] = [
     VAProfile::VAProfileH264High,
     VAProfile::VAProfileH264Main,
     VAProfile::VAProfileH264ConstrainedBaseline,
     VAProfile::VAProfileH264Baseline,
 ];
-// Bound a capability to an H.264 level 5.1/5.2 coded rectangle even when
-// the driver reports larger width and height limits independently.
+pub(super) const HEVC: [VAProfile::Type; 1] = [VAProfile::VAProfileHEVCMain];
+
+// Keep the same 4K surface budget as H.264, including coded padding.
 const CODED_LIMIT: (u32, u32) = (4096, 2304);
 const DEFAULT_LIMIT: (u32, u32) = (1920, 1088);
 
@@ -197,8 +198,9 @@ fn discover() -> Vec<Capability> {
         let (Some(nv12), Some(profiles)) = (display.nv12(), display.profiles()) else {
             continue;
         };
-        for profile in PROFILES
+        for profile in H264
             .into_iter()
+            .chain(HEVC)
             .filter(|profile| profiles.contains(profile))
         {
             let Some(limits) = display.limits(profile) else {
@@ -230,7 +232,7 @@ fn discover() -> Vec<Capability> {
                 };
                 if usable(size) && (size.0 == size.1 || usable((size.1, size.0))) {
                     let (width, height) = size;
-                    tracing::debug!(node = %path.display(), profile, width, height, "VA-API H.264 VLD capability");
+                    tracing::debug!(node = %path.display(), profile, width, height, "VA-API VLD capability");
                     found.push(capability);
                     break;
                 }
@@ -240,11 +242,32 @@ fn discover() -> Vec<Capability> {
     found
 }
 
-pub(super) fn max_size() -> Option<(u32, u32)> {
+pub(crate) fn max_size(codec: VideoCodec) -> Option<(u32, u32)> {
+    let profiles: &[VAProfile::Type] = match codec {
+        VideoCodec::H264 => &H264,
+        VideoCodec::H265 => &HEVC,
+        VideoCodec::Av1 => return None,
+    };
     CAPABILITIES
         .iter()
+        .filter(|cap| profiles.contains(&cap.profile))
         .map(|cap| cap.max_size)
         .max_by_key(|&(width, height)| width * height)
+}
+
+/// Keep the picture, scaling matrices and slices in the same codec ABI.
+pub(super) enum Parameters<'a> {
+    H264(
+        &'a VAPictureParameterBufferH264,
+        &'a VAIQMatrixBufferH264,
+        &'a [VASliceParameterBufferH264],
+        &'a [u8],
+    ),
+    Hevc(
+        &'a abi::VAPictureParameterBufferHEVC,
+        Option<&'a abi::VAIQMatrixBufferHEVC>,
+        &'a [(abi::VASliceParameterBufferHEVC, &'a [u8])],
+    ),
 }
 
 /// One synchronous decoding context and its reference/reconstruction surfaces.
@@ -317,7 +340,7 @@ impl Pool {
         let mut image_format = capability.nv12;
         // SAFETY: same initialized display for all calls; VA inputs and outputs
         // are valid through the calls, and each successful allocation belongs
-        // to pool. Sizes come from checked caps and H.264 bounds.
+        // to pool. Sizes come from checked caps and coded dimensions.
         unsafe {
             display.check(
                 va.vaCreateConfig(
@@ -374,16 +397,12 @@ impl Pool {
         Ok(pool)
     }
 
-    pub(super) fn decode(
+    pub(super) fn submit(
         &mut self,
         surface: VASurfaceID,
-        picture: &mut VAPictureParameterBufferH264,
-        matrix: &mut VAIQMatrixBufferH264,
-        slices: &mut [VASliceParameterBufferH264],
-        bytes: &mut [u8],
-        visible: VisibleRect,
+        params: Parameters<'_>,
         cancel: &AtomicBool,
-    ) -> Result<Vec<u8>, DecodeError> {
+    ) -> Result<(), DecodeError> {
         use VABufferType::*;
         check_cancel(cancel)?;
         let display = &self.display;
@@ -393,17 +412,24 @@ impl Pool {
             pool: self,
             ids: Vec::with_capacity(4),
         };
-        buffers.push(VAPictureParameterBufferType, std::slice::from_mut(picture))?;
-        buffers.push(VAIQMatrixBufferType, std::slice::from_mut(matrix))?;
-        buffers.push(VASliceParameterBufferType, slices)?;
-        // libva expects the complete bitstream as one buffer element.
-        let byte_count = u32::try_from(bytes.len()).map_err(|_| DecodeError::InvalidInput)?;
-        buffers.create(
-            VASliceDataBufferType,
-            byte_count,
-            1,
-            bytes.as_mut_ptr().cast(),
-        )?;
+        match params {
+            Parameters::H264(picture, matrix, slices, bytes) => {
+                buffers.push(VAPictureParameterBufferType, std::slice::from_ref(picture))?;
+                buffers.push(VAIQMatrixBufferType, std::slice::from_ref(matrix))?;
+                buffers.slices(slices, bytes)?;
+            }
+            Parameters::Hevc(picture, matrix, slices) => {
+                buffers.push(VAPictureParameterBufferType, std::slice::from_ref(picture))?;
+                if let Some(matrix) = matrix {
+                    buffers.push(VAIQMatrixBufferType, std::slice::from_ref(matrix))?;
+                }
+                // Mesa supplies a NAL prefix per HEVC data buffer. Concatenating raw
+                // slices into one buffer loses every slice boundary after the first.
+                for (control, nal) in slices {
+                    buffers.slices(std::slice::from_ref(control), nal)?;
+                }
+            }
+        }
         check_cancel(cancel)?;
         // SAFETY: context, surface and buffers belong to this pool. Once a
         // picture begins, pair it with vaEndPicture even if rendering fails.
@@ -425,6 +451,15 @@ impl Pool {
             rendered.and(ended)?;
             display.check(va.vaSyncSurface(raw, surface), "sync_surface")?;
         }
+        check_cancel(cancel)
+    }
+
+    pub(super) fn read(
+        &self,
+        surface: VASurfaceID,
+        visible: VisibleRect,
+        cancel: &AtomicBool,
+    ) -> Result<Frame, DecodeError> {
         check_cancel(cancel)?;
         self.get_image(surface)?;
         check_cancel(cancel)?;
@@ -441,7 +476,11 @@ impl Pool {
             })
         })?;
         check_cancel(cancel)?;
-        Ok(packed)
+        Ok(Frame {
+            width: visible.width,
+            height: visible.height,
+            data: packed,
+        })
     }
 
     fn get_image(&self, surface: VASurfaceID) -> Result<(), DecodeError> {
@@ -528,11 +567,25 @@ struct Buffers<'a> {
 }
 
 impl Buffers<'_> {
-    fn push<T>(&mut self, kind: VABufferType::Type, data: &mut [T]) -> Result<(), DecodeError> {
+    fn slices<T>(&mut self, params: &[T], bytes: &[u8]) -> Result<(), DecodeError> {
+        self.push(VABufferType::VASliceParameterBufferType, params)?;
+        // The compressed payload is one VA buffer element regardless of its byte count.
+        self.create(
+            VABufferType::VASliceDataBufferType,
+            bytes
+                .len()
+                .try_into()
+                .map_err(|_| DecodeError::InvalidInput)?,
+            1,
+            bytes.as_ptr().cast_mut().cast(),
+        )
+    }
+
+    fn push<T>(&mut self, kind: VABufferType::Type, data: &[T]) -> Result<(), DecodeError> {
         let size = std::mem::size_of::<T>() as u32;
         let count = u32::try_from(data.len()).map_err(|_| DecodeError::InvalidInput)?;
         size.checked_mul(count).ok_or(DecodeError::InvalidInput)?;
-        self.create(kind, size, count, data.as_mut_ptr().cast())
+        self.create(kind, size, count, data.as_ptr().cast_mut().cast())
     }
 
     fn create(
