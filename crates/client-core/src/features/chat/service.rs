@@ -1143,11 +1143,11 @@ async fn connect<B: Frontend>(
                 inner.frontend.voice_push(&service, kind, &env.data);
             }
             let hidden = inner.hidden.load(Ordering::Relaxed);
-            let mut notice = None;
-            update(inner, |s| notice = s.apply(kind, env.data, hidden));
-            if let Some(n) = notice {
-                lock(&inner.notices).push(n);
-            }
+            update(inner, |s| {
+                if let Some(notice) = s.apply(kind, env.data, hidden) {
+                    lock(&inner.notices).push(notice);
+                }
+            });
         })
         .await
 }

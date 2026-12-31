@@ -18,6 +18,7 @@ pub(crate) enum Update {
     Sync(device_sync::Event),
     Presence(PresenceState),
     Warning(String),
+    CheckNotices,
     ListFailed(String),
     Ended(String),
 }
@@ -42,6 +43,8 @@ impl Devices {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let ended = client.ended();
+            let mut notice_pushes = 0;
+            let mut check_notices = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     biased;
@@ -57,6 +60,13 @@ impl Devices {
                         Some(Command::RefreshStatus) => sync.refresh_status(),
                     },
                     _ = tick.tick() => (),
+                }
+                let pushes = farwing_client_core::account::notices::pushes();
+                let now = tokio::time::Instant::now();
+                if pushes != notice_pushes || now >= check_notices {
+                    notify(Update::CheckNotices);
+                    notice_pushes = pushes;
+                    check_notices = now + Duration::from_secs(60);
                 }
                 let direct_only = NETWORK.current().serverless;
                 if serverless != Some(direct_only) {

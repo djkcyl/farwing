@@ -9,6 +9,7 @@ use crate::account::client::AuthenticatedClient;
 use crate::features::chat::{ChatService, LinuxChatFrontend};
 use crate::features::chat::state::{ChatState, Connection, Notice};
 use crate::i18n::t;
+use crate::platform::notifications::{Notifications, Target};
 use crate::ui::theme::{AMBER, SURFACE, TEXT};
 use farwing_protocol::chat::{Id, perm};
 use std::sync::Arc;
@@ -69,22 +70,52 @@ impl LinuxChat {
         client: Arc<AuthenticatedClient>,
         runtime: Handle,
         ctx: egui::Context,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let chat = Self {
-            service: ChatService::start(client, runtime, LinuxChatFrontend(ctx)),
+            service: ChatService::start(client, runtime, LinuxChatFrontend { ctx, wake }),
             page: page::ChatUi::default(),
             status: None,
             notice: None,
         };
-        chat.set_visible(false);
+        chat.set_visibility(false, false);
         chat
     }
 
     /// Keep listening when the center switches pages, but don't mark the old channel read.
-    pub(super) fn set_visible(&self, visible: bool) {
-        self.service.set_hidden(!visible);
-        if !visible {
+    pub(super) fn set_visibility(&self, on_page: bool, focused: bool) {
+        self.service.set_hidden(!on_page || !focused);
+        if !on_page {
             self.service.set_focus(None);
+        }
+    }
+
+    pub(super) fn poll_notices(&mut self, desktop: Option<&Notifications>) {
+        let notices = self.service.take_notices();
+        if notices.is_empty() {
+            return;
+        }
+        let state = self.service.view();
+        if let Some(desktop) = desktop && !state.do_not_disturb() {
+            let private = state.snap.as_ref().is_none_or(|s| s.prefs.hide_content);
+            for notice in &notices {
+                let target = Target::Chat(notice.channel.0);
+                if private && notice.message {
+                    desktop.show(target, t().chat.page, t().chat.new_message);
+                } else {
+                    desktop.show(target, &notice.title, &notice.body);
+                }
+            }
+        }
+        self.notice = notices.into_iter().last();
+    }
+
+    pub(super) fn open(&mut self, channel: i64) {
+        if self.notice.as_ref().is_some_and(|n| n.channel.0 == channel) {
+            self.notice = None;
+        }
+        if channel != 0 {
+            self.page.open = Some(Id(channel));
         }
     }
 
@@ -95,9 +126,6 @@ impl LinuxChat {
 
     /// Returns true when the user asks to open the notified conversation.
     pub(super) fn show_notice(&mut self, ui: &mut egui::Ui) -> bool {
-        if let Some(notice) = self.service.take_notices().into_iter().last() {
-            self.notice = Some(notice);
-        }
         let Some(notice) = &self.notice else {
             return false;
         };
@@ -117,8 +145,8 @@ impl LinuxChat {
         if open || dismiss {
             let channel = notice.channel;
             self.notice = None;
-            if open && channel.0 != 0 {
-                self.page.open = Some(channel);
+            if open {
+                self.open(channel.0);
             }
         }
         open
@@ -133,11 +161,9 @@ impl LinuxChat {
         ui: &mut egui::Ui,
         devices: Option<&DeviceList>,
     ) -> Option<DeviceInfo> {
-        self.notice = None;
-        let notices = self.service.take_notices();
         if let Some(error) = self.service.take_errors().into_iter().last() {
             self.status = Some((error, AMBER));
-        } else if let Some(notice) = notices.into_iter().last() {
+        } else if let Some(notice) = self.notice.take() {
             self.status = Some((format!("{} · {}", notice.title, notice.body), TEXT));
         }
         if let Some((text, color)) = &self.status {

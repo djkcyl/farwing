@@ -61,6 +61,7 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "
 memmap2 = { version = "0.9.11", optional = true }
 farwing-libva-sys = { path = "../../vendor/libva-sys" }
 fuser = { version = "0.15.1", default-features = false, features = ["abi-7-31"] }
+futures-lite = "2.6"
 libc = "0.2"
 nix = { version = "0.29.0", features = ["net"] }
 wayland-client = { version = "0.31.15", features = ["system", "dlopen"] }
@@ -70,6 +71,7 @@ x11-dl = "2.21.0"
 wl-clipboard-rs = "0.9.4"
 x11rb = { version = "0.13.2", features = ["randr", "xfixes"] }
 yuv = "0.8.17"
+zbus = "5.19"
 
 [patch.crates-io]
 dtls = { path = "../../vendor/dtls" }

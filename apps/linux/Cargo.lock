@@ -1626,6 +1626,7 @@ dependencies = [
  "farwing-protocol",
  "farwing-ui",
  "fuser",
+ "futures-lite",
  "glutin",
  "glutin-winit",
  "image",
@@ -1655,6 +1656,7 @@ dependencies = [
  "x11-dl",
  "x11rb",
  "yuv",
+ "zbus",
  "zeroize",
  "zip",
 ]
