@@ -49,7 +49,10 @@ impl Window {
             self.id,
             &self.content,
             |w| w.client.is_active().then(|| window::viewport(&w.alias)),
-            window::Window::draw,
+            |window, ui| {
+                let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+                window.draw(ui, &dropped);
+            },
         )
     }
 }

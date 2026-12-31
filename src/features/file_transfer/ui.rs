@@ -59,6 +59,6 @@ impl crate::ui::App for Window {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        self.draw(ui);
+        self.draw(ui, &[]);
     }
 }
