@@ -361,7 +361,7 @@ impl PeerConnectionInternal {
         let pci = Arc::clone(self);
 
         // SRTP acceptor
-        tokio::spawn(async move {
+        util::spawn_boxed(async move {
             let simulcast_routine_count = Arc::new(AtomicU64::new(0));
             loop {
                 let srtp_session = match dtls_transport.get_srtp_session().await {
@@ -403,7 +403,7 @@ impl PeerConnectionInternal {
                     let dtls_transport = Arc::clone(&dtls_transport);
                     let simulcast_routine_count = Arc::clone(&simulcast_routine_count);
                     let pci = Arc::clone(&pci);
-                    tokio::spawn(async move {
+                    util::spawn_boxed(async move {
                         let ssrc = stream.get_ssrc();
                         dtls_transport
                             .store_simulcast_stream(ssrc, Arc::clone(&stream))
@@ -427,7 +427,7 @@ impl PeerConnectionInternal {
         // SRTCP acceptor
         {
             let dtls_transport = Arc::clone(&self.dtls_transport);
-            tokio::spawn(async move {
+            util::spawn_boxed(async move {
                 loop {
                     let srtcp_session = match dtls_transport.get_srtcp_session().await {
                         Some(s) => s,
@@ -1275,7 +1275,7 @@ impl PeerConnectionInternal {
             let receiver = Arc::clone(&receiver);
             let transceiver = Arc::clone(&transceiver);
             let on_track_handler = Arc::clone(&on_track_handler);
-            tokio::spawn(async move {
+            util::spawn_boxed(async move {
                 let mut b = vec![0u8; receive_mtu];
                 let pkt = match track.peek(&mut b).await {
                     Ok((pkt, _)) => pkt,

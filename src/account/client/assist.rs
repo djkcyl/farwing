@@ -30,7 +30,7 @@ impl AuthenticatedClient {
             let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
             let id = id.to_owned();
             let code = code.to_owned();
-            let cleared = tokio::task::spawn_blocking(move || store.reject_code(&id, &code)).await;
+            let cleared = crate::spawn_blocking_erased(move || store.reject_code(&id, &code)).await;
             if !matches!(cleared, Ok(Ok(()))) {
                 tracing::warn!("could not clear rejected assistance code");
             }
@@ -68,7 +68,7 @@ impl AuthenticatedClient {
             self.assist_saved(SavedKind::Favorites)
         )?;
         let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             let mut lists = SavedLists {
                 recent,
                 favorites,
@@ -100,7 +100,7 @@ impl AuthenticatedClient {
             return Ok((code, publisher_id));
         }
         let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
-        tokio::task::spawn_blocking(move || match store.load(&id, publisher_id.as_deref())? {
+        crate::spawn_blocking_erased(move || match store.load(&id, publisher_id.as_deref())? {
             Some(saved) => Ok((saved.code, Some(saved.publisher_id))),
             None => Ok((String::new(), publisher_id)),
         })
@@ -119,7 +119,7 @@ impl AuthenticatedClient {
         }
         let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
         let ended = self.ended();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             if ended.is_cancelled() {
                 bail!("账号会话已结束");
             }
@@ -249,7 +249,7 @@ impl AuthenticatedClient {
         )
         .context("记录已移除，但验证码清理尚未确认")?;
         let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking_erased(move || {
             for device in candidates {
                 if !recent
                     .iter()

@@ -378,13 +378,13 @@ impl AgentInternal {
             return;
         }
         let cancel = self.io_cancel.clone();
-        self.io_tasks.spawn(async move {
+        self.io_tasks.spawn(util::box_fut(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {},
                 _ = future => {},
             }
-        });
+        }));
     }
 
     pub(super) fn begin_close_io(&self) {
@@ -408,13 +408,13 @@ impl AgentInternal {
         F: Future<Output = ()> + Send + 'static,
     {
         let cancel = self.event_cancel.clone();
-        self.event_tasks.spawn(async move {
+        self.event_tasks.spawn(util::box_fut(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {},
                 _ = future => {},
             }
-        });
+        }));
     }
 
     pub(crate) async fn start_connectivity_checks(

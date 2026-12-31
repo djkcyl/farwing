@@ -28,6 +28,7 @@ const HIDDEN_MIN_TICK: Duration = Duration::from_millis(50);
 const TRAY_RETRY: Duration = Duration::from_secs(2);
 
 pub(super) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
+    super::fonts::prewarm();
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut builder = EventLoop::<Event>::with_user_event();
     // The Windows keyboard hook needs to see raw messages before winit does.
@@ -347,7 +348,6 @@ impl Runner {
             ),
             None => {
                 let context = egui::Context::default();
-                super::fonts::install(&context);
                 context.set_embed_viewports(true);
                 (context, None, None, None, None)
             }
@@ -450,6 +450,7 @@ impl Runner {
         let app = match app {
             Some(app) => app,
             None => {
+                super::fonts::install(&context);
                 let factory = self
                     .factory
                     .take()

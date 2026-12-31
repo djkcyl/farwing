@@ -1,7 +1,7 @@
 //! Persistent controlled-device settings, isolated by account and registered device.
 use crate::account::auth::SecretEntry as Entry;
+use crate::platform::credentials::Error;
 use anyhow::{Result, bail, ensure};
-use keyring::Error;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -30,6 +30,10 @@ struct Record {
     port_mapping: bool,
     #[serde(default = "remote_terminal_default")]
     remote_terminal: bool,
+    #[serde(default)]
+    remote_terminal_admin: bool,
+    #[serde(default)]
+    block_remote_self_control: bool,
     #[serde(default)]
     remote_power: bool,
     #[serde(default)]
@@ -112,6 +116,8 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
+        bool,
     )> {
         let bytes = match self.0.get_secret() {
             Ok(bytes) => bytes,
@@ -127,6 +133,8 @@ impl Store {
                     true,
                     false,
                     true,
+                    false,
+                    false,
                     false,
                     false,
                 ));
@@ -152,6 +160,8 @@ impl Store {
             record.file_transfer,
             record.port_mapping,
             record.remote_terminal,
+            record.remote_terminal_admin,
+            record.block_remote_self_control,
             record.remote_power,
             record.wol,
         ))
@@ -169,6 +179,8 @@ impl Store {
         file_transfer: bool,
         port_mapping: bool,
         remote_terminal: bool,
+        remote_terminal_admin: bool,
+        block_remote_self_control: bool,
         remote_power: bool,
         wol: bool,
     ) -> Result<()> {
@@ -191,6 +203,8 @@ impl Store {
                 file_transfer,
                 port_mapping,
                 remote_terminal,
+                remote_terminal_admin,
+                block_remote_self_control,
                 remote_power,
                 wol,
             })?)

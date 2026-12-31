@@ -29,6 +29,7 @@ Environment:
 #include <algorithm>
 #include <array>
 #include <map>
+#include <vector>
 
 
 #include <display-ioctl.h>
@@ -580,8 +581,35 @@ HRESULT Direct3DDevice::Init()
 
 #pragma region SwapChainProcessor
 
-SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent)
-	: m_hSwapChain(hSwapChain), m_Device(Device), m_hAvailableBufferEvent(NewFrameEvent)
+static constexpr UINT MaxHardwareCursorDimension = 128;
+
+static NTSTATUS ConfigureMonitorHardwareCursor(IDDCX_MONITOR MonitorObject, HANDLE CursorEvent)
+{
+	if (!MonitorObject || !CursorEvent)
+	{
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	IDARG_IN_SETUP_HWCURSOR hwCursor = {};
+	hwCursor.CursorInfo.Size = sizeof(IDDCX_CURSOR_CAPS);
+	hwCursor.CursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
+	hwCursor.CursorInfo.AlphaCursorSupport = TRUE;
+	hwCursor.CursorInfo.MaxX = MaxHardwareCursorDimension;
+	hwCursor.CursorInfo.MaxY = MaxHardwareCursorDimension;
+	hwCursor.hNewCursorDataAvailable = CursorEvent;
+
+	NTSTATUS status = IddCxMonitorSetupHardwareCursor(MonitorObject, &hwCursor);
+	if (!NT_SUCCESS(status))
+	{
+		hwCursor.CursorInfo.MaxX = 64;
+		hwCursor.CursorInfo.MaxY = 64;
+		status = IddCxMonitorSetupHardwareCursor(MonitorObject, &hwCursor);
+	}
+	return status;
+}
+
+SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent, IDDCX_MONITOR MonitorObject, HANDLE CursorEvent)
+	: m_hSwapChain(hSwapChain), m_Device(Device), m_hAvailableBufferEvent(NewFrameEvent), m_Monitor(MonitorObject), m_hCursorEvent(CursorEvent)
 {
 	m_hTerminateEvent.Attach(CreateEvent(nullptr, FALSE, FALSE, nullptr));
 
@@ -624,6 +652,44 @@ void SwapChainProcessor::Run()
 	AvRevertMmThreadCharacteristics(AvTaskHandle);
 }
 
+void SwapChainProcessor::DrainHardwareCursor(std::vector<BYTE>& shapeBuffer, DWORD& lastShapeId)
+{
+	if (!m_Monitor || shapeBuffer.empty())
+	{
+		return;
+	}
+
+	IDARG_IN_QUERY_HWCURSOR inArgs = {};
+	inArgs.LastShapeId = lastShapeId;
+	inArgs.ShapeBufferSizeInBytes = static_cast<UINT>(shapeBuffer.size());
+	inArgs.pShapeBuffer = shapeBuffer.data();
+
+	if (IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorQueryHardwareCursor3))
+	{
+		IDARG_OUT_QUERY_HWCURSOR3 outArgs = {};
+		if (SUCCEEDED(IddCxMonitorQueryHardwareCursor3(m_Monitor, &inArgs, &outArgs)) && outArgs.IsCursorShapeUpdated)
+		{
+			lastShapeId = outArgs.CursorShapeInfo.ShapeId;
+		}
+	}
+	else if (IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorQueryHardwareCursor2))
+	{
+		IDARG_OUT_QUERY_HWCURSOR2 outArgs = {};
+		if (SUCCEEDED(IddCxMonitorQueryHardwareCursor2(m_Monitor, &inArgs, &outArgs)) && outArgs.IsCursorShapeUpdated)
+		{
+			lastShapeId = outArgs.CursorShapeInfo.ShapeId;
+		}
+	}
+	else
+	{
+		IDARG_OUT_QUERY_HWCURSOR outArgs = {};
+		if (SUCCEEDED(IddCxMonitorQueryHardwareCursor(m_Monitor, &inArgs, &outArgs)) && outArgs.IsCursorShapeUpdated)
+		{
+			lastShapeId = outArgs.CursorShapeInfo.ShapeId;
+		}
+	}
+}
+
 void SwapChainProcessor::RunCore()
 {
 	// Get the DXGI device interface
@@ -643,9 +709,23 @@ void SwapChainProcessor::RunCore()
 		return;
 	}
 
+	std::vector<BYTE> cursorBuffer;
+	DWORD lastCursorShapeId = 0;
+	if (m_Monitor && m_hCursorEvent)
+	{
+		(void)ConfigureMonitorHardwareCursor(m_Monitor, m_hCursorEvent);
+		cursorBuffer.resize(static_cast<size_t>(MaxHardwareCursorDimension) * MaxHardwareCursorDimension * 4);
+		DrainHardwareCursor(cursorBuffer, lastCursorShapeId);
+	}
+
 	// Acquire and release buffers in a loop
 	for (;;)
 	{
+		if (m_hCursorEvent && WaitForSingleObject(m_hCursorEvent, 0) == WAIT_OBJECT_0)
+		{
+			DrainHardwareCursor(cursorBuffer, lastCursorShapeId);
+		}
+
 		ComPtr<IDXGIResource> AcquiredBuffer;
 
 		IDXGIResource* pSurface;
@@ -671,13 +751,15 @@ void SwapChainProcessor::RunCore()
 		// AcquireBuffer immediately returns STATUS_PENDING if no buffer is yet available
 		if (hr == E_PENDING)
 		{
-			// We must wait for a new buffer
-			HANDLE WaitHandles [] =
+			// We must wait for a new buffer (or hardware cursor update)
+			HANDLE WaitHandles[3] =
 			{
 				m_hAvailableBufferEvent,
-				m_hTerminateEvent.Get()
+				m_hTerminateEvent.Get(),
+				m_hCursorEvent
 			};
-			DWORD WaitResult = WaitForMultipleObjects(ARRAYSIZE(WaitHandles), WaitHandles, FALSE, 16);
+			const DWORD handleCount = m_hCursorEvent ? 3 : 2;
+			DWORD WaitResult = WaitForMultipleObjects(handleCount, WaitHandles, FALSE, 16);
 			if (WaitResult == WAIT_OBJECT_0 || WaitResult == WAIT_TIMEOUT)
 			{
 				// We have a new buffer, so try the AcquireBuffer again
@@ -687,6 +769,11 @@ void SwapChainProcessor::RunCore()
 			{
 				// We need to terminate
 				break;
+			}
+			else if (handleCount == 3 && WaitResult == WAIT_OBJECT_0 + 2)
+			{
+				DrainHardwareCursor(cursorBuffer, lastCursorShapeId);
+				continue;
 			}
 			else
 			{
@@ -923,6 +1010,21 @@ IDDCX_MONITOR IndirectMonitorContext::GetMonitor() const {
 	return m_Monitor;
 }
 
+HANDLE IndirectMonitorContext::EnsureHardwareCursor()
+{
+	std::lock_guard<std::mutex> lock(m_cursorLock);
+	if (!m_hCursorEvent.IsValid())
+	{
+		// Unnamed per-monitor auto-reset event avoids cross-driver name collisions and handle leaks.
+		m_hCursorEvent.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+	}
+	if (m_hCursorEvent.IsValid())
+	{
+		(void)ConfigureMonitorHardwareCursor(m_Monitor, m_hCursorEvent.Get());
+	}
+	return m_hCursorEvent.Get();
+}
+
 void IndirectMonitorContext::AssignSwapChain(const IDDCX_MONITOR& MonitorObject, const IDDCX_SWAPCHAIN& SwapChain, const LUID& RenderAdapter, const HANDLE& NewFrameEvent)
 {
 	m_ProcessingThread.reset();
@@ -936,45 +1038,9 @@ void IndirectMonitorContext::AssignSwapChain(const IDDCX_MONITOR& MonitorObject,
 	}
 	else
 	{
+		HANDLE cursorEvent = EnsureHardwareCursor();
 		// Create a new swap-chain processing thread
-		m_ProcessingThread.reset(new SwapChainProcessor(SwapChain, Device, NewFrameEvent));
-
-		//create an event to get notified new cursor data
-		HANDLE mouseEvent = CreateEventA(
-			nullptr, //TODO set proper SECURITY_ATTRIBUTES
-			false,
-			false,
-			"arbitraryMouseEventName"
-		);
-
-		if (!mouseEvent)
-		{
-			//do error handling
-			return;
-		}
-
-		//set up cursor capabilities
-		IDDCX_CURSOR_CAPS cursorInfo = {};
-		cursorInfo.Size = sizeof(cursorInfo);
-		cursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL; //TODO play around with XOR cursors
-		cursorInfo.AlphaCursorSupport = true;
-		cursorInfo.MaxX = 64; //TODO figure out correct maximum value
-		cursorInfo.MaxY = 64; //TODO figure out correct maximum value
-
-		//prepare IddCxMonitorSetupHardwareCursor arguments
-		IDARG_IN_SETUP_HWCURSOR hwCursor = {};
-		hwCursor.CursorInfo = cursorInfo;
-		hwCursor.hNewCursorDataAvailable = mouseEvent; //this event will be called when new cursor data is available
-
-		NTSTATUS Status = IddCxMonitorSetupHardwareCursor(
-			MonitorObject, //handle to the monitor we want to enable hardware mouse on
-			&hwCursor
-		);
-
-		if (FAILED(Status))
-		{
-			//do error handling
-		}
+		m_ProcessingThread.reset(new SwapChainProcessor(SwapChain, Device, NewFrameEvent, MonitorObject, cursorEvent));
 	}
 }
 
@@ -999,15 +1065,24 @@ _Use_decl_annotations_
 NTSTATUS OpenUUYCDisplayAdapterCommitModes(IDDCX_ADAPTER AdapterObject, const IDARG_IN_COMMITMODES* pInArgs)
 {
 	UNREFERENCED_PARAMETER(AdapterObject);
-	UNREFERENCED_PARAMETER(pInArgs);
 
-	// For the sample, do nothing when modes are picked - the swap-chain is taken care of by IddCx
-
-	// ==============================
-	// TODO: In a real driver, this function would be used to reconfigure the device to commit the new modes. Loop
-	// through pInArgs->pPaths and look for IDDCX_PATH_FLAGS_ACTIVE. Any path not active is inactive (e.g. the monitor
-	// should be turned off).
-	// ==============================
+	// By default IddCx resets a path to software cursor when modes are committed;
+	// re-enable hardware cursor on every active monitor path so DXGI stays cursor-free.
+	if (pInArgs && pInArgs->pPaths)
+	{
+		for (UINT i = 0; i < pInArgs->PathCount; ++i)
+		{
+			const auto& path = pInArgs->pPaths[i];
+			if ((path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0 && path.MonitorObject != nullptr)
+			{
+				auto* wrapper = WdfObjectGet_IndirectMonitorContextWrapper(path.MonitorObject);
+				if (wrapper && wrapper->pContext)
+				{
+					(void)wrapper->pContext->EnsureHardwareCursor();
+				}
+			}
+		}
+	}
 
 	return STATUS_SUCCESS;
 }
@@ -1019,7 +1094,24 @@ NTSTATUS OpenUUYCDisplayAdapterCommitModes2(
 )
 {
 	UNREFERENCED_PARAMETER(AdapterObject);
-	UNREFERENCED_PARAMETER(pInArgs);
+
+	// By default IddCx resets a path to software cursor when modes are committed;
+	// re-enable hardware cursor on every active monitor path so DXGI stays cursor-free.
+	if (pInArgs && pInArgs->pPaths)
+	{
+		for (UINT i = 0; i < pInArgs->PathCount; ++i)
+		{
+			const auto& path = pInArgs->pPaths[i];
+			if ((path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0 && path.MonitorObject != nullptr)
+			{
+				auto* wrapper = WdfObjectGet_IndirectMonitorContextWrapper(path.MonitorObject);
+				if (wrapper && wrapper->pContext)
+				{
+					(void)wrapper->pContext->EnsureHardwareCursor();
+				}
+			}
+		}
+	}
 
 	return STATUS_SUCCESS;
 }

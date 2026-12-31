@@ -1099,7 +1099,7 @@ mod tests {
     /// 这些测试跑在真机上，出问题时要看得见库里那几条 debug 日志。
     fn trace() {
         let _ = tracing_subscriber::fmt()
-            .with_env_filter("debug,openuuyc::platform::linux::drag_drop=trace")
+            .with_max_level(tracing::Level::TRACE)
             .with_test_writer()
             .try_init();
     }

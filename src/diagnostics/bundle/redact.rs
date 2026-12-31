@@ -1,5 +1,5 @@
 //! Export-only redaction. Originals are never rewritten; aliases are scoped to one bundle.
-use regex::{Captures, Regex};
+use regex_lite::{Captures, Regex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 

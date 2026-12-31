@@ -102,6 +102,11 @@ impl Resampler {
         let mut consumed = 0;
         let mut produced = 0;
         let history_len = self.taps - 1;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2_fma = false;
         while consumed < input.len() / 2 && produced < output.len() / 2 {
             let frames = (input.len() / 2 - consumed).min(INPUT_CHUNK);
             for (frame, sample) in self.history[history_len..history_len + frames]
@@ -116,35 +121,16 @@ impl Resampler {
                     Filter::Direct(table) => {
                         let coefficients =
                             &table[self.phase * self.taps..(self.phase + 1) * self.taps];
-                        let mut sum = [0.0; 2];
-                        for (&coefficient, sample) in coefficients.iter().zip(samples) {
-                            sum[0] += coefficient * sample[0];
-                            sum[1] += coefficient * sample[1];
-                        }
-                        sum
+                        dot_direct(coefficients, samples, use_avx2_fma)
                     }
                     Filter::Interpolated { table, oversample } => {
                         let fraction = self.phase * oversample;
                         let offset = fraction / self.denominator;
                         let fraction =
                             (fraction % self.denominator) as f32 / self.denominator as f32;
-                        let mut sums = [[0.0; 4]; 2];
                         let start = 2 + oversample - offset;
-                        for (index, sample) in samples.iter().enumerate() {
-                            let index = start + index * oversample;
-                            let coefficients = &table[index..index + 4];
-                            // Keep the four independent accumulators explicit:
-                            // the application's size-optimized build can then
-                            // vectorize them without changing summation order.
-                            sums[0][0] += sample[0] * coefficients[0];
-                            sums[0][1] += sample[0] * coefficients[1];
-                            sums[0][2] += sample[0] * coefficients[2];
-                            sums[0][3] += sample[0] * coefficients[3];
-                            sums[1][0] += sample[1] * coefficients[0];
-                            sums[1][1] += sample[1] * coefficients[1];
-                            sums[1][2] += sample[1] * coefficients[2];
-                            sums[1][3] += sample[1] * coefficients[3];
-                        }
+                        let sums =
+                            dot_interpolated(table, start, *oversample, samples, use_avx2_fma);
                         let weights = cubic(fraction);
                         sums.map(|sum| {
                             weights[0] * sum[0]
@@ -225,3 +211,273 @@ const KAISER10: [f64; 36] = [
     0.05731132, 0.04193980, 0.02979584, 0.02044510, 0.01345224, 0.00839739, 0.00488951, 0.00257636,
     0.00115101, 0.00035515, 0.0, 0.0,
 ];
+
+#[inline]
+fn dot_direct(coefficients: &[f32], samples: &[[f32; 2]], use_avx2_fma: bool) -> [f32; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2_fma && coefficients.len() >= 4 {
+        return unsafe { dot_direct_avx2(coefficients, samples) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if coefficients.len() >= 4 {
+        return unsafe { dot_direct_sse2(coefficients, samples) };
+    }
+    let mut sum = [0.0f32; 2];
+    for (&coefficient, sample) in coefficients.iter().zip(samples) {
+        sum[0] += coefficient * sample[0];
+        sum[1] += coefficient * sample[1];
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_direct_avx2(coefficients: &[f32], samples: &[[f32; 2]]) -> [f32; 2] {
+    use std::arch::x86_64::*;
+    let n = coefficients.len().min(samples.len());
+    let mut i = 0usize;
+    unsafe {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let samp_ptr = samples.as_ptr().cast::<f32>();
+        let coef_ptr = coefficients.as_ptr();
+        while i + 8 <= n {
+            let c128_0 = _mm_loadu_ps(coef_ptr.add(i));
+            let c256_0 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_unpacklo_ps(c128_0, c128_0)),
+                _mm_unpackhi_ps(c128_0, c128_0),
+                1,
+            );
+            let s256_0 = _mm256_loadu_ps(samp_ptr.add(i * 2));
+            acc0 = _mm256_fmadd_ps(c256_0, s256_0, acc0);
+
+            let c128_1 = _mm_loadu_ps(coef_ptr.add(i + 4));
+            let c256_1 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_unpacklo_ps(c128_1, c128_1)),
+                _mm_unpackhi_ps(c128_1, c128_1),
+                1,
+            );
+            let s256_1 = _mm256_loadu_ps(samp_ptr.add((i + 4) * 2));
+            acc1 = _mm256_fmadd_ps(c256_1, s256_1, acc1);
+            i += 8;
+        }
+        let mut acc = _mm256_add_ps(acc0, acc1);
+        while i + 4 <= n {
+            let c128 = _mm_loadu_ps(coef_ptr.add(i));
+            let c256 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_unpacklo_ps(c128, c128)),
+                _mm_unpackhi_ps(c128, c128),
+                1,
+            );
+            let s256 = _mm256_loadu_ps(samp_ptr.add(i * 2));
+            acc = _mm256_fmadd_ps(c256, s256, acc);
+            i += 4;
+        }
+        let hi = _mm256_extractf128_ps(acc, 1);
+        let lo = _mm256_castps256_ps128(acc);
+        let sum4 = _mm_add_ps(lo, hi); // [L0+L2, R0+R2, L1+L3, R1+R3]
+        let sum2 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), sum2);
+        let mut sum = [out[0], out[1]];
+        while i < n {
+            let c = *coefficients.get_unchecked(i);
+            let s = *samples.get_unchecked(i);
+            sum[0] += c * s[0];
+            sum[1] += c * s[1];
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dot_direct_sse2(coefficients: &[f32], samples: &[[f32; 2]]) -> [f32; 2] {
+    use std::arch::x86_64::*;
+    let n = coefficients.len().min(samples.len());
+    let mut i = 0usize;
+    unsafe {
+        let mut acc = _mm_setzero_ps();
+        let samp_ptr = samples.as_ptr().cast::<f32>();
+        let coef_ptr = coefficients.as_ptr();
+        while i + 2 <= n {
+            let c0 = *coef_ptr.add(i);
+            let c1 = *coef_ptr.add(i + 1);
+            let c = _mm_set_ps(c1, c1, c0, c0);
+            let s = _mm_loadu_ps(samp_ptr.add(i * 2));
+            acc = _mm_add_ps(acc, _mm_mul_ps(c, s));
+            i += 2;
+        }
+        let sum2 = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), sum2);
+        let mut sum = [out[0], out[1]];
+        while i < n {
+            let c = *coefficients.get_unchecked(i);
+            let s = *samples.get_unchecked(i);
+            sum[0] += c * s[0];
+            sum[1] += c * s[1];
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[inline]
+fn dot_interpolated(
+    table: &[f32],
+    start: usize,
+    oversample: usize,
+    samples: &[[f32; 2]],
+    use_avx2_fma: bool,
+) -> [[f32; 4]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2_fma {
+        return unsafe { dot_interpolated_avx2(table, start, oversample, samples) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        return unsafe { dot_interpolated_sse2(table, start, oversample, samples) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut sums = [[0.0f32; 4]; 2];
+        for (index, sample) in samples.iter().enumerate() {
+            let index = start + index * oversample;
+            let coefficients = &table[index..index + 4];
+            sums[0][0] += sample[0] * coefficients[0];
+            sums[0][1] += sample[0] * coefficients[1];
+            sums[0][2] += sample[0] * coefficients[2];
+            sums[0][3] += sample[0] * coefficients[3];
+            sums[1][0] += sample[1] * coefficients[0];
+            sums[1][1] += sample[1] * coefficients[1];
+            sums[1][2] += sample[1] * coefficients[2];
+            sums[1][3] += sample[1] * coefficients[3];
+        }
+        sums
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_interpolated_avx2(
+    table: &[f32],
+    start: usize,
+    oversample: usize,
+    samples: &[[f32; 2]],
+) -> [[f32; 4]; 2] {
+    use std::arch::x86_64::*;
+    let n = samples.len();
+    let max_idx = start + (n.saturating_sub(1)) * oversample + 4;
+    assert!(max_idx <= table.len());
+    unsafe {
+        // 4 independent 256-bit accumulators break the 4-cycle FMA dependency
+        // chain across 80 taps, with direct memory `vbroadcastf128`.
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let tbl_ptr = table.as_ptr();
+        let mut offset = start;
+        let mut i = 0usize;
+        while i + 4 <= n {
+            macro_rules! step {
+                ($acc:ident, $k:expr) => {{
+                    let s = *samples.get_unchecked(i + $k);
+                    let c128 = _mm_loadu_ps(tbl_ptr.add(offset));
+                    let c256 = _mm256_set_m128(c128, c128);
+                    let s256 = _mm256_set_m128(_mm_set1_ps(s[1]), _mm_set1_ps(s[0]));
+                    $acc = _mm256_fmadd_ps(s256, c256, $acc);
+                    offset += oversample;
+                }};
+            }
+            step!(acc0, 0);
+            step!(acc1, 1);
+            step!(acc2, 2);
+            step!(acc3, 3);
+            i += 4;
+        }
+        let mut acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        while i < n {
+            let s = *samples.get_unchecked(i);
+            let c128 = _mm_loadu_ps(tbl_ptr.add(offset));
+            let c256 = _mm256_set_m128(c128, c128);
+            let s256 = _mm256_set_m128(_mm_set1_ps(s[1]), _mm_set1_ps(s[0]));
+            acc = _mm256_fmadd_ps(s256, c256, acc);
+            offset += oversample;
+            i += 1;
+        }
+        let mut out = [[0.0f32; 4]; 2];
+        _mm256_storeu_ps(out.as_mut_ptr().cast::<f32>(), acc);
+        out
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dot_interpolated_sse2(
+    table: &[f32],
+    start: usize,
+    oversample: usize,
+    samples: &[[f32; 2]],
+) -> [[f32; 4]; 2] {
+    use std::arch::x86_64::*;
+    let max_idx = start + (samples.len().saturating_sub(1)) * oversample + 4;
+    assert!(max_idx <= table.len());
+    unsafe {
+        let mut acc_l = _mm_setzero_ps();
+        let mut acc_r = _mm_setzero_ps();
+        let tbl_ptr = table.as_ptr();
+        let mut offset = start;
+        for sample in samples {
+            let c = _mm_loadu_ps(tbl_ptr.add(offset));
+            acc_l = _mm_add_ps(acc_l, _mm_mul_ps(_mm_set1_ps(sample[0]), c));
+            acc_r = _mm_add_ps(acc_r, _mm_mul_ps(_mm_set1_ps(sample[1]), c));
+            offset += oversample;
+        }
+        let mut out = [[0.0f32; 4]; 2];
+        _mm_storeu_ps(out[0].as_mut_ptr(), acc_l);
+        _mm_storeu_ps(out[1].as_mut_ptr(), acc_r);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_resampler_matches_scalar_reference() {
+        let coeffs: Vec<f32> = (0..80).map(|i| ((i as f32) * 0.17).sin() * 0.05).collect();
+        let samples: Vec<[f32; 2]> = (0..80)
+            .map(|i| [((i as f32) * 0.31).cos(), ((i as f32) * 0.23).sin()])
+            .collect();
+        let mut scalar = [0.0f32; 2];
+        for (&c, s) in coeffs.iter().zip(&samples) {
+            scalar[0] += c * s[0];
+            scalar[1] += c * s[1];
+        }
+        let simd = dot_direct(&coeffs, &samples, true);
+        assert!((simd[0] - scalar[0]).abs() < 1e-5);
+        assert!((simd[1] - scalar[1]).abs() < 1e-5);
+
+        let table: Vec<f32> = (0..80 * 16 + 16)
+            .map(|i| ((i as f32) * 0.07).cos() * 0.03)
+            .collect();
+        let mut scalar_i = [[0.0f32; 4]; 2];
+        for (idx, s) in samples.iter().enumerate() {
+            let off = 5 + idx * 16;
+            for k in 0..4 {
+                scalar_i[0][k] += s[0] * table[off + k];
+                scalar_i[1][k] += s[1] * table[off + k];
+            }
+        }
+        let simd_i = dot_interpolated(&table, 5, 16, &samples, true);
+        for ch in 0..2 {
+            for k in 0..4 {
+                assert!((simd_i[ch][k] - scalar_i[ch][k]).abs() < 1e-5);
+            }
+        }
+    }
+}

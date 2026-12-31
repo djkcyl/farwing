@@ -74,6 +74,13 @@ pub(crate) fn execute(
                 if super::super::virtual_audio::install::needs_package_update()? {
                     reboot |= super::super::virtual_audio::install::execute(Operation::Install)?;
                 }
+                if let Some(vcam_backend) =
+                    super::super::output::vcam_install::needs_package_update()
+                {
+                    if let Err(err) = super::super::output::vcam_install::install(vcam_backend) {
+                        tracing::warn!(%err, ?vcam_backend, "failed to auto-update virtual camera during suite install");
+                    }
+                }
                 super::migration::begin()?;
                 Ok(reboot)
             })();

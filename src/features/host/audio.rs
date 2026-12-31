@@ -379,7 +379,7 @@ impl Audio {
                         }
                         stream = Some(capture);
                         started = Some(now);
-                        tracing::info!("host desktop audio capture opened");
+                        tracing::info!(device = %endpoint.name(), "host desktop audio capture opened");
                     } else {
                         self.invalidate();
                         generation = self.0.generation.load(Ordering::Acquire);

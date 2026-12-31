@@ -82,3 +82,22 @@ pub use error::{Error, Result};
 
 #[cfg(feature = "sync")]
 pub mod sync;
+
+/// Erase the future type so all Tokio spawns with the same output type share
+/// a single `tokio::runtime::task::Harness` monomorphization and unwind table.
+#[inline]
+pub fn box_fut<T, F>(future: F) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    Box::pin(future)
+}
+
+#[inline]
+pub fn spawn_boxed<T, F>(future: F) -> tokio::task::JoinHandle<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(box_fut(future))
+}

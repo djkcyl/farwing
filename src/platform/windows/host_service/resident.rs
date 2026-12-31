@@ -86,7 +86,7 @@ pub(crate) fn call(request: Request) -> Result<Reply> {
     result?.checked()
 }
 pub(crate) async fn request(request: Request) -> Result<Reply> {
-    tokio::task::spawn_blocking(move || call(request))
+    crate::spawn_blocking_erased(move || call(request))
         .await
         .context("被控后台请求中断")?
 }
@@ -94,7 +94,7 @@ pub(crate) async fn request(request: Request) -> Result<Reply> {
 /// A missing pipe is not proof that the host has stopped. Check SCM before
 /// skipping retirement, including when the service stops during the request.
 pub(crate) async fn pause_for_exit() -> Result<()> {
-    tokio::task::spawn_blocking(|| {
+    crate::spawn_blocking_erased(|| {
         if !super::install::running()? {
             return Ok(());
         }
@@ -642,7 +642,7 @@ pub(crate) fn run(parent: u32) -> Result<()> {
         // A later authorized request retries recovery before selecting ours.
         tracing::debug!(%error, "previous virtual microphone defaults not yet restored");
     }
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = crate::build_io_runtime("openuuyc-resident")?;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let stop = tokio_util::sync::CancellationToken::new();
     let alive = || running() && !stop.is_cancelled();
@@ -835,10 +835,10 @@ async fn run_authorized_account(
                     },
                     Request::Initialize { force } => {
                         let handle = device.handle();
-                        initializers.spawn(async move {
+                        initializers.spawn(crate::box_fut(async move {
                             let result = handle.ensure(force).await.map(|v| Reply::Identity(Box::new(v))).unwrap_or_else(Reply::from_error);
                             let _ = reply.send(result);
-                        });
+                        }));
                         continue;
                     }
                     Request::Controllable(value) => device
@@ -899,6 +899,8 @@ async fn run_authorized_account(
                                     file_transfer: current.host.file_transfer_allowed(),
                                     port_mapping: current.host.port_mapping_allowed(),
                                     remote_terminal: current.host.terminal_allowed(),
+                                    remote_terminal_admin: current.host.terminal_admin_allowed(),
+                                    block_remote_self_control: current.host.block_remote_self_control(),
                                     remote_power: current.host.power_allowed(),
                                     wol: current.host.wol_allowed(),
                                     status: current.host.status(),
@@ -928,6 +930,8 @@ async fn run_authorized_account(
                                     file_transfer,
                                     port_mapping,
                                     remote_terminal,
+                                    remote_terminal_admin,
+                                    block_remote_self_control,
                                     remote_power,
                                     wol,
                                 } => {
@@ -943,6 +947,8 @@ async fn run_authorized_account(
                                     current.host.set_file_transfer_allowed(file_transfer)?;
                                     current.host.set_port_mapping_allowed(port_mapping)?;
                                     current.host.set_terminal_allowed(remote_terminal)?;
+                                    current.host.set_terminal_admin_allowed(remote_terminal_admin)?;
+                                    current.host.set_block_remote_self_control(block_remote_self_control)?;
                                     current.host.set_power_allowed(remote_power)?;
                                     current.host.set_wol_allowed(wol)?;
                                     current.host.set_allowed(allowed);
@@ -963,6 +969,20 @@ async fn run_authorized_account(
                                         current.host.disable_privacy_and_lock(),
                                         "当前未启用隐私屏"
                                     );
+                                    Ok(Reply::Done)
+                                }
+                                Request::AssistTempPermissions {
+                                    account: expected,
+                                    exec,
+                                    files,
+                                } => {
+                                    ensure!(expected == account, "账号已改变");
+                                    if let Some(enabled) = exec {
+                                        current.host.set_assist_temp_exec(enabled);
+                                    }
+                                    if let Some(enabled) = files {
+                                        current.host.set_assist_temp_files(enabled);
+                                    }
                                     Ok(Reply::Done)
                                 }
                                 Request::Retire { account: expected } => {
@@ -1030,7 +1050,7 @@ async fn run_authorized_account(
                         let cancelled = cancel.clone();
                         if !c.is_guest() { preparation = Some((
                             cancel,
-                            tokio::spawn(async move { owner.prepare_startup(cancelled).await }),
+                            crate::spawn_boxed(async move { owner.prepare_startup(cancelled).await }),
                         ));
                         }
                         device_changes.reset();

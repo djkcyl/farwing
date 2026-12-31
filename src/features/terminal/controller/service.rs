@@ -60,6 +60,7 @@ pub(crate) struct TabRuntime {
     pub shell: String,
     pub shell_label: Option<String>,
     pub title: Option<String>,
+    pub elevated: bool,
     pub exited: Option<i32>,
     pub unread: bool,
     pub emulator: Emulator,
@@ -72,6 +73,7 @@ pub(crate) struct TabInfo {
     pub shell: String,
     pub shell_label: Option<String>,
     pub title: Option<String>,
+    pub elevated: bool,
     pub exited: Option<i32>,
     pub unread: bool,
     pub runtime: Arc<Mutex<TabRuntime>>,
@@ -82,6 +84,9 @@ pub(crate) struct Snapshot {
     pub phase: Phase,
     pub remote_platform: i32,
     pub native_enhanced: bool,
+    pub elevation_allowed: bool,
+    pub elevation_available: bool,
+    pub elevation_reason: Option<String>,
     pub available_shells: Vec<ShellOption>,
     pub native_meta: BTreeMap<u32, NativeSessionMeta>,
     pub sessions: Vec<SessionSummary>,
@@ -100,6 +105,9 @@ impl Default for Snapshot {
             phase: Phase::Connecting,
             remote_platform: 1,
             native_enhanced: false,
+            elevation_allowed: false,
+            elevation_available: false,
+            elevation_reason: None,
             available_shells: Vec::new(),
             native_meta: BTreeMap::new(),
             sessions: Vec::new(),
@@ -121,6 +129,7 @@ pub(crate) enum Command {
         name: String,
         cols: u16,
         rows: u16,
+        elevated: bool,
     },
     Attach {
         session_id: u32,
@@ -267,7 +276,7 @@ pub(crate) fn start(
     let viewport_worker = Arc::clone(&viewport_grid);
     let cancel = stop.clone();
     let service_key = k.clone();
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let _done = done.drop_guard();
         run(
             client,
@@ -356,6 +365,7 @@ struct PendingOpen {
     name: String,
     cols: u16,
     rows: u16,
+    elevated: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,7 +447,7 @@ async fn run(
                 s.unlock_pending = false;
             }
             request_repaint(&repaint);
-            pending_connect = Some(tokio::spawn(async move {
+            pending_connect = Some(crate::spawn_boxed(async move {
                 let conn = connect(&c, &d, options, &cancel, approval).await?;
                 let ready = tokio::select! {
                     biased;
@@ -459,7 +469,7 @@ async fn run(
                     let rx = wire.subscribe();
                     let (tx, stop_rx) = tokio::sync::oneshot::channel();
                     request_stop = Some(tx);
-                    alive = Some(tokio::spawn(controller.keep_alive(stop_rx)));
+                    alive = Some(crate::spawn_boxed(controller.keep_alive(stop_rx)));
                     active_transport = Some(Arc::clone(&wire));
                     incoming = Some(rx);
                     {
@@ -681,6 +691,9 @@ async fn teardown_connection(
 fn reset_native_state(state: &Arc<Mutex<Snapshot>>) {
     let mut s = lock(state);
     s.native_enhanced = false;
+    s.elevation_allowed = false;
+    s.elevation_available = false;
+    s.elevation_reason = None;
     s.available_shells.clear();
     s.native_meta.clear();
 }
@@ -710,10 +723,19 @@ async fn handle_incoming(
     viewport_grid: &Arc<Mutex<Option<(u16, u16)>>>,
 ) {
     match packet {
-        Packet::Native(NativeMessage::Hello { shells, .. }) => {
+        Packet::Native(NativeMessage::Hello {
+            shells,
+            elevation_allowed,
+            elevation_available,
+            elevation_reason,
+            ..
+        }) => {
             {
                 let mut s = lock(state);
                 s.native_enhanced = true;
+                s.elevation_allowed = elevation_allowed;
+                s.elevation_available = elevation_available;
+                s.elevation_reason = elevation_reason;
                 s.available_shells = shells;
             }
             request_repaint(repaint);
@@ -735,6 +757,7 @@ async fn handle_incoming(
                     if item.title.is_some() {
                         tab.title = item.title.clone();
                     }
+                    tab.elevated = item.elevated;
                     if let Some(code) = item.exit_code {
                         if tab.exited.is_none() {
                             tab.exited = Some(code);
@@ -747,6 +770,7 @@ async fn handle_incoming(
                     if item.title.is_some() {
                         rt.title = item.title.clone();
                     }
+                    rt.elevated = item.elevated;
                     if let Some(code) = item.exit_code {
                         if rt.exited.is_none() {
                             rt.exited = Some(code);
@@ -916,11 +940,20 @@ async fn handle_incoming(
                             .unwrap_or(0);
                         let (cols, rows) =
                             lock(viewport_grid).unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+                        let elevated = if target_id > 0 {
+                            lock(state)
+                                .native_meta
+                                .get(&target_id)
+                                .is_some_and(|m| m.elevated)
+                        } else {
+                            false
+                        };
                         let req = PendingOpen {
                             shell: String::new(),
                             name: String::new(),
                             cols,
                             rows,
+                            elevated,
                         };
                         let payload = OpenPayload {
                             cols: u32::from(req.cols),
@@ -928,6 +961,7 @@ async fn handle_incoming(
                             option: OPTION_CLI_MUX.to_owned(),
                             shell: (!req.shell.is_empty()).then(|| req.shell.clone()),
                             name: (!req.name.is_empty()).then(|| req.name.clone()),
+                            elevated: false,
                         };
                         pending_opens.push_back(req);
                         match Frame::json(FrameType::Open, target_id, &payload) {
@@ -981,12 +1015,17 @@ async fn handle_incoming(
                         .as_ref()
                         .and_then(|m| m.shell_label.clone())
                         .filter(|s| !s.is_empty());
+                    let elevated = native_meta
+                        .as_ref()
+                        .map(|m| m.elevated)
+                        .unwrap_or_else(|| req.as_ref().is_some_and(|r| r.elevated));
                     let title = native_meta.and_then(|m| m.title);
                     let runtime = Arc::new(Mutex::new(TabRuntime {
                         name: name.clone(),
                         shell: shell.clone(),
                         shell_label: shell_label.clone(),
                         title: title.clone(),
+                        elevated,
                         exited: None,
                         unread: false,
                         emulator: Emulator::new(cols, rows),
@@ -999,6 +1038,7 @@ async fn handle_incoming(
                             shell,
                             shell_label,
                             title,
+                            elevated,
                             exited: None,
                             unread: false,
                             runtime,
@@ -1221,6 +1261,7 @@ async fn handle_command(
             name,
             cols,
             rows,
+            elevated,
         } => {
             if let Some(wire) = transport {
                 let payload = OpenPayload {
@@ -1229,12 +1270,14 @@ async fn handle_command(
                     option: OPTION_CLI_MUX.to_owned(),
                     shell: (!shell.is_empty()).then(|| shell.clone()),
                     name: (!name.is_empty()).then(|| name.clone()),
+                    elevated,
                 };
                 pending_opens.push_back(PendingOpen {
                     shell,
                     name,
                     cols,
                     rows,
+                    elevated,
                 });
                 if let Ok(frame) = Frame::json(FrameType::Open, 0, &payload) {
                     if let Err(error) = wire.send_packet(&Packet::Frame(frame)).await {
@@ -1269,12 +1312,18 @@ async fn handle_command(
                     option: OPTION_CLI_MUX.to_owned(),
                     shell: None,
                     name: None,
+                    elevated: false,
                 };
+                let elevated = lock(state)
+                    .native_meta
+                    .get(&session_id)
+                    .is_some_and(|m| m.elevated);
                 pending_opens.push_back(PendingOpen {
                     shell: String::new(),
                     name: String::new(),
                     cols,
                     rows,
+                    elevated,
                 });
                 if let Ok(frame) = Frame::json(FrameType::Open, session_id, &payload) {
                     if let Err(error) = wire.send_packet(&Packet::Frame(frame)).await {
@@ -1293,9 +1342,9 @@ async fn handle_command(
             rows,
         } => {
             if let Some(wire) = transport {
-                let shell = tabs
+                let (shell, elevated) = tabs
                     .get(&session_id)
-                    .map(|t| t.shell.clone())
+                    .map(|t| (t.shell.clone(), t.elevated))
                     .unwrap_or_default();
                 let payload = OpenPayload {
                     cols: u32::from(cols),
@@ -1303,12 +1352,14 @@ async fn handle_command(
                     option: OPTION_CLI_MUX.to_owned(),
                     shell: (!shell.is_empty()).then(|| shell.clone()),
                     name: None,
+                    elevated: false,
                 };
                 pending_opens.push_back(PendingOpen {
                     shell,
                     name: String::new(),
                     cols,
                     rows,
+                    elevated,
                 });
                 if let Ok(frame) = Frame::json(FrameType::Open, session_id, &payload) {
                     if let Err(error) = wire.send_packet(&Packet::Frame(frame)).await {

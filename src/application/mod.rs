@@ -121,8 +121,8 @@ pub fn capture_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
     crate::platform::windows::capture_service::agent(pipe, parent)
 }
 #[cfg(windows)]
-pub fn terminal_daemon() -> anyhow::Result<()> {
-    crate::features::terminal::host::daemon::run()
+pub fn terminal_daemon(elevated: bool) -> anyhow::Result<()> {
+    crate::features::terminal::host::daemon::run(elevated)
 }
 #[cfg(windows)]
 pub use crate::platform::windows::components::{

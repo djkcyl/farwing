@@ -430,6 +430,17 @@ pub(super) async fn sample_network_performance(
     }
 }
 
+pub(crate) fn is_lan_candidate_pair(
+    pair: &webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair,
+) -> bool {
+    connection_route(
+        pair.local.typ,
+        &pair.local.address,
+        pair.remote.typ,
+        &pair.remote.address,
+    ) == "LAN"
+}
+
 pub(super) fn connection_route(
     local_type: RTCIceCandidateType,
     local_address: &str,

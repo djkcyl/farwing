@@ -210,7 +210,7 @@ impl StreamControlHandle {
                 settings.frame_rate.label(state.local_display)
             );
             state.user_settings_requested = true;
-            let sent = self.send_locked(&mut state, outgoing, Some(switch_target), true)?;
+            let sent = self.send_locked(&mut state, outgoing, Some(switch_target), true, false)?;
             Ok(sent)
         }
     }
@@ -650,7 +650,7 @@ pub(super) fn apply_capture_setting_response(
         match error.error_code {
             0 => {}
             -6 => {
-                match serde_json::from_str::<serde_json::Value>(&error.error_detail)
+                match serde_json::from_slice::<serde_json::Value>(error.error_detail.as_bytes())
                     .ok()
                     .and_then(|v| v.get("error_code").and_then(|n| n.as_i64()))
                 {
@@ -783,6 +783,22 @@ pub(super) fn finish_request(
     state
         .pending_sequences
         .retain(|pending| *pending != request_id);
+    if completed.cursor_only {
+        if failures.is_empty() {
+            if completed.cursor_capture == state.baseline.cursor_capture {
+                state.cursor_error = None;
+            }
+            if state
+                .cursor_pending
+                .is_some_and(|(seq, _, _)| !state.pending_sequences.contains(&seq))
+            {
+                state.cursor_pending = None;
+            }
+        } else {
+            fail_cursor_request(state, request_id, failures.join("; "));
+        }
+        return;
+    }
     if failures.is_empty() {
         // A successful complete snapshot supersedes older snapshots. A
         // refusal does not: older requests still retain their own ACKs.

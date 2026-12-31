@@ -300,7 +300,7 @@ impl PrivacyPanelUi {
         let generation = self.detail_generation;
         let tx = self.sender();
         let repaint = ctx.clone();
-        sc.runtime.spawn(async move {
+        sc.runtime.spawn(crate::box_fut(async move {
             let res = tokio::select! {
                 _ = sc.cancel.cancelled() => return,
                 res = sc.client.screensaver_detail(&sc.device_id) => res,
@@ -311,7 +311,7 @@ impl PrivacyPanelUi {
                 result: res,
             });
             repaint.request_repaint();
-        });
+        }));
     }
 
     fn start_save_selection(
@@ -336,7 +336,7 @@ impl PrivacyPanelUi {
         let repaint = ctx.clone();
         let preset_for_event = selected_preset_id.clone().unwrap_or_default();
         let type_for_event = selected_type.clone();
-        sc.runtime.spawn(async move {
+        sc.runtime.spawn(crate::box_fut(async move {
             let res = tokio::select! {
                 _ = sc.cancel.cancelled() => return,
                 res = sc.client.save_screensaver_selection(
@@ -353,7 +353,7 @@ impl PrivacyPanelUi {
                 result: res,
             });
             repaint.request_repaint();
-        });
+        }));
     }
 
     fn start_pick_file(&mut self, ctx: &egui::Context, owner_raw: Option<usize>) {
@@ -395,8 +395,8 @@ impl PrivacyPanelUi {
         self.set_notice("正在校验并上传自定义屏保…");
         let tx = self.sender();
         let repaint = ctx.clone();
-        sc.runtime.spawn(async move {
-            let validation = tokio::task::spawn_blocking(move || validate_custom_image(&path))
+        sc.runtime.spawn(crate::box_fut(async move {
+            let validation = crate::spawn_blocking_boxed(move || validate_custom_image(&path))
                 .await
                 .map_err(|_| "图片校验任务中断".to_owned())
                 .and_then(|r| r);
@@ -418,7 +418,7 @@ impl PrivacyPanelUi {
             .map_err(|e| format!("上传自定义屏保失败：{e:#}"));
             let _ = tx.send(BgEvent::CustomUploaded(res));
             repaint.request_repaint();
-        });
+        }));
     }
 
     fn start_review_query(
@@ -436,7 +436,7 @@ impl PrivacyPanelUi {
         self.review_polling_url = poll_until_done.then(|| url.clone());
         let tx = self.sender();
         let repaint = ctx.clone();
-        sc.runtime.spawn(async move {
+        sc.runtime.spawn(crate::box_fut(async move {
             let max_attempts = if poll_until_done { 15 } else { 1 };
             let mut consecutive_errors = 0u32;
             for attempt in 0..max_attempts {
@@ -483,7 +483,7 @@ impl PrivacyPanelUi {
                 let _ = tx.send(BgEvent::ReviewPollFinished { generation });
                 repaint.request_repaint();
             }
-        });
+        }));
     }
 
     fn ensure_thumbnails(&mut self, ctx: &egui::Context, handle: &StreamControlHandle) {
@@ -512,7 +512,7 @@ impl PrivacyPanelUi {
             let tx = self.sender();
             let repaint = ctx.clone();
             let cancel = sc.cancel.clone();
-            sc.runtime.spawn(async move {
+            sc.runtime.spawn(crate::box_fut(async move {
                 let bytes = tokio::select! {
                     _ = cancel.cancelled() => return,
                     res = download_screensaver_image(&url) => res,
@@ -522,7 +522,7 @@ impl PrivacyPanelUi {
                     repaint.request_repaint();
                     return;
                 };
-                let decoded = tokio::task::spawn_blocking(move || decode_thumbnail(&bytes)).await;
+                let decoded = crate::spawn_blocking_erased(move || decode_thumbnail(&bytes)).await;
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -532,7 +532,7 @@ impl PrivacyPanelUi {
                     let _ = tx.send(BgEvent::ThumbFailed { url });
                 }
                 repaint.request_repaint();
-            });
+            }));
         }
     }
 }
@@ -1239,15 +1239,14 @@ use crate::ui::controls::switch_row;
 const MAX_DECODED_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 
 fn decode_thumbnail(bytes: &[u8]) -> Option<ColorImage> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let (w, h) = reader.into_dimensions().ok()?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODED_IMAGE_PIXELS {
-        return None;
-    }
-    let img = image::load_from_memory(bytes).ok()?;
-    let thumb = img.thumbnail(240, 135).to_rgba8();
+    let thumb = crate::platform::image_codec::decode_rgba(
+        bytes,
+        u32::MAX,
+        u32::MAX,
+        MAX_DECODED_IMAGE_PIXELS,
+        Some((240, 135)),
+    )
+    .ok()?;
     let size = [thumb.width() as usize, thumb.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
 }
@@ -1281,18 +1280,14 @@ fn validate_custom_image(path: &PathBuf) -> Result<bytes::Bytes, String> {
     if bytes.len() > MAX_CUSTOM_SCREENSAVER_BYTES {
         return Err("自定义屏保图片大小不能超过 2 MB".into());
     }
-    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|_| "无法识别图片格式".to_owned())?;
+    let (format, w, h) = crate::platform::image_codec::probe(&bytes)
+        .map_err(|_| "无法识别图片格式或分辨率".to_owned())?;
     if !matches!(
-        reader.format(),
-        Some(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+        format,
+        crate::platform::image_codec::Format::Jpeg | crate::platform::image_codec::Format::Png
     ) {
         return Err("图片内容不是有效的 JPG / PNG 格式".into());
     }
-    let (w, h) = reader
-        .into_dimensions()
-        .map_err(|_| "无法解析图片分辨率".to_owned())?;
     if u64::from(w) * u64::from(h) > MAX_DECODED_IMAGE_PIXELS {
         return Err(format!(
             "图片像素过大（当前 {w}×{h}），请使用常规分辨率图片"

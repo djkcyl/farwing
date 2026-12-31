@@ -10,22 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Default)]
 struct Options {
     build_directory: Option<PathBuf>,
     native: bool,
     init_key: bool,
     require_signature: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            build_directory: None,
-            native: false,
-            init_key: false,
-            require_signature: false,
-        }
-    }
 }
 
 fn main() -> Result<()> {
@@ -104,6 +94,7 @@ fn main() -> Result<()> {
             "the launcher currently supports Windows x86_64 only"
         );
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+        let rustflags = release_encoded_rustflags(&root);
         ensure!(
             command(cargo)
                 .current_dir(&root)
@@ -112,6 +103,7 @@ fn main() -> Result<()> {
                 .arg("--target-dir")
                 .arg(target.join("launcher"))
                 .env("OPENUUYC_PAYLOAD", &source)
+                .env("CARGO_ENCODED_RUSTFLAGS", &rustflags)
                 .status()?
                 .success(),
             "launcher build failed; native image retained"
@@ -225,8 +217,56 @@ fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+fn release_encoded_rustflags(root: &Path) -> OsString {
+    let mut flags: Vec<OsString> = vec![
+        OsString::from("-C"),
+        OsString::from("link-arg=/OPT:REF"),
+        OsString::from("-C"),
+        OsString::from("link-arg=/OPT:ICF=10"),
+    ];
+    let mut add_remap = |from: PathBuf, to: &str| {
+        if let Ok(canon) = dunce::canonicalize(&from) {
+            let mut arg = OsString::from("--remap-path-prefix=");
+            arg.push(canon.as_os_str());
+            arg.push("=");
+            arg.push(to);
+            flags.push(arg);
+        } else if from.exists() {
+            let mut arg = OsString::from("--remap-path-prefix=");
+            arg.push(from.as_os_str());
+            arg.push("=");
+            arg.push(to);
+            flags.push(arg);
+        }
+    };
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".cargo")))
+    {
+        add_remap(cargo_home.join("registry").join("src"), "r");
+        add_remap(cargo_home.join("git").join("checkouts"), "g");
+        add_remap(cargo_home, "c");
+    }
+    if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME") {
+        add_remap(PathBuf::from(rustup_home), "u");
+    }
+    add_remap(root.to_path_buf(), ".");
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        add_remap(PathBuf::from(profile), "~");
+    }
+    let mut encoded = OsString::new();
+    for (i, flag) in flags.into_iter().enumerate() {
+        if i > 0 {
+            encoded.push("\x1f");
+        }
+        encoded.push(flag);
+    }
+    encoded
+}
+
 fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let rustflags = release_encoded_rustflags(root);
     let output = command(&cargo)
         .current_dir(root)
         .args([
@@ -239,6 +279,7 @@ fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {
         ])
         .arg("--target-dir")
         .arg(root.join(directory.unwrap_or_else(|| "target/build-release".into())))
+        .env("CARGO_ENCODED_RUSTFLAGS", &rustflags)
         .stderr(Stdio::inherit())
         .output()
         .context("build release executable")?;

@@ -561,7 +561,7 @@ impl Running {
         handle.lock().requests = Some(tx);
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::spawn_boxed(async move {
             run(client, rx, stop).await;
         });
         Self {
@@ -722,7 +722,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
             identity_pending = true;
             let current = client.clone();
             let guard = guard.clone();
-            jobs.spawn(async move {
+            jobs.spawn(crate::box_fut(async move {
                 let result = tokio::select! {
                     biased;
                     _=guard.cancelled()=>None,
@@ -735,7 +735,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                     } => Some(result),
                 };
                 Completion::Identity { revision, result }
-            });
+            }));
         }
         while answered
             .front()
@@ -961,7 +961,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                 };
                 let control_id = control_id.to_owned();
                 let room = room.unwrap_or_default();
-                let task = jobs.spawn(async move {
+                let task = jobs.spawn(crate::box_fut(async move {
                     let result = tokio::select! {
                         biased;
                         _=guard.cancelled()=>return Completion::Cancelled,
@@ -975,7 +975,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                         request: answered_request,
                         result,
                     }
-                });
+                }));
                 replies.push((control_id, stage, task));
             }
         }

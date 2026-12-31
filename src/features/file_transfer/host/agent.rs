@@ -69,7 +69,7 @@ impl Backend {
         let notices = notices::Journal::default();
         let updates = notices.clone();
         let activity = crate::platform::host_service::activity::Work::new();
-        let worker = tokio::task::spawn_blocking(move || {
+        let worker = crate::spawn_blocking_boxed(move || {
             let _activity = activity;
             if let Err(e) = worker(scope, rx, tx, settings, available, cancel, updates) {
                 tracing::warn!(error=%format!("{e:#}"), "host file executor stopped");

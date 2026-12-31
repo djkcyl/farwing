@@ -181,7 +181,7 @@ pub(crate) async fn receive_session(
                 let args: serde_json::Value = if action.args.is_empty() {
                     serde_json::Value::Null
                 } else {
-                    serde_json::from_str(&action.args)?
+                    serde_json::from_slice(action.args.as_bytes())?
                 };
                 if action.action == 8
                     && args.get("scene").and_then(|v| v.as_str()) == Some("silent_upgrade")
@@ -411,9 +411,14 @@ pub(crate) async fn receive_session(
                             }),
                         ));
                     }
-                    session.refresh()?;
                     // Preserve the original target before normalizing -1. Only
                     // an explicit media-only request may select a new source.
+                    let has_display_change = setting.resolution_type == 3
+                        || setting.resolution_width > 0
+                        || setting.resolution_height > 0
+                        || setting.resolution_pixel_width > 0
+                        || setting.resolution_pixel_height > 0
+                        || setting.dpi_scale != 0;
                     let selects_screen = setting.screen_id >= 0
                         && matches!(setting.resolution_type, 0 | 1)
                         && setting.resolution_width <= 0
@@ -421,6 +426,15 @@ pub(crate) async fn receive_session(
                         && setting.resolution_pixel_width <= 0
                         && setting.resolution_pixel_height <= 0
                         && setting.dpi_scale == 0;
+                    let needs_inventory_refresh = has_display_change
+                        || (selects_screen && session.active_slot(setting.screen_id).is_none())
+                        || session
+                            .slots
+                            .iter()
+                            .all(|s| s.screen.is_none() && s.suspended.is_none());
+                    if needs_inventory_refresh {
+                        session.refresh()?;
+                    }
                     // S456070 -> S456550: a single desktop track accepts -1
                     // for its current source. Android uses this for ordinary
                     // media settings. Do not guess a target in a multi-track session.
@@ -450,12 +464,6 @@ pub(crate) async fn receive_session(
                     };
                     let mut errors = Vec::new();
                     if setting.screen_id == EXISTING_SESSION_TRACKS && ids.is_empty() {
-                        let has_display_change = setting.resolution_type == 3
-                            || setting.resolution_width > 0
-                            || setting.resolution_height > 0
-                            || setting.resolution_pixel_width > 0
-                            || setting.resolution_pixel_height > 0
-                            || setting.dpi_scale != 0;
                         if has_display_change {
                             errors.push(PbError {
                                 error_code: -2,
@@ -527,11 +535,13 @@ pub(crate) async fn receive_session(
                     if errors.iter().all(|e| {
                         matches!(e.error_code, 0 | -3 | -6)
                             || (e.error_code == -5
-                                && serde_json::from_str::<serde_json::Value>(&e.error_detail)
-                                    .ok()
-                                    .is_some_and(|v| {
-                                        v.get("error_code").and_then(|c| c.as_i64()) == Some(0)
-                                    }))
+                                && serde_json::from_slice::<serde_json::Value>(
+                                    e.error_detail.as_bytes(),
+                                )
+                                .ok()
+                                .is_some_and(|v| {
+                                    v.get("error_code").and_then(|c| c.as_i64()) == Some(0)
+                                }))
                     }) {
                         // S456550/5419C0 update the connection's capture defaults
                         // even for a single-screen request. Existing other tracks
@@ -592,7 +602,13 @@ async fn apply_setting(
     header: Option<PbRequestHeader>,
     message: &PbControlMessage,
 ) -> Result<Vec<PbError>> {
-    let mut info = session.info(id)?;
+    let mut info = match session.info(id) {
+        Ok(info) => info,
+        Err(_) => {
+            session.refresh()?;
+            session.info(id)?
+        }
+    };
     // S456070 routes an explicit target to the sole registered track. With a
     // multi-track pool it requires an existing screen-to-track mapping.
     // A stopped viewing session still requires the explicit resume action.
@@ -683,6 +699,7 @@ async fn apply_setting(
         return Ok(validation_errors);
     }
     let mut conversion = false;
+    let mut display_changed = false;
     let mut current_id = id;
     if let Some(size) = size {
         if size != (info.screen.width, info.screen.height) {
@@ -697,6 +714,7 @@ async fn apply_setting(
                     Ok(id) => {
                         current_id = id;
                         conversion = true;
+                        display_changed = true;
                     }
                     Err(error) => {
                         return Ok(vec![PbError {
@@ -708,6 +726,7 @@ async fn apply_setting(
                 }
             } else {
                 current_id = session.set_resolution(info.clone(), size.0, size.1).await?;
+                display_changed = true;
             }
             info = session.info(current_id)?;
         }
@@ -729,9 +748,14 @@ async fn apply_setting(
             u32::try_from(setting.dpi_scale).context("无效DPI")?
         };
         session.displays.set_dpi(target, dpi).await?;
+        display_changed = true;
     }
-    session.refresh()?;
-    let screen = session.info(current_id)?.screen;
+    let screen = if display_changed {
+        session.refresh()?;
+        session.info(current_id)?.screen
+    } else {
+        info.screen
+    };
     anyhow::ensure!(session.authorization().requested(), "被控许可已失效");
     let entitlement_quality_limit = session.entitlement_quality_limit();
     let slot = &session.slots[session.active_slot(current_id).unwrap_or(index)];

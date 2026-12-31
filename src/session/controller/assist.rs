@@ -145,6 +145,20 @@ pub(super) async fn resolve(
     })
 }
 
+pub(super) async fn authorize_mcp(
+    client: &AuthenticatedClient,
+    request: &AssistRequest,
+    reporter: Option<&ConnectionProgressReporter>,
+    cancel: &CancellationToken,
+) -> Result<JoinReply> {
+    let mut reply = authorize(client, request, reporter, cancel).await?;
+    reply.validate(&client.device_id())?;
+    if reply.device_name.trim().is_empty() {
+        reply.device_name = format!("远程协助 {}", request.connect_id);
+    }
+    Ok(reply)
+}
+
 async fn authorize(
     client: &AuthenticatedClient,
     request: &AssistRequest,

@@ -2640,11 +2640,13 @@ impl Player {
         let local_size = window
             .current_monitor()
             .map(|monitor| (monitor.size().width, monitor.size().height));
+        let output = crate::platform::output::OutputController;
         show_stream_control_window(
             ui.ctx(),
             &self.session.stream_control,
             &mut self.stream_control_ui,
             &mut view,
+            &output,
             screen_id,
             local_size,
             egui::vec2(-114.0 - menu_inset, 52.0),

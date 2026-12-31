@@ -1,7 +1,9 @@
 //! Registration/auth format boundary: discard prior records, never migrate them.
 use super::{IDENTITY_ACCOUNT, SERVICE, SESSION_ACCOUNT, SecretEntry, credential_store_lock};
+#[cfg(windows)]
+use crate::platform::credentials::Entry;
+use crate::platform::credentials::Error;
 use anyhow::{Context, Result};
-use keyring::Error;
 use std::sync::{LazyLock, Mutex};
 
 pub(super) const ACCOUNT: &str = "registration-generation";
@@ -45,10 +47,10 @@ pub(super) fn ensure() -> Result<()> {
     if managed && vault::sid(std::process::id())? != "S-1-5-18" {
         // SYSTEM cannot clean the enrolled user's Credential Manager. The
         // user's GUI discards those inactive portable copies once as well.
-        let local = keyring::Entry::new(SERVICE, ACCOUNT)?;
+        let local = Entry::new(SERVICE, ACCOUNT)?;
         if !is_current(local.get_secret())? {
             for name in [IDENTITY_ACCOUNT, SESSION_ACCOUNT] {
-                deleted(keyring::Entry::new(SERVICE, name)?.delete_credential())?;
+                deleted(Entry::new(SERVICE, name)?.delete_credential())?;
             }
             local.set_secret(CURRENT)?;
         }

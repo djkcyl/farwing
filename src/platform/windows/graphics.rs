@@ -1,8 +1,11 @@
 //! D3D11 egui composition shared by the device center and playback windows.
+//! Uses `IDCompositionSurface` rather than a DXGI composition swap chain so the
+//! UI layer never calls `IDXGISwapChain::Present` or `ResizeBuffers` and never
+//! competes with the video swap chain in external DXGI game-capture hooks.
 use crate::ui::gfx::nonzero_size;
 use anyhow::{Context, Result, bail};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -13,7 +16,6 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 mod content;
-mod readiness;
 mod visibility;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,10 +35,11 @@ impl UiFrame {
 }
 
 struct UiComposition {
-    // Keep the entire composition tree alive until its swap chain is released.
+    // Keep the entire composition tree alive until its surface is released.
     composition: IDCompositionDevice,
     composition_target: IDCompositionTarget,
     visual: IDCompositionVisual,
+    surface: Option<IDCompositionSurface>,
 }
 
 impl Drop for UiComposition {
@@ -54,9 +57,8 @@ impl Drop for UiComposition {
 pub(crate) struct UiPresenter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain1,
     target: Option<ID3D11RenderTargetView>,
-    backbuffer: Option<ID3D11Texture2D>,
+    render_texture: Option<ID3D11Texture2D>,
     renderer: egui_directx11::Renderer,
     size: PhysicalSize<u32>,
     requested_size: PhysicalSize<u32>,
@@ -64,10 +66,54 @@ pub(crate) struct UiPresenter {
     deferred: bool,
     composition: Option<UiComposition>,
     pending_output: Option<egui_directx11::RendererOutput>,
-    pending_present: bool,
     attached: bool,
     content: Option<content::Content>,
-    readiness: readiness::Readiness,
+}
+
+fn create_offscreen_target(
+    device: &ID3D11Device,
+    size: PhysicalSize<u32>,
+) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.width,
+        Height: size.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&raw mut texture)) }
+        .context("create offscreen UI render texture")?;
+    let texture = texture.context("D3D11 did not return an offscreen UI render texture")?;
+    let mut target = None;
+    unsafe { device.CreateRenderTargetView(&texture, None, Some(&raw mut target)) }
+        .context("create offscreen UI render target")?;
+    Ok((
+        texture,
+        target.context("D3D11 did not return an offscreen UI render target")?,
+    ))
+}
+
+fn create_composition_surface(
+    composition: &IDCompositionDevice,
+    size: PhysicalSize<u32>,
+) -> Result<IDCompositionSurface> {
+    unsafe {
+        composition.CreateSurface(
+            size.width,
+            size.height,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
+        )
+    }
+    .context("create DirectComposition UI surface")
 }
 
 impl UiPresenter {
@@ -83,58 +129,32 @@ impl UiPresenter {
     ) -> Result<Self> {
         let size = nonzero_size(window.inner_size());
         let dxgi: IDXGIDevice = device.cast()?;
-        let adapter = unsafe { dxgi.GetAdapter() }?;
-        let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: size.width,
-            Height: size.height,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-            ..Default::default()
-        };
-        let swap_chain =
-            unsafe { factory.CreateSwapChainForComposition(&device, &desc, None::<&IDXGIOutput>) }
-                .context("create independent UI composition swap chain")?;
-        let readiness = readiness::Readiness::new(&swap_chain)?;
         let composition: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi) }?;
-        let composition_target =
-            unsafe { composition.CreateTargetForHwnd(window_hwnd(window)?, true) }?;
+        let hwnd = window_hwnd(window)?;
+        let composition_target = unsafe { composition.CreateTargetForHwnd(hwnd, true) }?;
         let visual = unsafe { composition.CreateVisual() }?;
-        unsafe {
-            visual.SetContent(&swap_chain)?;
-        }
-        let (backbuffer, target) = create_backbuffer(&device, &swap_chain)?;
+        let surface = create_composition_surface(&composition, size)?;
+        let (render_texture, target) = create_offscreen_target(&device, size)?;
         let renderer = egui_directx11::Renderer::new(&device)?;
         Ok(Self {
             device,
             context,
-            swap_chain,
             target: Some(target),
-            backbuffer: Some(backbuffer),
+            render_texture: Some(render_texture),
             renderer,
             size,
             requested_size: size,
-            window: window_hwnd(window)?,
+            window: hwnd,
             deferred: false,
             composition: Some(UiComposition {
                 composition,
                 composition_target,
                 visual,
+                surface: Some(surface),
             }),
             pending_output: None,
-            pending_present: false,
             attached: false,
             content: None,
-            readiness,
         })
     }
 
@@ -149,30 +169,109 @@ impl UiPresenter {
         Ok(())
     }
 
-    fn resize_ready(&mut self) -> Result<()> {
-        let size = self.requested_size;
+    fn prepare_render_target(&mut self, size: PhysicalSize<u32>) -> Result<()> {
+        if self.size == size && self.target.is_some() && self.render_texture.is_some() {
+            return Ok(());
+        }
         unsafe {
-            self.context.ClearState();
-            self.context.Flush();
+            self.context.OMSetRenderTargets(None, None);
         }
         self.target.take();
-        self.backbuffer.take();
-        self.pending_present = false;
+        self.render_texture.take();
         self.content = None;
-        unsafe {
-            self.swap_chain.ResizeBuffers(
-                2,
-                size.width,
-                size.height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-            )
-        }
-        .context("resize UI composition swap chain")?;
-        let (buffer, target) = create_backbuffer(&self.device, &self.swap_chain)?;
-        self.backbuffer = Some(buffer);
+        let (texture, target) = create_offscreen_target(&self.device, size)?;
+        self.render_texture = Some(texture);
         self.target = Some(target);
         self.size = size;
+        Ok(())
+    }
+
+    fn commit_surface(&mut self, recreate_surface: bool) -> Result<()> {
+        let render_texture = self
+            .render_texture
+            .as_ref()
+            .context("offscreen UI render texture unavailable")?;
+        let comp = self
+            .composition
+            .as_mut()
+            .context("UI composition tree unavailable")?;
+        let new_surface = if recreate_surface || comp.surface.is_none() {
+            Some(create_composition_surface(&comp.composition, self.size)?)
+        } else {
+            None
+        };
+        let surface = new_surface
+            .as_ref()
+            .or(comp.surface.as_ref())
+            .expect("DirectComposition UI surface available");
+        let started = Instant::now();
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+        }
+        let mut offset = POINT::default();
+        let dcomp_texture: ID3D11Texture2D = unsafe { surface.BeginDraw(None, &mut offset) }
+            .context("begin DirectComposition UI surface draw")?;
+        let copy_result = (|| -> Result<()> {
+            let dst_x =
+                u32::try_from(offset.x).context("negative DirectComposition surface offset x")?;
+            let dst_y =
+                u32::try_from(offset.y).context("negative DirectComposition surface offset y")?;
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: self.size.width,
+                bottom: self.size.height,
+                back: 1,
+            };
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &dcomp_texture,
+                    0,
+                    dst_x,
+                    dst_y,
+                    0,
+                    render_texture,
+                    0,
+                    Some(&src_box),
+                );
+            }
+            Ok(())
+        })();
+        drop(dcomp_texture);
+        let end_result =
+            unsafe { surface.EndDraw() }.context("end DirectComposition UI surface draw");
+        copy_result?;
+        end_result?;
+        let mut bind_visual = !self.attached;
+        if let Some(surface) = new_surface {
+            comp.surface = Some(surface);
+            bind_visual = true;
+        }
+        if bind_visual {
+            let surface = comp
+                .surface
+                .as_ref()
+                .expect("DirectComposition UI surface installed");
+            unsafe {
+                comp.visual.SetContent(surface)?;
+            }
+        }
+        if !self.attached {
+            // Do not expose an uninitialized visual during startup or replacement.
+            unsafe {
+                comp.composition_target.SetRoot(&comp.visual)?;
+            }
+        }
+        unsafe { comp.composition.Commit() }.context("commit DirectComposition UI layer")?;
+        self.attached = true;
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(50) {
+            tracing::warn!(
+                elapsed_ms = elapsed.as_secs_f64() * 1000.0,
+                "player UI DirectComposition commit completed with delay"
+            );
+        }
         Ok(())
     }
 
@@ -191,20 +290,14 @@ impl UiPresenter {
         if deferred {
             return Ok(UiFrame::Deferred);
         }
-        let resized = self.requested_size != self.size || self.target.is_none();
-        if resized {
-            // A frame not yet submitted at the old size is obsolete. Keep the
-            // acquired readiness permit and every pending texture delta.
-            self.pending_present = false;
-        }
-        let mut presented = false;
-        if self.pending_present {
-            if !self.try_present()? {
-                context.request_repaint_after(Duration::from_millis(8));
-                return Ok(UiFrame::Pending);
-            }
-            presented = true;
-        }
+        let size = nonzero_size(self.requested_size);
+        let resized = size != self.size
+            || self.target.is_none()
+            || self.render_texture.is_none()
+            || self
+                .composition
+                .as_ref()
+                .is_none_or(|comp| comp.surface.is_none());
         let output = self.pending_output.as_ref().expect("queued UI output");
         if !resized
             && self
@@ -213,18 +306,10 @@ impl UiPresenter {
                 .is_some_and(|last| last.matches(output, context.zoom_factor(), transparent))
         {
             self.pending_output = None;
-            return Ok(if presented {
-                UiFrame::Presented
-            } else {
-                UiFrame::Unchanged
-            });
-        }
-        if !self.readiness.ready()? {
-            context.request_repaint_after(Duration::from_millis(8));
-            return Ok(UiFrame::Pending);
+            return Ok(UiFrame::Unchanged);
         }
         if resized {
-            self.resize_ready()?;
+            self.prepare_render_target(size)?;
         }
         let output = self.pending_output.take().expect("queued UI output");
         let content = content::Content::new(&output, context.zoom_factor(), transparent);
@@ -240,17 +325,9 @@ impl UiPresenter {
         self.renderer
             .render(&self.context, target, context, output)
             .context("draw UI layer")?;
+        self.commit_surface(resized)?;
         self.content = Some(content);
-        self.pending_present = true;
-        let presented = self.try_present()?;
-        if !presented {
-            context.request_repaint_after(Duration::from_millis(8));
-        }
-        Ok(if presented {
-            UiFrame::Presented
-        } else {
-            UiFrame::Pending
-        })
+        Ok(UiFrame::Presented)
     }
 
     pub(crate) fn render_or_recover(
@@ -281,7 +358,7 @@ impl UiPresenter {
         // Release the existing DComp target BEFORE creating a replacement on the same HWND.
         self.composition = None;
         self.target = None;
-        self.backbuffer = None;
+        self.render_texture = None;
         unsafe {
             self.context.ClearState();
             self.context.Flush();
@@ -299,47 +376,12 @@ impl UiPresenter {
     pub(crate) fn defer_output(&mut self, output: egui_directx11::RendererOutput) {
         // Same merge rule as egui::FullOutput::append: only the newest shapes,
         // but all required texture/font changes. This is UI output, not a
-        // video-frame queue. Keep processing input while DXGI is occupied.
+        // video-frame queue. Keep processing input while deferred.
         if let Some(pending) = &mut self.pending_output {
             content::merge(pending, output);
         } else {
             self.pending_output = Some(output);
         }
-    }
-
-    fn try_present(&mut self) -> Result<bool> {
-        let started = Instant::now();
-        // A UI message-pump thread must never wait for the composition queue.
-        // WAS_STILL_DRAWING is backpressure, not a device failure. Retry on a
-        // later repaint, without repeatedly uploading/drawing the same frame.
-        let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
-        let elapsed = started.elapsed();
-        if status == DXGI_ERROR_WAS_STILL_DRAWING {
-            return Ok(false);
-        }
-        if elapsed >= Duration::from_millis(50) || status != windows::core::HRESULT(0) {
-            tracing::warn!(
-                elapsed_ms = elapsed.as_secs_f64() * 1000.0,
-                hresult = status.0,
-                "player UI Present completed with delay or nonzero status"
-            );
-        }
-        status.ok().context("present player UI layer")?;
-        if !self.attached {
-            // Do not expose an uninitialized swap chain during startup or replacement.
-            let comp = self
-                .composition
-                .as_ref()
-                .context("UI composition tree unavailable")?;
-            unsafe {
-                comp.composition_target.SetRoot(&comp.visual)?;
-                comp.composition.Commit()?;
-            }
-            self.attached = true;
-        }
-        self.pending_present = false;
-        self.readiness.presented();
-        Ok(true)
     }
 }
 
@@ -349,6 +391,8 @@ impl Drop for UiPresenter {
             pending.textures_delta.clear();
         }
         self.composition = None;
+        self.target = None;
+        self.render_texture = None;
         unsafe {
             self.context.ClearState();
             self.context.Flush();

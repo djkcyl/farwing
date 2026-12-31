@@ -59,7 +59,7 @@ pub(crate) fn start(
         done: CancellationToken::new(),
     });
     jobs.insert(key, job.clone());
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let _done = job.done.clone().drop_guard();
         let result = run(&client, &device, options, &job).await;
         let mut view = lock(&job.view);

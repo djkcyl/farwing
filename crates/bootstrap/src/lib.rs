@@ -68,9 +68,92 @@ fn same_directory(a: &Path, b: &Path) -> bool {
                 .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
         })
 }
+/// Hardware-accelerated SHA-256 using Windows CNG (`bcrypt.dll`, uses SHA-NI / AVX2),
+/// falling back to software `sha2` if CNG is unavailable.
+pub struct FastSha256(FastSha256Inner);
+
+enum FastSha256Inner {
+    Cng {
+        alg: windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE,
+        hash: windows::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE,
+    },
+    Soft(Sha256),
+}
+
+impl Drop for FastSha256 {
+    fn drop(&mut self) {
+        if let FastSha256Inner::Cng { alg, hash } = &self.0 {
+            unsafe {
+                let _ = windows::Win32::Security::Cryptography::BCryptDestroyHash(*hash);
+                let _ = windows::Win32::Security::Cryptography::BCryptCloseAlgorithmProvider(*alg, 0);
+            }
+        }
+    }
+}
+
+impl FastSha256 {
+    pub fn new() -> Self {
+        use windows::Win32::Security::Cryptography::{
+            BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+            BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptCreateHash,
+            BCryptOpenAlgorithmProvider,
+        };
+        unsafe {
+            let mut alg = BCRYPT_ALG_HANDLE::default();
+            if BCryptOpenAlgorithmProvider(
+                &mut alg,
+                BCRYPT_SHA256_ALGORITHM,
+                None,
+                BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+            )
+            .is_ok()
+            {
+                let mut hash = BCRYPT_HASH_HANDLE::default();
+                if BCryptCreateHash(alg, &mut hash, None, None, 0).is_ok() {
+                    return Self(FastSha256Inner::Cng { alg, hash });
+                }
+                let _ = BCryptCloseAlgorithmProvider(alg, 0);
+            }
+        }
+        Self(FastSha256Inner::Soft(Sha256::new()))
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match &mut self.0 {
+            FastSha256Inner::Cng { hash, .. } => {
+                // CNG takes u32 chunk lengths; split only for >4 GiB slices.
+                for chunk in bytes.chunks(u32::MAX as usize) {
+                    let status = unsafe {
+                        windows::Win32::Security::Cryptography::BCryptHashData(*hash, chunk, 0)
+                    };
+                    debug_assert!(status.is_ok(), "BCryptHashData failed");
+                }
+            }
+            FastSha256Inner::Soft(soft) => soft.update(bytes),
+        }
+    }
+
+    pub fn finalize(self) -> Result<[u8; 32]> {
+        match &self.0 {
+            FastSha256Inner::Cng { hash, .. } => {
+                let mut out = [0u8; 32];
+                let status = unsafe {
+                    windows::Win32::Security::Cryptography::BCryptFinishHash(*hash, &mut out, 0)
+                };
+                ensure!(status.is_ok(), "SHA-256 计算失败");
+                Ok(out)
+            }
+            FastSha256Inner::Soft(soft) => Ok(soft.clone().finalize().into()),
+        }
+    }
+}
+
 pub fn hash(mut file: &File) -> Result<String> {
-    let mut digest = Sha256::new();
-    let mut bytes = [0u8; 65536];
+    let mut digest = FastSha256::new();
+    let mut bytes = [0u8; 262_144];
     loop {
         let n = file.read(&mut bytes)?;
         if n == 0 {
@@ -78,7 +161,7 @@ pub fn hash(mut file: &File) -> Result<String> {
         }
         digest.update(&bytes[..n]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(release::encode_hex(&digest.finalize()?))
 }
 pub fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
     use windows::Win32::{

@@ -479,6 +479,7 @@ struct PendingCapturePreferences {
     preferences: StreamControlPreferences,
     cursor_capture: bool,
     persist: bool,
+    cursor_only: bool,
 }
 
 #[derive(Clone)]
@@ -1052,11 +1053,14 @@ impl StreamControlHandle {
         outgoing: OutgoingControlMessage,
         target: Option<String>,
         explicit_settings: bool,
+        cursor_only: bool,
     ) -> Result<i64> {
         let sequence = outgoing.sequence;
-        state.latest_requested_sequence = Some(sequence);
-        if let Some(target) = target {
-            state.performance.begin_stream_switch(sequence, target);
+        if !cursor_only {
+            state.latest_requested_sequence = Some(sequence);
+            if let Some(target) = target {
+                state.performance.begin_stream_switch(sequence, target);
+            }
         }
         // Enqueue before releasing the state lock: an automatic request cannot
         // overtake a later explicit user choice on this reliable channel.
@@ -1064,11 +1068,13 @@ impl StreamControlHandle {
             state.initial_capture_sync_sent = false;
             state.pending_sequences.clear();
             state.pending_capture_preferences.clear();
-            restore_confirmed_capture(state);
-            state.last_error = Some("串流设置发送任务已经停止".to_owned());
-            state
-                .performance
-                .fail_stream_switch(sequence, "串流设置发送任务已经停止");
+            if !cursor_only {
+                restore_confirmed_capture(state);
+                state.last_error = Some("串流设置发送任务已经停止".to_owned());
+                state
+                    .performance
+                    .fail_stream_switch(sequence, "串流设置发送任务已经停止");
+            }
             bail!("串流设置发送任务已经停止");
         }
         state
@@ -1084,8 +1090,10 @@ impl StreamControlHandle {
                     auto_frame_quality: state.baseline.auto_frame_quality,
                 },
                 cursor_capture: state.baseline.cursor_capture,
-                persist: state.user_settings_requested
+                persist: !cursor_only
+                    && state.user_settings_requested
                     && (explicit_settings || state.entitlement_preferences.is_none()),
+                cursor_only,
             });
         Ok(sequence)
     }

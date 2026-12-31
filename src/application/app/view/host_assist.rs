@@ -399,6 +399,46 @@ impl DeviceCenterApp {
         if action.retry {
             self.host_assist_action(Action::Refresh);
         }
+
+        let host_status = host.status();
+        if host_status.connected && host_status.assistance {
+            ui.add_space(12.0);
+            crate::ui::controls::section_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(theme::ASSIST_CARD_MARGIN, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("本次协助临时授权").strong());
+                            ui.label(
+                                RichText::new("默认关闭，断开连接后自动失效")
+                                    .size(theme::SMALL)
+                                    .color(MUTED),
+                            );
+                            if let Some(act) = &host_status.mcp_activity {
+                                ui.label(
+                                    RichText::new(format!("· AI {act}"))
+                                        .size(theme::SMALL)
+                                        .color(BLUE),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                let mut files = host_status.assist_temp_files;
+                                if crate::ui::controls::compact_switch(ui, &mut files).changed() {
+                                    host.set_assist_temp_files(files);
+                                }
+                                ui.label(RichText::new("临时文件读写").size(theme::SMALL));
+                                ui.add_space(12.0);
+                                let mut exec = host_status.assist_temp_exec;
+                                if crate::ui::controls::compact_switch(ui, &mut exec).changed() {
+                                    host.set_assist_temp_exec(exec);
+                                }
+                                ui.label(RichText::new("临时诊断命令").size(theme::SMALL));
+                            });
+                        });
+                    });
+            });
+        }
     }
     pub(super) fn host_assist_dialog(&mut self, ctx: &egui::Context) -> bool {
         if self.assist_password_dialog(ctx) {

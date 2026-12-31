@@ -158,8 +158,17 @@ pub(crate) fn verify_console_password(password: &mut String) -> UnlockOutcome {
         }
         EnvStatus::DeviceLocked => {}
     }
+    verify_current_user_password(password)
+}
 
+/// Verifies `password` against the active console Windows user via `LogonUserW(LOGON32_LOGON_NETWORK)`
+/// regardless of whether the desktop is locked, and immediately zeroizes the buffer.
+pub(crate) fn verify_current_user_password(password: &mut String) -> UnlockOutcome {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session == 0xFFFF_FFFF {
+        zeroize_string(password);
+        return UnlockOutcome::Unavailable("device_not_logged_in".to_owned());
+    }
     let Some(user) = query_wts_string(session, WTSUserName).filter(|u| !u.trim().is_empty()) else {
         zeroize_string(password);
         return UnlockOutcome::Unavailable("unlock_not_available".to_owned());

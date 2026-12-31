@@ -88,7 +88,7 @@ impl Transport {
     }
 
     pub(crate) fn receive(&self, data: &[u8]) {
-        if crate::diagnostics::remote::is_packet(data) {
+        if crate::diagnostics::remote::is_packet(data) || crate::mcp::peer_ext::is_packet(data) {
             return;
         }
         if data.len() > WIRE_LIMIT {

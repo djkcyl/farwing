@@ -40,6 +40,12 @@ pub(crate) struct Status {
     pub privacy_mode: i32,
     #[serde(default)]
     pub direct_display: DirectDisplayStatus,
+    #[serde(default)]
+    pub mcp_activity: Option<String>,
+    #[serde(default)]
+    pub assist_temp_exec: bool,
+    #[serde(default)]
+    pub assist_temp_files: bool,
     pub saving: bool,
     pub encoder: Option<(i32, (u32, u32))>,
     pub capture: Option<String>,
@@ -149,6 +155,8 @@ struct Ownership {
     file_transfer: bool,
     port_mapping: bool,
     remote_terminal: bool,
+    remote_terminal_admin: bool,
+    block_remote_self_control: bool,
     remote_power: bool,
     wol: bool,
     power_executing: bool,
@@ -209,6 +217,8 @@ impl Default for Handle {
                 file_transfer: true,
                 port_mapping: false,
                 remote_terminal: true,
+                remote_terminal_admin: false,
+                block_remote_self_control: false,
                 remote_power: false,
                 wol: false,
                 power_executing: false,
@@ -282,6 +292,9 @@ fn clear_session(state: &mut Ownership) {
     state.privacy_emergency = None;
     state.status.privacy_mode = 1;
     state.status.direct_display = Default::default();
+    state.status.mcp_activity = None;
+    state.status.assist_temp_exec = false;
+    state.status.assist_temp_files = false;
     if state.status.connected {
         state.last_controlled = Some(std::time::Instant::now());
     }
@@ -322,6 +335,42 @@ impl Handle {
                     tracing::warn!(error = %format!("{error:#}"), "session change notice not delivered")
                 }
             }
+        }
+    }
+
+    pub(crate) fn set_assist_temp_exec(&self, enabled: bool) {
+        if crate::platform::host_service::resident::managed() {
+            let _ = crate::platform::host_service::resident::call(
+                crate::platform::host_service::resident::Request::AssistTempPermissions {
+                    account: self.account.clone(),
+                    exec: Some(enabled),
+                    files: None,
+                },
+            );
+        }
+        let mut state = lock(&self.ownership);
+        if state.status.connected && state.status.assistance {
+            state.status.assist_temp_exec = enabled;
+        } else {
+            state.status.assist_temp_exec = false;
+        }
+    }
+
+    pub(crate) fn set_assist_temp_files(&self, enabled: bool) {
+        if crate::platform::host_service::resident::managed() {
+            let _ = crate::platform::host_service::resident::call(
+                crate::platform::host_service::resident::Request::AssistTempPermissions {
+                    account: self.account.clone(),
+                    exec: None,
+                    files: Some(enabled),
+                },
+            );
+        }
+        let mut state = lock(&self.ownership);
+        if state.status.connected && state.status.assistance {
+            state.status.assist_temp_files = enabled;
+        } else {
+            state.status.assist_temp_files = false;
         }
     }
     pub(crate) async fn prepare_update(&self) -> anyhow::Result<()> {
@@ -401,6 +450,8 @@ impl Handle {
         state.file_transfer = snapshot.file_transfer;
         state.port_mapping = snapshot.port_mapping;
         state.remote_terminal = snapshot.remote_terminal;
+        state.remote_terminal_admin = snapshot.remote_terminal_admin;
+        state.block_remote_self_control = snapshot.block_remote_self_control;
         state.remote_power = snapshot.remote_power;
         state.wol = snapshot.wol;
         state.status = snapshot.status;
@@ -428,7 +479,7 @@ impl Handle {
         if crate::platform::host_service::resident::managed() {
             return Ok(());
         }
-        tokio::task::spawn_blocking(super::displays::recovery::recover_abandoned).await??;
+        crate::spawn_blocking_erased(super::displays::recovery::recover_abandoned).await??;
         if capture::needs_consent() {
             // Opening capture would ask the local user to share the screen
             // (the ScreenCast portal before its first grant); login must not
@@ -491,6 +542,8 @@ impl Handle {
                 file_transfer,
                 port_mapping,
                 remote_terminal,
+                remote_terminal_admin,
+                block_remote_self_control,
                 remote_power,
                 wol,
             )) => {
@@ -509,6 +562,8 @@ impl Handle {
                 state.file_transfer = file_transfer;
                 state.port_mapping = port_mapping;
                 state.remote_terminal = remote_terminal;
+                state.remote_terminal_admin = remote_terminal_admin;
+                state.block_remote_self_control = block_remote_self_control;
                 state.remote_power = remote_power;
                 state.wol = wol;
                 state.dirty = false;
@@ -679,6 +734,41 @@ impl Handle {
         }
         Ok(())
     }
+    pub(crate) fn terminal_admin_allowed(&self) -> bool {
+        lock(&self.ownership).remote_terminal_admin
+    }
+    pub(crate) fn set_terminal_admin_allowed(&self, allowed: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(
+            state.active && (!allowed || !self.guest),
+            "当前账号不可启用管理员权限终端"
+        );
+        if state.remote_terminal_admin != allowed {
+            state.remote_terminal_admin = allowed;
+            state.terminal_revision = state.terminal_revision.wrapping_add(1);
+            self.terminal_changed.send_replace(state.terminal_revision);
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn block_remote_self_control(&self) -> bool {
+        lock(&self.ownership).block_remote_self_control
+    }
+    pub(crate) fn set_block_remote_self_control(&self, blocked: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(state.active, "账号会话已结束");
+        if state.block_remote_self_control != blocked {
+            state.block_remote_self_control = blocked;
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
+    }
     pub(crate) fn clipboard_settings(&self) -> super::clipboard::Settings {
         lock(&self.ownership).clipboard
     }
@@ -774,7 +864,7 @@ impl Handle {
     }
     pub(crate) async fn refresh_audio_devices(&self) {
         let result =
-            tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<super::audio::Device>> {
+            crate::spawn_blocking_erased(|| -> anyhow::Result<Vec<super::audio::Device>> {
                 let devices = crate::platform::loopback::Devices::new()?;
                 let mut result: Vec<_> = devices
                     .list()?
@@ -884,6 +974,8 @@ impl Handle {
                 file_transfer,
                 port_mapping,
                 remote_terminal,
+                remote_terminal_admin,
+                block_remote_self_control,
                 remote_power,
                 wol,
             ) = {
@@ -903,6 +995,8 @@ impl Handle {
                     state.file_transfer,
                     state.port_mapping,
                     state.remote_terminal,
+                    state.remote_terminal_admin,
+                    state.block_remote_self_control,
                     state.remote_power,
                     state.wol,
                 )
@@ -921,6 +1015,8 @@ impl Handle {
                         file_transfer,
                         port_mapping,
                         remote_terminal,
+                        remote_terminal_admin,
+                        block_remote_self_control,
                         remote_power,
                         wol,
                     },
@@ -928,7 +1024,7 @@ impl Handle {
                 .await
                 .map(|_| ())
             } else if let Some(store) = self.store.clone() {
-                tokio::task::spawn_blocking(move || {
+                crate::spawn_blocking_boxed(move || {
                     store.save(
                         allowed,
                         encoding,
@@ -940,6 +1036,8 @@ impl Handle {
                         file_transfer,
                         port_mapping,
                         remote_terminal,
+                        remote_terminal_admin,
+                        block_remote_self_control,
                         remote_power,
                         wol,
                     )
@@ -1328,6 +1426,42 @@ impl Lease {
         let policy = self.handle.assistance.window_protection();
         policy.applies_to(self.is_assistance()).then_some(policy)
     }
+    /// Effective input-blocking policy for the host input engine.
+    ///
+    /// Unlike `window_protection()` (which also masks screen capture and clipboard),
+    /// this additionally blocks remote input targeting OpenUUYC's own windows when:
+    /// 1. The active session is a Remote Assistance session (always enforced);
+    /// 2. Sensitive window protection is active for this session (prevents remote tampering);
+    /// 3. The user enabled `block_remote_self_control` for all sessions.
+    pub(crate) fn input_window_protection(&self) -> Option<super::assist::WindowProtection> {
+        if !self.requested() {
+            return None;
+        }
+        let base = self.window_protection();
+        let block_self = self.is_assistance()
+            || base.is_some()
+            || lock(&self.handle.ownership).block_remote_self_control;
+        if !block_self {
+            return base;
+        }
+        let self_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "openuuyc.exe".to_owned());
+        let mut merged = base.unwrap_or_else(|| super::assist::WindowProtection {
+            enabled: true,
+            apply_to_all_sessions: true,
+            mask_system_previews: false,
+            ..Default::default()
+        });
+        merged.enabled = true;
+        merged.add_process(&self_exe, "OpenUUYC");
+        Some(merged)
+    }
     pub(crate) fn port_changes(&self) -> watch::Receiver<u64> {
         self.handle.port_changed.subscribe()
     }
@@ -1340,6 +1474,14 @@ impl Lease {
             && self.assistance.is_none()
             && !self.handle.guest
             && state.remote_terminal
+    }
+    pub(crate) fn terminal_admin_access(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state)
+            && self.assistance.is_none()
+            && !self.handle.guest
+            && state.remote_terminal
+            && state.remote_terminal_admin
     }
     pub(crate) fn port_policy(&self) -> (bool, u64) {
         let state = lock(&self.handle.ownership);
@@ -1466,6 +1608,19 @@ impl Lease {
         self.modify(|state| {
             state.status.direct_display = status;
         });
+    }
+    pub(crate) fn set_mcp_activity(&self, activity: Option<String>) {
+        self.modify(|state| {
+            state.status.mcp_activity = activity;
+        });
+    }
+    pub(crate) fn assist_temp_exec(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state) && self.assistance.is_some() && state.status.assist_temp_exec
+    }
+    pub(crate) fn assist_temp_files(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state) && self.assistance.is_some() && state.status.assist_temp_files
     }
     pub(crate) fn set_privacy_emergency(&self, cb: Arc<dyn Fn() -> bool + Send + Sync>) {
         self.modify(|state| {

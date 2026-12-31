@@ -50,7 +50,7 @@ pub(crate) fn check_environment() -> EnvStatus {
     EnvStatus::Ok
 }
 
-pub(crate) fn verify_console_password(password: &mut String) -> UnlockOutcome {
+fn zeroize_string(password: &mut String) {
     // Zeroize the incoming password buffer before dropping.
     unsafe {
         let bytes = password.as_bytes_mut();
@@ -60,5 +60,14 @@ pub(crate) fn verify_console_password(password: &mut String) -> UnlockOutcome {
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     password.clear();
+}
+
+pub(crate) fn verify_console_password(password: &mut String) -> UnlockOutcome {
+    zeroize_string(password);
     UnlockOutcome::Unavailable("Linux 暂不支持远程密码解锁".to_owned())
+}
+
+pub(crate) fn verify_current_user_password(password: &mut String) -> UnlockOutcome {
+    zeroize_string(password);
+    UnlockOutcome::Unavailable("Linux 暂不支持系统密码校验".to_owned())
 }

@@ -6,8 +6,8 @@
 
 use std::fmt;
 
+use crate::platform::credentials::{Entry, Error as KeyringError};
 use anyhow::{Context, Result, bail};
-use keyring::{Entry, Error as KeyringError};
 mod generation;
 mod secret;
 /// The Linux login-screen service keeps its own copy of the account.

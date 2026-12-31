@@ -60,6 +60,12 @@ impl GatherOwner {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        self.spawn_erased(util::box_fut(async move {
+            let _ = future.await;
+        }));
+    }
+
+    fn spawn_erased(&self, future: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>) {
         let registry = self
             .registry
             .lock()
@@ -68,13 +74,13 @@ impl GatherOwner {
             return;
         }
         let stop = self.stop.clone();
-        self.tasks.spawn(async move {
+        self.tasks.spawn(util::box_fut(async move {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => {},
                 _ = future => {},
             }
-        });
+        }));
     }
 
     pub(super) fn socket(&self, socket: &Arc<Socket>) {

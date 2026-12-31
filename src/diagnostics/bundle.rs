@@ -80,6 +80,9 @@ impl Task {
     pub fn start(input: Input, ctx: egui::Context) -> Result<Self> {
         Self::spawn(input, Some(ctx), false)
     }
+    pub fn start_headless(input: Input) -> Result<Self> {
+        Self::spawn(input, None, false)
+    }
     pub fn remote(input: Input) -> Result<Self> {
         Self::spawn(input, None, true)
     }
@@ -281,12 +284,13 @@ fn export(
             ("input", Kind::InputDriver),
             ("display", Kind::DisplayDriver),
             ("audio", Kind::AudioDriver),
+            ("virtual_camera", Kind::VirtualCamera),
         ] {
             cancelled(cancel)?;
             *progress.lock().unwrap_or_else(|e| e.into_inner()) = Progress {
                 stage: "正在检查组件状态".into(),
                 completed: components.len() as u64,
-                total: 4,
+                total: 5,
             };
             components.insert(
                 label.into(),

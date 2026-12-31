@@ -36,6 +36,7 @@ enum Page {
     Mouse,
     DisplayAspect,
     Display,
+    Share,
 }
 
 impl Page {
@@ -50,8 +51,17 @@ impl Page {
             Self::Mouse => "鼠标模式",
             Self::DisplayAspect => "本地显示比例",
             Self::Display => "显示设置",
+            Self::Share => "画面共享",
         }
     }
+}
+
+#[derive(Default)]
+struct ShareUiDraft {
+    initialized: bool,
+    spout_name: String,
+    ndi_name: String,
+    vcam_backend: Option<crate::platform::output::vcam_install::VcamBackend>,
 }
 
 #[derive(Default)]
@@ -61,6 +71,7 @@ pub(super) struct StreamControlUi {
     settings: Option<StreamControlSettings>,
     dirty: bool,
     display: display_menu::DisplayMenu,
+    share: ShareUiDraft,
     pub(super) local_error: Option<String>,
     format_confirm: Option<(i32, StreamControlSettings)>,
 }
@@ -471,6 +482,7 @@ pub(super) fn show_stream_control_window(
     handle: &StreamControlHandle,
     state: &mut StreamControlUi,
     view: &mut LocalViewSettings,
+    output: &crate::platform::output::OutputController,
     screen_id: i32,
     local_size: Option<(u32, u32)>,
     anchor_offset: egui::Vec2,
@@ -641,6 +653,7 @@ pub(super) fn show_stream_control_window(
         state.dirty = false;
         state.local_error = None;
         state.display.reset();
+        state.share.initialized = false;
         state.format_confirm = None;
         return;
     }
@@ -952,6 +965,31 @@ pub(super) fn show_stream_control_window(
                                         .on_disabled_hover_text(hdr_disabled_hint);
                                 }
                                 section_separator(ui);
+                                if crate::platform::output::SUPPORTED {
+                                    let share_cfg = output.config();
+                                    let mut share_parts = Vec::new();
+                                    if share_cfg.spout_enabled {
+                                        share_parts.push("Spout");
+                                    }
+                                    if share_cfg.ndi_enabled {
+                                        share_parts.push("NDI");
+                                    }
+                                    if share_cfg.vcam_enabled {
+                                        share_parts.push("摄像头");
+                                    }
+                                    let share_summary = if share_parts.is_empty() {
+                                        "未开启".to_owned()
+                                    } else {
+                                        share_parts.join(" · ")
+                                    };
+                                    if menu_row(ui, "画面共享", &share_summary, None, true, true)
+                                        .on_hover_text("通过 Spout2、NDI 或虚拟摄像头将当前画面共享给 OBS、会议软件等")
+                                        .clicked()
+                                    {
+                                        state.share.initialized = false;
+                                        state.page = Page::Share;
+                                    }
+                                }
                                 if menu_row(ui, "高级设置", "", None, true, true).clicked() {
                                     state.page = Page::Advanced;
                                 }
@@ -974,6 +1012,205 @@ pub(super) fn show_stream_control_window(
                                     volume_response.on_hover_text(format!("输出：{}", audio_status.device));
                                 }
                                 audio.set_settings(audio_settings);
+                            });
+                    }
+                    Page::Share => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                        let cfg = output.config();
+                        let status = output.status();
+                        if !state.share.initialized {
+                            state.share.spout_name = cfg.spout_name.clone();
+                            state.share.ndi_name = cfg.ndi_name.clone();
+                            state.share.vcam_backend =
+                                crate::platform::output::vcam_install::installed_backend();
+                            state.share.initialized = true;
+                        }
+
+                        // Helper closures keeping 10px left / 8px right alignment identical to `switch_row`,
+                        // without letting `interact_size.y = ROW_HEIGHT` inflate compact status rows.
+                        let aligned_row = |ui: &mut egui::Ui, compact_h: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                            ui.scope(|ui| {
+                                ui.spacing_mut().interact_size.y = compact_h;
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    let width = (ui.available_width() - 8.0).max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(width, 0.0),
+                                        egui::Layout::top_down(Align::Min),
+                                        |ui| add(ui),
+                                    );
+                                });
+                            });
+                        };
+                        let status_line = |ui: &mut egui::Ui, color: egui::Color32, text: &str, dot: bool| {
+                            aligned_row(ui, 16.0, &mut |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.horizontal(|ui| {
+                                    if dot {
+                                        let (rect, _) = ui.allocate_exact_size(vec2(6.0, 14.0), Sense::hover());
+                                        ui.painter().circle_filled(rect.center(), 2.8, color);
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text)
+                                                .size(crate::ui::theme::TINY)
+                                                .color(color),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                        };
+                        let name_input = |ui: &mut egui::Ui, id: &str, buf: &mut String, committed: &str| -> Option<String> {
+                            let mut commit = None;
+                            aligned_row(ui, crate::ui::controls::COMPACT_HEIGHT, &mut |ui| {
+                                let w = ui.available_width();
+                                let resp = ui.add_sized(
+                                    vec2(w, crate::ui::controls::COMPACT_HEIGHT),
+                                    crate::ui::controls::singleline(buf, crate::ui::controls::COMPACT_HEIGHT)
+                                        .id_source(id)
+                                        .hint_text("输入共享名称（回车生效）"),
+                                );
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (resp.lost_focus() || enter) && buf.trim() != committed.trim() {
+                                    let next = buf.trim().to_owned();
+                                    if next.is_empty() {
+                                        *buf = committed.to_owned();
+                                    } else {
+                                        commit = Some(next);
+                                    }
+                                }
+                            });
+                            commit
+                        };
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("stream-settings-share")
+                            .max_height((ctx.content_rect().height() - 150.0).max(160.0))
+                            .show(ui, |ui| {
+                                // --- 1. Spout2 ---
+                                let mut spout_on = cfg.spout_enabled;
+                                if switch_row(ui, "Spout2 共享", &mut spout_on)
+                                    .on_hover_text("本机 GPU 零拷贝共享给 OBS（obs-spout2-plugin）、vMix 等，免安装，仅视频")
+                                    .changed()
+                                {
+                                    output.update_config(|c| c.spout_enabled = spout_on);
+                                }
+                                if cfg.spout_enabled {
+                                    if let Some(next) = name_input(
+                                        ui,
+                                        "share-spout-name",
+                                        &mut state.share.spout_name,
+                                        &cfg.spout_name,
+                                    ) {
+                                        output.update_config(|c| c.spout_name = next);
+                                    }
+                                    if let Some(err) = &status.spout_error {
+                                        status_line(ui, crate::ui::theme::RED, err, false);
+                                    } else if status.spout_active {
+                                        status_line(ui, ACCENT, "输出中 · GPU 零拷贝", true);
+                                    } else {
+                                        status_line(ui, MUTED, "正在准备输出…", false);
+                                    }
+                                    ui.add_space(4.0);
+                                } else if let Some(err) = &status.spout_error {
+                                    status_line(ui, crate::ui::theme::RED, err, false);
+                                }
+
+                                // --- 2. NDI ---
+                                let ndi_probe = crate::platform::output::ndi::runtime_available();
+                                let mut ndi_on = cfg.ndi_enabled;
+                                let ndi_hint = match &ndi_probe {
+                                    Ok(_) => "通过局域网或本机 NDI 传输音视频，支持 OBS (DistroAV)、vMix 等",
+                                    Err(_) => "未检测到 NDI Runtime：请安装官方免费 NDI Runtime，或将 Processing.NDI.Lib.x64.dll 放入程序目录",
+                                };
+                                let ndi_resp = ui
+                                    .add_enabled_ui(ndi_probe.is_ok() || ndi_on, |ui| {
+                                        switch_row(ui, "NDI 共享", &mut ndi_on)
+                                    })
+                                    .inner
+                                    .on_hover_text(ndi_hint)
+                                    .on_disabled_hover_text(ndi_hint);
+                                if ndi_resp.changed() {
+                                    output.update_config(|c| c.ndi_enabled = ndi_on);
+                                }
+                                if ndi_probe.is_err() {
+                                    status_line(ui, MUTED, "未检测到 NDI Runtime", false);
+                                } else if cfg.ndi_enabled {
+                                    if let Some(next) = name_input(
+                                        ui,
+                                        "share-ndi-name",
+                                        &mut state.share.ndi_name,
+                                        &cfg.ndi_name,
+                                    ) {
+                                        output.update_config(|c| c.ndi_name = next);
+                                    }
+                                    let mut ndi_audio = cfg.ndi_audio;
+                                    if switch_row(ui, "随流发送音频", &mut ndi_audio)
+                                        .on_hover_text("将远端 48 kHz 立体声音频同步封装进 NDI 流（不受本机静音影响）")
+                                        .changed()
+                                    {
+                                        output.update_config(|c| c.ndi_audio = ndi_audio);
+                                    }
+                                    if let Some(err) = &status.ndi_error {
+                                        status_line(ui, crate::ui::theme::RED, err, false);
+                                    } else if status.ndi_active {
+                                        let text = format!(
+                                            "输出中 · {} 个接收端",
+                                            status.ndi_connections.max(0)
+                                        );
+                                        status_line(ui, ACCENT, &text, true);
+                                    } else {
+                                        status_line(ui, MUTED, "正在准备输出…", false);
+                                    }
+                                    ui.add_space(4.0);
+                                } else if let Some(err) = &status.ndi_error {
+                                    status_line(ui, crate::ui::theme::RED, err, false);
+                                }
+
+                                // --- 3. Virtual Camera ---
+                                let vcam_backend = state.share.vcam_backend;
+                                let mut vcam_on = cfg.vcam_enabled;
+                                let vcam_hint = match vcam_backend {
+                                    Some(b) => format!(
+                                        "作为系统摄像头 OpenUUYC Camera 提供给会议、浏览器和直播软件（{}）",
+                                        b.label()
+                                    ),
+                                    None => "需先在控制中心「设置 → 服务管理」中安装虚拟摄像头组件（纯用户态，无需测试签名）".to_owned(),
+                                };
+                                let vcam_resp = ui
+                                    .add_enabled_ui(vcam_backend.is_some() || vcam_on, |ui| {
+                                        switch_row(ui, "虚拟摄像头", &mut vcam_on)
+                                    })
+                                    .inner
+                                    .on_hover_text(&vcam_hint)
+                                    .on_disabled_hover_text(&vcam_hint);
+                                if vcam_resp.changed() {
+                                    output.update_config(|c| c.vcam_enabled = vcam_on);
+                                }
+                                if let Some(err) = &status.vcam_error {
+                                    status_line(ui, crate::ui::theme::RED, err, false);
+                                } else if status.vcam_active {
+                                    status_line(ui, ACCENT, "输出中 · OpenUUYC Camera", true);
+                                } else if vcam_backend.is_none() {
+                                    status_line(ui, MUTED, "未安装组件（控制中心 → 设置）", false);
+                                }
+
+                                section_separator(ui);
+
+                                // --- 4. Shared options ---
+                                let mut include_effects = cfg.include_effects;
+                                if switch_row(ui, "包含视频插件效果", &mut include_effects)
+                                    .on_hover_text("默认输出无 UI/HUD 的纯净原始画面；开启后包含视频滤镜插件效果")
+                                    .changed()
+                                {
+                                    output.update_config(|c| c.include_effects = include_effects);
+                                }
+                                if cfg.any_active() {
+                                    status_line(ui, MUTED, "共享期间窗口最小化仍保持输出", false);
+                                }
                             });
                     }
                     Page::Codec => {

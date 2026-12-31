@@ -83,6 +83,7 @@ pub(crate) enum Role {
     Clipboard,
     Files,
     Terminal,
+    McpPeerExt,
 }
 impl Role {
     fn prefix(self) -> &'static str {
@@ -90,6 +91,7 @@ impl Role {
             Self::Clipboard => r"\\.\pipe\OpenUUYC.Clipboard.",
             Self::Files => r"\\.\pipe\OpenUUYC.Files.",
             Self::Terminal => crate::features::terminal::host::agent::PREFIX,
+            Self::McpPeerExt => crate::mcp::peer_ext::host_agent::PREFIX,
         }
     }
     fn run(self, pipe: &str, parent: u32) -> Result<()> {
@@ -97,6 +99,7 @@ impl Role {
             Self::Clipboard => crate::features::host::clipboard::agent::run(pipe, parent),
             Self::Files => crate::features::file_transfer::host::agent::run(pipe, parent),
             Self::Terminal => crate::features::terminal::host::agent::run(pipe, parent),
+            Self::McpPeerExt => crate::mcp::peer_ext::host_agent::run(pipe, parent),
         }
     }
 }
@@ -399,6 +402,11 @@ fn is_uac_elevated_split_token() -> Result<bool> {
         )?;
     }
     Ok(elevation_type == TokenElevationTypeFull)
+}
+
+pub(crate) fn user_session_present() -> bool {
+    let session = process::active_session();
+    session != 0 && user_sid(session).is_ok()
 }
 
 fn user_sid(session: u32) -> Result<String> {

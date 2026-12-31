@@ -56,7 +56,7 @@ pub(super) fn spawn_rtcp_reader(
     request_keyframe: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let mut keyframes = crate::features::host::keyframe::Feedback::default();
         loop {
             let reports =
@@ -202,7 +202,7 @@ impl Worker {
         let report_octets = sent_octets.clone();
         let report_connected = connected.clone();
         let report_timeline = timeline.clone();
-        let reports = tokio::spawn(async move {
+        let reports = crate::spawn_boxed(async move {
             use webrtc::rtcp::{
                 sender_report::SenderReport,
                 source_description::{
@@ -332,7 +332,7 @@ impl Worker {
             })?;
         let encoding_cancel_token = cancel.clone();
         let encoding_cancel_flag = encode_cancel.clone();
-        let encoding_cancellation = tokio::spawn(async move {
+        let encoding_cancellation = crate::spawn_boxed(async move {
             encoding_cancel_token.cancelled().await;
             encoding_cancel_flag.store(true, Ordering::Release);
         });
@@ -340,7 +340,7 @@ impl Worker {
         let send_handle = handle.clone();
         let first_frame = Arc::new(AtomicBool::new(false));
         let sent_first_frame = first_frame.clone();
-        let sending = tokio::spawn(async move {
+        let sending = crate::spawn_boxed(async move {
             let sequence = timeline.sequence.clone();
             let capture_index_bytes = Bytes::copy_from_slice(&capture_index.to_be_bytes());
             let mut awaiting_keyframe = false;
@@ -543,6 +543,7 @@ impl Worker {
                             sequence_number: sequence.fetch_add(1, Ordering::Relaxed),
                             timestamp: rtp_timestamp,
                             marker: is_last,
+                            extensions: Vec::with_capacity(8),
                             ..Default::default()
                         },
                         payload,
@@ -660,7 +661,7 @@ impl Worker {
             let _ = task.await;
         }
         if let Some(owner) = self.capture.take() {
-            let _ = tokio::task::spawn_blocking(move || owner.join()).await;
+            let _ = crate::spawn_blocking_erased(move || owner.join()).await;
         }
     }
     pub(super) fn source_missing(&self) -> bool {
@@ -752,15 +753,16 @@ pub(crate) fn h264_payloads(mtu: usize, data: &[u8]) -> Result<Vec<Bytes>> {
             let f_nri = nal[0] & 0xE0;
             let payload_limit = mtu - 2;
             let count = (nal.len() - 1).div_ceil(payload_limit);
+            // Single contiguous allocation for all FU-A fragments of this NAL.
+            let mut arena = bytes::BytesMut::with_capacity((nal.len() - 1) + count * 2);
             for (frag_index, fragment) in nal[1..].chunks(payload_limit).enumerate() {
-                let mut packet = Vec::with_capacity(fragment.len() + 2);
-                packet.push(f_nri | 28);
-                packet.push(
+                arena.extend_from_slice(&[
+                    f_nri | 28,
                     kind | if frag_index == 0 { 0x80 } else { 0 }
                         | if frag_index + 1 == count { 0x40 } else { 0 },
-                );
-                packet.extend_from_slice(fragment);
-                packets.push(Bytes::from(packet));
+                ]);
+                arena.extend_from_slice(fragment);
+                packets.push(arena.split().freeze());
             }
         }
         index += 1;

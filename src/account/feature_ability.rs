@@ -143,10 +143,10 @@ fn parse_map(value: &serde_json::Value) -> Map {
 
 fn embedded(controlling: bool) -> Map {
     parse_map(
-        &serde_json::from_str(if controlling {
-            include_str!("official_controlling_features.json")
+        &serde_json::from_slice(if controlling {
+            include_bytes!("official_controlling_features.json").as_slice()
         } else {
-            include_str!("official_features.json")
+            include_bytes!("official_features.json").as_slice()
         })
         .expect("embedded feature data"),
     )
@@ -254,7 +254,7 @@ impl FeatureCatalog {
         } else {
             CONFIG
         };
-        job.0 = Some(tokio::spawn(async move {
+        job.0 = Some(crate::spawn_boxed(async move {
             let versions = [(config.to_owned(), version)];
             let result = tokio::select! {
                 biased;
@@ -270,7 +270,9 @@ impl FeatureCatalog {
                 Ok(mut response) => match response.remove(config) {
                     Some(entry) if entry.status == 0 => {
                         let value = entry.data.and_then(|value| match value {
-                            serde_json::Value::String(text) => serde_json::from_str(&text).ok(),
+                            serde_json::Value::String(text) => {
+                                serde_json::from_slice(text.as_bytes()).ok()
+                            }
                             value => Some(value),
                         });
                         state.version = entry.version;

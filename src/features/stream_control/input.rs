@@ -280,8 +280,6 @@ impl StreamControlHandle {
         state.cursor_pending = Some((sequence, visible, Instant::now()));
         state.initial_capture_sync_sent = true;
         state.cursor_error = None;
-        state.last_error = None;
-        state.last_notice = None;
         let result = self.send_locked(
             state,
             OutgoingControlMessage {
@@ -291,15 +289,9 @@ impl StreamControlHandle {
                 protocol: active_protocol,
                 completion: None,
             },
-            Some(
-                if visible {
-                    "显示远端光标"
-                } else {
-                    "隐藏远端光标"
-                }
-                .into(),
-            ),
+            None,
             false,
+            true,
         );
         if let Err(error) = &result {
             fail_cursor_request(state, sequence, error.to_string());
@@ -495,16 +487,12 @@ pub(super) fn expire_cursor_request(state: &mut StreamControlState) {
         && started.elapsed() >= std::time::Duration::from_secs(10)
     {
         let error = "光标设置确认超时，远端状态未知；请重试".to_owned();
-        fail_cursor_request(state, sequence, error.clone());
+        fail_cursor_request(state, sequence, error);
         state
             .pending_capture_preferences
             .retain(|pending| pending.sequence != sequence);
         state
             .pending_sequences
             .retain(|pending| *pending != sequence);
-        state
-            .performance
-            .fail_stream_switch(sequence, error.clone());
-        state.last_error = Some(error);
     }
 }

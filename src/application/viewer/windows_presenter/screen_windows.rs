@@ -659,6 +659,7 @@ impl ScreenWindows {
         let target = {
             let window = event_loop.create_window(
                 WindowAttributes::default()
+                    .with_class_name("OpenUUYC.Viewer")
                     .with_drag_and_drop(false)
                     .with_visible(false)
                     .with_title(source.window.title())

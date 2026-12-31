@@ -172,7 +172,7 @@ pub(super) async fn run(
     };
     if discard.load(std::sync::atomic::Ordering::Acquire) {
         if let Some(key) = key {
-            let cleanup = tokio::task::spawn_blocking(move || store.clear(&key)).await;
+            let cleanup = crate::spawn_blocking_erased(move || store.clear(&key)).await;
             if !matches!(cleanup, Ok(Ok(()))) {
                 tracing::warn!(task, ?cleanup, "cancelled receive cleanup failed");
             }
@@ -210,7 +210,7 @@ fn upsert(r: &mut Record, p: PartialFile) {
 async fn persist(store: &Arc<Store>, record: &Record) -> Result<()> {
     let store = store.clone();
     let record = record.clone();
-    tokio::task::spawn_blocking(move || store.save(&record)).await?
+    crate::spawn_blocking_erased(move || store.save(&record)).await?
 }
 async fn receive(
     rpc: &mut Rpc,
@@ -231,7 +231,7 @@ async fn receive(
     let stopped = rpc.stop.clone();
     let epoch = rpc.power_epoch;
     let initialized =
-        tokio::task::spawn_blocking(move || -> Result<(Record, Vec<Reservation>, Reservation)> {
+        crate::spawn_blocking_erased(move || -> Result<(Record, Vec<Reservation>, Reservation)> {
             v.file_op_strategy = contract::collision_policy(v.file_op_strategy)?;
             let files = if v.list_data.is_empty() {
                 v.files
@@ -348,7 +348,7 @@ async fn receive(
                     let prepared = if conflicting_partial {
                         Err(anyhow::anyhow!("存在其他未完成的续传文件，请先继续原文件"))
                     } else {
-                        tokio::task::spawn_blocking(move || {
+                        crate::spawn_blocking_boxed(move || {
                             storage::prepare(&root, &key, &item, policy, old.as_ref(), || {
                                 !stopped.is_cancelled() && crate::platform::suspend::valid(epoch)
                             })
@@ -491,7 +491,7 @@ async fn receive(
     if clear {
         let s = store.clone();
         let key = record.remote_key.clone();
-        tokio::task::spawn_blocking(move || s.clear(&key)).await??;
+        crate::spawn_blocking_erased(move || s.clear(&key)).await??;
     }
     drop(_reservation);
     drop(_record_lock);
@@ -503,7 +503,7 @@ async fn receive(
 async fn send(rpc: &mut Rpc, v: FileTransferSendRequest) -> Result<()> {
     let stop = rpc.stop.clone();
     let id = v.id.clone();
-    let scan = tokio::task::spawn_blocking(move || -> Result<_> {
+    let scan = crate::spawn_blocking_erased(move || -> Result<_> {
         let source = filesystem::local_path(&v.path)?;
         let (root, folder, mut files) = storage::scan(&source, &stop)?;
         if !v.list_data.is_empty() {
@@ -592,7 +592,8 @@ async fn send(rpc: &mut Rpc, v: FileTransferSendRequest) -> Result<()> {
         ensure!(confirm.resume_point <= info.size, "续传位置超过文件大小");
         let dir = root.clone();
         let item = info.clone();
-        let file = tokio::task::spawn_blocking(move || storage::open_source(&dir, &item)).await??;
+        let file =
+            crate::spawn_blocking_erased(move || storage::open_source(&dir, &item)).await??;
         let mut file = tokio::fs::File::from_std(file);
         file.seek(std::io::SeekFrom::Start(confirm.resume_point))
             .await?;

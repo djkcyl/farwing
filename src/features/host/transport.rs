@@ -76,6 +76,7 @@ mod timer {
         timer: HANDLE,
         wait: PTP_WAIT,
         callback: Box<Callback>,
+        armed: bool,
     }
 
     // Waitable timer handle and threadpool wait are exclusively operated via `&mut self`.
@@ -122,10 +123,15 @@ mod timer {
                 timer,
                 wait,
                 callback,
+                armed: false,
             })
         }
 
         fn disarm(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.armed = false;
             unsafe {
                 SetThreadpoolWait(self.wait, None, None);
                 let _ = CancelWaitableTimer(self.timer);
@@ -136,6 +142,7 @@ mod timer {
 
     impl Drop for WindowsTimer {
         fn drop(&mut self) {
+            self.armed = true;
             self.disarm();
             unsafe {
                 CloseThreadpoolWait(self.wait);
@@ -177,17 +184,26 @@ mod timer {
                 SetWaitableTimerEx(inner.timer, &due, 0, None, None, None, 0).is_ok()
             };
             if !armed {
+                inner.armed = true;
                 inner.disarm();
                 tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                 return;
             }
-            struct Disarm<'a>(&'a mut WindowsTimer);
+            inner.armed = true;
+            struct Disarm<'a>(&'a mut WindowsTimer, u64);
             impl Drop for Disarm<'_> {
                 fn drop(&mut self) {
-                    self.0.disarm();
+                    // Normal expiration already fired the one-shot threadpool wait;
+                    // skip redundant CancelWaitableTimer + WaitForThreadpoolWaitCallbacks
+                    // barriers unless cancelled early before firing.
+                    if self.0.callback.epoch.load(Ordering::Acquire) >= self.1 {
+                        self.0.armed = false;
+                    } else {
+                        self.0.disarm();
+                    }
                 }
             }
-            let guard = Disarm(inner);
+            let guard = Disarm(inner, target);
             loop {
                 let notified = guard.0.callback.wake.notified();
                 tokio::pin!(notified);
@@ -314,6 +330,7 @@ struct Network {
     controller: Mutex<super::congestion::Controller>,
     queued: AtomicU64,
     network: AtomicBool,
+    lan_route: AtomicBool,
     egress: tokio::sync::Mutex<()>,
     waiting: Mutex<BTreeMap<(u8, u64), (Instant, u64)>>,
     next_ticket: AtomicU64,
@@ -339,6 +356,7 @@ struct Shared {
     queued_at: Mutex<Option<Instant>>,
     budget: Mutex<Budget>,
     fec: Mutex<Option<super::fec::Sender>>,
+    fec_dirty: AtomicBool,
     fec_blocks: Mutex<VecDeque<(Bound, super::fec::Block, Packet, Instant, u64)>>,
     fec_wake: tokio::sync::Notify,
     fec_sequence: AtomicU64,
@@ -404,6 +422,7 @@ impl Transport {
             controller: Mutex::new(super::congestion::Controller::new(bounds)),
             queued: AtomicU64::new(0),
             network: AtomicBool::new(false),
+            lan_route: AtomicBool::new(false),
             egress: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(BTreeMap::new()),
             next_ticket: AtomicU64::new(0),
@@ -452,6 +471,7 @@ impl Transport {
             queued_at: Mutex::new(None),
             budget: Mutex::new(Budget::default()),
             fec: Mutex::new(None),
+            fec_dirty: AtomicBool::new(false),
             fec_blocks: Mutex::new(VecDeque::new()),
             fec_wake: tokio::sync::Notify::new(),
             fec_sequence: AtomicU64::new(rand::random::<u16>().into()),
@@ -614,6 +634,10 @@ impl Transport {
         &self,
         pair: &webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair,
     ) {
+        self.0.lan_route.store(
+            crate::transport::rtc::is_lan_candidate_pair(pair),
+            Ordering::Release,
+        );
         lock(&self.0.automatic).route(pair);
     }
     pub(crate) fn remote_report(&self, loss: u8, rtt: Duration) {
@@ -906,10 +930,15 @@ impl Transport {
             }
             let (base_rate, burst) = {
                 let c = lock(&self.0.controller);
-                (
-                    f64::from(c.pacing.max(300_000)) / 8.0,
-                    c.burst_bytes() as f64,
-                )
+                let base = f64::from(c.pacing.max(300_000)) / 8.0;
+                let b = c.burst_bytes() as f64;
+                // On verified zero-loss LAN links, lift the startup/I-frame pacer floor
+                // for standard H.264/HEVC/AV1 streams without altering WAN/lossy GoogCC.
+                if self.0.lan_route.load(Ordering::Acquire) && c.loss == 0.0 {
+                    (base.max(40_000_000.0_f64), b.max(64_000.0_f64))
+                } else {
+                    (base, b)
+                }
             };
             let mut pacer = self.0.pacer.lock().await;
             let now = Instant::now();
@@ -1050,9 +1079,14 @@ impl Transport {
         let mut packet = packet.clone();
         let [absolute, timing, _, offset] = self.0.timing_ids.load(Ordering::Relaxed).to_le_bytes();
         let now = Instant::now();
-        let capture = {
+        let (capture, primary, fec) = {
             let h = lock(&self.0.history);
-            if h.primary == Some(packet.header.ssrc) {
+            let primary = h.primary == Some(packet.header.ssrc);
+            let fec = h
+                .fec
+                .as_ref()
+                .is_some_and(|f| f.info.ssrc == packet.header.ssrc);
+            let capture = if primary {
                 h.frame
                     .as_ref()
                     .filter(|f| f.timestamp == packet.header.timestamp)
@@ -1067,7 +1101,8 @@ impl Transport {
                 h.packets.get(&seq).and_then(|p| p.captured)
             } else {
                 None
-            }
+            };
+            (capture, primary, fec)
         };
         if absolute != 0 && packet.header.get_extension(absolute).is_some() {
             let ntp = webrtc::rtp::extension::abs_send_time_extension::unix2ntp(
@@ -1124,18 +1159,12 @@ impl Transport {
         };
         if size > 0 {
             let wire = size + self.network_overhead();
-            if let Some(sequence) = sequence {
-                lock(&self.0.controller).sent(sequence, wire, pacing, burst, false);
-            }
-            let (primary, fec) = {
-                let history = lock(&self.0.history);
-                (
-                    history.primary == Some(packet.header.ssrc),
-                    history
-                        .fec
-                        .as_ref()
-                        .is_some_and(|f| f.info.ssrc == packet.header.ssrc),
-                )
+            let cc_sample = if let Some(sequence) = sequence {
+                let mut c = lock(&self.0.controller);
+                c.sent(sequence, wire, pacing, burst, false);
+                Some((c.loss, c.rtt.ms().max(0) as u64, c.target))
+            } else {
+                None
             };
             let kind = if pacing.probe_cluster_id != PacedPacketInfo::NOT_APROBE {
                 Kind::Probe
@@ -1156,32 +1185,52 @@ impl Transport {
                 Kind::Probe => 3,
             }]
             .fetch_add(1, Ordering::Relaxed);
-            lock(&self.0.budget).record(kind, wire);
+            let fec_enabled = {
+                let mut b = lock(&self.0.budget);
+                b.record(kind, wire);
+                let enabled = b.fec_enabled();
+                if primary
+                    && enabled
+                    && cc_sample
+                        .is_some_and(|(loss, _, _)| (loss.clamp(0.0, 1.0) * 255.0).round() == 0.0)
+                {
+                    b.fec_demand(0.0);
+                }
+                enabled
+            };
             if primary {
                 self.remember(&packet);
-                self.fec_source(&packet);
+                self.fec_source(&packet, fec_enabled, cc_sample);
             }
         }
         Ok(size)
     }
-    fn fec_source(&self, packet: &Packet) {
-        if !lock(&self.0.budget).fec_enabled() {
-            if let Some(f) = lock(&self.0.fec).as_mut() {
-                f.clear();
-            }
+    fn clear_fec_if_dirty(&self) {
+        if self.0.fec_dirty.swap(false, Ordering::AcqRel)
+            && let Some(f) = lock(&self.0.fec).as_mut()
+        {
+            f.clear();
+        }
+    }
+    fn fec_source(&self, packet: &Packet, fec_enabled: bool, cc_sample: Option<(f64, u64, u32)>) {
+        if !fec_enabled {
+            self.clear_fec_if_dirty();
             return;
         }
-        let (loss, rtt, target) = {
-            let c = lock(&self.0.controller);
-            (c.loss, c.rtt.ms().max(0) as u64, c.target)
+        let (loss, rtt, target) = match cc_sample {
+            Some(sample) => sample,
+            None => {
+                let c = lock(&self.0.controller);
+                (c.loss, c.rtt.ms().max(0) as u64, c.target)
+            }
         };
         // Fast path at 0% loss: both FEC tables emit zero repairs, so skip
         // StreamInfo cloning and per-packet RTP marshaling/normalization.
         if (loss.clamp(0.0, 1.0) * 255.0).round() == 0.0 {
-            if let Some(f) = lock(&self.0.fec).as_mut() {
-                f.clear();
+            self.clear_fec_if_dirty();
+            if cc_sample.is_none() {
+                lock(&self.0.budget).fec_demand(0.0);
             }
-            lock(&self.0.budget).fec_demand(0.0);
             return;
         }
         let (has_fec, key) = {
@@ -1199,13 +1248,17 @@ impl Transport {
         let result = {
             let mut f = lock(&self.0.fec);
             let Some(f) = f.as_mut() else { return };
-            f.push(
+            let res = f.push(
                 packet,
                 key,
                 loss,
                 rtt,
                 self.0.fps.load(Ordering::Relaxed) as u32,
-            )
+            );
+            self.0
+                .fec_dirty
+                .store(matches!(res, Ok(None)), Ordering::Release);
+            res
         };
         match result {
             Ok(Some(block)) => {

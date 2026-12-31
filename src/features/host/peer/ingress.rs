@@ -422,7 +422,7 @@ impl ControlIngress {
                 }
             }
         };
-        let control_responses = tokio::spawn(async move {
+        let control_responses = crate::spawn_boxed(async move {
             tokio::join!(
                 response_work,
                 draw_responses,

@@ -100,6 +100,7 @@ impl DeviceCenterApp {
         let Some(document) = self.center_ui.legal_document else {
             return;
         };
+        static THIRD_PARTY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let (title, text) = match document {
             LegalDocument::License => (
                 "Copyright and License Notice",
@@ -107,37 +108,16 @@ impl DeviceCenterApp {
             ),
             LegalDocument::ThirdParty => (
                 "Third-Party Notices and Licenses",
-                concat!(
-                    include_str!("../../../../THIRD_PARTY_NOTICES"),
-                    "\n\nAppendix: SpeexDSP BSD license (Rust resampler adaptation)\n\n",
-                    include_str!("../../../media/audio/COPYING.SpeexDSP"),
-                    "\n\nAppendix: GNU LGPL 2.1 (covered components are licensed LGPL-2.1-or-later)\n\n",
-                    include_str!("../../../media/decoder/COPYING.FFmpeg"),
-                    "\n\nAppendix: OpenUUYC Display attribution and Microsoft Public License\n\n",
-                    include_str!("../../../../drivers/display/UPSTREAM.md"),
-                    "\n\n",
-                    include_str!("../../../../drivers/display/LICENSE"),
-                    "\n\nAppendix: OpenUUYC Audio attribution\n\n",
-                    include_str!("../../../../drivers/audio/UPSTREAM.md"),
-                    "\n\nAppendix: OxideAV MIT license (retained AVC/HEVC syntax primitives)\n\n",
-                    include_str!("../../../../crates/codec/kernels/h264/COPYING.OxideAV"),
-                    "\n\nAppendix: AV1 syntax (ChromiumOS adaptation, BSD-3-Clause)\n\n",
-                    include_str!(
-                        "../../../../crates/codec/kernels/av1/licenses/COPYING.ChromiumOS"
-                    ),
-                    "\n\nAppendix: AV1 syntax validation (dav1d adaptation)\n\n",
-                    include_str!("../../../../crates/codec/kernels/av1/licenses/COPYING.dav1d"),
-                    "\n\n",
-                    include_str!("../../../../crates/codec/kernels/av1/licenses/COPYING.rav1d"),
-                    "\n\nAppendix: AV1 Rust decoder API (MIT)\n\n",
-                    include_str!("../../../../crates/codec/kernels/av1/licenses/COPYING.rust-api"),
-                    "\n\nAppendix: AV1 decoder SIMD contributions\n\n",
-                    include_str!("../../../../crates/codec/kernels/av1/licenses/COPYING.rav1e"),
-                    "\n\n",
-                    include_str!("../../../../crates/codec/kernels/av1/licenses/PATENTS.rav1e"),
-                    "\n\n--- Bundled fonts ---\n\n",
-                    include_str!("../../../../assets/fonts/LICENSE")
-                ),
+                THIRD_PARTY
+                    .get_or_init(|| {
+                        let bytes = zstd::stream::decode_all(
+                            include_bytes!(concat!(env!("OUT_DIR"), "/third_party_notices.zst"))
+                                .as_slice(),
+                        )
+                        .expect("bundled third-party notices must decompress");
+                        String::from_utf8(bytes).expect("bundled notices must be UTF-8")
+                    })
+                    .as_str(),
             ),
         };
         let back = crate::ui::controls::back_button(ui, "返回关于").clicked();
@@ -178,12 +158,23 @@ impl DeviceCenterApp {
             },
         );
         let (message, color, can_open_dialog, button_label) = match &self.updates.state {
-            State::Checking => (
-                format!("正在检查最新{}…", self.updates.release_label()),
-                MUTED,
-                false,
-                "检查中…",
-            ),
+            State::Checking => {
+                if let Some(secs) = self.updates.next_check_retry_wait() {
+                    (
+                        format!("等待网络就绪，{secs} 秒后自动重试检查…"),
+                        MUTED,
+                        false,
+                        "立即重试",
+                    )
+                } else {
+                    (
+                        format!("正在检查最新{}…", self.updates.release_label()),
+                        MUTED,
+                        false,
+                        "检查中…",
+                    )
+                }
+            }
             State::Current => (
                 format!("已是最新{}", self.updates.release_label()),
                 GREEN,
@@ -202,7 +193,16 @@ impl DeviceCenterApp {
                 false,
                 "检查更新",
             ),
-            State::Failed(_) => ("未能检查更新".into(), RED, false, "检查更新"),
+            State::Failed(_) => (
+                if let Some(secs) = self.updates.next_check_retry_wait() {
+                    format!("未能检查更新（{secs} 秒后自动重试）")
+                } else {
+                    "未能检查更新".into()
+                },
+                RED,
+                false,
+                "检查更新",
+            ),
             State::Available { info, .. } => (
                 format!(
                     "发现{} v{}",
@@ -257,7 +257,8 @@ impl DeviceCenterApp {
                 "更新中…",
             ),
         };
-        let busy = matches!(self.updates.state, State::Checking | State::Applying { .. });
+        let busy = self.updates.is_check_in_flight()
+            || matches!(self.updates.state, State::Applying { .. });
         let wait = self.updates.retry_wait();
         let enabled = !busy && (can_open_dialog || wait == 0);
         let mut clicked = false;

@@ -7,6 +7,7 @@ use crate::application::viewer::{
 };
 use crate::diagnostics::performance::{PerformanceMonitor, RenderedFrameTiming};
 use crate::media::decoder::RenderSurface;
+use crate::platform::output::{OutputController, pipeline::OutputPipeline};
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -21,11 +22,13 @@ pub(in crate::application::viewer) enum RenderCommand {
     DisplayAspect(Option<(u32, u32)>),
     Resize(PhysicalSize<u32>),
     Occluded(bool),
+    Redraw,
     Stop,
 }
 
 pub(in crate::application::viewer) struct RenderWorker {
     pub(in crate::application::viewer) plugins: crate::plugins::Controller,
+    pub(in crate::application::viewer) output: OutputController,
     pub(in crate::application::viewer) frame_wake: crate::application::viewer::FrameWake,
     pub(in crate::application::viewer) commands: std_mpsc::Sender<RenderCommand>,
     pub(in crate::application::viewer) wake: std::thread::Thread,
@@ -48,6 +51,9 @@ impl RenderWorker {
         let initial_display_aspect = stream_control.display_aspect(session.track_index);
         let plugins = crate::plugins::Controller::new(context.clone());
         let plugin_state = plugins.shared.clone();
+        let output = OutputController::new(session.title.clone(), Some(stream_control.audio()));
+        let worker_output = output.clone();
+        let session_output_active = session.output_active_flag();
         let frame_queue = Arc::clone(&session.frame_queue);
         let worker_visible = Arc::clone(&session.frame_wake.visible);
         let performance = session.performance.clone();
@@ -68,7 +74,9 @@ impl RenderWorker {
                 }
                 let mut first_present = true;
                 let mut presenter = None::<D3D11Presenter>;
+                let mut output_pipeline = OutputPipeline::new(worker_output.clone());
                 let mut current_frame = None::<DecodedVideoFrame>;
+                let mut last_video_size: Option<(u32, u32, u16)> = None;
                 let mut redraw = false;
                 let mut occluded = false;
                 let mut was_hidden = false;
@@ -83,15 +91,22 @@ impl RenderWorker {
                             RenderCommand::Resize(new_size) => {
                                 size = new_size;
                                 let visible = !occluded && size.width > 0 && size.height > 0;
-                                worker_visible.store(visible, Ordering::Release);
+                                worker_visible
+                                    .store(visible || worker_output.any_active(), Ordering::Release);
                                 redraw = visible;
                             }
                             RenderCommand::Occluded(value) => {
                                 occluded = value;
                                 let visible = !occluded && size.width > 0 && size.height > 0;
-                                worker_visible.store(visible, Ordering::Release);
+                                worker_visible
+                                    .store(visible || worker_output.any_active(), Ordering::Release);
                                 redraw = visible;
                                 performance.pause_presentation();
+                            }
+                            RenderCommand::Redraw => {
+                                if !occluded && size.width > 0 && size.height > 0 {
+                                    redraw = true;
+                                }
                             }
                             RenderCommand::Stop => break 'render,
                         }
@@ -99,7 +114,12 @@ impl RenderWorker {
                     if worker_shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    if occluded || size.width == 0 || size.height == 0 {
+                    output_pipeline.sync_without_frame();
+                    let keep_alive = worker_output.any_active();
+                    session_output_active.store(keep_alive, Ordering::Release);
+                    let window_hidden = occluded || size.width == 0 || size.height == 0;
+                    worker_visible.store(!window_hidden || keep_alive, Ordering::Release);
+                    if window_hidden && !keep_alive {
                         current_frame = None;
                         if !was_hidden {
                             was_hidden = true;
@@ -110,6 +130,7 @@ impl RenderWorker {
                                 p.captures = plugin_video::Captures::default();
                                 p.reset_video_resources();
                             }
+                            output_pipeline.reset_gpu();
                         }
                         {
                             let mut queue = mutex_lock(&frame_queue);
@@ -120,14 +141,68 @@ impl RenderWorker {
                         std::thread::park();
                         continue;
                     }
+                    if window_hidden && keep_alive {
+                        // Hidden/minimized background keepalive: feed Spout2/NDI/VCam without
+                        // touching the hidden swap chain.
+                        was_hidden = false;
+                        if let Some(frame) = take_next_frame(&mut mutex_lock(&frame_queue), &performance)
+                        {
+                            let changed = presenter.as_ref().is_some_and(|p| {
+                                matches!(&frame.surface, RenderSurface::D3D11(surface)
+                                if !p.can_render_surface(surface))
+                            });
+                            if changed {
+                                output_pipeline.reset_gpu();
+                                presenter.take();
+                            }
+                            if presenter.is_none() {
+                                let initial_size = D3D11Presenter::backbuffer_size(
+                                    frame.width,
+                                    frame.height,
+                                    frame.rotation,
+                                    display_aspect,
+                                );
+                                match D3D11Presenter::for_frame(
+                                    hwnd,
+                                    initial_size,
+                                    &frame,
+                                    &cpu_device,
+                                ) {
+                                    Ok(p) => presenter = Some(p),
+                                    Err(error) => {
+                                        tracing::warn!(%error, "initialize background output presenter");
+                                        std::thread::park_timeout(Duration::from_millis(16));
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(p) = presenter.as_mut() {
+                                let fps = performance.snapshot().receive_fps;
+                                p.nominal_fps = if fps >= 15.0 { fps } else { 60.0 };
+                                p.video_renderer.set_display_aspect(display_aspect);
+                                if let Err(error) = p.publish_output_only(&frame, &mut output_pipeline)
+                                {
+                                    tracing::warn!(error = %format!("{error:#}"), "background output publish failed");
+                                    if is_device_lost(&error) {
+                                        output_pipeline.reset_gpu();
+                                        presenter.take();
+                                    }
+                                }
+                            }
+                            current_frame = Some(frame);
+                        } else {
+                            std::thread::park_timeout(Duration::from_millis(50));
+                        }
+                        continue;
+                    }
                     was_hidden = false;
                     let chain_changed = presenter.as_ref().is_some_and(|p| {
                         p.effect_revision != plugin_state.revision.load(Ordering::Acquire)
                     });
                     redraw |= chain_changed;
                     if let Some(p) = presenter.as_mut() {
-                        match p.resize(size).and_then(|()| p.ready()) {
-                            Ok(true) => {},
+                        match p.ready() {
+                            Ok(true) => {}
                             Ok(false) => {
                                 // Leave the newest-frame mailbox replaceable while
                                 // waiting, and service Stop/resize on every turn.
@@ -135,6 +210,7 @@ impl RenderWorker {
                             }
                             Err(error) => {
                                 tracing::warn!(%error, "video presentation readiness failed");
+                                output_pipeline.reset_gpu();
                                 presenter.take();
                                 current_frame = None;
                             }
@@ -153,10 +229,18 @@ impl RenderWorker {
                             if !p.can_render_surface(surface))
                         });
                         if changed {
+                            output_pipeline.reset_gpu();
                             presenter.take();
                         }
                         if presenter.is_none() {
-                            match D3D11Presenter::for_frame(hwnd, size, frame, &cpu_device) {
+                            let initial_size = D3D11Presenter::backbuffer_size(
+                                frame.width,
+                                frame.height,
+                                frame.rotation,
+                                display_aspect,
+                            );
+                            match D3D11Presenter::for_frame(hwnd, initial_size, frame, &cpu_device)
+                            {
                                 Ok(p) => {
                                     presenter = Some(p);
                                     if let Some(frame) = replacement {
@@ -186,16 +270,24 @@ impl RenderWorker {
                         }
                         let result = (|| {
                             let p = presenter.as_mut().expect("presenter initialized");
-                            p.plugin_state = Some(plugin_state.clone());
-                            if p.effect_revision != plugin_state.revision.load(Ordering::Acquire) {
+                            let rev = plugin_state.revision.load(Ordering::Acquire);
+                            if rev != 0 && p.plugin_state.is_none() {
+                                p.plugin_state = Some(plugin_state.clone());
+                            }
+                            if p.effect_revision != rev {
                                 let fps = performance.snapshot().receive_fps;
                                 p.nominal_fps = if fps >= 15.0 { fps } else { 60.0 };
                             }
                             p.video_renderer.set_display_aspect(display_aspect);
                             p.analysis_at = frame.received_at;
                             p.analysis_new = is_new_submission || chain_changed;
-                            p.resize(size).map_err(VideoRenderError::prepare)?;
-                            render_thread_frame(p, frame, &performance, is_new_submission)
+                            render_thread_frame(
+                                p,
+                                frame,
+                                &performance,
+                                is_new_submission,
+                                &mut output_pipeline,
+                            )
                         })();
                         match result {
                             Ok(()) => {
@@ -214,8 +306,12 @@ impl RenderWorker {
                                     );
                                 }
                                 if let Some(frame) = replacement {
-                                    *mutex_lock(&worker_video_size) =
-                                        Some((frame.width, frame.height, frame.rotation));
+                                    let next_size = (frame.width, frame.height, frame.rotation);
+                                    if last_video_size != Some(next_size) {
+                                        last_video_size = Some(next_size);
+                                        *mutex_lock(&worker_video_size) = Some(next_size);
+                                        first_frame_repaint.request_repaint();
+                                    }
                                     current_frame = Some(frame);
                                 }
                             }
@@ -231,6 +327,7 @@ impl RenderWorker {
                                 if release_resources {
                                     // Official errors release the output/allocator, then return.
                                     // The next frame reinitializes; no same-frame retry or session abort.
+                                    output_pipeline.reset_gpu();
                                     presenter.take();
                                     current_frame = None;
                                 }
@@ -254,6 +351,8 @@ impl RenderWorker {
                     }
                 }
                 // GPU resources and retained samples go away before the child HWND.
+                session_output_active.store(false, Ordering::Release);
+                drop(output_pipeline);
                 drop(presenter);
                 drop(current_frame);
                 if let Some((_, context)) = mutex_lock(&cpu_device).as_ref() {
@@ -268,10 +367,12 @@ impl RenderWorker {
             .context("create Video Render thread")?;
         let wake = thread.thread().clone();
         *mutex_lock(&plugins.shared.wake) = Some(wake.clone());
+        output.install_wake(wake.clone());
         session.frame_wake.install_render_thread(wake.clone());
         wake.unpark();
         Ok(Self {
             plugins,
+            output,
             frame_wake: session.frame_wake.clone(),
             commands,
             wake,
@@ -307,6 +408,8 @@ impl RenderWorker {
         if self.thread.is_none() {
             return;
         }
+        self.frame_wake.visible.store(false, Ordering::Release);
+        self.output.clear_wake();
         self.frame_wake.remove_render_thread(&self.wake);
         let _ = self.commands.send(RenderCommand::Stop);
         self.wake.unpark();
@@ -327,6 +430,7 @@ pub(in crate::application::viewer) fn render_thread_frame(
     frame: &DecodedVideoFrame,
     performance: &PerformanceMonitor,
     is_new_submission: bool,
+    output: &mut OutputPipeline,
 ) -> std::result::Result<(), VideoRenderError> {
     presenter.submission_wait = Duration::ZERO;
     let wait = Duration::ZERO;
@@ -363,7 +467,7 @@ pub(in crate::application::viewer) fn render_thread_frame(
         return Ok(());
     }
     let result = if !presenter.analysis_new && presenter.effects.is_some() {
-        presenter.draw_effect_output(frame.color, true)
+        presenter.draw_effect_output(frame.color, true, output)
     } else {
         match &frame.surface {
             RenderSurface::D3D11(surface) => presenter.draw_video(
@@ -372,9 +476,10 @@ pub(in crate::application::viewer) fn render_thread_frame(
                 frame.height,
                 frame.rotation,
                 frame.color,
+                output,
             ),
             RenderSurface::CpuRgba8(pixels) => {
-                presenter.draw_cpu_video(pixels, frame.width, frame.height, frame.rotation)
+                presenter.draw_cpu_video(pixels, frame.width, frame.height, frame.rotation, output)
             }
         }
     };

@@ -135,19 +135,39 @@ fn extract_at(root: &Path, manifest: &Manifest, payload: &[u8]) -> Result<Image>
                 .share_mode(0)
                 .open(&partial)?;
             let mut decoder = zstd::stream::read::Decoder::new(payload)?.take(manifest.bytes + 1);
-            let written = std::io::copy(&mut decoder, &mut output)?;
+            // Hash on-the-fly during decompression so first-run extraction does not
+            // re-read the entire 35-50 MiB partial image before renaming.
+            let mut digest = FastSha256::new();
+            let mut buf = [0u8; 262_144];
+            let mut written = 0u64;
+            loop {
+                let n = decoder.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buf[..n]);
+                output.write_all(&buf[..n])?;
+                written += n as u64;
+            }
             output.sync_all()?;
             drop(output);
             ensure!(written == manifest.bytes, "解包长度不匹配");
-            drop(verify(&partial, manifest)?);
+            ensure!(
+                release::encode_hex(&digest.finalize()?) == manifest.sha256,
+                "解包摘要校验失败"
+            );
             replace(&partial, &path)?;
             write_json(&folder.join(RECORD), manifest)?;
             drop(exclusive);
             verify(&path, manifest)?
         }
     };
-    // Repair missing metadata only from the embedded, verified manifest.
-    write_json(&folder.join(RECORD), manifest)?;
+    // Repair missing or stale metadata only from the embedded, verified manifest
+    // (avoiding a full FlushFileBuffers + MOVEFILE_WRITE_THROUGH fsync on every cache-hit launch).
+    let record_path = folder.join(RECORD);
+    if read_json::<Manifest>(&record_path).ok().as_ref() != Some(manifest) {
+        write_json(&record_path, manifest)?;
+    }
     image._lease = Some(lease(&use_path)?);
     Ok(image)
 }

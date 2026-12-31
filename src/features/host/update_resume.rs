@@ -136,7 +136,7 @@ impl Context {
         let entry = SecretEntry::new(SERVICE, &self.scope)?;
         let bytes = match entry.get_secret() {
             Ok(bytes) => bytes,
-            Err(keyring::Error::NoEntry) => return Ok(None),
+            Err(crate::platform::credentials::Error::NoEntry) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         // Consume before use, including expired/mismatched records. Another
@@ -173,7 +173,7 @@ pub(crate) fn clear(scope: &str) -> Result<()> {
         return Ok(());
     }
     match SecretEntry::new(SERVICE, scope)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(crate::platform::credentials::Error::NoEntry) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }

@@ -1,6 +1,6 @@
 //! Public release checks, silent background download, Ed25519 verification, and
 //! zero-UAC update orchestration — independent of UU login and device sessions.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -26,6 +26,97 @@ const RELEASE_LIST: &str = "https://api.github.com/repositories/1364197594/relea
 pub(super) const PROJECT: &str = "https://github.com/djkcyl/farwing";
 pub(super) const RELEASES: &str = "https://github.com/djkcyl/farwing/releases";
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+// On Windows boot, network interfaces and local proxy tools (e.g. Clash) often
+// take 15-60s to come online. Keep the initial automatic retries silent so boot
+// timing does not flash false-positive update errors, then continue quiet
+// background recovery even after an error is surfaced.
+const STARTUP_SILENT_RETRIES: u32 = 3;
+const DOWNLOAD_SILENT_RETRIES: u32 = 3;
+const CHECK_BACKOFF_SECS: &[u64] = &[10, 20, 40, 60, 120, 300, 900, 1800];
+const DOWNLOAD_BACKOFF_SECS: &[u64] = &[10, 20, 40, 60, 120, 300, 900];
+const RATE_LIMIT_DEFAULT_SECS: u64 = 900;
+const RATE_LIMIT_MIN_SECS: u64 = 60;
+const RATE_LIMIT_MAX_SECS: u64 = 3600;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CheckTrigger {
+    #[default]
+    Startup,
+    AutoRetry,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckFailureKind {
+    Transient,
+    RateLimited(Option<Duration>),
+    Permanent,
+}
+
+#[derive(Debug)]
+struct CheckFailure {
+    message: String,
+    kind: CheckFailureKind,
+}
+
+impl CheckFailure {
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: CheckFailureKind::Transient,
+        }
+    }
+
+    fn rate_limited(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            message: message.into(),
+            kind: CheckFailureKind::RateLimited(retry_after),
+        }
+    }
+
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: CheckFailureKind::Permanent,
+        }
+    }
+}
+
+fn check_retry_delay(attempt: u32) -> Duration {
+    let index = attempt
+        .saturating_sub(1)
+        .min((CHECK_BACKOFF_SECS.len() - 1) as u32) as usize;
+    Duration::from_secs(CHECK_BACKOFF_SECS[index])
+}
+
+fn download_retry_delay(attempt: u32) -> Duration {
+    let index = attempt
+        .saturating_sub(1)
+        .min((DOWNLOAD_BACKOFF_SECS.len() - 1) as u32) as usize;
+    Duration::from_secs(DOWNLOAD_BACKOFF_SECS[index])
+}
+
+fn rate_limit_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    if let Some(delay) = retry_after {
+        return delay.clamp(
+            Duration::from_secs(RATE_LIMIT_MIN_SECS),
+            Duration::from_secs(RATE_LIMIT_MAX_SECS),
+        );
+    }
+    if attempt <= 1 {
+        Duration::from_secs(RATE_LIMIT_DEFAULT_SECS)
+    } else {
+        Duration::from_secs((RATE_LIMIT_DEFAULT_SECS * 2).min(RATE_LIMIT_MAX_SECS))
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(
+        secs.clamp(RATE_LIMIT_MIN_SECS, RATE_LIMIT_MAX_SECS),
+    ))
+}
 
 /// In-app signed package download & zero-UAC self-replacement is Windows-only;
 /// Linux builds are installed and upgraded via distribution packages (deb / AUR).
@@ -131,12 +222,18 @@ pub(super) struct UpdateCheck {
     notified_version: Option<String>,
     #[cfg(windows)]
     notified_ready_version: Option<String>,
-    pending: Option<Receiver<Result<State>>>,
+    pending: Option<Receiver<std::result::Result<State, CheckFailure>>>,
     cancel: Option<oneshot::Sender<()>>,
+    check_trigger: CheckTrigger,
+    check_retry_attempts: u32,
+    check_retry_at: Option<Instant>,
     #[cfg(windows)]
     download_rx: Option<Receiver<download::DownloadEvent>>,
     #[cfg(windows)]
     download_cancel: Option<oneshot::Sender<()>>,
+    download_retry_attempts: u32,
+    download_retry_at: Option<Instant>,
+    download_auto_retry_suppressed: bool,
     #[cfg(windows)]
     apply_rx: Option<Receiver<Result<apply::ApplyOutcome, String>>>,
     retry_at: Instant,
@@ -163,17 +260,23 @@ impl UpdateCheck {
             notified_ready_version: None,
             pending: None,
             cancel: None,
+            check_trigger: CheckTrigger::Startup,
+            check_retry_attempts: 0,
+            check_retry_at: None,
             #[cfg(windows)]
             download_rx: None,
             #[cfg(windows)]
             download_cancel: None,
+            download_retry_attempts: 0,
+            download_retry_at: None,
+            download_auto_retry_suppressed: false,
             #[cfg(windows)]
             apply_rx: None,
             retry_at: Instant::now(),
             settings,
             settings_error,
         };
-        check.request(ctx);
+        check.start_check(CheckTrigger::Startup, ctx);
         check
     }
 
@@ -191,6 +294,20 @@ impl UpdateCheck {
 
     pub fn is_applying(&self) -> bool {
         matches!(self.state, State::Applying { .. })
+    }
+
+    pub fn is_check_in_flight(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn next_check_retry_wait(&self) -> Option<u64> {
+        let at = self.check_retry_at?;
+        Some(
+            at.saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                .ceil()
+                .max(1.0) as u64,
+        )
     }
 
     pub fn release_label(&self) -> &'static str {
@@ -236,13 +353,22 @@ impl UpdateCheck {
         }
         self.settings = next;
         self.settings_error = None;
-        if enabled
-            && let State::Available { info, .. } = &self.state
-            && info.can_self_update()
-        {
-            self.start_download(true, ctx);
+        if !enabled {
+            self.clear_download_retry();
+        } else {
+            self.download_auto_retry_suppressed = false;
+            if let State::Available { info, .. } = &self.state
+                && info.can_self_update()
+            {
+                self.start_download(true, ctx);
+            }
         }
         Ok(())
+    }
+
+    fn clear_download_retry(&mut self) {
+        self.download_retry_attempts = 0;
+        self.download_retry_at = None;
     }
 
     fn change_channel(&mut self, next: settings::Settings) {
@@ -250,7 +376,11 @@ impl UpdateCheck {
             let _ = cancel.send(());
         }
         self.cancel_download_task();
+        self.clear_download_retry();
+        self.download_auto_retry_suppressed = false;
         self.pending = None;
+        self.check_retry_attempts = 0;
+        self.check_retry_at = None;
         self.settings = next;
         self.settings_error = None;
         self.dialog_open = false;
@@ -274,11 +404,34 @@ impl UpdateCheck {
     }
 
     pub fn request(&mut self, ctx: &egui::Context) {
-        if self.pending.is_some() || self.is_applying() || Instant::now() < self.retry_at {
+        self.start_check(CheckTrigger::Manual, ctx);
+    }
+
+    fn start_check(&mut self, trigger: CheckTrigger, ctx: &egui::Context) {
+        if self.pending.is_some() || self.is_applying() {
             return;
         }
-        self.cancel_download_task();
-        self.retry_at = Instant::now() + RETRY_INTERVAL;
+        if trigger == CheckTrigger::Manual && Instant::now() < self.retry_at {
+            return;
+        }
+        self.check_retry_at = None;
+        match trigger {
+            CheckTrigger::Manual => {
+                self.cancel_download_task();
+                self.clear_download_retry();
+                self.download_auto_retry_suppressed = false;
+                self.check_retry_attempts = 0;
+                self.retry_at = Instant::now() + RETRY_INTERVAL;
+            }
+            CheckTrigger::Startup => {
+                self.check_retry_attempts = 0;
+                self.retry_at = Instant::now() + RETRY_INTERVAL;
+            }
+            CheckTrigger::AutoRetry => {
+                // Keep manual check responsive and avoid clearing State::Failed
+                // during silent retries so error notices never re-popup.
+            }
+        }
         let (tx, rx) = mpsc::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let ctx = ctx.clone();
@@ -296,13 +449,18 @@ impl UpdateCheck {
                                 biased;
                                 _ = cancel_rx => None,
                                 result = tokio::time::timeout(Duration::from_secs(25), latest(allow_prerelease)) =>
-                                    Some(result.context("更新检查超时").and_then(|r| r)),
+                                    Some(match result {
+                                        Ok(inner) => inner,
+                                        Err(_) => Err(CheckFailure::transient("更新检查超时")),
+                                    }),
                             }
                         });
                         runtime.shutdown_background();
                         result
                     }
-                    Err(error) => Some(Err(error).context("无法启动更新检查")),
+                    Err(error) => Some(Err(CheckFailure::permanent(format!(
+                        "无法启动更新检查：{error}"
+                    )))),
                 };
                 if let Some(result) = result {
                     let _ = tx.send(result);
@@ -313,18 +471,36 @@ impl UpdateCheck {
             Ok(_) => {
                 self.pending = Some(rx);
                 self.cancel = Some(cancel_tx);
-                self.state = State::Checking;
+                self.check_trigger = trigger;
+                if trigger != CheckTrigger::AutoRetry {
+                    self.state = State::Checking;
+                }
             }
-            Err(error) => self.state = State::Failed(format!("无法启动更新检查：{error}")),
+            Err(error) => {
+                if trigger != CheckTrigger::AutoRetry || !matches!(self.state, State::Failed(_)) {
+                    self.state = State::Failed(format!("无法启动更新检查：{error}"));
+                }
+            }
         }
     }
 
     #[cfg(windows)]
     pub fn start_download(&mut self, silent: bool, ctx: &egui::Context) {
+        self.start_download_internal(silent, true, ctx);
+    }
+
+    #[cfg(windows)]
+    fn start_download_internal(&mut self, silent: bool, reset_retries: bool, ctx: &egui::Context) {
         let info = match &self.state {
             State::Available { info, .. } => info.clone(),
             _ => return,
         };
+        if reset_retries {
+            self.clear_download_retry();
+            self.download_auto_retry_suppressed = false;
+        } else {
+            self.download_retry_at = None;
+        }
         let Some(asset) = info.asset.clone() else {
             self.state = State::Available {
                 info,
@@ -340,6 +516,7 @@ impl UpdateCheck {
             && package::verify_signed_package(&cached, Some(env!("CARGO_PKG_VERSION")))
                 .is_ok_and(|env| env.version == info.version)
         {
+            self.clear_download_retry();
             let version = info.version.clone();
             self.state = State::ReadyToInstall {
                 info,
@@ -356,7 +533,7 @@ impl UpdateCheck {
         }
         self.cancel_download_task();
         let total = asset.size;
-        match download::spawn_download(asset, ctx.clone()) {
+        match download::spawn_download(asset, silent, ctx.clone()) {
             Ok((rx, cancel)) => {
                 self.download_rx = Some(rx);
                 self.download_cancel = Some(cancel);
@@ -383,6 +560,8 @@ impl UpdateCheck {
 
     pub fn cancel_download(&mut self) {
         self.cancel_download_task();
+        self.clear_download_retry();
+        self.download_auto_retry_suppressed = true;
         if let State::Downloading { info, .. } = &self.state {
             self.state = State::Available {
                 info: info.clone(),
@@ -466,38 +645,156 @@ impl UpdateCheck {
     #[cfg(not(windows))]
     pub fn fail_apply(&mut self, _error: String) {}
 
+    fn handle_check_failure(&mut self, failure: CheckFailure) {
+        match failure.kind {
+            CheckFailureKind::Permanent => {
+                tracing::warn!(
+                    error = %failure.message,
+                    trigger = ?self.check_trigger,
+                    "release check failed permanently"
+                );
+                self.check_retry_at = None;
+                if !matches!(
+                    (self.check_trigger, &self.state),
+                    (CheckTrigger::AutoRetry, State::Failed(_))
+                ) {
+                    self.state = State::Failed(failure.message);
+                }
+            }
+            CheckFailureKind::RateLimited(retry_after) => {
+                self.check_retry_attempts = self.check_retry_attempts.saturating_add(1);
+                let delay = rate_limit_retry_delay(self.check_retry_attempts, retry_after);
+                self.check_retry_at = Some(Instant::now() + delay);
+                tracing::warn!(
+                    error = %failure.message,
+                    trigger = ?self.check_trigger,
+                    attempt = self.check_retry_attempts,
+                    retry_in_secs = delay.as_secs(),
+                    "release check rate-limited; scheduling background retry"
+                );
+                if !matches!(
+                    (self.check_trigger, &self.state),
+                    (CheckTrigger::AutoRetry, State::Failed(_))
+                ) {
+                    self.state = State::Failed(failure.message);
+                }
+            }
+            CheckFailureKind::Transient => {
+                self.check_retry_attempts = self.check_retry_attempts.saturating_add(1);
+                let delay = check_retry_delay(self.check_retry_attempts);
+                self.check_retry_at = Some(Instant::now() + delay);
+                let keep_silent_checking = matches!(
+                    self.check_trigger,
+                    CheckTrigger::Startup | CheckTrigger::AutoRetry
+                ) && matches!(self.state, State::Checking)
+                    && self.check_retry_attempts <= STARTUP_SILENT_RETRIES;
+                tracing::warn!(
+                    error = %failure.message,
+                    trigger = ?self.check_trigger,
+                    attempt = self.check_retry_attempts,
+                    retry_in_secs = delay.as_secs(),
+                    silent_grace = keep_silent_checking,
+                    "release check failed; scheduling automatic retry"
+                );
+                if !keep_silent_checking
+                    && !matches!(
+                        (self.check_trigger, &self.state),
+                        (CheckTrigger::AutoRetry, State::Failed(_))
+                    )
+                {
+                    self.state = State::Failed(failure.message);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn handle_download_failure(
+        &mut self,
+        info: ReleaseInfo,
+        silent: bool,
+        message: String,
+        retryable: bool,
+    ) {
+        let version = info.version.clone();
+        if retryable && self.auto_download() && !self.download_auto_retry_suppressed {
+            self.download_retry_attempts = self.download_retry_attempts.saturating_add(1);
+            let delay = download_retry_delay(self.download_retry_attempts);
+            self.download_retry_at = Some(Instant::now() + delay);
+            let suppress_dialog = silent && self.download_retry_attempts <= DOWNLOAD_SILENT_RETRIES;
+            tracing::warn!(
+                version = %version,
+                silent,
+                attempt = self.download_retry_attempts,
+                retry_in_secs = delay.as_secs(),
+                suppress_dialog,
+                error = %message,
+                "release download failed; scheduling automatic retry"
+            );
+            if suppress_dialog {
+                self.state = State::Available {
+                    info,
+                    download_error: None,
+                };
+                return;
+            }
+        } else {
+            self.download_retry_at = None;
+        }
+        self.state = State::Available {
+            info,
+            download_error: Some(message),
+        };
+        if silent {
+            // Silent download exhausted initial quiet retries (or hit a permanent/signature
+            // failure): notify user once so they can retry or use browser download.
+            self.notify_once(&version);
+        } else {
+            self.dialog_open = true;
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         // 1. Poll release check
         if let Some(rx) = &self.pending {
             let received = match rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("更新检查未完成"))),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(CheckFailure::transient("更新检查未完成")))
+                }
             };
             if let Some(result) = received {
                 self.pending = None;
                 self.cancel = None;
-                let next_state = result.unwrap_or_else(|error| {
-                    tracing::warn!(error = %format!("{error:#}"), "release check failed");
-                    State::Failed(format!("{error:#}"))
-                });
-                self.state = next_state;
-                match &self.state {
-                    #[cfg(windows)]
-                    State::ReadyToInstall { info, .. } => {
-                        let version = info.version.clone();
-                        self.notify_ready_once(&version);
-                    }
-                    State::Available { info, .. } => {
-                        let can_self_update = info.can_self_update();
-                        let version = info.version.clone();
-                        if self.auto_download() && can_self_update {
-                            self.start_download(true, ctx);
-                        } else {
-                            self.notify_once(&version);
+                match result {
+                    Ok(next_state) => {
+                        self.check_retry_attempts = 0;
+                        self.check_retry_at = None;
+                        self.clear_download_retry();
+                        self.download_auto_retry_suppressed = false;
+                        self.state = next_state;
+                        match &self.state {
+                            #[cfg(windows)]
+                            State::ReadyToInstall { info, .. } => {
+                                let version = info.version.clone();
+                                self.notify_ready_once(&version);
+                            }
+                            State::Available { info, .. } => {
+                                let can_self_update = info.can_self_update();
+                                let version = info.version.clone();
+                                if self.auto_download() && can_self_update {
+                                    self.start_download(true, ctx);
+                                } else {
+                                    self.notify_once(&version);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
+                    Err(failure) => {
+                        self.handle_check_failure(failure);
+                    }
                 }
             }
         }
@@ -535,6 +832,8 @@ impl UpdateCheck {
                     Ok(download::DownloadEvent::Ready { path }) => {
                         keep = false;
                         self.download_cancel = None;
+                        self.clear_download_retry();
+                        self.download_auto_retry_suppressed = false;
                         if let State::Downloading { info, silent, .. } = &self.state {
                             let info = info.clone();
                             let silent = *silent;
@@ -565,24 +864,13 @@ impl UpdateCheck {
                         }
                         break;
                     }
-                    Ok(download::DownloadEvent::Failed(message)) => {
+                    Ok(download::DownloadEvent::Failed { message, retryable }) => {
                         keep = false;
                         self.download_cancel = None;
                         if let State::Downloading { info, silent, .. } = &self.state {
                             let info = info.clone();
                             let silent = *silent;
-                            let version = info.version.clone();
-                            self.state = State::Available {
-                                info,
-                                download_error: Some(message),
-                            };
-                            if silent {
-                                // Silent download failed (e.g. GitHub network or unsigned build):
-                                // still notify user once so they can retry or use browser download.
-                                self.notify_once(&version);
-                            } else {
-                                self.dialog_open = true;
-                            }
+                            self.handle_download_failure(info, silent, message, retryable);
                         }
                         break;
                     }
@@ -593,16 +881,12 @@ impl UpdateCheck {
                         if let State::Downloading { info, silent, .. } = &self.state {
                             let info = info.clone();
                             let silent = *silent;
-                            let version = info.version.clone();
-                            self.state = State::Available {
+                            self.handle_download_failure(
                                 info,
-                                download_error: Some("下载任务意外中断，请重试。".into()),
-                            };
-                            if silent {
-                                self.notify_once(&version);
-                            } else {
-                                self.dialog_open = true;
-                            }
+                                silent,
+                                "下载任务意外中断，请重试。".into(),
+                                true,
+                            );
                         }
                         break;
                     }
@@ -650,6 +934,28 @@ impl UpdateCheck {
                 }
             }
         }
+
+        // 4. Fire due automatic retries (release check and background download).
+        let now = Instant::now();
+        if self.pending.is_none()
+            && !self.is_applying()
+            && self.check_retry_at.is_some_and(|at| now >= at)
+        {
+            self.start_check(CheckTrigger::AutoRetry, ctx);
+        }
+        #[cfg(windows)]
+        if self.download_rx.is_none()
+            && self.pending.is_none()
+            && !self.is_applying()
+            && !self.dialog_open
+            && self.auto_download()
+            && !self.download_auto_retry_suppressed
+            && self.download_retry_at.is_some_and(|at| now >= at)
+            && matches!(&self.state, State::Available { info, .. } if info.asset.is_some())
+            && openuuyc_bootstrap::release::official_public_key().is_some()
+        {
+            self.start_download_internal(true, false, ctx);
+        }
     }
 
     pub fn retry_wait(&self) -> u64 {
@@ -694,7 +1000,7 @@ struct Release {
     assets: Vec<ReleaseAsset>,
 }
 
-async fn latest(allow_prerelease: bool) -> Result<State> {
+async fn latest(allow_prerelease: bool) -> std::result::Result<State, CheckFailure> {
     let client = crate::transport::http_client()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -702,12 +1008,14 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         .timeout(Duration::from_secs(12))
         .user_agent(concat!("OpenUUYC/", env!("CARGO_PKG_VERSION")))
         .build()
-        .context("无法创建更新检查连接")?;
+        .context("无法创建更新检查连接")
+        .map_err(|error| CheckFailure::transient(format!("{error:#}")))?;
     // The repository's latest release is the Windows one (Linux releases are
     // published with make_latest off), so Linux always reads the list.
     if !allow_prerelease && !cfg!(target_os = "linux") {
         return match fetch(&client, LATEST_RELEASE, 512 * 1024).await? {
-            Some(body) => release_state(&body, version_label()),
+            Some(body) => release_state(&body, version_label())
+                .map_err(|error| CheckFailure::transient(format!("{error:#}"))),
             None => Ok(State::NoRelease),
         };
     }
@@ -719,26 +1027,30 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
             if page == 1 {
                 return Ok(State::NoRelease);
             }
-            bail!("GitHub 版本列表读取不完整，请重试");
+            return Err(CheckFailure::transient("GitHub 版本列表读取不完整，请重试"));
         };
         total_bytes += body.len();
-        ensure!(total_bytes <= 8 * 1024 * 1024, "GitHub 版本列表过大");
-        let batch: Vec<Release> =
-            serde_json::from_slice(&body).context("无法解析 GitHub 版本列表")?;
+        if total_bytes > 8 * 1024 * 1024 {
+            return Err(CheckFailure::permanent("GitHub 版本列表过大"));
+        }
+        let batch: Vec<Release> = serde_json::from_slice(&body)
+            .context("无法解析 GitHub 版本列表")
+            .map_err(|error| CheckFailure::transient(format!("{error:#}")))?;
         let complete = batch.len() < 100;
         releases.extend(batch);
         if complete {
-            return select_release(releases, version_label(), allow_prerelease);
+            return select_release(releases, version_label(), allow_prerelease)
+                .map_err(|error| CheckFailure::permanent(format!("{error:#}")));
         }
     }
-    bail!("GitHub 版本列表过长，未完成检查")
+    Err(CheckFailure::permanent("GitHub 版本列表过长，未完成检查"))
 }
 
 async fn fetch(
     client: &reqwest::Client,
     url: &str,
     maximum_bytes: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> std::result::Result<Option<Vec<u8>>, CheckFailure> {
     let mut response = crate::transport::http::send(
         crate::transport::http::Operation::Update,
         client
@@ -747,29 +1059,48 @@ async fn fetch(
             .header("X-GitHub-Api-Version", "2026-03-10"),
     )
     .await
-    .context("无法连接 GitHub，请检查网络后重试")?;
+    .context("无法连接 GitHub，请检查网络后重试")
+    .map_err(|error| CheckFailure::transient(format!("{error:#}")))?;
     match response.status() {
         reqwest::StatusCode::NOT_FOUND => return Ok(None),
         reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS => {
-            bail!("GitHub 暂时限制请求，请稍后重试")
+            return Err(CheckFailure::rate_limited(
+                "GitHub 暂时限制请求，请稍后重试",
+                parse_retry_after(response.headers()),
+            ));
         }
-        _ => {
-            response
+        status if status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error() => {
+            let msg = match response
                 .error_for_status_ref()
-                .context("GitHub 更新检查失败")?;
-            ensure!(
-                response.status().is_success(),
-                "GitHub 更新接口返回意外 HTTP 状态：{}",
-                response.status()
-            );
+                .context("GitHub 更新检查失败")
+            {
+                Ok(_) => format!("GitHub 更新接口返回 HTTP {status}"),
+                Err(error) => format!("{error:#}"),
+            };
+            return Err(CheckFailure::transient(msg));
         }
+        status if !status.is_success() => {
+            let msg = match response
+                .error_for_status_ref()
+                .context("GitHub 更新检查失败")
+            {
+                Ok(_) => format!("GitHub 更新接口返回意外 HTTP 状态：{status}"),
+                Err(error) => format!("{error:#}"),
+            };
+            return Err(CheckFailure::permanent(msg));
+        }
+        _ => {}
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("读取版本信息失败")? {
-        ensure!(
-            body.len() + chunk.len() <= maximum_bytes,
-            "GitHub 版本信息过大"
-        );
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("读取版本信息失败")
+        .map_err(|error| CheckFailure::transient(format!("{error:#}")))?
+    {
+        if body.len() + chunk.len() > maximum_bytes {
+            return Err(CheckFailure::permanent("GitHub 版本信息过大"));
+        }
         body.extend_from_slice(&chunk);
     }
     Ok(Some(body))

@@ -396,6 +396,7 @@ pub struct NativeViewerSession {
     manager_wake: std::thread::Thread,
     fatal_error: Arc<Mutex<Option<String>>>,
     decode_activity: Box<DecodeActivity>,
+    output_active: Arc<AtomicBool>,
     _timer_resolution: TimerResolutionGuard,
 }
 
@@ -418,6 +419,7 @@ pub(crate) struct ViewerLaunchConfig {
     pub codec: VideoCodec,
     pub decoder: crate::media::selection::DecoderPreference,
     pub title: String,
+    pub target_device_id: Option<String>,
     // Backend allocation hint only. The bitstream supplies actual dimensions.
     pub initial_width: u32,
     pub initial_height: u32,
@@ -439,6 +441,7 @@ impl NativeViewerSession {
             codec,
             decoder,
             title,
+            target_device_id,
             initial_width,
             initial_height,
             frame_rate,
@@ -488,7 +491,7 @@ impl NativeViewerSession {
                         decode_enabled: manager_enabled,
                         decode_idle: decode_idle_sender,
                         pause_epoch: manager_pause_epoch,
-
+                        target_device_id,
                         surface_writer: display.surface_writer,
                     },
                     video_source,
@@ -526,6 +529,7 @@ impl NativeViewerSession {
                 pause_epoch,
                 idle: decode_idle,
             }),
+            output_active: Arc::new(AtomicBool::new(false)),
             _timer_resolution: TimerResolutionGuard::acquire_1ms(),
         };
         Ok(session)
@@ -543,6 +547,14 @@ impl NativeViewerSession {
 
     pub(crate) fn is_software(&self) -> bool {
         self.decode_activity.software.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn output_active(&self) -> bool {
+        self.output_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn output_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.output_active)
     }
 
     pub(crate) async fn pause_software(&self) -> Result<()> {

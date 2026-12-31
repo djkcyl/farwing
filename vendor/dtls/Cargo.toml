@@ -37,14 +37,8 @@ path = "src/lib.rs"
 [dependencies.aes]
 version = "0.8"
 
-[dependencies.aes-gcm]
-version = "0.10"
-
 [dependencies.async-trait]
 version = "0.1"
-
-[dependencies.bytecheck]
-version = "0.8"
 
 [dependencies.byteorder]
 version = "1"
@@ -59,9 +53,6 @@ features = [
 [dependencies.ccm]
 version = "0.5"
 
-[dependencies.chacha20poly1305]
-version = "0.10.1"
-
 [dependencies.der-parser]
 version = "9.0"
 
@@ -70,17 +61,6 @@ version = "0.12"
 
 [dependencies.log]
 version = "0.4"
-
-[dependencies.p256]
-version = "0.13"
-features = [
-    "default",
-    "ecdh",
-    "ecdsa",
-]
-
-[dependencies.p384]
-version = "0.13"
 
 [dependencies.pem]
 version = "3"
@@ -92,17 +72,11 @@ version = "1.6"
 [dependencies.rand]
 version = "0.9"
 
-[dependencies.rand_core]
-version = "0.6"
-
 [dependencies.rcgen]
 version = "0.13"
 
 [dependencies.ring]
 version = "0.17.14"
-
-[dependencies.rkyv]
-version = "0.8"
 
 [dependencies.rustls]
 version = "0.23.27"
@@ -112,15 +86,14 @@ features = [
 ]
 default-features = false
 
-[dependencies.sec1]
-version = "0.7"
-features = ["std"]
-
 [dependencies.sha1]
 version = "0.10"
 
 [dependencies.sha2]
 version = "0.10"
+
+[dependencies.subtle]
+version = "2"
 
 [dependencies.thiserror]
 version = "1"
@@ -145,10 +118,6 @@ version = "0.17.1"
 features = ["conn"]
 default-features = false
 package = "webrtc-util"
-
-[dependencies.x25519-dalek]
-version = "2"
-features = ["static_secrets"]
 
 [dependencies.x509-parser]
 version = "0.16"

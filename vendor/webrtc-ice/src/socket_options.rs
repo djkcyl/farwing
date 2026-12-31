@@ -2,7 +2,7 @@
 //! 20A94E/2054AE -> 134798). This is kernel datagram capacity, not playout delay.
 use socket2::SockRef;
 
-const VIDEO_SOCKET_BUFFER_BYTES: usize = 1_048_576;
+const VIDEO_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) fn configure_media_buffers(socket: &SockRef<'_>) {
     // Official SetOption logs failure but does not fail the media connection.

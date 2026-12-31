@@ -327,6 +327,23 @@ pub(super) async fn forward_official_video_track(
         RTP_NACK_PROCESS_INTERVAL,
     );
     nack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut video_codec_lut = [None; 128];
+    for (&pt, (mime, _)) in &video_payload_codecs {
+        if (pt as usize) < 128 {
+            video_codec_lut[pt as usize] = if mime.eq_ignore_ascii_case("video/H264") {
+                Some(VideoCodecKind::H264)
+            } else if mime.eq_ignore_ascii_case("video/AV1") {
+                Some(VideoCodecKind::Av1)
+            } else if mime.eq_ignore_ascii_case("video/H265")
+                || mime.eq_ignore_ascii_case("video/HEVC")
+            {
+                Some(VideoCodecKind::H265)
+            } else {
+                None
+            };
+        }
+    }
+    let mut last_nack_state: Option<(usize, u64)> = None;
     let mut last_packet_received_at = None;
     let mut last_keyframe_packet_at = None;
     let mut last_keyframe_timestamp = None;
@@ -349,6 +366,7 @@ pub(super) async fn forward_official_video_track(
             last_keyframe_packet_at = None;
             last_keyframe_timestamp = None;
             rtp_jitter = crate::diagnostics::performance::RtpJitterTracker::default();
+            last_nack_state = None;
             performance.set_frame_buffer_frames(0);
             performance.set_nack_state(0, nack_requester.final_lost_packets());
             while !*forwarding_ready.borrow() {
@@ -584,7 +602,9 @@ pub(super) async fn forward_official_video_track(
                     continue;
                 }
 
-                if red_payload_types.contains(&media.packet.header.payload_type) {
+                if !red_payload_types.is_empty()
+                    && red_payload_types.contains(&media.packet.header.payload_type)
+                {
                     match unwrap_red_packet(media.packet, &ulpfec_payload_types) {
                         Ok(RedPacket::Media(packet)) => {
                             media.rsfec_source = if media.flags.recovered_from_rtx {
@@ -665,33 +685,16 @@ pub(super) async fn forward_official_video_track(
                     rtcp_feedback.buffer(nack.batch);
                     rtcp_feedback.flush(&connection, track.ssrc()).await;
                 } else {
-                    let Some((mime, fmtp)) = video_payload_codecs.get(&payload_type) else {
-                        tracing::debug!(payload_type, "ignoring unrecognized video payload type");
-                        if let Some(source) = media.rsfec_source.take() {
-                            remember_fec_source(
-                                &mut fec_receiver,
-                                &mut flexfec_receiver,
-                                &mut ulpfec_receiver,
-                                &mut pending_media,
-                                sequence_number,
-                                source,
-                                media.flags.recovered_from_rtx,
-                                media.received_at,
-                                &performance,
-                            );
-                        }
-                        continue;
-                    };
-                    let packet_codec = if mime.eq_ignore_ascii_case("video/H264") {
-                        VideoCodecKind::H264
-                    } else if mime.eq_ignore_ascii_case("video/AV1") {
-                        VideoCodecKind::Av1
-                    } else if mime.eq_ignore_ascii_case("video/H265")
-                        || mime.eq_ignore_ascii_case("video/HEVC")
-                    {
-                        VideoCodecKind::H265
+                    let packet_codec = if (payload_type as usize) < 128 {
+                        video_codec_lut[payload_type as usize]
                     } else {
-                        tracing::debug!(payload_type, %mime, "ignoring unsupported video codec");
+                        None
+                    };
+                    let Some(packet_codec) = packet_codec else {
+                        tracing::debug!(
+                            payload_type,
+                            "ignoring unrecognized or unsupported video payload type"
+                        );
                         if let Some(source) = media.rsfec_source.take() {
                             remember_fec_source(
                                 &mut fec_receiver,
@@ -708,6 +711,9 @@ pub(super) async fn forward_official_video_track(
                         continue;
                     };
                     if configured_payload_type != payload_type {
+                        let fmtp = video_payload_codecs
+                            .get(&payload_type)
+                            .map_or("", |(_, fmtp)| fmtp.as_str());
                         receiver.configure_codec(packet_codec, fmtp);
                         configured_payload_type = payload_type;
                     }
@@ -740,7 +746,7 @@ pub(super) async fn forward_official_video_track(
                     };
 
                     if !recovered {
-                        let now = Instant::now();
+                        let now = media.received_at;
                         last_packet_received_at = Some(now);
                         if parsed.starts_keyframe()
                             || last_keyframe_timestamp == Some(media.packet.header.timestamp)
@@ -767,16 +773,16 @@ pub(super) async fn forward_official_video_track(
                     result = receiver.receive_prepared(parsed);
                 }
 
-                performance.set_nack_state(
+                if let Some(sequence_number) = result.continuous_sequence {
+                    nack_requester.clear_up_to(sequence_number);
+                }
+                let nack_state = (
                     nack_requester.outstanding(),
                     nack_requester.final_lost_packets(),
                 );
-                if let Some(sequence_number) = result.continuous_sequence {
-                    nack_requester.clear_up_to(sequence_number);
-                    performance.set_nack_state(
-                        nack_requester.outstanding(),
-                        nack_requester.final_lost_packets(),
-                    );
+                if last_nack_state != Some(nack_state) {
+                    last_nack_state = Some(nack_state);
+                    performance.set_nack_state(nack_state.0, nack_state.1);
                 }
                 if media.flags.recovered_from_rtx {
                     performance.record_rtx_packet(result.accepted_packet);

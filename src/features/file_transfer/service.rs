@@ -323,7 +323,7 @@ pub(crate) fn start(
     services.insert(key.clone(), service.clone());
     lock(jobs()).retain(|(_, d)| !d.is_cancelled());
     lock(jobs()).push((stop.clone(), done.clone()));
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let _done = done.drop_guard();
         if let Err(e) = run(
             client,
@@ -511,7 +511,7 @@ async fn run(
                     let w = c.stream_control_handle().file_transfer().clone();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     end = Some(tx);
-                    alive = Some(tokio::spawn(c.keep_alive(rx)));
+                    alive = Some(crate::spawn_boxed(c.keep_alive(rx)));
                     wire = Some(w);
                     let mut s = lock(&state);
                     s.connected = true;
@@ -615,7 +615,7 @@ async fn run(
                 .collect::<Vec<_>>();
             for r in pending {
                 let token = stop.child_token();
-                let t = tokio::spawn(tasks::run(
+                let t = crate::spawn_boxed(tasks::run(
                     w.clone(),
                     r.clone(),
                     repo.clone(),
@@ -744,14 +744,14 @@ async fn run(
                     };
                     let state = state.clone();
                     let w = wire.clone();
-                    queries.spawn(async move {
+                    queries.spawn(crate::box_fut(async move {
                         let result = if remote {
                             match w {
                                 Some(w) => tasks::directory(w, path, token.clone()).await,
                                 None => Err(anyhow::anyhow!("文件连接未就绪")),
                             }
                         } else {
-                            tokio::task::spawn_blocking(move || local_list(&path))
+                            crate::spawn_blocking_boxed(move || local_list(&path))
                                 .await
                                 .unwrap_or_else(|e| Err(e.into()))
                         };
@@ -774,7 +774,7 @@ async fn run(
                                 l.error = Some(e.to_string())
                             }
                         }
-                    });
+                    }));
                 }
                 Command::Add(records) => {
                     ensure!(wire.is_some(), "请先连接设备");
@@ -881,7 +881,7 @@ async fn run(
                     let repo = repo.clone();
                     let w = wire.clone();
                     let token = stop.child_token();
-                    queries.spawn(async move {
+                    queries.spawn(crate::box_fut(async move {
                         let result = manage(c, w, token, command_epoch).await;
                         let mut s = lock(&repo.view);
                         s.operation_busy = false;
@@ -893,7 +893,7 @@ async fn run(
                             s.remote.revision += 1;
                             s.local.revision += 1;
                         }
-                    });
+                    }));
                 }
             }
             Ok(())
@@ -1124,7 +1124,7 @@ async fn manage_current(
             .await
             .map(|_| ())
     } else {
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        crate::spawn_blocking_erased(move || -> Result<()> {
             let permitted = || !stop.is_cancelled() && crate::platform::suspend::valid(power_epoch);
             ensure!(permitted(), "文件操作已取消，未执行");
             let p = PathBuf::from(path);

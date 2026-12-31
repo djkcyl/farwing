@@ -21,7 +21,15 @@ pub(super) struct Analysis {
 }
 #[inline]
 fn same8(a: &[u8], b: &[u8], stride: usize) -> bool {
-    (0..8).all(|y| a[y * stride..][..8] == b[y * stride..][..8])
+    for y in 0..8 {
+        let off = y * stride;
+        let av = u64::from_ne_bytes(a[off..off + 8].try_into().unwrap());
+        let bv = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+        if av != bv {
+            return false;
+        }
+    }
+    true
 }
 // Verify an apparent cut against a common translation. Colocated SAD alone
 // classifies a full-screen pan as a new scene on every frame, repeatedly

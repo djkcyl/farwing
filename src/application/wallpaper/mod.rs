@@ -3,7 +3,6 @@ mod disk;
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{HashMap, HashSet},
-    io::Cursor,
     path::Path,
     sync::mpsc,
     time::Duration,
@@ -212,19 +211,13 @@ impl Drop for Wallpapers {
 }
 
 fn decode(bytes: Vec<u8>) -> Result<image::RgbaImage> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode()?;
-    Ok(if image.width() > 960 || image.height() > 540 {
-        image.thumbnail(960, 540)
-    } else {
-        image
-    }
-    .into_rgba8())
+    crate::platform::image_codec::decode_rgba(
+        &bytes,
+        8192,
+        8192,
+        16 * 1024 * 1024,
+        Some((960, 540)),
+    )
 }
 
 fn color_image(pixels: &image::RgbaImage) -> egui::ColorImage {
@@ -268,11 +261,14 @@ fn load(
         bail!("cancelled");
     }
     let pixels = decode(bytes)?;
-    if let Some(path) = path {
-        let mut png = Cursor::new(Vec::new());
-        if pixels.write_to(&mut png, image::ImageFormat::Png).is_ok() {
-            let _ = disk::write(path, png.get_ref(), cancel);
-        }
+    if let Some(path) = path
+        && let Ok(png) = crate::platform::image_codec::encode_png(
+            pixels.as_raw(),
+            pixels.width(),
+            pixels.height(),
+        )
+    {
+        let _ = disk::write(path, &png, cancel);
     }
     Ok(color_image(&pixels))
 }

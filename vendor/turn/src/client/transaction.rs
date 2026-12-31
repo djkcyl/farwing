@@ -198,7 +198,7 @@ impl TransactionManager {
         let transport_closed = self.closed.clone();
         let (first_sent, first_send) = oneshot::channel();
         // Serialize registration with close's drain. Tasks have no strong cycle.
-        self.tasks.spawn(async move {
+        self.tasks.spawn(util::box_fut(async move {
             let mut first_sent = Some(first_sent);
             if !initial_delay.is_zero() {
                 tokio::select! {
@@ -253,7 +253,7 @@ impl TransactionManager {
                     Outcome::Response(Err(Error::ErrAllRetransmissionsFailed)),
                 );
             }
-        });
+        }));
         Ok(Transaction {
             id,
             manager,

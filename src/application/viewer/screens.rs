@@ -42,7 +42,7 @@ impl ScreenPlayback {
         let capture_lock = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
         let activity_lock = Arc::clone(&capture_lock);
         let tasks = peer.viewing_scope();
-        tasks.spawn(async move {
+        tasks.spawn(crate::box_fut(async move {
             let mut inactive = HashMap::<i32, Instant>::new();
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -73,7 +73,7 @@ impl ScreenPlayback {
                     }
                 }
             }
-        });
+        }));
         Self {
             device_switch: None,
             peer: Arc::downgrade(peer),
@@ -118,8 +118,8 @@ impl ScreenPlayback {
         });
         let wanted = self.visible.borrow().clone();
         let needs_update = super::mutex_lock(&self.decoders).values().any(|session| {
-            session.is_software()
-                && session.decode_paused() == wanted.contains(&session.screen_id())
+            let active = wanted.contains(&session.screen_id()) || session.output_active();
+            session.is_software() && session.decode_paused() == active
         });
         if !(changed || needs_update) || self.visibility_update.swap(true, Ordering::AcqRel) {
             return;
@@ -127,7 +127,7 @@ impl ScreenPlayback {
         let factory = self.clone();
         let flag = self.visibility_update.clone();
         let reset = crate::lifecycle::OnDrop::new(move || flag.store(false, Ordering::Release));
-        self.tasks.spawn(async move {
+        self.tasks.spawn(crate::box_fut(async move {
             let _reset = reset;
             let _opening = factory.opening.lock().await;
             let visible = factory.visible.borrow().clone();
@@ -136,10 +136,11 @@ impl ScreenPlayback {
                 .cloned()
                 .collect::<Vec<_>>();
             // Suspend hidden CPU decoders to avoid unnecessary background work.
-            // Late RTP for a paused decoder is retired without decoding.
+            // Screens with active Spout/NDI/Virtual Camera output stay active.
             for session in &sessions {
                 if session.is_software()
                     && !visible.contains(&session.screen_id())
+                    && !session.output_active()
                     && let Err(error) = session.pause_software().await
                 {
                     tracing::debug!(%error, "hidden software decoder already stopped");
@@ -147,7 +148,8 @@ impl ScreenPlayback {
             }
             for session in sessions {
                 if session.is_software()
-                    && factory.visible.borrow().contains(&session.screen_id())
+                    && (factory.visible.borrow().contains(&session.screen_id())
+                        || session.output_active())
                     && session.resume_decode()
                 {
                     if let Some(peer) = factory.peer.upgrade() {
@@ -162,7 +164,7 @@ impl ScreenPlayback {
                     }
                 }
             }
-        });
+        }));
     }
 
     pub(crate) fn focus(&self, screen_id: i32) {
@@ -308,6 +310,7 @@ impl ScreenPlayback {
             codec: codec(&track.metadata.codec)?,
             decoder: self.profile.decoder,
             title: format!("{}{alias}", crate::VIEWER_TITLE_PREFIX, alias = self.alias),
+            target_device_id: None,
             initial_width: screen.width,
             initial_height: screen.height,
             frame_rate: self.profile.stream_fps,

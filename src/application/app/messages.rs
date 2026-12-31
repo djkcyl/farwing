@@ -19,6 +19,7 @@ pub(super) enum GuiCommand {
     SaveHostSettings {
         generation: u64,
     },
+    UpdateMcpSettings(crate::mcp::policy::LocalMcpSettings),
     View {
         generation: u64,
         key: super::viewing::Key,

@@ -466,22 +466,17 @@ unsafe fn filter_chroma(
             q0,
         );
         let p = _mm_packus_epi16(p, z);
-        let q = _mm_packus_epi16(q, z);
+        let q_out = _mm_packus_epi16(q, z);
         if vertical {
-            let rows = transpose8([bytes[0], p, q, bytes[3], z, z, z, z]);
-            for y in 0..8 {
-                store::<4>(
-                    start.add(y * stride),
-                    if y % 2 == 0 {
-                        rows[y / 2]
-                    } else {
-                        _mm_srli_si128::<8>(rows[y / 2])
-                    },
-                );
+            let mut pairs = [0u16; 8];
+            _mm_storeu_si128(pairs.as_mut_ptr().cast(), _mm_unpacklo_epi8(p, q_out));
+            let dst = start.add(1);
+            for (y, pair) in pairs.into_iter().enumerate() {
+                dst.add(y * stride).cast::<u16>().write_unaligned(pair);
             }
         } else {
             store::<8>(start.add(stride), p);
-            store::<8>(start.add(2 * stride), q);
+            store::<8>(start.add(2 * stride), q_out);
         }
     }
 }

@@ -43,7 +43,9 @@ fn load() -> Result<Option<Record>> {
         Err(e) => return Err(e.into()),
     };
     ensure!(file.metadata()?.len() < 65536, "迁移记录过大");
-    let record: Record = serde_json::from_reader(file)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 65536), &mut bytes)?;
+    let record: Record = serde_json::from_slice(&bytes)?;
     ensure!(
         record.schema == 1
             && record.target.len() == 64

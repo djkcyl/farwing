@@ -14,6 +14,7 @@ struct LeaseState {
     leases: usize,
     closing: bool,
     pool_key: Option<String>,
+    assist_pool_key: Option<String>,
 }
 
 pub(super) struct Session {
@@ -34,8 +35,62 @@ fn pool() -> &'static Mutex<HashMap<String, Weak<Session>>> {
     static POOL: OnceLock<Mutex<HashMap<String, Weak<Session>>>> = OnceLock::new();
     POOL.get_or_init(Mutex::default)
 }
+/// Separate shared-session pool for active MCP remote-assistance sessions so
+/// the Control Center GUI viewer can attach for live supervision without
+/// re-authorizing or colliding with ordinary account-owned device leases.
+pub(super) struct AssistSharedEntry {
+    pub session: Weak<Session>,
+    pub alias: String,
+    pub platform: i32,
+    pub version: String,
+}
+fn assist_pool() -> &'static Mutex<HashMap<String, AssistSharedEntry>> {
+    static POOL: OnceLock<Mutex<HashMap<String, AssistSharedEntry>>> = OnceLock::new();
+    POOL.get_or_init(Mutex::default)
+}
 pub(super) fn key(controller: &str, target: &str) -> String {
     format!("{controller}:{target}")
+}
+pub(super) fn register_assist(
+    key: String,
+    session: &Arc<Session>,
+    owner: CancellationToken,
+    alias: String,
+    platform: i32,
+    version: String,
+) {
+    *lock(&session.owner) = Some(owner);
+    let mut pool = lock(assist_pool());
+    lock(&session.lease_state).assist_pool_key = Some(key.clone());
+    pool.retain(|_, e| e.session.strong_count() > 0);
+    pool.insert(
+        key,
+        AssistSharedEntry {
+            session: Arc::downgrade(session),
+            alias,
+            platform,
+            version,
+        },
+    );
+}
+pub(super) fn get_assist(key: &str) -> Option<(Arc<Session>, String, i32, String)> {
+    let mut pool = lock(assist_pool());
+    pool.retain(|_, e| e.session.strong_count() > 0);
+    let entry = pool.get(key)?;
+    let session = entry.session.upgrade().filter(|s| {
+        s.ended.borrow().is_none()
+            && !lock(&s.lease_state).closing
+            && crate::platform::suspend::valid(s.power_epoch)
+            && lock(&s.owner)
+                .as_ref()
+                .is_none_or(|owner| !owner.is_cancelled())
+    })?;
+    Some((
+        session,
+        entry.alias.clone(),
+        entry.platform,
+        entry.version.clone(),
+    ))
 }
 pub(super) fn get(key: &str) -> Option<Arc<Session>> {
     let mut pool = lock(pool());
@@ -118,7 +173,7 @@ impl Session {
         let (tx, ended) = watch::channel(None);
         let done = CancellationToken::new();
         let finish = done.clone();
-        tokio::spawn(async move {
+        crate::spawn_boxed(async move {
             let _finish = finish.drop_guard();
             let result = flatten_signal_task(task.await);
             tx.send_replace(Some(result.err().map(|e| End {
@@ -137,6 +192,7 @@ impl Session {
                 leases: 0,
                 closing: false,
                 pool_key: None,
+                assist_pool_key: None,
             }),
             owner: Mutex::new(None),
             power_epoch,
@@ -252,8 +308,18 @@ impl ForwarderLease {
                 pool.remove(&key);
             }
         }
+        let assist_key = state.assist_pool_key.take();
         drop(state);
         drop(pool);
+        if let Some(key) = assist_key {
+            let mut apool = lock(assist_pool());
+            if apool
+                .get(&key)
+                .is_some_and(|entry| Weak::ptr_eq(&entry.session, &Arc::downgrade(&self.session)))
+            {
+                apool.remove(&key);
+            }
+        }
         if self.viewing {
             *lock(&self.session.forwarder) = self.forwarder.take();
             self.session.viewing.store(false, Ordering::Release);
@@ -288,8 +354,55 @@ impl ForwarderLease {
                 pool.remove(&key);
             }
         }
+        let assist_key = state.assist_pool_key.take();
         drop(state);
         drop(pool);
+        if let Some(key) = assist_key {
+            let mut apool = lock(assist_pool());
+            if apool
+                .get(&key)
+                .is_some_and(|entry| Weak::ptr_eq(&entry.session, &Arc::downgrade(&self.session)))
+            {
+                apool.remove(&key);
+            }
+        }
+        self.session.request_close();
+        true
+    }
+    /// Forcefully terminates the underlying shared session regardless of any
+    /// remaining viewer or auxiliary leases, removing it from both shared pools.
+    pub fn force_close(&mut self) -> bool {
+        if !self.released {
+            self.released = true;
+            if self.viewing {
+                *lock(&self.session.forwarder) = self.forwarder.take();
+                self.session.viewing.store(false, Ordering::Release);
+            }
+        }
+        let mut pool = lock(pool());
+        let mut state = lock(&self.session.lease_state);
+        state.leases = state.leases.saturating_sub(1);
+        state.closing = true;
+        if let Some(key) = state.pool_key.take() {
+            if pool
+                .get(&key)
+                .is_some_and(|weak| Weak::ptr_eq(weak, &Arc::downgrade(&self.session)))
+            {
+                pool.remove(&key);
+            }
+        }
+        let assist_key = state.assist_pool_key.take();
+        drop(state);
+        drop(pool);
+        if let Some(key) = assist_key {
+            let mut apool = lock(assist_pool());
+            if apool
+                .get(&key)
+                .is_some_and(|entry| Weak::ptr_eq(&entry.session, &Arc::downgrade(&self.session)))
+            {
+                apool.remove(&key);
+            }
+        }
         self.session.request_close();
         true
     }

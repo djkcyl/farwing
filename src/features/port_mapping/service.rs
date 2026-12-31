@@ -128,7 +128,7 @@ pub(crate) fn start(
         jobs.retain(|(_, done)| !done.is_cancelled());
         jobs.push((stop.clone(), done.clone()));
     }
-    tokio::spawn(async move {
+    crate::spawn_boxed(async move {
         let _finish = done.drop_guard();
         if let Err(error) = run(
             client,
@@ -273,7 +273,7 @@ async fn run(
             lock(&state).error = None;
             lock(&state).takeover = None;
             let approval = takeover.take();
-            pending = Some(tokio::spawn(async move {
+            pending = Some(crate::spawn_boxed(async move {
                 let controller = connect(&client, &device, network, &cancel, approval).await?;
                 let ready = tokio::select! {
                     biased;
@@ -293,7 +293,7 @@ async fn run(
                     let wire = controller.port_mapping_transport();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     request_stop = Some(tx);
-                    alive = Some(tokio::spawn(controller.keep_alive(rx)));
+                    alive = Some(crate::spawn_boxed(controller.keep_alive(rx)));
                     connection = Some(wire);
                 }
                 Ok(Err(error)) => {
@@ -360,7 +360,7 @@ async fn run(
                 let cancel = stop.child_token();
                 let probe = Arc::new(Notify::new());
                 let status = Arc::new(Mutex::new(RuleStatus::default()));
-                let task = tokio::spawn(super::run_rule(
+                let task = crate::spawn_boxed(super::run_rule(
                     rule.clone(),
                     Arc::clone(wire),
                     cancel.clone(),

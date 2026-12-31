@@ -38,7 +38,7 @@ struct Probe {
 impl Probe {
     fn start(screen: capture::Screen, lease: Lease, cancel: CancellationToken) -> Self {
         let task_cancel = cancel.clone();
-        let task = tokio::task::spawn_blocking(move || {
+        let task = crate::spawn_blocking_boxed(move || {
             ensure!(
                 lease.requested() && !task_cancel.is_cancelled(),
                 "屏幕恢复已取消"
@@ -81,9 +81,9 @@ impl Drop for Probe {
         // normal close we join it; abnormal drop still arranges owned cleanup.
         if let Some(task) = self.task.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
+                runtime.spawn(crate::box_fut(async move {
                     let _ = task.await;
-                });
+                }));
             }
         }
     }

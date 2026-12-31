@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use openuuyc::account::api;
@@ -110,9 +113,11 @@ enum Commands {
         parent: u32,
     },
     #[cfg(windows)]
-    #[cfg(windows)]
     #[command(hide = true)]
-    TerminalDaemon,
+    TerminalDaemon {
+        #[arg(long)]
+        elevated: bool,
+    },
     #[cfg(windows)]
     #[command(hide = true)]
     Component {
@@ -182,6 +187,36 @@ enum Commands {
     Login,
     /// 以适合脚本处理的文本格式列出设备
     Devices,
+    /// 启动 OpenUUYC 原生 Model Context Protocol (MCP) 服务端
+    Mcp {
+        /// MCP 传输方式：stdio（默认，标准输入输出）或 http（仅回环 Streamable HTTP）
+        #[arg(long, value_enum, default_value_t = openuuyc::mcp::McpTransport::Stdio)]
+        transport: openuuyc::mcp::McpTransport,
+        /// Streamable HTTP 监听地址（强制仅允许 127.0.0.1 / [::1]）
+        #[arg(long)]
+        http_bind: Option<std::net::SocketAddr>,
+        /// Streamable HTTP 鉴权 Bearer Token（省略则每次启动随机生成并输出到 stderr）
+        #[arg(long)]
+        http_token: Option<String>,
+        /// 运行模式：auto（默认，优先协同已运行控制中心）、attach、standalone、gui-host
+        #[arg(long, value_enum, default_value_t = openuuyc::mcp::McpRunMode::Auto)]
+        mode: openuuyc::mcp::McpRunMode,
+        /// 权限档位：readonly / operator（默认） / admin
+        #[arg(long, value_enum, default_value_t = openuuyc::mcp::policy::PermissionProfile::Operator)]
+        profile: openuuyc::mcp::policy::PermissionProfile,
+        /// 仅允许访问指定的设备 ID（可多次指定）
+        #[arg(long = "allow-device")]
+        allow_devices: Vec<String>,
+        /// 禁止访问指定的设备 ID（可多次指定，优先级高于白名单）
+        #[arg(long = "deny-device")]
+        deny_devices: Vec<String>,
+        /// 无头视频空闲多少秒后自动降级回 data_only 释放远端编码器（0 表示禁用）
+        #[arg(long, default_value_t = 120)]
+        video_idle_secs: u64,
+        /// 输出内置通用 Agent Skill（SKILL.md）内容到标准输出后退出
+        #[arg(long)]
+        print_skill: bool,
+    },
     /// 打开指定设备的观看窗口，关闭窗口或按 Ctrl+C 退出
     Connect {
         /// 设备的完整名称（必须唯一且完全匹配）
@@ -512,7 +547,7 @@ fn main() -> Result<()> {
             openuuyc::application::capture_agent(&pipe, parent)
         }
         #[cfg(windows)]
-        Commands::TerminalDaemon => openuuyc::application::terminal_daemon(),
+        Commands::TerminalDaemon { elevated } => openuuyc::application::terminal_daemon(elevated),
         #[cfg(target_os = "linux")]
         Commands::Service { .. } | Commands::GreeterGrant => {
             openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
@@ -567,10 +602,45 @@ fn main() -> Result<()> {
             })
         }
         Commands::Login => {
-            tokio::runtime::Runtime::new()?.block_on(login::interactive_login())?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(login::interactive_login())?;
             Ok(())
         }
-        Commands::Devices => tokio::runtime::Runtime::new()?.block_on(print_devices()),
+        Commands::Devices => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(print_devices()),
+        Commands::Mcp {
+            transport,
+            http_bind,
+            http_token,
+            mode,
+            profile,
+            allow_devices,
+            deny_devices,
+            video_idle_secs,
+            print_skill,
+        } => {
+            if print_skill {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                out.write_all(openuuyc::mcp::config_gen::SKILL_MARKDOWN.as_bytes())?;
+                out.flush()?;
+                return Ok(());
+            }
+            openuuyc::mcp::run(openuuyc::mcp::McpCliOptions {
+                transport,
+                http_bind,
+                http_token,
+                mode,
+                profile,
+                allow_devices,
+                deny_devices,
+                video_idle_secs,
+            })
+        }
         Commands::Connect {
             device,
             device_id,
@@ -598,7 +668,7 @@ fn main() -> Result<()> {
             if let Some(transport) = transport {
                 options.transport = transport;
             }
-            tokio::runtime::Runtime::new()?.block_on(connect_device(
+            openuuyc::build_io_runtime("openuuyc-connect")?.block_on(connect_device(
                 device,
                 options,
                 device_id,
@@ -632,7 +702,10 @@ fn internal_role(command: &Commands) -> bool {
         Commands::PluginHost { .. }
         | Commands::PluginVideoHost
         | Commands::DisplayRecovery { .. }
-        | Commands::ProbeEncoders { .. } => true,
+        | Commands::ProbeEncoders { .. }
+        | Commands::Mcp {
+            print_skill: false, ..
+        } => true,
         #[cfg(target_os = "linux")]
         Commands::Service { .. } | Commands::GreeterGrant | Commands::PrivacyRecovery => true,
         #[cfg(windows)]
@@ -643,7 +716,7 @@ fn internal_role(command: &Commands) -> bool {
         | Commands::HostResident { .. }
         | Commands::InputAgent { .. }
         | Commands::CaptureAgent { .. }
-        | Commands::TerminalDaemon => true,
+        | Commands::TerminalDaemon { .. } => true,
         _ => false,
     }
 }

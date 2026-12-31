@@ -404,7 +404,7 @@ fn run(
                         require_service |= value.service();
                         let settings = (**configuration.borrow_and_update()).clone();
                         let configured = value.configure(settings);
-                        let protection = shared.lease.window_protection();
+                        let protection = shared.lease.input_window_protection();
                         let _ = value.set_window_protection(protection.clone());
                         last_protection = protection;
                         if let Err(error) = configured {
@@ -469,7 +469,7 @@ fn run(
             }
         }
         if let Some(engine) = &mut engine {
-            let current_protection = shared.lease.window_protection();
+            let current_protection = shared.lease.input_window_protection();
             if current_protection != last_protection {
                 if let Err(error) = engine.set_window_protection(current_protection.clone()) {
                     shared

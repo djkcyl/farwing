@@ -351,15 +351,22 @@ impl NativeVideoDecoder {
                 // writer. The Linux presenter draws every software format it
                 // advertises straight from the CPU.
                 #[cfg(windows)]
+                let healthy_writer = surface_writer.filter(|writer| unsafe {
+                    writer.device_handle().GetDeviceRemovedReason().is_ok()
+                });
+                #[cfg(windows)]
                 let frame_reader = if codec == VideoCodec::Av1 {
-                    let healthy_writer = surface_writer.filter(|writer| unsafe {
-                        writer.device_handle().GetDeviceRemovedReason().is_ok()
-                    });
                     FrameReader::Windows(
                         healthy_writer.map_or_else(windows_surface::D3D11SurfaceWriter::new, Ok)?,
                     )
                 } else {
-                    FrameReader::Cpu
+                    match healthy_writer.map_or_else(windows_surface::D3D11SurfaceWriter::new, Ok) {
+                        Ok(writer) => FrameReader::Windows(writer),
+                        Err(error) => {
+                            tracing::debug!(%error, "software H.264 GPU NV12 uploader unavailable; using CPU conversion");
+                            FrameReader::Cpu
+                        }
+                    }
                 };
                 #[cfg(not(windows))]
                 let frame_reader = {
@@ -542,7 +549,17 @@ fn poll_platform_decoder(
                 (frame.pts, frame.width, frame.height, surface)
             }
             PlatformDecodedFrame::Cpu(frame) => {
-                let surface = if let FrameReader::Windows(writer) = frame_reader {
+                #[cfg(windows)]
+                let can_upload_gpu = match frame.format {
+                    CpuFormat::I444 => false,
+                    CpuFormat::Nv12 | CpuFormat::P010 => {
+                        frame.coded_width % 2 == 0 && frame.coded_height % 2 == 0
+                    }
+                    CpuFormat::Ayuv | CpuFormat::Y410 => true,
+                };
+                #[cfg(not(windows))]
+                let can_upload_gpu = false;
+                let surface = if can_upload_gpu && let FrameReader::Windows(writer) = frame_reader {
                     writer.upload_cpu(&frame).map(DecodedSurface::D3D11)
                 } else {
                     match frame.format {

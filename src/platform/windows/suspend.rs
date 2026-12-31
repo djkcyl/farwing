@@ -156,7 +156,7 @@ impl Cancellation {
     pub fn new(cancel: &CancellationToken) -> Result<Self> {
         let mut power = Bound::new().context("准备连接的系统状态")?;
         let cancel = cancel.clone();
-        Ok(Self(tokio::spawn(async move {
+        Ok(Self(crate::spawn_boxed(async move {
             tokio::select! {
                 biased;
                 _ = power.interrupted() => cancel.cancel(),

@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
 use anyhow::{Context, Result, bail, ensure};
 use openuuyc_bootstrap as boot;
-use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::File,
@@ -136,8 +135,8 @@ fn no_reparse(path: &Path) -> Result<()> {
 
 fn file_sha256(path: &Path) -> Result<[u8; 32]> {
     let mut f = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
+    let mut hasher = boot::FastSha256::new();
+    let mut buf = [0u8; 262_144];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
@@ -145,7 +144,7 @@ fn file_sha256(path: &Path) -> Result<[u8; 32]> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().into())
+    hasher.finalize()
 }
 
 fn move_replace(from: &Path, to: &Path) -> Result<()> {

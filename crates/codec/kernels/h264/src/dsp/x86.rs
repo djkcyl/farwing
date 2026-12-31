@@ -14,7 +14,7 @@ pub(super) use pixel::{chroma, chroma_filter, weight, weighted_copy};
 pub(super) use predict::{average3, intra_nxn, plane};
 
 #[inline]
-fn has_avx2() -> bool {
+pub(super) fn has_avx2() -> bool {
     static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
 }

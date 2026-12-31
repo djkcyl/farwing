@@ -10,7 +10,6 @@
 use crate::{MAX_IMAGE, Manifest, valid_hash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -124,9 +123,9 @@ pub fn decode_key_file(content: &str) -> Result<Vec<u8>> {
 
 pub fn hash_prefix(file: &mut File, byte_len: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
-    let mut digest = Sha256::new();
+    let mut digest = crate::FastSha256::new();
     let mut remaining = byte_len;
-    let mut buffer = [0u8; 65536];
+    let mut buffer = [0u8; 262_144];
     while remaining > 0 {
         let to_read = (remaining as usize).min(buffer.len());
         let read = file.read(&mut buffer[..to_read])?;
@@ -134,7 +133,7 @@ pub fn hash_prefix(file: &mut File, byte_len: u64) -> Result<String> {
         digest.update(&buffer[..read]);
         remaining -= read as u64;
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(encode_hex(&digest.finalize()?))
 }
 
 #[cfg(feature = "signing")]
@@ -297,8 +296,8 @@ pub fn decompress_verified(
         .with_context(|| format!("创建解压目标文件失败：{}", destination.display()))?;
     let result = (|| -> Result<()> {
         let mut decoder = zstd::stream::read::Decoder::new(payload)?;
-        let mut digest = Sha256::new();
-        let mut buf = [0u8; 65536];
+        let mut digest = crate::FastSha256::new();
+        let mut buf = [0u8; 262_144];
         let mut written = 0u64;
         loop {
             let n = decoder.read(&mut buf)?;
@@ -312,7 +311,7 @@ pub fn decompress_verified(
         }
         output.sync_all()?;
         ensure!(written == manifest.bytes, "更新包解压长度与签名声明不符");
-        let actual = format!("{:x}", digest.finalize());
+        let actual = encode_hex(&digest.finalize()?);
         ensure!(actual == manifest.sha256, "更新包核心程序哈希校验失败");
         Ok(())
     })();

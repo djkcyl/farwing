@@ -377,7 +377,7 @@ impl AuthenticatedClient {
             return Ok(None);
         };
         let value = if let serde_json::Value::String(text) = value {
-            serde_json::from_str(&text)?
+            serde_json::from_slice(text.as_bytes())?
         } else {
             value
         };

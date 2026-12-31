@@ -27,7 +27,7 @@ impl GuiWorker {
         let (focus, foreground) = watch::channel(false);
         let (event_sender, events) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Runtime::new() {
+            let runtime = match crate::build_io_runtime("openuuyc-gui-io") {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     let _ = event_sender
@@ -169,7 +169,84 @@ pub(super) async fn gui_worker_loop(
     let mut guest = guest::Guest::default();
     let mut guest_allowed = false;
 
+    let mut mcp_settings = crate::mcp::policy::load_local_settings();
+    if mcp_settings.http_enabled && mcp_settings.ensure_http_token() {
+        let _ = crate::mcp::policy::save_local_settings(&mcp_settings);
+    }
+    let mcp_engine = crate::mcp::engine::McpEngine::new_gui_hosted_with_policy(
+        crate::media::preferences::load().unwrap_or_default(),
+        mcp_settings.to_policy_config(),
+    );
+    let mcp_bridge = match crate::mcp::transport::bridge::BridgeServer::start(
+        Arc::clone(&mcp_engine),
+        tokio::runtime::Handle::current(),
+        mcp_settings.gui_bridge_enabled,
+    ) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            tracing::warn!(%error, "MCP GUI bridge server could not start");
+            None
+        }
+    };
+    let spawn_mcp_http = |engine: &Arc<crate::mcp::engine::McpEngine>,
+                          settings: &crate::mcp::policy::LocalMcpSettings|
+     -> Option<(tokio_util::sync::CancellationToken, JoinHandle<()>)> {
+        if !settings.http_enabled {
+            crate::mcp::engine::update_gui_runtime_status(|s| {
+                s.http_running = false;
+                s.http_url = None;
+                s.http_error = None;
+            });
+            return None;
+        }
+        let bind: std::net::SocketAddr =
+            std::net::SocketAddr::from(([127, 0, 0, 1], settings.http_port));
+        let url = format!("http://127.0.0.1:{}/mcp", settings.http_port);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stop_child = stop.clone();
+        let disp: Arc<dyn crate::mcp::engine::RequestDispatcher> =
+            Arc::clone(engine) as Arc<dyn crate::mcp::engine::RequestDispatcher>;
+        let cfg = crate::mcp::transport::http::HttpConfig {
+            bind,
+            bearer_token: settings.http_token.clone(),
+            policy: settings.to_policy_config(),
+        };
+        crate::mcp::engine::update_gui_runtime_status(|s| {
+            s.http_running = true;
+            s.http_url = Some(url.clone());
+            s.http_error = None;
+        });
+        let task = crate::spawn_boxed(async move {
+            if let Err(err) = crate::mcp::transport::http::run_http(disp, cfg, stop_child).await {
+                tracing::warn!(%err, "GUI-hosted MCP HTTP server exited with error");
+                crate::mcp::engine::update_gui_runtime_status(|s| {
+                    s.http_running = false;
+                    s.http_url = None;
+                    s.http_error = Some(format!("{err:#}"));
+                });
+            } else {
+                crate::mcp::engine::update_gui_runtime_status(|s| {
+                    s.http_running = false;
+                    s.http_url = None;
+                });
+            }
+        });
+        Some((stop, task))
+    };
+    let mut mcp_http = spawn_mcp_http(&mcp_engine, &mcp_settings);
+    let mut mcp_synced_generation: Option<String> = None;
+
     loop {
+        // Keep the GUI-hosted MCP engine synced with the active authenticated account and live bridge count.
+        let current_gen = client.as_ref().map(|c| c.account_generation());
+        if current_gen != mcp_synced_generation {
+            mcp_engine.set_gui_account(client.clone(), client.as_ref().map(|c| c.host.clone()));
+            mcp_synced_generation = current_gen;
+        }
+        crate::mcp::engine::update_gui_runtime_status(|s| {
+            s.bridge_enabled = mcp_bridge.as_ref().is_some_and(|b| b.is_enabled());
+            s.bridge_clients = mcp_bridge.as_ref().map_or(0, |b| b.active_clients());
+        });
         let command = tokio::select! {
             biased;
             command = commands.recv() => match command {
@@ -383,7 +460,7 @@ pub(super) async fn gui_worker_loop(
                             cancel_operation(&mut assist_lists_task).await;
                         }
                         assist_operation_context = (generation, sequence);
-                        assist_operation_task = Some(tokio::spawn(async move {
+                        assist_operation_task = Some(crate::spawn_boxed(async move {
                             (
                                 generation,
                                 sequence,
@@ -439,7 +516,7 @@ pub(super) async fn gui_worker_loop(
                         generation,
                         attempt,
                         phone: phone.clone(),
-                        task: tokio::spawn(login::sms::request_code(
+                        task: crate::spawn_boxed(login::sms::request_code(
                             device_runtime.handle(),
                             phone,
                         )),
@@ -477,7 +554,7 @@ pub(super) async fn gui_worker_loop(
                         generation,
                         attempt,
                         progress: receiver,
-                        task: tokio::spawn(async move {
+                        task: crate::spawn_boxed(async move {
                             let result = login::sms::prepare_login(
                                 device,
                                 gate,
@@ -516,7 +593,7 @@ pub(super) async fn gui_worker_loop(
                         mutation_generation = generation;
                         mutation_is_power = matches!(&change, DeviceMutation::Power { .. });
                         let report = events.clone();
-                        mutation_task = Some(tokio::spawn(async move {
+                        mutation_task = Some(crate::spawn_boxed(async move {
                             match change {
                                 DeviceMutation::Rename { id, alias } => {
                                     let (actual, message) =
@@ -574,6 +651,33 @@ pub(super) async fn gui_worker_loop(
                     };
                     let _ = events.send(GuiEvent::ExitReady(result));
                 }
+                GuiCommand::UpdateMcpSettings(mut next) => {
+                    if next.http_enabled {
+                        next.ensure_http_token();
+                    }
+                    let http_changed = next.http_enabled != mcp_settings.http_enabled
+                        || next.http_port != mcp_settings.http_port
+                        || next.http_token != mcp_settings.http_token
+                        || next.default_profile != mcp_settings.default_profile
+                        || next.allow_devices != mcp_settings.allow_devices
+                        || next.deny_devices != mcp_settings.deny_devices;
+                    if let Some(bridge) = &mcp_bridge {
+                        bridge.set_enabled(next.gui_bridge_enabled);
+                    }
+                    mcp_engine.update_base_policy(next.to_policy_config());
+                    if http_changed {
+                        if let Some((stop, task)) = mcp_http.take() {
+                            stop.cancel();
+                            let _ = task.await;
+                        }
+                        mcp_http = spawn_mcp_http(&mcp_engine, &next);
+                    }
+                    if let Err(error) = crate::mcp::policy::save_local_settings(&next) {
+                        let _ =
+                            events.send(GuiEvent::Warning(format!("保存 MCP 设置失败：{error:#}")));
+                    }
+                    mcp_settings = next;
+                }
                 GuiCommand::Shutdown => break,
                 GuiCommand::Refresh => {
                     device_sync.refresh(false);
@@ -599,7 +703,7 @@ pub(super) async fn gui_worker_loop(
                         generation,
                         attempt,
                         progress: receiver,
-                        task: tokio::spawn(login::prepare_login_with_gate(
+                        task: crate::spawn_boxed(login::prepare_login_with_gate(
                             device_runtime.handle(),
                             commit_gate.clone(),
                             move |event| {
@@ -642,7 +746,8 @@ pub(super) async fn gui_worker_loop(
                     presence_online = false;
                     allow_load = false;
                     if let Some(client) = client.take() {
-                        logout_task = Some(tokio::spawn(async move { client.logout().await }));
+                        logout_task =
+                            Some(crate::spawn_boxed(async move { client.logout().await }));
                     } else {
                         let _ = events.send(GuiEvent::LoggedOut(
                             crate::account::client::LogoutOutcome {
@@ -949,7 +1054,9 @@ pub(super) async fn gui_worker_loop(
                     startup_media = Some(StartupMedia {
                         generation: catalog_generation,
                         cancel,
-                        task: tokio::spawn(async move { host.prepare_startup(task_cancel).await }),
+                        task: crate::spawn_boxed(
+                            async move { host.prepare_startup(task_cancel).await },
+                        ),
                     });
                     startup_last = Some((catalog_generation, StartupStage::Media));
                     let _ = events.send(GuiEvent::Startup(catalog_generation, StartupStage::Media));
@@ -991,7 +1098,7 @@ pub(super) async fn gui_worker_loop(
                 let client = Arc::clone(active_client);
                 let generation = catalog_generation;
                 assist_lists_generation = generation;
-                assist_lists_task = Some(tokio::spawn(async move {
+                assist_lists_task = Some(crate::spawn_boxed(async move {
                     (generation, client.assist_lists().await)
                 }));
                 next_assist_refresh = None;
@@ -1025,6 +1132,12 @@ pub(super) async fn gui_worker_loop(
             }
         }
     }
+    if let Some((stop, task)) = mcp_http.take() {
+        stop.cancel();
+        let _ = task.await;
+    }
+    drop(mcp_bridge);
+    mcp_engine.shutdown().await;
     cancel_startup_media(&mut startup_media).await;
     cancel_login_task(&mut login_task).await;
     crate::session::controller::windows::shutdown().await;

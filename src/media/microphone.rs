@@ -318,7 +318,7 @@ impl Microphone {
         self.stop();
         let thread = lock(&self.0.thread).take();
         if let Some(t) = thread {
-            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+            let _ = crate::spawn_blocking_erased(move || t.join()).await;
         }
         tracing::info!(
             packets = self.0.transmitter.sent.load(Ordering::Relaxed),

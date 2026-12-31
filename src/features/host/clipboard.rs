@@ -269,7 +269,7 @@ async fn binding(
     let bulk_enabled = Arc::new(AtomicBool::new(false));
     let bulk_policy = bulk_enabled.clone();
     let bulk_connected = connected.clone();
-    let bulk_worker = tokio::spawn(async move {
+    let bulk_worker = crate::spawn_boxed(async move {
         bulk(
             bulk_receiver,
             bulk_lease,

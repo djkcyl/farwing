@@ -3,6 +3,7 @@
 //! account/session ownership in this layer.
 pub(crate) mod audio_thread;
 pub(crate) mod capture;
+pub(crate) mod credentials;
 pub(crate) mod cuda;
 pub(crate) mod cursor_shape;
 pub(crate) mod deadline;
@@ -20,10 +21,12 @@ mod gpu_convert;
 pub(crate) mod gpu_report;
 pub(crate) mod graphics;
 pub(crate) mod host_service;
+pub(crate) mod image_codec;
 pub(crate) mod input;
 pub(crate) mod loopback;
 pub(crate) mod notifications;
 pub(crate) mod nvenc;
+pub(crate) mod output;
 pub(crate) mod power_request;
 pub(crate) mod privacy_screen;
 mod software_encoder;

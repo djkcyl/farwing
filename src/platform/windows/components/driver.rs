@@ -13,6 +13,22 @@ use windows::{
     core::{GUID, PCWSTR},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum Payload {
+    Raw(&'static [u8]),
+    Zstd(&'static [u8]),
+}
+impl Payload {
+    pub fn decode(self) -> Result<std::borrow::Cow<'static, [u8]>> {
+        match self {
+            Self::Raw(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
+            Self::Zstd(bytes) => Ok(std::borrow::Cow::Owned(
+                zstd::stream::decode_all(bytes).context("解压内置驱动文件失败")?,
+            )),
+        }
+    }
+}
+
 pub(crate) struct Package {
     pub kind: Kind,
     pub class: GUID,
@@ -21,7 +37,7 @@ pub(crate) struct Package {
     pub description: &'static str,
     pub inf: &'static str,
     pub catalog: &'static str,
-    pub files: &'static [(&'static str, &'static [u8])],
+    pub files: &'static [(&'static str, Payload)],
     pub repair: bool,
 }
 fn wide(s: &str) -> Vec<u16> {
@@ -217,7 +233,9 @@ impl Package {
             .iter()
             .find(|(name, _)| *name == self.inf)
             .context("组件包缺少INF")?
-            .1;
+            .1
+            .decode()?;
+        let expected = expected.as_ref();
         let bytes = std::fs::read(path)?;
         // Ownership survives a driver version change; all other INF contents
         // (hardware ID, provider, service, files and security) must still match.
@@ -262,9 +280,10 @@ impl Package {
             return Ok(false);
         }
         let directory = inf.parent().context("驱动存储目录无效")?;
-        for (name, expected) in self.files {
+        for (name, payload) in self.files {
+            let expected = payload.decode()?;
             match std::fs::read(directory.join(name)) {
-                Ok(bytes) if bytes == *expected => {}
+                Ok(bytes) if bytes.as_slice() == expected.as_ref() => {}
                 Ok(_) => return Ok(false),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(error) => return Err(error.into()),
@@ -369,7 +388,16 @@ impl Package {
                 "现有驱动不是当前程序的包，已保留"
             );
         }
-        let stage = Staging::new(self.files).context("准备驱动安装文件失败")?;
+        let decoded: Vec<(&'static str, std::borrow::Cow<'static, [u8]>)> = self
+            .files
+            .iter()
+            .map(|(name, payload)| Ok((*name, payload.decode()?)))
+            .collect::<Result<_>>()?;
+        let refs: Vec<(&str, &[u8])> = decoded
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.as_ref()))
+            .collect();
+        let stage = Staging::new(&refs).context("准备驱动安装文件失败")?;
         super::trust_certificate(self.kind).context("注册驱动签名证书失败")?;
         verify_catalog(&stage.path.join(self.catalog)).context("验证驱动目录签名失败")?;
         let mut info = nodes.first().copied().unwrap_or(SP_DEVINFO_DATA {

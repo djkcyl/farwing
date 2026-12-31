@@ -99,8 +99,8 @@ pub enum Error {
     Util(#[from] util::Error),
     #[error("{0}")]
     Rtcp(#[from] rtcp::Error),
-    #[error("aes gcm: {0}")]
-    AesGcm(#[from] aes_gcm::Error),
+    #[error("aes gcm authentication/encryption failed")]
+    AesGcm,
 
     #[error("{0}")]
     Other(String),

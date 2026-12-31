@@ -43,22 +43,24 @@ pub(crate) struct Schedule {
 
 impl Schedule {
     pub fn builtin_free() -> Self {
-        use serde_json::json;
-        let mut features = BTreeMap::new();
-        for (name, limit) in [
-            ("screen_quality", json!({"quality":["general"]})),
-            ("screen_refresh_rate", json!({"fps":[30]})),
-            ("screen_custom_bitrate", json!({"max_bitrate":8000000})),
-            ("file_transport", json!({"max_total_speed":1000000})),
+        const BUILTIN_FREE_LIMITS: &[(&str, &[u8])] = &[
+            ("screen_quality", br#"{"quality":["general"]}"#),
+            ("screen_refresh_rate", br#"{"fps":[30]}"#),
+            ("screen_custom_bitrate", br#"{"max_bitrate":8000000}"#),
+            ("file_transport", br#"{"max_total_speed":1000000}"#),
             (
                 "clipboard_file_transport",
-                json!({"max_total_speed":1000000}),
+                br#"{"max_total_speed":1000000}"#,
             ),
             (
                 "screensaver",
-                json!({"allow_custom":false,"preset_ids":["0"]}),
+                br#"{"allow_custom":false,"preset_ids":["0"]}"#,
             ),
-        ] {
+        ];
+        let mut features = BTreeMap::new();
+        for &(name, raw) in BUILTIN_FREE_LIMITS {
+            let limit: Value =
+                serde_json::from_slice(raw).expect("valid builtin entitlement limit");
             features.insert(
                 name.into(),
                 Feature {
@@ -71,6 +73,8 @@ impl Schedule {
                 },
             );
         }
+        let disabled: Value =
+            serde_json::from_slice(br#"{"enable":false}"#).expect("valid disabled limit");
         for name in [
             "device_gamepad",
             "multi_window",
@@ -93,7 +97,7 @@ impl Schedule {
                         start_time: None,
                         end_time: None,
                         grant_type: 0,
-                        limit: json!({"enable":false}),
+                        limit: disabled.clone(),
                     }],
                 },
             );
@@ -102,6 +106,8 @@ impl Schedule {
     }
     pub fn unrestricted() -> Self {
         let mut features = BTreeMap::new();
+        let limit: Value =
+            serde_json::from_slice(br#"{"quality":null}"#).expect("valid unrestricted limit");
         features.insert(
             "screen_quality".into(),
             Feature {
@@ -109,7 +115,7 @@ impl Schedule {
                     start_time: None,
                     end_time: None,
                     grant_type: 0,
-                    limit: serde_json::json!({"quality": null}),
+                    limit,
                 }],
             },
         );
@@ -135,13 +141,14 @@ impl Schedule {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct WireSchedule {
+            features: BTreeMap<String, Value>,
+        }
         ensure!(text.len() <= 1024 * 1024, "权益同步数据过大");
-        let mut value: Value = serde_json::from_str(text).context("权益同步 JSON 无效")?;
-        let features = value
-            .get_mut("features")
-            .context("权益同步缺少 features")?
-            .take();
-        Self::from_features(serde_json::from_value(features)?)
+        let wire: WireSchedule =
+            serde_json::from_slice(text.as_bytes()).context("权益同步 JSON 无效")?;
+        Self::from_features(wire.features)
     }
 
     pub fn current(&self, name: &str, now: i64) -> Option<&Period> {

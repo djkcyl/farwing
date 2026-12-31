@@ -4,19 +4,19 @@
 pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    audio_thread, capture, cursor_shape, decoder, device_profile, display, display_hdr, drag_drop,
-    encoder, file_locations, graphics, host_service, input::deadline, loopback, notifications,
-    power_request, privacy_screen, surface, suspend, swapchain, system_power, transfer,
-    video_shader, virtual_audio, window_mask, wol,
+    audio_thread, capture, credentials, cursor_shape, decoder, device_profile, display,
+    display_hdr, drag_drop, encoder, file_locations, graphics, host_service, input::deadline,
+    loopback, notifications, output, power_request, privacy_screen, surface, suspend, swapchain,
+    system_power, transfer, video_shader, virtual_audio, wic as image_codec, window_mask, wol,
 };
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    audio_thread, capture, cursor_shape, deadline, decoder, device_profile, display, display_hdr,
-    drag_drop, encoder, file_locations, graphics, host_service, loopback, notifications,
-    power_request, privacy_screen, surface, suspend, system_power, transfer, virtual_audio,
-    virtual_display, window_mask, wol,
+    audio_thread, capture, credentials, cursor_shape, deadline, decoder, device_profile, display,
+    display_hdr, drag_drop, encoder, file_locations, graphics, host_service, image_codec, loopback,
+    notifications, output, power_request, privacy_screen, surface, suspend, system_power, transfer,
+    virtual_audio, virtual_display, window_mask, wol,
 };
 // The pty half of the terminal is identical on both, so it lives in one place
 // and each platform re-exports it. The rest of the macOS platform does not

@@ -116,7 +116,9 @@ impl ResolvedConnection {
             self.wait_for_updated_target(reporter, cancel).await?;
         }
         if self.assist.is_none()
-            && let Some(session) = shared::get(&key)
+            && let Some((session, is_shared_assist)) = shared::get(&key)
+                .map(|s| (s, false))
+                .or_else(|| shared::get_assist(&key).map(|(s, _, _, _)| (s, true)))
         {
             let _membership_slot = cancellable(cancel, async {
                 Ok(self.client.membership.connecting.lock().await)
@@ -164,7 +166,7 @@ impl ResolvedConnection {
                         .feature_catalog()
                         .policy(self.target_platform, &self.target_version),
                 );
-                if matches!(self.target_platform, 1 | 4 | 8) {
+                if !is_shared_assist && matches!(self.target_platform, 1 | 4 | 8) {
                     handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(
                         Arc::clone(&self.client),
                         self.target_device_id.clone(),
@@ -174,7 +176,7 @@ impl ResolvedConnection {
                         cancel,
                     ));
                 }
-                if self.assist.is_none() {
+                if !is_shared_assist {
                     handle.set_screensaver_context(
                         Arc::clone(&self.client),
                         self.target_device_id.clone(),
@@ -484,7 +486,57 @@ pub(super) async fn resolve_connection_with_client(
         .filter(|device| target_id.map_or(device.alias == alias, |id| device.device_id == id))
         .collect::<Vec<_>>();
     let device = match matches.as_slice() {
-        [] => bail!("no device has the exact alias `{alias}`"),
+        [] => {
+            // If an active MCP remote-assistance session already exists for this
+            // publisher_device_id, allow the Control Center GUI viewer to attach
+            // directly for live supervision without re-authorizing on the peer.
+            if let Some(id) = target_id
+                && let Some((_, assist_alias, assist_platform, assist_version)) =
+                    shared::get_assist(&shared::key(&devices.current_device.device_id, id))
+            {
+                let (display, display_detection_warning) = match detect_local_display() {
+                    Ok(display) => (display, None),
+                    Err(error) => (
+                        LocalDisplayInfo::FALLBACK,
+                        Some(format!(
+                            "local display detection failed ({error:#}); using 1920×1080 @ 60 Hz"
+                        )),
+                    ),
+                };
+                let profile = options.resolve(display)?;
+                let controller_device_id = devices.current_device.validated_device_id()?.to_owned();
+                let summary = ConnectionSummary {
+                    alias: if assist_alias.is_empty() {
+                        alias.to_owned()
+                    } else {
+                        assist_alias
+                    },
+                    stream_fps: profile.stream_fps,
+                    codec: profile.codec.label(),
+                    display_detection_warning,
+                };
+                return Ok(ResolvedConnection {
+                    power_epoch: power.epoch(),
+                    client,
+                    target_device_id: id.to_owned(),
+                    controller_device_id,
+                    profile,
+                    default_codec: profile.codec,
+                    transport: options.transport,
+                    summary,
+                    assist: None,
+                    preferences: None,
+                    audio_preferences: None,
+                    target_platform: assist_platform,
+                    target_version: assist_version,
+                    refresh_after_upgrade: false,
+                    waiting_for_session: false,
+                    background: None,
+                    takeover: None,
+                });
+            }
+            bail!("no device has the exact alias `{alias}`")
+        }
         [device] => *device,
         _ => bail!("more than one device has the alias `{alias}`; rename one before connecting"),
     };

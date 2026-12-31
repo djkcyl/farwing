@@ -97,7 +97,7 @@ impl StatsInterceptor {
     pub fn new(id: String) -> Self {
         let (tx, rx) = mpsc::channel(100);
 
-        tokio::spawn(run_stats_reducer(rx));
+        util::spawn_boxed(run_stats_reducer(rx));
 
         Self {
             id,
@@ -113,7 +113,7 @@ impl StatsInterceptor {
         F: Fn() -> SystemTime + Send + Sync + 'static,
     {
         let (tx, rx) = mpsc::channel(100);
-        tokio::spawn(run_stats_reducer(rx));
+        util::spawn_boxed(run_stats_reducer(rx));
 
         Self {
             id,

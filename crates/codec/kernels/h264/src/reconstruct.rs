@@ -140,6 +140,8 @@ pub struct Reconstruction {
     next: usize,
     mb_width: usize,
     borders: IntraBorders,
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+    avx2: bool,
     failed: bool,
 }
 impl Reconstruction {
@@ -175,6 +177,8 @@ impl Reconstruction {
             next: 0,
             mb_width,
             borders,
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+            avx2: std::is_x86_feature_detected!("avx2"),
             failed: false,
         }
     }
@@ -189,8 +193,32 @@ impl Reconstruction {
             return Err(Error::Invalid(crate::Fault::MacroblockSequence));
         }
         let result = match self.picture.chroma {
-            Chroma::Yuv444 => self.submit_inner::<true>(address, mb, slice, refs),
-            Chroma::Yuv420 => self.submit_inner::<false>(address, mb, slice, refs),
+            Chroma::Yuv444 => {
+                #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+                if self.avx2 {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        self.submit_inner_avx2::<true>(address, mb, slice, refs)
+                    }
+                } else {
+                    self.submit_inner::<true>(address, mb, slice, refs)
+                }
+                #[cfg(not(all(target_arch = "x86_64", not(feature = "scalar-dsp"))))]
+                self.submit_inner::<true>(address, mb, slice, refs)
+            }
+            Chroma::Yuv420 => {
+                #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+                if self.avx2 {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        self.submit_inner_avx2::<false>(address, mb, slice, refs)
+                    }
+                } else {
+                    self.submit_inner::<false>(address, mb, slice, refs)
+                }
+                #[cfg(not(all(target_arch = "x86_64", not(feature = "scalar-dsp"))))]
+                self.submit_inner::<false>(address, mb, slice, refs)
+            }
         };
         if result.is_err() {
             self.failed = true;
@@ -355,6 +383,19 @@ impl Reconstruction {
         }
         Ok(())
     }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+    #[allow(unsafe_code)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn submit_inner_avx2<const FULL: bool>(
+        &mut self,
+        address: usize,
+        mb: &mut Macroblock,
+        slice: Slice,
+        refs: References<'_>,
+    ) -> Result<()> {
+        self.submit_inner::<FULL>(address, mb, slice, refs)
+    }
+    #[inline(always)]
     fn submit_inner<const FULL: bool>(
         &mut self,
         address: usize,
@@ -750,8 +791,8 @@ impl Reconstruction {
         };
         let has_top = available(x as i32, y as i32 - 1);
         let has_left = available(x as i32 - 1, y as i32);
-        let mut top = [0; 32];
-        let mut left = [0; 16];
+        let mut top = [128u8; 32];
+        let mut left = [128u8; 16];
         if has_top {
             // Availability changes only at a 4x4 boundary. Load each complete
             // neighbour run once, as the FFmpeg top-right availability masks
@@ -761,7 +802,8 @@ impl Reconstruction {
             } else {
                 p.row(y - 1)
             };
-            for (i, run) in top[..2 * n].chunks_exact_mut(4).enumerate() {
+            let count = (2 * n).min(32);
+            for (i, run) in top[..count].chunks_exact_mut(4).enumerate() {
                 let xx = x + i * 4;
                 if available(xx as i32, y as i32 - 1) {
                     run.copy_from_slice(&row[xx..xx + 4]);
@@ -769,26 +811,44 @@ impl Reconstruction {
                     run.fill(row[x + n - 1]);
                 }
             }
+            if count < 32 {
+                let last = top[count - 1];
+                top[count..].fill(last);
+            }
         }
         if has_left {
             for (i, v) in left.iter_mut().enumerate().take(n) {
                 *v = read(x - 1, y + i);
             }
+            if n < 16 {
+                let last = left[n - 1];
+                left[n..].fill(last);
+            }
         }
         let corner = available(x as i32 - 1, y as i32 - 1).then(|| read(x - 1, y - 1));
-        Edges::new(
-            n,
-            if has_top { &top[..2 * n] } else { &[] },
-            if has_left { &left[..n] } else { &[] },
-            corner,
-        )
+        Ok(Edges::from_filled(top, left, corner, has_top, has_left))
     }
     fn filter_row(&mut self, row: usize) -> Result<()> {
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+        if self.avx2 {
+            #[allow(unsafe_code)]
+            return unsafe { self.filter_row_avx2(row) };
+        }
         match self.picture.chroma {
             Chroma::Yuv444 => self.filter_row_sized::<true>(row),
             Chroma::Yuv420 => self.filter_row_sized::<false>(row),
         }
     }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+    #[allow(unsafe_code)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn filter_row_avx2(&mut self, row: usize) -> Result<()> {
+        match self.picture.chroma {
+            Chroma::Yuv444 => self.filter_row_sized::<true>(row),
+            Chroma::Yuv420 => self.filter_row_sized::<false>(row),
+        }
+    }
+    #[inline(always)]
     fn filter_row_sized<const FULL: bool>(&mut self, row: usize) -> Result<()> {
         #[cfg(feature = "profile")]
         let _filter = crate::profile::Timer::new(4);
@@ -857,34 +917,33 @@ impl Reconstruction {
                     if edge % 2 != 0 && qmeta.transform8 {
                         continue;
                     }
-                    let mut strengths = [0; 4];
-                    for (segment, s) in strengths.iter_mut().enumerate() {
-                        let q = if vertical {
-                            segment * 4 + edge
-                        } else {
-                            edge * 4 + segment
-                        };
-                        let p = if vertical {
-                            segment * 4 + if edge == 0 { 3 } else { edge - 1 }
-                        } else {
-                            if edge == 0 {
+                    let strengths = if pmeta.intra || qmeta.intra {
+                        [if edge == 0 { 4 } else { 3 }; 4]
+                    } else {
+                        let mut s = [0u8; 4];
+                        for (segment, slot) in s.iter_mut().enumerate() {
+                            let q = if vertical {
+                                segment * 4 + edge
+                            } else {
+                                edge * 4 + segment
+                            };
+                            let p = if vertical {
+                                segment * 4 + if edge == 0 { 3 } else { edge - 1 }
+                            } else if edge == 0 {
                                 12 + segment
                             } else {
                                 (edge - 1) * 4 + segment
-                            }
-                        };
-                        *s = if pmeta.intra || qmeta.intra {
-                            if edge == 0 { 4 } else { 3 }
-                        } else {
-                            filter::inter_strength(
+                            };
+                            *slot = filter::inter_strength(
                                 pmeta.motion[p],
                                 qmeta.motion[q],
                                 pmeta.coded_luma & (1 << p) != 0
                                     || qmeta.coded_luma & (1 << q) != 0,
                                 4,
-                            )
-                        };
-                    }
+                            );
+                        }
+                        s
+                    };
                     if strengths == [0; 4] {
                         continue;
                     }

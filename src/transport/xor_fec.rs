@@ -269,9 +269,7 @@ fn recover_packet(repair: &RepairPacket, missing_index: usize) -> Result<Vec<u8>
         if recovered.len() < packet.len() {
             recovered.resize(packet.len(), 0);
         }
-        for i in 12..packet.len() {
-            recovered[i] ^= packet[i];
-        }
+        crate::transport::rsfec::xor_in_place(&mut recovered[12..packet.len()], &packet[12..]);
     }
     let length = usize::from(u16::from_be_bytes([recovered[2], recovered[3]])) + 12;
     ensure!(

@@ -144,7 +144,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T, JoinError> {
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
-    tokio::task::spawn_blocking(move || work(stop)).await
+    crate::spawn_blocking_erased(move || work(stop)).await
 }
 
 /// Recheck policy while awaiting cancellable admission, using the owning

@@ -4,11 +4,30 @@ use crate::ui::chrome::TitleBarAlert;
 
 impl DeviceCenterApp {
     pub(super) fn controlled_caption(&self) -> Option<TitleBarAlert> {
-        caption(
-            &self.host.as_ref()?.status(),
-            self.devices.as_ref(),
-            self.catalog.as_ref(),
-        )
+        if let Some(alert) = self
+            .host
+            .as_ref()
+            .and_then(|host| caption(&host.status(), self.devices.as_ref(), self.catalog.as_ref()))
+        {
+            return Some(alert);
+        }
+        let supervised = crate::mcp::input_guard::active_supervised_devices();
+        let first = supervised.first()?;
+        let state = match (first.is_assistance, first.paused_by_user) {
+            (true, true) => "MCP 远程协助已暂停（用户接管中）",
+            (true, false) => "MCP 远程协助中",
+            (false, true) => "MCP 已暂停（用户接管中）",
+            (false, false) => "MCP 正在控制",
+        };
+        let suffix = if supervised.len() > 1 {
+            format!(" 等 {} 台设备", supervised.len())
+        } else {
+            String::new()
+        };
+        Some(TitleBarAlert {
+            source: format!("{state} · {}{suffix}", first.alias),
+            duration: duration(first.started_at.elapsed().as_secs()),
+        })
     }
 }
 
@@ -87,8 +106,14 @@ pub(super) fn caption(
     } else {
         "自有设备"
     };
+    let mcp_suffix = status
+        .mcp_activity
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" · AI {s}"))
+        .unwrap_or_default();
     Some(TitleBarAlert {
-        source: format!("{kind} · {name}{privacy_suffix}"),
+        source: format!("{kind} · {name}{mcp_suffix}{privacy_suffix}"),
         duration: if connection.observation_lost {
             format!("上次已连接 {}", duration(seconds))
         } else {

@@ -4,10 +4,6 @@ use crate::{account::auth::NativeIdentity, features::host, session::presence::Pr
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-fn default_remote_terminal() -> bool {
-    true
-}
-
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
     Resume,
@@ -57,8 +53,12 @@ pub(crate) enum Request {
         clipboard: host::clipboard::Settings,
         file_transfer: bool,
         port_mapping: bool,
-        #[serde(default = "default_remote_terminal")]
+        #[serde(default)]
         remote_terminal: bool,
+        #[serde(default)]
+        remote_terminal_admin: bool,
+        #[serde(default)]
+        block_remote_self_control: bool,
         remote_power: bool,
         wol: bool,
     },
@@ -68,6 +68,13 @@ pub(crate) enum Request {
     },
     DisablePrivacyAndLock {
         account: String,
+    },
+    AssistTempPermissions {
+        account: String,
+        #[serde(default)]
+        exec: Option<bool>,
+        #[serde(default)]
+        files: Option<bool>,
     },
     Retry {
         account: String,
@@ -104,8 +111,12 @@ pub(crate) struct Snapshot {
     pub file_transfer: bool,
     #[serde(default)]
     pub port_mapping: bool,
-    #[serde(default = "default_remote_terminal")]
+    #[serde(default)]
     pub remote_terminal: bool,
+    #[serde(default)]
+    pub remote_terminal_admin: bool,
+    #[serde(default)]
+    pub block_remote_self_control: bool,
     #[serde(default)]
     pub remote_power: bool,
     #[serde(default)]

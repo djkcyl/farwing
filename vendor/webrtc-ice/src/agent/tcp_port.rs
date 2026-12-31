@@ -115,14 +115,18 @@ impl TcpPort {
     }
 
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        self.spawn_erased(util::box_fut(future));
+    }
+
+    fn spawn_erased(&self, future: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>) {
         let _registry = self.registry.lock().expect("TCP registry poisoned");
         if self.stop.is_cancelled() {
             return;
         }
         let stop = self.stop.clone();
-        self.tasks.spawn(async move {
+        self.tasks.spawn(util::box_fut(async move {
             tokio::select! { biased; _ = stop.cancelled() => {}, _ = future => {} }
-        });
+        }));
     }
 
     pub(super) fn start(&self, logical: &Arc<LocalPort>) {

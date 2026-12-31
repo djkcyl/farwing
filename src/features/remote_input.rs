@@ -1374,7 +1374,6 @@ impl RemoteInput {
 
     /// Queue a native `gv_pb::TouchEvent` (`1=DOWN, 2=MOVE, 3=UP, 4=CANCEL`) on CONTROL.
     /// Returns `true` if the event was accepted and queued for transmission.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn touch_frame(&self, owner: u64, kind: u8, points: Vec<TouchPoint>) -> bool {
         if !(1..=4).contains(&kind) || (kind != 4 && points.is_empty()) || points.len() > 10 {
             return false;

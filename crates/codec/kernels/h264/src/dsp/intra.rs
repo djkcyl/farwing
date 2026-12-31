@@ -39,6 +39,23 @@ impl Edges {
         }
         Ok(result)
     }
+    #[inline]
+    pub(crate) fn from_filled(
+        top: [u8; 32],
+        left: [u8; 16],
+        corner: Option<u8>,
+        has_top: bool,
+        has_left: bool,
+    ) -> Self {
+        Self {
+            top,
+            left,
+            corner: corner.unwrap_or(128),
+            has_top,
+            has_left,
+            has_corner: corner.is_some(),
+        }
+    }
     fn t(&self, i: i32) -> i32 {
         if i < 0 {
             self.corner as i32

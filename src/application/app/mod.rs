@@ -69,6 +69,9 @@ pub fn run(options: GuiOptions) -> Result<()> {
     }
     #[cfg(windows)]
     let _user_backend = crate::platform::windows::host_service::user_backend::Server::start()?;
+    // Start decompressing bundled fonts + reading system CJK font (~20 MB) in
+    // parallel with display probing, shortcuts, tray check, and graphics init.
+    crate::ui::fonts::prewarm();
     #[cfg(windows)]
     let _migration = crate::platform::windows::components::migration::UserRecovery::start();
     // 接管过 `uuremote://` 的话，把注册的命令改回当前这份程序（更新或换目录之后
@@ -250,6 +253,7 @@ struct DeviceCenterApp {
     host: Option<crate::features::host::Handle>,
     notifications: notifications::Center,
     status: StatusMessage,
+    mcp_settings: crate::mcp::policy::LocalMcpSettings,
     refreshed_at: Option<Instant>,
     refresh_pending: bool,
     viewers: viewing::Registry,
@@ -314,6 +318,7 @@ impl DeviceCenterApp {
                 || StatusMessage::info("正在读取设备并建立本机在线状态"),
                 StatusMessage::warning,
             ),
+            mcp_settings: crate::mcp::policy::load_local_settings(),
             refreshed_at: None,
             refresh_pending: true,
             exit_requested: false,
@@ -1080,6 +1085,41 @@ impl DeviceCenterApp {
         }
     }
 
+    fn open_or_focus_mcp_viewer(&mut self, device_id: &str) {
+        if let Some(session) = self.viewer_for_device(device_id) {
+            if !session.closing {
+                session.handle.focus();
+            }
+            return;
+        }
+        let alias = self
+            .devices
+            .as_ref()
+            .and_then(|list| {
+                list.my_binded_devices
+                    .iter()
+                    .find(|d| d.device_id == device_id)
+                    .map(|d| display_alias(d).to_owned())
+            })
+            .or_else(|| {
+                crate::mcp::input_guard::active_supervised_devices()
+                    .into_iter()
+                    .find(|s| s.device_id == device_id)
+                    .map(|s| s.alias)
+            })
+            .unwrap_or_else(|| device_id.to_owned());
+        self.spawn_viewer_with_takeover(alias, Some(device_id.to_owned()), None, None, false);
+    }
+
+    fn tick_mcp_requests(&mut self) {
+        for device_id in crate::mcp::input_guard::take_gui_close_viewer_requests() {
+            self.stop_device_viewers(&device_id);
+        }
+        for device_id in crate::mcp::input_guard::take_gui_show_viewer_requests() {
+            self.open_or_focus_mcp_viewer(&device_id);
+        }
+    }
+
     fn start_viewer(&mut self) {
         self.start_viewer_mode(false);
     }
@@ -1310,6 +1350,7 @@ impl crate::ui::App for DeviceCenterApp {
         self.tick_assist_link();
         self.tick_notifications();
         self.tick_power();
+        self.tick_mcp_requests();
         self.draw_center(ui);
         self.draw_dialogs(&ctx);
         #[cfg(windows)]

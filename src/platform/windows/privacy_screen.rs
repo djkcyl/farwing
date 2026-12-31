@@ -216,16 +216,14 @@ pub(crate) struct ScreensaverBitmaps {
 
 /// Decodes PNG/JPEG/BMP/TIFF bytes into top-down 32bpp BGRA for fast Win32 GDI blitting.
 pub(crate) fn decode_screensaver_image(bytes: &[u8]) -> Result<DecodedImage> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .context("无法识别屏保图片格式")?;
-    let (w, h) = reader.into_dimensions().context("无法读取屏保图片尺寸")?;
-    ensure!(
-        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_DECODED_IMAGE_PIXELS,
-        "屏保图片尺寸超限 ({w}x{h})"
-    );
-    let dyn_img = image::load_from_memory(bytes).context("屏保图片解码失败")?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = crate::platform::image_codec::decode_rgba(
+        bytes,
+        u32::MAX,
+        u32::MAX,
+        MAX_DECODED_IMAGE_PIXELS,
+        None,
+    )
+    .context("屏保图片解码失败")?;
     let (width, height) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
     for px in bgra.chunks_exact_mut(4) {

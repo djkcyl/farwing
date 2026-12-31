@@ -30,6 +30,7 @@ pub const DATA_CHANNEL_LABELS: [&str; 5] = [
 pub(super) struct DataChannels {
     pub(super) port_mapping: Arc<crate::features::port_mapping::Transport>,
     pub(super) terminal: Arc<crate::features::terminal::Transport>,
+    pub(super) mcp_ext: Arc<crate::mcp::peer_ext::Controller>,
     pub(super) _local_channels: Arc<Vec<Arc<RTCDataChannel>>>,
     pub(super) incoming_channels: Arc<std::sync::Mutex<Vec<Arc<RTCDataChannel>>>>,
     pub(super) performance: PerformanceMonitor,
@@ -53,6 +54,7 @@ impl DataChannels {
             StreamControlHandle::new(profile, performance.clone());
         let port_mapping = Arc::new(crate::features::port_mapping::Transport::default());
         let terminal = Arc::new(crate::features::terminal::Transport::default());
+        let mcp_ext = Arc::new(crate::mcp::peer_ext::Controller::default());
         for channel in &local_channels {
             if channel.label() == crate::diagnostics::remote::CHANNEL {
                 // Local channels start with id == 0 before SCTP assigns stream IDs.
@@ -60,24 +62,29 @@ impl DataChannels {
                 // is never poisoned as Rejected during pre-open mixed-KCP buffering.
                 stream_control.diagnostics().bind(channel);
                 terminal.bind(channel);
+                mcp_ext.bind(channel);
                 let binary = Arc::clone(channel);
                 let term_low = Arc::clone(&terminal);
-                workers.spawn(async move {
+                let mcp_low = Arc::clone(&mcp_ext);
+                workers.spawn(crate::box_fut(async move {
                     binary
                         .set_buffered_amount_low_threshold(4 * 1024 * 1024)
                         .await;
                     binary
                         .on_buffered_amount_low(Box::new(move || {
                             term_low.wake();
+                            mcp_low.wake();
                             Box::pin(async {})
                         }))
                         .await;
-                });
+                }));
                 let weak_channel = Arc::downgrade(channel);
                 let kcp = uu_kcp.clone();
                 let term_open = Arc::clone(&terminal);
+                let mcp_open = Arc::clone(&mcp_ext);
                 channel.on_open(Box::new(move || {
                     term_open.wake();
+                    mcp_open.wake();
                     if let Some(ch) = weak_channel.upgrade() {
                         kcp.bind_stream(ch.id(), false);
                     }
@@ -85,9 +92,12 @@ impl DataChannels {
                 }));
                 let diag_msg = stream_control.diagnostics().clone();
                 let term_msg = Arc::clone(&terminal);
+                let mcp_msg = Arc::clone(&mcp_ext);
                 channel.on_message(Box::new(move |message| {
                     if crate::diagnostics::remote::is_packet(&message.data) {
                         diag_msg.receive(&message.data);
+                    } else if crate::mcp::peer_ext::is_packet(&message.data) {
+                        mcp_msg.receive(&message.data);
                     } else {
                         term_msg.receive(&message.data);
                     }
@@ -95,9 +105,11 @@ impl DataChannels {
                 }));
                 let diag_close = stream_control.diagnostics().clone();
                 let term_close = Arc::clone(&terminal);
+                let mcp_close = Arc::clone(&mcp_ext);
                 channel.on_close(Box::new(move || {
                     diag_close.close();
                     term_close.close();
+                    mcp_close.close();
                     Box::pin(async {})
                 }));
                 continue;
@@ -109,7 +121,7 @@ impl DataChannels {
                 let binary = Arc::clone(channel);
                 let mapping = Arc::clone(&port_mapping);
                 let files = Arc::clone(stream_control.file_transfer());
-                workers.spawn(async move {
+                workers.spawn(crate::box_fut(async move {
                     binary
                         .set_buffered_amount_low_threshold(4 * 1024 * 1024)
                         .await;
@@ -120,7 +132,7 @@ impl DataChannels {
                             Box::pin(async {})
                         }))
                         .await;
-                });
+                }));
             }
             Self::install_handlers(
                 channel,
@@ -145,9 +157,9 @@ impl DataChannels {
             .clone();
         let clipboard = stream_control.clipboard().clone();
         let clipboard_channel = text_channel.clone();
-        workers.spawn(async move {
+        workers.spawn(crate::box_fut(async move {
             clipboard.run_sender(clipboard_channel).await;
-        });
+        }));
         workers.spawn(send_remote_input(
             control_channel.clone(),
             uu_kcp.clone(),
@@ -166,6 +178,7 @@ impl DataChannels {
             _local_channels: Arc::new(local_channels),
             port_mapping,
             terminal,
+            mcp_ext,
             incoming_channels: Arc::new(std::sync::Mutex::new(Vec::new())),
             performance,
             streamer_sender_started,

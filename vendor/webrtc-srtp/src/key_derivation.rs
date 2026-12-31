@@ -1,7 +1,5 @@
-use aes::cipher::BlockEncrypt;
-use aes::Aes256;
-use aes::{cipher::generic_array::GenericArray, Aes128};
-use aes_gcm::KeyInit;
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::{cipher::generic_array::GenericArray, Aes128, Aes256};
 
 use crate::error::{Error, Result};
 

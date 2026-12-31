@@ -84,7 +84,7 @@ pub(super) async fn run_viewer_window(
     // listens for SIGTERM the default action is gone for the whole process,
     // so a viewer hosted in the GUI must not, or the GUI would outlive it.
     let terminate = owns_presence;
-    let owner_task = tokio::spawn(async move {
+    let owner_task = crate::spawn_boxed(async move {
         tokio::select! {
             biased;
             _ = owner_cancel.cancelled() => {let _=close_sender.send(ViewerWindowEvent::Close);},
@@ -130,7 +130,7 @@ pub(super) async fn run_viewer_window(
     });
     let task_cancel = cancel.clone();
     let terminal_sender = viewer_sender.clone();
-    let connection_task = tokio::spawn(async move {
+    let connection_task = crate::spawn_boxed(async move {
         let mut reporter = reporter;
         let result = run_viewer_connection_owner(
             task_alias,
@@ -256,7 +256,7 @@ pub(super) async fn run_viewer_connection_owner(
             let stop = presence_stop.clone();
             let cancel = cancel.clone();
             let sender = viewer_sender.clone();
-            presence_task = Some(tokio::spawn(async move {
+            presence_task = Some(crate::spawn_boxed(async move {
                 let ended = client.ended();
                 let presence = crate::session::presence::ActivePresence::start(client);
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -292,7 +292,14 @@ pub(super) async fn run_viewer_connection_owner(
             target.send_replace(Some(windows::ViewerTarget {
                 device_id: resolved.target_device_id.clone(), alias: resolved.summary.alias.clone(),
             }));
+            let _mcp_viewer_close_guard = crate::mcp::input_guard::register_gui_viewer_cancel(
+                &resolved.target_device_id,
+                cancel.clone(),
+            );
             let update_attempt = resolved.refresh_after_upgrade;
+            // Seamlessly hand off any MCP headless video lease before claiming
+            // the viewing slot on the shared session (zero reconnect, zero kick).
+            crate::mcp::engine::yield_mcp_video_for_gui(&resolved.target_device_id).await;
             let mut controller = match resolved.connect(Some(reporter), cancel, &mut retries).await {
                 Ok(controller) => controller,
                 Err(error) if !cancel.is_cancelled() && retry_session_failure(&error) && retries < 5 => {
@@ -326,7 +333,7 @@ pub(super) async fn run_viewer_connection_owner(
             let startup = if audio_only {
                 cancellable(cancel, await_media_startup(controller.forwarder.session.end_waiter(), controller.start_listening())).await.map(|_| None)
             } else {
-                present_video(&mut controller, &resolved.summary.alias, display, reporter, cancel, &viewer_sender, &switcher).await.map(Some)
+                present_video(&mut controller, &resolved.summary.alias, Some(resolved.target_device_id.clone()), display, reporter, cancel, &viewer_sender, &switcher).await.map(Some)
             };
             let mut close=match startup {
                 Ok(close)=>close,
@@ -427,7 +434,7 @@ pub(super) async fn run_viewer_connection_owner(
                             match started {
                                 Err(error) => Err(error),
                                 Ok(()) => {
-                                    present_video(&mut controller, &resolved.summary.alias, mode_display, reporter, cancel, &viewer_sender, &switcher).await.map(|ready| { close = Some(ready); })
+                                    present_video(&mut controller, &resolved.summary.alias, Some(resolved.target_device_id.clone()), mode_display, reporter, cancel, &viewer_sender, &switcher).await.map(|ready| { close = Some(ready); })
                                 }
                             }
                         };
@@ -683,6 +690,7 @@ async fn update_reconnect_display(
 async fn present_video(
     controller: &mut ControllerConnection,
     alias: &str,
+    target_device_id: Option<String>,
     display: ViewerDisplayHandle,
     reporter: &ConnectionProgressReporter,
     cancel: &CancellationToken,
@@ -694,7 +702,12 @@ async fn present_video(
         cancel,
         await_media_startup(
             session.ended(),
-            controller.start_native_viewer_with_progress(alias, Some(reporter), display),
+            controller.start_native_viewer_with_progress(
+                alias,
+                target_device_id,
+                Some(reporter),
+                display,
+            ),
         ),
     )
     .await?;

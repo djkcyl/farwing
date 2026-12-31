@@ -288,7 +288,7 @@ impl TurnStreamConn {
         let task_stop = stopped.clone();
         let task_error = write_error.clone();
         let task_socket = shutdown_socket.clone();
-        let writer_task = tokio::spawn(async move {
+        let writer_task = util::spawn_boxed(async move {
             let waker = Waker::from(task_wake.clone());
             loop {
                 tokio::select! {

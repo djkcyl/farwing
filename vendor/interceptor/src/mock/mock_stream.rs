@@ -89,7 +89,7 @@ impl MockStream {
         let rtcp_reader = interceptor
             .bind_rtcp_reader(Arc::clone(&stream.internal) as Arc<dyn RTCPReader + Send + Sync>)
             .await;
-        tokio::spawn(async move {
+        util::spawn_boxed(async move {
             let mut buf = vec![0u8; 1500];
             let a = Attributes::new();
             loop {
@@ -111,7 +111,7 @@ impl MockStream {
                 Arc::clone(&stream.internal) as Arc<dyn RTPReader + Send + Sync>,
             )
             .await;
-        tokio::spawn(async move {
+        util::spawn_boxed(async move {
             let mut buf = vec![0u8; 1500];
             let a = Attributes::new();
             loop {

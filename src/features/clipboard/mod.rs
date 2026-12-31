@@ -287,7 +287,7 @@ impl Clipboard {
             "拖放文件会话不可用"
         );
         let source = self.0.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
+        let prepared = crate::spawn_blocking_erased(move || {
             native::prepare_files(paths, || source.valid(epoch))
         })
         .await??;

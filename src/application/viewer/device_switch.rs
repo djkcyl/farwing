@@ -131,7 +131,7 @@ impl DeviceSwitcher {
         }
         let this = self.clone();
         let ctx = ctx.clone();
-        self.runtime.spawn(async move {
+        self.runtime.spawn(crate::box_fut(async move {
             let result = tokio::select! {
                 _ = this.cancel.cancelled() => return,
                 result = tokio::time::timeout(std::time::Duration::from_secs(15), this.client.list_devices()) => result,
@@ -156,7 +156,7 @@ impl DeviceSwitcher {
                 Err(_) => state.error = Some("获取设备超时，请重试".into()),
             }
             ctx.request_repaint();
-        });
+        }));
     }
 
     pub(super) fn menu(&self, response: &egui::Response, window: WindowId) {

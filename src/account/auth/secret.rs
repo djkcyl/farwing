@@ -1,6 +1,6 @@
 //! Shared account records in portable and explicitly installed modes.
+use crate::platform::credentials::{Entry, Error};
 use crate::platform::host_service::vault;
-use keyring::{Entry, Error};
 
 pub(crate) struct SecretEntry {
     /// The user's keyring record. The Linux login-screen service has no
@@ -20,7 +20,9 @@ impl SecretEntry {
         })
     }
     fn local(&self) -> Result<&Entry, Error> {
-        self.local.as_ref().ok_or(Error::NoDefaultStore)
+        self.local
+            .as_ref()
+            .ok_or_else(|| failure(anyhow::anyhow!("no local credential store")))
     }
     pub fn get_secret(&self) -> Result<Vec<u8>, Error> {
         if vault::applies().map_err(failure)? {

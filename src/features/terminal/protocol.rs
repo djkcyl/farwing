@@ -167,6 +167,8 @@ pub(crate) struct NativeSessionMeta {
     pub shell_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub elevated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +178,12 @@ pub(crate) enum NativeMessage {
         version: u32,
         #[serde(default)]
         shells: Vec<ShellOption>,
+        #[serde(default)]
+        elevation_allowed: bool,
+        #[serde(default)]
+        elevation_available: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elevation_reason: Option<String>,
     },
     SessionsMeta {
         #[serde(default)]
@@ -213,6 +221,12 @@ pub(crate) struct OpenPayload {
     pub shell: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub elevated: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -461,6 +461,10 @@ impl crate::ui::App for Maintenance {
                                     "同时卸载 OpenUUYC 虚拟声卡",
                                 );
                                 ui.checkbox(
+                                    &mut self.removal.remove_virtual_camera,
+                                    "同时卸载 OpenUUYC 虚拟摄像头",
+                                );
+                                ui.checkbox(
                                     &mut self.removal.remove_data,
                                     "同时删除本机 OpenUUYC 数据",
                                 );

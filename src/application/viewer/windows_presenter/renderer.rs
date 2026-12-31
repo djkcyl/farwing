@@ -2,17 +2,18 @@
 use super::plugin_video;
 use super::shader::{OFFICIAL_SHARED_TEXTURE_CACHE_SIZE, VideoShaderRenderer, VideoTextureView};
 use super::swapchain::{
-    create_swap_chain, fit_rect, is_device_lost, swap_chain_output_size, validate_visible_geometry,
+    create_swap_chain, is_device_lost, swap_chain_output_size, validate_visible_geometry,
 };
 use crate::application::viewer::{DecodedVideoFrame, mutex_lock};
 use crate::media::decoder::RenderSurface;
 use crate::media::video_color::RenderColor;
 use crate::platform::graphics::create_backbuffer;
+use crate::platform::output::pipeline::OutputPipeline;
 use crate::ui::gfx::nonzero_size;
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -33,6 +34,7 @@ pub(super) struct D3D11Presenter {
     pub(super) output_monitor: isize,
     pub(super) output_monitor_hdr: bool,
     pub(super) output_hdr_checked: Option<Instant>,
+    pub(super) hdr_probe: HdrMonitorProbe,
     pub(super) captures: plugin_video::Captures,
     pub(super) plugin_state: Option<Arc<crate::plugins::ChainShared>>,
     pub(super) effects: Option<plugin_video::Engine>,
@@ -131,6 +133,94 @@ impl DisplayAudit {
     }
 }
 
+/// Lazily-started background worker that runs periodic `display_hdr::monitor_is_hdr`
+/// DXGI factory enumerations off the video render thread so 1 Hz HDR polling
+/// never stalls frame presentation.
+#[derive(Default)]
+pub(super) struct HdrMonitorProbe {
+    state: Option<Arc<(Mutex<HdrProbeState>, Condvar)>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct HdrProbeState {
+    pending: Option<isize>,
+    latest: Option<(isize, bool)>,
+    stop: bool,
+}
+
+impl HdrMonitorProbe {
+    pub(super) fn poll_latest(&self, monitor: isize) -> Option<bool> {
+        let state = self.state.as_ref()?;
+        let mut guard = mutex_lock(&state.0);
+        if let Some((m, enabled)) = guard.latest
+            && m == monitor
+        {
+            guard.latest = None;
+            return Some(enabled);
+        }
+        None
+    }
+
+    pub(super) fn request(&mut self, monitor: isize) {
+        if self.state.is_none() {
+            let shared = Arc::new((Mutex::new(HdrProbeState::default()), Condvar::new()));
+            let worker_state = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name("HDR Monitor Probe".into())
+                .spawn(move || {
+                    loop {
+                        let target = {
+                            let mut guard = mutex_lock(&worker_state.0);
+                            while guard.pending.is_none() && !guard.stop {
+                                guard = worker_state
+                                    .1
+                                    .wait(guard)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            if guard.stop {
+                                break;
+                            }
+                            guard.pending.take()
+                        };
+                        if let Some(m) = target {
+                            let enabled = crate::platform::display_hdr::monitor_is_hdr(m);
+                            let mut guard = mutex_lock(&worker_state.0);
+                            guard.latest = Some((m, enabled));
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    self.state = Some(shared);
+                    self.worker = Some(handle);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "failed to spawn background HDR monitor probe");
+                    return;
+                }
+            }
+        }
+        if let Some(state) = &self.state {
+            let mut guard = mutex_lock(&state.0);
+            guard.pending = Some(monitor);
+            state.1.notify_one();
+        }
+    }
+}
+
+impl Drop for HdrMonitorProbe {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            let mut guard = mutex_lock(&state.0);
+            guard.stop = true;
+            state.1.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub(super) struct CpuUploadTexture {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -225,7 +315,7 @@ impl D3D11Presenter {
         } else {
             HANDLE::default()
         };
-        let video_renderer = match VideoShaderRenderer::new(&device) {
+        let mut video_renderer = match VideoShaderRenderer::new(&device) {
             Ok(renderer) => renderer,
             Err(error) => {
                 if !frame_latency_waitable.is_invalid() && !frame_latency_waitable.0.is_null() {
@@ -236,6 +326,7 @@ impl D3D11Presenter {
                 return Err(error);
             }
         };
+        video_renderer.set_fill_output(true);
         Ok(Self {
             hwnd,
             hdr_output: false,
@@ -244,6 +335,7 @@ impl D3D11Presenter {
             output_monitor: 0,
             output_monitor_hdr: false,
             output_hdr_checked: None,
+            hdr_probe: HdrMonitorProbe::default(),
             device,
             adapter,
             context,
@@ -324,21 +416,19 @@ impl D3D11Presenter {
         Ok(std::mem::take(&mut self.ready_wait))
     }
 
-    fn needs_letterbox_clear(&self, width: u32, height: u32, rotation: u16) -> bool {
-        let (display_w, display_h) = if rotation == 90 || rotation == 270 {
+    pub(super) fn backbuffer_size(
+        width: u32,
+        height: u32,
+        rotation: u16,
+        display_aspect: Option<(u32, u32)>,
+    ) -> PhysicalSize<u32> {
+        let rotated = if rotation == 90 || rotation == 270 {
             (height, width)
         } else {
             (width, height)
         };
-        let (display_w, display_h) = self
-            .video_renderer
-            .display_aspect()
-            .unwrap_or((display_w, display_h));
-        let rect = fit_rect(display_w, display_h, self.size.width, self.size.height);
-        rect.left != 0
-            || rect.top != 0
-            || rect.right != self.size.width as i32
-            || rect.bottom != self.size.height as i32
+        let (w, h) = crate::media::geometry::DisplayAspect::stretched_size(rotated, display_aspect);
+        PhysicalSize::new(w.max(1), h.max(1))
     }
 
     pub(super) fn reset_video_resources(&mut self) {
@@ -359,6 +449,7 @@ impl D3D11Presenter {
         height: u32,
         rotation: u16,
         color: RenderColor,
+        output: &mut OutputPipeline,
     ) -> Result<()> {
         let (coded_width, coded_height) = surface.coded_size();
         let (visible_x, visible_y) = surface.visible_origin();
@@ -372,8 +463,17 @@ impl D3D11Presenter {
         )
         .with_context(|| format!("decoded D3D11 texture format is {:?}", surface.format()))?;
         // Match official 4.51 D3d11VideoRenderer (`sub_180C75860`): prepare output
-        // color / swapchain BEFORE acquiring the decoder's keyed mutex so 1Hz HDR
-        // queries and ResizeBuffers/Flush never stall the decoder thread.
+        // size / color / swapchain BEFORE acquiring the decoder's keyed mutex so
+        // 1Hz HDR queries and ResizeBuffers/Flush never stall the decoder thread.
+        if self.effects.is_none() {
+            let target_size = Self::backbuffer_size(
+                width,
+                height,
+                rotation,
+                self.video_renderer.display_aspect(),
+            );
+            self.resize(target_size)?;
+        }
         self.ensure_output_color(color.hdr_peak_nits.is_some())?;
         let (texture, array_slice) = self.acquire_surface_texture(surface)?;
         let result = self.draw_texture(
@@ -390,6 +490,7 @@ impl D3D11Presenter {
                 height,
                 rotation,
             },
+            output,
         );
         if result.is_err() {
             self.release_active_input_sync();
@@ -475,6 +576,7 @@ impl D3D11Presenter {
         width: u32,
         height: u32,
         rotation: u16,
+        output: &mut OutputPipeline,
     ) -> Result<()> {
         let expected = usize::try_from(width)
             .ok()
@@ -563,13 +665,145 @@ impl D3D11Presenter {
                 height,
                 rotation,
             },
+            output,
         )
+    }
+
+    /// Background output-only path used when the viewer window is hidden/minimized
+    /// while Spout2, NDI, or Virtual Camera sharing is active. Avoids touching the
+    /// hidden DXGI swap chain while keeping external outputs fed at full frame rate.
+    pub(super) fn publish_output_only(
+        &mut self,
+        frame: &DecodedVideoFrame,
+        output: &mut OutputPipeline,
+    ) -> Result<()> {
+        let aspect = self.video_renderer.display_aspect();
+        let fps = self.nominal_fps;
+        match &frame.surface {
+            RenderSurface::D3D11(surface) => {
+                let (coded_width, coded_height) = surface.coded_size();
+                let (visible_x, visible_y) = surface.visible_origin();
+                validate_visible_geometry(
+                    visible_x,
+                    visible_y,
+                    frame.width,
+                    frame.height,
+                    coded_width,
+                    coded_height,
+                )?;
+                let (texture, array_slice) = self.acquire_surface_texture(surface)?;
+                let view = VideoTextureView {
+                    array_slice,
+                    color: frame.color,
+                    input_format: surface.format(),
+                    visible_x,
+                    visible_y,
+                    coded_width,
+                    coded_height,
+                    width: frame.width,
+                    height: frame.height,
+                    rotation: frame.rotation,
+                };
+                output.submit(&self.device, &self.context, &texture, view, aspect, fps);
+                self.release_active_input_sync();
+                Ok(())
+            }
+            RenderSurface::CpuRgba8(pixels) => {
+                let expected = usize::try_from(frame.width)
+                    .ok()
+                    .and_then(|w| {
+                        usize::try_from(frame.height)
+                            .ok()
+                            .and_then(|h| w.checked_mul(h))
+                    })
+                    .context("CPU decoded dimensions overflow")?;
+                if pixels.len() < expected {
+                    bail!("CPU decoded surface is shorter than its dimensions");
+                }
+                let recreate = self.cpu_upload.as_ref().is_none_or(|upload| {
+                    upload.width != frame.width || upload.height != frame.height
+                });
+                if recreate {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: frame.width,
+                        Height: frame.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DYNAMIC,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                        ..Default::default()
+                    };
+                    let mut texture = None;
+                    unsafe {
+                        self.device
+                            .CreateTexture2D(&desc, None, Some(&raw mut texture))
+                    }
+                    .context("create D3D11 CPU fallback upload texture")?;
+                    self.cpu_upload = Some(CpuUploadTexture {
+                        width: frame.width,
+                        height: frame.height,
+                        texture: texture.context("D3D11 did not return a CPU upload texture")?,
+                    });
+                }
+                let upload = self
+                    .cpu_upload
+                    .as_ref()
+                    .context("CPU upload texture was not initialized")?;
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    self.context.Map(
+                        &upload.texture,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&raw mut mapped),
+                    )
+                }
+                .context("map D3D11 CPU fallback upload texture")?;
+                let source =
+                    bytemuck::cast_slice::<crate::media::decoder::Rgba8, u8>(&pixels[..expected]);
+                let source_pitch = frame.width as usize * 4;
+                let destination_pitch = mapped.RowPitch as usize;
+                for row in 0..frame.height as usize {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            source.as_ptr().add(row * source_pitch),
+                            (mapped.pData as *mut u8).add(row * destination_pitch),
+                            source_pitch,
+                        );
+                    }
+                }
+                unsafe { self.context.Unmap(&upload.texture, 0) };
+                let texture = upload.texture.clone();
+                let view = VideoTextureView {
+                    array_slice: 0,
+                    color: RenderColor::default(),
+                    input_format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    visible_x: 0,
+                    visible_y: 0,
+                    coded_width: frame.width,
+                    coded_height: frame.height,
+                    width: frame.width,
+                    height: frame.height,
+                    rotation: frame.rotation,
+                };
+                output.submit(&self.device, &self.context, &texture, view, aspect, fps);
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn draw_texture(
         &mut self,
         texture: &ID3D11Texture2D,
         view: VideoTextureView,
+        output: &mut OutputPipeline,
     ) -> Result<()> {
         let hdr = view.color.hdr_peak_nits.is_some();
         if self.input_hdr != hdr {
@@ -581,7 +815,12 @@ impl D3D11Presenter {
             self.captures = plugin_video::Captures::default();
             self.input_hdr = hdr;
         }
-        let state = self.plugin_state.clone();
+        let has_plugins = self.plugin_state.is_some();
+        let state = if has_plugins {
+            self.plugin_state.clone()
+        } else {
+            None
+        };
         if let Some(state) = &state
             && state.revision.load(Ordering::Acquire) != self.effect_revision
         {
@@ -621,10 +860,11 @@ impl D3D11Presenter {
                 }
             }
         }
-        let taps = state
-            .as_ref()
-            .and_then(|s| {
-                s.taps.try_lock().ok().map(|t| {
+        let taps = if let Some(s) = state.as_ref() {
+            s.taps
+                .try_lock()
+                .ok()
+                .map(|t| {
                     if t.is_empty() {
                         return Vec::new();
                     }
@@ -637,9 +877,11 @@ impl D3D11Presenter {
                         .cloned()
                         .collect::<Vec<_>>()
                 })
-            })
-            .unwrap_or_default();
-        if self.analysis_new {
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if self.analysis_new && (!taps.is_empty() || !self.captures.is_empty()) {
             self.captures.feed(
                 0,
                 &self.device,
@@ -648,6 +890,19 @@ impl D3D11Presenter {
                 view,
                 &taps,
                 self.analysis_at,
+            );
+        }
+        if self.analysis_new
+            && output.any_active()
+            && (self.effects.is_none() || !output.include_effects())
+        {
+            output.submit(
+                &self.device,
+                &self.context,
+                texture,
+                view,
+                self.video_renderer.display_aspect(),
+                self.nominal_fps,
             );
         }
         if let Some(engine) = self.effects.as_mut() {
@@ -672,11 +927,17 @@ impl D3D11Presenter {
                 self.effects = None;
                 self.video_renderer.reset_input_cache();
             } else {
-                return self.draw_effect_output(view.color, !self.analysis_new);
+                return self.draw_effect_output(view.color, !self.analysis_new, output);
             }
         }
-        let needs_clear = self.needs_letterbox_clear(view.width, view.height, view.rotation);
-        self.submission_wait = self.begin_frame_with_clear(needs_clear)?;
+        let target_size = Self::backbuffer_size(
+            view.width,
+            view.height,
+            view.rotation,
+            self.video_renderer.display_aspect(),
+        );
+        self.resize(target_size)?;
+        self.submission_wait = self.begin_frame_with_clear(false)?;
         self.video_renderer.draw(
             &self.device,
             &self.context,
@@ -691,7 +952,12 @@ impl D3D11Presenter {
         self.effect_output = self.effect_input;
         Ok(())
     }
-    pub(super) fn draw_effect_output(&mut self, color: RenderColor, redraw: bool) -> Result<()> {
+    pub(super) fn draw_effect_output(
+        &mut self,
+        color: RenderColor,
+        redraw: bool,
+        output: &mut OutputPipeline,
+    ) -> Result<()> {
         let Some(engine) = self.effects.as_mut() else {
             return Ok(());
         };
@@ -706,13 +972,28 @@ impl D3D11Presenter {
         let fresh = due.is_some();
         let picture = due.or_else(|| if redraw { engine.last() } else { None });
         if let Some(picture) = picture {
+            // The effect engine already consumed the source frame; release the
+            // decoder mutex before any swap-chain ResizeBuffers.
+            self.release_active_input_sync();
             let effect_view = plugin_video::view(&picture.target, color);
-            let needs_clear = self.needs_letterbox_clear(
+            if fresh && output.any_active() && output.include_effects() {
+                output.submit(
+                    &self.device,
+                    &self.context,
+                    &picture.target.texture,
+                    effect_view,
+                    self.video_renderer.display_aspect(),
+                    self.nominal_fps,
+                );
+            }
+            let target_size = Self::backbuffer_size(
                 effect_view.width,
                 effect_view.height,
                 effect_view.rotation,
+                self.video_renderer.display_aspect(),
             );
-            self.submission_wait = self.begin_frame_with_clear(needs_clear)?;
+            self.resize(target_size)?;
+            self.submission_wait = self.begin_frame_with_clear(false)?;
             self.video_renderer.draw(
                 &self.device,
                 &self.context,
@@ -837,13 +1118,9 @@ impl D3D11Presenter {
         if hdr_source {
             let monitor =
                 unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
-            if monitor != self.output_monitor
-                || self
-                    .output_hdr_checked
-                    .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1))
-            {
-                // Capability polling is independent of decoding; also refresh
-                // immediately when the window moves to a different monitor.
+            if monitor != self.output_monitor || self.output_hdr_checked.is_none() {
+                // First HDR check or monitor switch queries synchronously so the
+                // very first frame on that display selects the right color space.
                 let enabled = crate::platform::display_hdr::monitor_is_hdr(monitor);
                 if monitor != self.output_monitor || enabled != self.output_monitor_hdr {
                     self.hdr_output_unavailable = false;
@@ -851,6 +1128,22 @@ impl D3D11Presenter {
                 self.output_monitor = monitor;
                 self.output_monitor_hdr = enabled;
                 self.output_hdr_checked = Some(Instant::now());
+            } else {
+                if let Some(enabled) = self.hdr_probe.poll_latest(monitor) {
+                    if enabled != self.output_monitor_hdr {
+                        self.hdr_output_unavailable = false;
+                        self.output_monitor_hdr = enabled;
+                    }
+                }
+                if self
+                    .output_hdr_checked
+                    .is_some_and(|checked| checked.elapsed() >= Duration::from_secs(1))
+                {
+                    // Refresh off the render thread so 1 Hz DXGI factory enumeration
+                    // never stalls frame presentation.
+                    self.hdr_probe.request(monitor);
+                    self.output_hdr_checked = Some(Instant::now());
+                }
             }
         }
         let requested = hdr_source && self.output_monitor_hdr && !self.hdr_output_unavailable;

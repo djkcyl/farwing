@@ -17,21 +17,22 @@ pub(crate) fn icon(controlled: bool) -> Arc<egui::IconData> {
     static CONTROLLED: OnceLock<Arc<egui::IconData>> = OnceLock::new();
     let cached = if controlled { &CONTROLLED } else { &IDLE };
     Arc::clone(cached.get_or_init(|| {
-        let mut pixels = image::load_from_memory_with_format(
-            include_bytes!("../../assets/icon-256.png"),
-            image::ImageFormat::Png,
+        let img = crate::platform::image_codec::decode_png(
+            include_bytes!("../../assets/icon-256.png").as_slice(),
+            512,
+            512,
+            512 * 512,
         )
-        .expect("embedded application icon")
-        .into_rgba8();
+        .expect("decode embedded application icon");
+        let (width, height) = img.dimensions();
+        let mut rgba = img.into_raw();
         if controlled {
-            let (width, height) = (pixels.width() as usize, pixels.height() as usize);
-            draw_badge(pixels.as_mut(), width, height);
+            draw_badge(&mut rgba, width as usize, height as usize);
         }
-        let (width, height) = pixels.dimensions();
         Arc::new(egui::IconData {
             width,
             height,
-            rgba: pixels.into_raw(),
+            rgba,
         })
     }))
 }

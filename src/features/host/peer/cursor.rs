@@ -83,7 +83,7 @@ pub(super) async fn run(
             continue;
         }
         let image = match image {
-            Some(image) => match base64::engine::general_purpose::STANDARD.decode(&image.png) {
+            Some(image) => match base64::engine::general_purpose::STANDARD.decode(&*image.png) {
                 Ok(png) => Some(CursorImage {
                     png,
                     width: image.width,

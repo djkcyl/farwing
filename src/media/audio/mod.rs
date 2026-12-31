@@ -5,6 +5,7 @@ pub(crate) mod neteq;
 #[cfg(target_os = "linux")]
 mod output_buffer;
 pub(crate) mod sender;
+pub(crate) mod tap;
 pub(crate) mod waveform;
 
 use std::collections::VecDeque;
@@ -20,7 +21,7 @@ use crossbeam_queue::ArrayQueue;
 use opusic_c::SampleRate;
 
 const RATE: u32 = 48_000;
-const BLOCK: usize = 480;
+pub(crate) const BLOCK: usize = 480;
 const MAX_SAMPLES: usize = 5_760;
 const MAX_PACKET: usize = 65_535;
 pub(crate) const MAX_VOLUME: u8 = 200;
@@ -139,6 +140,7 @@ struct Shared {
     callbacks: AtomicU64,
     peak: AtomicU32,
     waveform: Arc<waveform::Waveform>,
+    tap: Arc<tap::AudioTap>,
     input_level: StereoLevel,
     output_level: StereoLevel,
     preference_updates: tokio::sync::watch::Sender<Option<AudioSettings>>,
@@ -153,6 +155,7 @@ impl Shared {
 
     fn clear_levels(&self) {
         self.waveform.clear();
+        self.tap.clear();
         self.input_level.clear();
         self.output_level.clear();
     }
@@ -240,6 +243,7 @@ impl AudioPlayback {
                 callbacks: AtomicU64::new(0),
                 peak: AtomicU32::new(0),
                 waveform: waveform::Waveform::new(),
+                tap: tap::AudioTap::new(),
                 input_level: StereoLevel::new(),
                 output_level: StereoLevel::new(),
                 preference_updates: tokio::sync::watch::channel(None).0,
@@ -282,6 +286,11 @@ impl AudioPlayback {
     /// This is a current display peak, not the lifetime diagnostic `peak`.
     pub(crate) fn waveform(&self) -> waveform::Reader {
         self.0.shared.waveform.subscribe()
+    }
+
+    /// Lock-free 48 kHz stereo PCM tap for external outputs (e.g. NDI).
+    pub(crate) fn subscribe_pcm_tap(&self) -> tap::AudioTapReader {
+        self.0.shared.tap.subscribe()
     }
 
     pub fn input_levels(&self) -> [f32; 2] {
@@ -452,7 +461,7 @@ impl AudioPlayback {
         let worker = lock(&self.0.worker).take();
         if let Some(worker) = worker {
             worker.thread().unpark();
-            let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+            let _ = crate::spawn_blocking_erased(move || worker.join()).await;
         }
     }
     pub(crate) fn suspend(&self) {
@@ -551,6 +560,7 @@ impl Engine {
         self.shared
             .waveform
             .record(output, self.blocks, waveform_epoch);
+        self.shared.tap.publish(output);
         let produced = self
             .stats
             .output_samples
@@ -598,6 +608,7 @@ struct Renderer {
     output: Vec<f32>,
     output_offset: usize,
     output_len: usize,
+    stage: Vec<f32>,
 }
 
 impl Renderer {
@@ -606,47 +617,158 @@ impl Renderer {
             (8_000..=384_000).contains(&rate),
             "不支持输出采样率：{rate}"
         );
+        let resampler = if rate == RATE {
+            None
+        } else {
+            Some(dsp::Resampler::new(rate)?)
+        };
+        let output = if resampler.is_some() {
+            vec![0.0; (rate as usize / 100 + 64) * 2]
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             engine: Engine::new(shared)?,
-            resampler: if rate == RATE {
-                None
-            } else {
-                Some(dsp::Resampler::new(rate)?)
-            },
+            resampler,
             input: [0.0; BLOCK * 2],
             input_offset: BLOCK * 2,
-            output: vec![0.0; (rate as usize / 100 + 64) * 2],
+            output,
             output_offset: 0,
             output_len: 0,
+            stage: Vec::new(),
         })
     }
 
-    fn next(&mut self) -> Result<[f32; 2]> {
-        while self.output_offset == self.output_len {
-            if self.input_offset == self.input.len() {
-                self.engine.block(&mut self.input)?;
-                self.input_offset = 0;
-            }
-            if let Some(resampler) = self.resampler.as_mut() {
-                let (used, written) =
-                    resampler.process(&self.input[self.input_offset..], &mut self.output)?;
-                ensure!(used != 0 || written != 0, "音频重采样未前进");
-                self.input_offset += used;
-                self.output_len = written;
-            } else {
-                self.output[..self.input.len()].copy_from_slice(&self.input);
-                self.input_offset = self.input.len();
-                self.output_len = self.input.len();
-            }
-            self.output_offset = 0;
+    /// Fill `frames` stereo f32 pairs into `self.stage` with gain, clamping,
+    /// and peak metering in one non-generic block pass (zero input->output copy
+    /// at native 48 kHz and shared across all `cpal` sample formats).
+    fn render_stereo_block(
+        &mut self,
+        frames: usize,
+        channels: usize,
+        gain: f32,
+        input_peaks: &mut [f32; 2],
+        output_peaks: &mut [f32; 2],
+    ) -> Result<&[f32]> {
+        let total = frames * 2;
+        if self.stage.len() < total {
+            self.stage.resize(total, 0.0);
         }
-        let pair = [
-            self.output[self.output_offset],
-            self.output[self.output_offset + 1],
-        ];
-        self.output_offset += 2;
-        Ok(pair)
+        let mut written_samples = 0usize;
+        while written_samples < total {
+            let need = total - written_samples;
+            if self.resampler.is_none() {
+                if self.input_offset == self.input.len() {
+                    self.engine.block(&mut self.input)?;
+                    self.input_offset = 0;
+                }
+                let avail = self.input.len() - self.input_offset;
+                let take = need.min(avail);
+                self.stage[written_samples..written_samples + take]
+                    .copy_from_slice(&self.input[self.input_offset..self.input_offset + take]);
+                self.input_offset += take;
+                written_samples += take;
+            } else {
+                while self.output_offset == self.output_len {
+                    if self.input_offset == self.input.len() {
+                        self.engine.block(&mut self.input)?;
+                        self.input_offset = 0;
+                    }
+                    let resampler = self.resampler.as_mut().unwrap();
+                    let (used, written) =
+                        resampler.process(&self.input[self.input_offset..], &mut self.output)?;
+                    ensure!(used != 0 || written != 0, "音频重采样未前进");
+                    self.input_offset += used;
+                    self.output_len = written;
+                    self.output_offset = 0;
+                }
+                let avail = self.output_len - self.output_offset;
+                let take = need.min(avail);
+                self.stage[written_samples..written_samples + take]
+                    .copy_from_slice(&self.output[self.output_offset..self.output_offset + take]);
+                self.output_offset += take;
+                written_samples += take;
+            }
+        }
+        let block = &mut self.stage[..total];
+        if channels == 1 {
+            let mut in_peak = input_peaks[0];
+            let mut out_peak = output_peaks[0];
+            for pair in block.chunks_exact_mut(2) {
+                let mono = (pair[0] + pair[1]) * 0.5;
+                in_peak = in_peak.max(mono.abs());
+                let v = (mono * gain).clamp(-1.0, 1.0);
+                out_peak = out_peak.max(v.abs());
+                pair[0] = v;
+            }
+            input_peaks[0] = in_peak;
+            input_peaks[1] = in_peak;
+            output_peaks[0] = out_peak;
+            output_peaks[1] = out_peak;
+        } else {
+            let (mut in0, mut in1) = (input_peaks[0], input_peaks[1]);
+            let (mut out0, mut out1) = (output_peaks[0], output_peaks[1]);
+            for pair in block.chunks_exact_mut(2) {
+                let l = pair[0];
+                let r = pair[1];
+                in0 = in0.max(l.abs());
+                in1 = in1.max(r.abs());
+                let vl = (l * gain).clamp(-1.0, 1.0);
+                let vr = (r * gain).clamp(-1.0, 1.0);
+                out0 = out0.max(vl.abs());
+                out1 = out1.max(vr.abs());
+                pair[0] = vl;
+                pair[1] = vr;
+            }
+            input_peaks[0] = in0;
+            input_peaks[1] = in1;
+            output_peaks[0] = out0;
+            output_peaks[1] = out1;
+        }
+        Ok(block)
     }
+}
+
+fn prepare_audio_callback<'a>(
+    renderer: &'a mut Renderer,
+    shared: &Shared,
+    decode_failed: &OutputFailure,
+    frames: usize,
+    channels: usize,
+) -> Option<&'a [f32]> {
+    shared.callbacks.fetch_add(1, Ordering::Relaxed);
+    let bits = shared.settings.load(Ordering::Relaxed);
+    let gain = if bits & 256 != 0
+        || shared.stopped.load(Ordering::Acquire)
+        || !shared.audible.load(Ordering::Acquire)
+    {
+        0.0
+    } else {
+        (bits & 255) as f32 / 100.0
+    };
+    let mut peaks = [0.0_f32; 2];
+    let mut input_peaks = [0.0_f32; 2];
+    let rendered = if decode_failed.error.get().is_some() {
+        None
+    } else {
+        match renderer.render_stereo_block(frames, channels, gain, &mut input_peaks, &mut peaks) {
+            Ok(block) => Some(block),
+            Err(error) => {
+                decode_failed.report(shared, format!("音频处理失败：{error:#}"));
+                None
+            }
+        }
+    };
+    shared.input_level.record(input_peaks);
+    shared.output_level.record(peaks);
+    if frames > 0
+        && decode_failed.error.get().is_none()
+        && decode_failed.played.get().is_none()
+        && decode_failed.played.set(Instant::now()).is_ok()
+    {
+        shared.notify_output();
+    }
+    rendered
 }
 
 fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
@@ -664,55 +786,34 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
         .build_output_stream(
             *config,
             move |output: &mut [T], _info| {
-                shared.callbacks.fetch_add(1, Ordering::Relaxed);
-                let bits = shared.settings.load(Ordering::Relaxed);
-                let gain = if bits & 256 != 0
-                    || shared.stopped.load(Ordering::Acquire)
-                    || !shared.audible.load(Ordering::Acquire)
-                {
-                    0.0
-                } else {
-                    (bits & 255) as f32 / 100.0
+                let frames = output.len() / channels;
+                let Some(block) = prepare_audio_callback(
+                    &mut renderer,
+                    &shared,
+                    &decode_failed,
+                    frames,
+                    channels,
+                ) else {
+                    output.fill(T::from_sample(0.0));
+                    return;
                 };
-                let mut peaks = [0.0_f32; 2];
-                let mut input_peaks = [0.0_f32; 2];
-                for frame in output.chunks_mut(channels) {
-                    let pair = if decode_failed.error.get().is_some() {
-                        [0.0; 2]
-                    } else {
-                        renderer.next().unwrap_or_else(|error| {
-                            decode_failed.report(&shared, format!("音频处理失败：{error:#}"));
-                            [0.0; 2]
-                        })
-                    };
-                    for (channel, sample) in frame.iter_mut().enumerate() {
-                        let value = if channels == 1 {
-                            (pair[0] + pair[1]) * 0.5
-                        } else {
-                            pair.get(channel).copied().unwrap_or(0.0)
-                        };
-                        let input_peak = value.abs();
-                        let value = (value * gain).clamp(-1.0, 1.0);
-                        if channels == 1 {
-                            input_peaks[0] = input_peaks[0].max(input_peak);
-                            input_peaks[1] = input_peaks[0];
-                            peaks[0] = peaks[0].max(value.abs());
-                            peaks[1] = peaks[0];
-                        } else if channel < 2 {
-                            input_peaks[channel] = input_peaks[channel].max(input_peak);
-                            peaks[channel] = peaks[channel].max(value.abs());
-                        }
-                        *sample = T::from_sample(value);
+                if channels == 2 {
+                    for (dst, &src) in output.iter_mut().zip(block.iter()) {
+                        *dst = T::from_sample(src);
                     }
-                }
-                shared.input_level.record(input_peaks);
-                shared.output_level.record(peaks);
-                if !output.is_empty()
-                    && decode_failed.error.get().is_none()
-                    && decode_failed.played.get().is_none()
-                    && decode_failed.played.set(Instant::now()).is_ok()
-                {
-                    shared.notify_output();
+                } else if channels == 1 {
+                    for (dst, pair) in output.iter_mut().zip(block.chunks_exact(2)) {
+                        *dst = T::from_sample(pair[0]);
+                    }
+                } else {
+                    let zero = T::from_sample(0.0);
+                    for (frame, pair) in
+                        output.chunks_exact_mut(channels).zip(block.chunks_exact(2))
+                    {
+                        frame[0] = T::from_sample(pair[0]);
+                        frame[1] = T::from_sample(pair[1]);
+                        frame[2..].fill(zero);
+                    }
                 }
             },
             move |error| {

@@ -85,6 +85,25 @@ impl Pipe {
         let sddl_wide = wide(&format!("D:P(A;;GA;;;{sid})"));
         Self::listener_with_sddl(name, PCWSTR(sddl_wide.as_ptr()), instances, first)
     }
+    /// Creates a named pipe accessible strictly to SYSTEM and the specified
+    /// Windows user SID at High Integrity (elevated administrator) level.
+    pub fn elevated_user_listener(
+        name: &str,
+        sid: &str,
+        instances: u32,
+        first: bool,
+    ) -> Result<Self> {
+        ensure!(
+            sid.starts_with("S-1-")
+                && sid.len() <= 128
+                && sid
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S'),
+            "无效的用户 SID"
+        );
+        let sddl_wide = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;HI)"));
+        Self::listener_with_sddl(name, PCWSTR(sddl_wide.as_ptr()), instances, first)
+    }
     pub fn client_retry_busy(name: &str, timeout: Duration) -> Result<Option<Self>> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -374,6 +393,23 @@ impl Pipe {
         permitted: impl Fn() -> bool,
     ) -> Result<()> {
         self.send_raw(serde_json::to_vec(message)?, permitted)
+    }
+    pub(crate) fn send_timeout<T: serde::Serialize>(
+        &self,
+        message: &T,
+        timeout: Duration,
+        permitted: impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut bytes = serde_json::to_vec(message)?;
+        ensure!(bytes.len() <= MAX_FRAME, "被控服务消息过长");
+        let deadline = Instant::now() + timeout;
+        self.transfer_until(
+            &mut (bytes.len() as u32).to_le_bytes(),
+            true,
+            &permitted,
+            deadline,
+        )?;
+        self.transfer_until(&mut bytes, true, &permitted, deadline)
     }
     pub(crate) fn send_raw(&self, mut bytes: Vec<u8>, permitted: impl Fn() -> bool) -> Result<()> {
         ensure!(bytes.len() <= MAX_FRAME, "被控服务消息过长");

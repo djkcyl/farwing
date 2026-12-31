@@ -138,6 +138,7 @@ impl Peer {
         diagnostics_extension: bool,
         drag_extension: bool,
         terminal_extension: bool,
+        mcp_extension: bool,
         controlling_features: Option<crate::account::feature_ability::FeatureCatalog>,
         clipboard_platform: crate::protocol::peer_platform::PeerPlatform,
         clipboard_level: i32,
@@ -555,14 +556,14 @@ impl Peer {
                 }
                 let generation = microphone.select_source();
                 let receive_stop = stop.clone();
-                let task = tokio::spawn(async move {
+                let task = crate::spawn_boxed(async move {
                     loop {
                         let incoming = tokio::select! { _=receive_stop.cancelled()=>break, p=track.read_rtp()=>p };
                         let Ok((packet, _)) = incoming else { break; };
                         microphone.receive(generation, packet.payload, packet.header.sequence_number, packet.header.timestamp);
                     }
                 });
-                let reports = tokio::spawn(async move {
+                let reports = crate::spawn_boxed(async move {
                     loop {
                         let result = tokio::select! { _=stop.cancelled()=>break, r=receiver.read_rtcp()=>r };
                         if result.is_err() { break; }
@@ -589,7 +590,7 @@ impl Peer {
         let state_microphone = microphone.receiver();
         let (ports, ports_input) =
             crate::features::port_mapping::host::Receiver::new(handle.clone(), connected.clone());
-        let ports_worker = tokio::spawn(crate::features::port_mapping::host::run(
+        let ports_worker = crate::spawn_boxed(crate::features::port_mapping::host::run(
             ports.clone(),
             ports_input,
             cancel.clone(),
@@ -599,7 +600,7 @@ impl Peer {
             connected.clone(),
             terminal_extension,
         );
-        let terminal_worker = tokio::spawn(crate::features::terminal::host::run(
+        let terminal_worker = crate::spawn_boxed(crate::features::terminal::host::run(
             terminal_input,
             cancel.clone(),
         ));
@@ -716,7 +717,7 @@ impl Peer {
             update_resume,
             screens.clone(),
         ));
-        let cursor = tokio::spawn(cursor::run(
+        let cursor = crate::spawn_boxed(cursor::run(
             reports.clone(),
             report_receiver.clone(),
             cancel.clone(),
@@ -731,7 +732,7 @@ impl Peer {
             clipboard_receiver.official_drop(controlling_features);
         }
         let clipboard_screens = reports.clone();
-        let clipboard_worker = tokio::spawn(super::clipboard::run(
+        let clipboard_worker = crate::spawn_boxed(super::clipboard::run(
             clipboard_receiver.clone(),
             report_receiver.clone(),
             handle.clone(),
@@ -758,6 +759,7 @@ impl Peer {
             viewing_active,
             handle.display_scope().to_owned(),
         );
+        let mcp_displays = Arc::clone(&displays);
         let privacy_screen = super::privacy_screen::PrivacyScreen::new(
             handle.is_assistance(),
             viewing_active,
@@ -774,7 +776,7 @@ impl Peer {
         handle.set_privacy_emergency(privacy_screen.emergency_callback_checked());
         let files = super::files::Receiver::default();
         files.capabilities(file_capabilities);
-        let file_worker = tokio::spawn(super::files::run(
+        let file_worker = crate::spawn_boxed(super::files::run(
             files.clone(),
             handle.clone(),
             connected.clone(),
@@ -786,7 +788,7 @@ impl Peer {
             system_controls.clone(),
             privacy_screen.clone(),
         ));
-        let publisher = tokio::spawn(publish_state(
+        let publisher = crate::spawn_boxed(publish_state(
             screens.clone(),
             reports.clone(),
             stream_transports.clone(),
@@ -830,6 +832,7 @@ impl Peer {
         let channel_control = control_receiver.clone();
         let diagnostics_binding: Arc<Mutex<Option<crate::diagnostics::remote::HostBinding>>> =
             Default::default();
+        let mcp_binding: Arc<Mutex<Option<crate::mcp::peer_ext::HostBinding>>> = Default::default();
         let diagnostics_lease = handle.clone();
         let diagnostics_connected = connected.clone();
         connection.on_data_channel(Box::new(move |channel| {
@@ -849,12 +852,32 @@ impl Peer {
                 } else {
                     None
                 };
+                let mcp_ext = if mcp_extension {
+                    let binding = crate::mcp::peer_ext::bind_host(
+                        Arc::clone(&channel),
+                        diagnostics_lease.clone(),
+                        diagnostics_connected.clone(),
+                        Arc::clone(&mcp_displays),
+                        channel_cancel.clone(),
+                    );
+                    if let Some(previous) = lock(&mcp_binding).replace(binding.clone()) {
+                        previous.cancel();
+                    }
+                    Some(binding)
+                } else {
+                    None
+                };
                 channel_terminal.bind(&channel);
                 let diag_msg = diag.clone();
+                let mcp_msg = mcp_ext.clone();
                 let term_msg = channel_terminal.clone();
                 channel.on_message(Box::new(move |message| {
                     if crate::diagnostics::remote::is_packet(&message.data) {
                         if let Some(binding) = &diag_msg {
+                            binding.receive(&message.data);
+                        }
+                    } else if crate::mcp::peer_ext::is_packet(&message.data) {
+                        if let Some(binding) = &mcp_msg {
                             binding.receive(&message.data);
                         }
                     } else {
@@ -863,9 +886,13 @@ impl Peer {
                     Box::pin(async {})
                 }));
                 let diag_close = diag;
+                let mcp_close = mcp_ext;
                 let term_close = channel_terminal.clone();
                 channel.on_close(Box::new(move || {
                     if let Some(binding) = &diag_close {
+                        binding.cancel();
+                    }
+                    if let Some(binding) = &mcp_close {
                         binding.cancel();
                     }
                     term_close.close();
@@ -911,20 +938,20 @@ impl Peer {
         let mut stream_tasks = Vec::new();
         for transport in &stream_transports {
             let repairs = transport.clone();
-            stream_tasks.push(tokio::spawn(async move {
+            stream_tasks.push(crate::spawn_boxed(async move {
                 repairs.repairs().await;
             }));
             let fec = transport.clone();
-            stream_tasks.push(tokio::spawn(async move {
+            stream_tasks.push(crate::spawn_boxed(async move {
                 fec.fec_worker().await;
             }));
         }
         let control_transport = transport.clone();
-        let control_worker = tokio::spawn(async move {
+        let control_worker = crate::spawn_boxed(async move {
             control_transport.control().await;
         });
         let probe_transport = transport.clone();
-        let probe_worker = tokio::spawn(async move {
+        let probe_worker = crate::spawn_boxed(async move {
             probe_transport.probes().await;
         });
         // Transport-cc may use media_ssrc=0, which is separate from the video
@@ -932,7 +959,7 @@ impl Peer {
         let zero_transport = transport.clone();
         let zero_cancel = cancel.clone();
         let zero_dtls = sender.transport();
-        let zero_feedback = tokio::spawn(async move {
+        let zero_feedback = crate::spawn_boxed(async move {
             let stream = loop {
                 if zero_cancel.is_cancelled() {
                     return;
@@ -962,8 +989,8 @@ impl Peer {
         });
         let capture_audio = audio.clone();
         let activity = crate::platform::host_service::activity::Work::new();
-        stream_tasks.push(tokio::spawn(async move {
-            if let Err(error) = tokio::task::spawn_blocking(move || {
+        stream_tasks.push(crate::spawn_boxed(async move {
+            if let Err(error) = crate::spawn_blocking_erased(move || {
                 let _activity = activity;
                 capture_audio.run()
             })
@@ -974,19 +1001,19 @@ impl Peer {
         }));
         let send_audio = audio.clone();
         let send_cancel = cancel.clone();
-        stream_tasks.push(tokio::spawn(async move {
+        stream_tasks.push(crate::spawn_boxed(async move {
             tokio::select! { _=send_cancel.cancelled()=>{}, _=send_audio.transmitter().send(&send_audio,audio_track)=>{} }
         }));
         let report_audio = audio.clone();
         let report_sender = audio_sender.clone();
         let report_peer = Arc::downgrade(&connection);
         let report_cancel = cancel.clone();
-        stream_tasks.push(tokio::spawn(async move {
+        stream_tasks.push(crate::spawn_boxed(async move {
             tokio::select! { _=report_cancel.cancelled()=>{}, _=report_audio.transmitter().send_reports(&report_audio,report_peer,report_sender)=>{} }
         }));
         let feedback_audio = audio.clone();
         let feedback_cancel = cancel.clone();
-        stream_tasks.push(tokio::spawn(async move {
+        stream_tasks.push(crate::spawn_boxed(async move {
             tokio::select! { _=feedback_cancel.cancelled()=>{}, _=feedback_audio.transmitter().feedback(audio_sender)=>{} }
         }));
         let peer_transport = transport.clone();
@@ -996,7 +1023,7 @@ impl Peer {
         if crate::platform::host_service::resident::is_owner() {
             let user_cancel = cancel.clone();
             let user_lease = handle.clone();
-            stream_tasks.push(tokio::spawn(async move {
+            stream_tasks.push(crate::spawn_boxed(async move {
                 let mut observed:Option<crate::platform::windows::host_service::user_backend::Observer>=None;
                 loop {
                     tokio::select!{_=user_cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(100))=>{}}
@@ -1296,7 +1323,7 @@ impl Peer {
         self.privacy_screen.bind_client(client.clone());
         let input = self.input.receiver();
         let cancel = self.cancel.clone();
-        self.tasks.push(tokio::spawn(async move{
+        self.tasks.push(crate::spawn_boxed(async move{
             let result=tokio::select!{_=cancel.cancelled()=>return,result=client.host_input_configuration()=>result};
             match result{Ok(configuration)=>input.configure(configuration),Err(error)=>tracing::warn!(%error,"host input configuration unavailable; defaults retained")}
         }));
@@ -1324,7 +1351,7 @@ impl Drop for Peer {
         let system_controls = self.system_controls.clone();
         let screens = self.screens.clone();
         let activity = self.activity.take();
-        self.runtime.spawn(async move {
+        self.runtime.spawn(crate::box_fut(async move {
             privacy_screen.close().await;
             system_controls.on_session_closed();
             if let Some(closing) = closing {
@@ -1332,7 +1359,7 @@ impl Drop for Peer {
             }
             screens.lock().await.close().await;
             drop(activity);
-        });
+        }));
     }
 }
 

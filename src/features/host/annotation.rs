@@ -80,7 +80,7 @@ impl Receiver {
         let (input, incoming) = mpsc::sync_channel::<Work>(64);
         let state = binding.clone();
         let activity = crate::platform::host_service::activity::Work::new();
-        let worker = tokio::task::spawn_blocking(move || {
+        let worker = crate::spawn_blocking_boxed(move || {
             let _activity = activity;
             let mut backend = agent::Backend::default();
             let mut generation = 0;

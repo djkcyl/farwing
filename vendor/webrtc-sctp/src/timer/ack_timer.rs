@@ -46,7 +46,7 @@ impl<T: 'static + AckTimerObserver + Send> AckTimer<T> {
         let generation = self.generation.clone();
         let epoch = generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
 
-        tokio::spawn(async move {
+        util::spawn_boxed(async move {
             let timer = tokio::time::sleep(interval);
             tokio::pin!(timer);
 

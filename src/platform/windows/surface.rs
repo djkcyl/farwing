@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::platform::decoder::WindowsGpuVideoFrame;
@@ -37,7 +38,7 @@ pub(crate) struct D3D11Surface {
 
 struct CpuTexturePool {
     key: (u32, u32, DXGI_FORMAT),
-    idle: Vec<ID3D11Texture2D>,
+    idle: VecDeque<ID3D11Texture2D>,
 }
 
 struct PooledTextureLease {
@@ -58,7 +59,7 @@ impl Drop for PooledTextureLease {
                 && current.key == self.key
                 && current.idle.len() < 4
             {
-                current.idle.push(texture);
+                current.idle.push_back(texture);
             }
         }
     }
@@ -409,11 +410,11 @@ impl D3D11SurfaceWriter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match pool.as_mut() {
-                Some(current) if current.key == key => current.idle.pop(),
+                Some(current) if current.key == key => current.idle.pop_front(),
                 _ => {
                     *pool = Some(CpuTexturePool {
                         key,
-                        idle: Vec::with_capacity(4),
+                        idle: VecDeque::with_capacity(4),
                     });
                     None
                 }

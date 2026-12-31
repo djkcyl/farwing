@@ -166,7 +166,7 @@ impl<T: 'static + RelayConnObserver + Send + Sync> RelayConn<T> {
         .await?;
         let weak = Arc::downgrade(&c.relay_conn);
         let cancel = c.cancel.clone();
-        c.request_tasks.spawn(async move {
+        c.request_tasks.spawn(util::box_fut(async move {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -182,7 +182,7 @@ impl<T: 'static + RelayConnObserver + Send + Sync> RelayConn<T> {
             let mut obs = obs.lock().await;
             obs.close_allocation_data().await;
             if let Err(error) = obs.close_transport().await { log::warn!("closing TURN transport failed: {error}"); }
-        });
+        }));
         Ok(c)
     }
 
@@ -302,7 +302,7 @@ impl<T: RelayConnObserver + Send + Sync> Conn for RelayConn<T> {
         drop(state);
         let weak = Arc::downgrade(&self.relay_conn);
         let cancel = self.cancel.clone();
-        self.request_tasks.spawn(async move {
+        self.request_tasks.spawn(util::box_fut(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -333,7 +333,7 @@ impl<T: RelayConnObserver + Send + Sync> Conn for RelayConn<T> {
                 .expect("TURN failed peers poisoned")
                 .remove(&peer);
             log::debug!("TURN unused entry retired after 300s: {peer}");
-        });
+        }));
     }
 
     /// Returns the local network address.
