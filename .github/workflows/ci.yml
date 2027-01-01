@@ -1,0 +1,87 @@
+name: CI
+
+# Fast cross-platform checks on every push and pull request (Windows x86_64 + Linux x86_64).
+# Never creates tags or touches GitHub Releases; see release.yml for tagged releases.
+
+on:
+  push:
+    branches: [main, linux-port]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows-x86_64
+
+      - name: Check bins and xtask
+        shell: pwsh
+        run: |
+          nasm -v
+          cargo check --locked --bins
+          cargo check --locked --manifest-path xtask/Cargo.toml
+
+      - name: Unit tests
+        shell: pwsh
+        run: cargo test --lib --locked
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang nasm pkg-config libva-dev \
+            libasound2-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev \
+            libxcursor-dev libgl1-mesa-dev libvulkan-dev libudev-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux-x86_64
+
+      - name: Check bins and unit tests
+        run: |
+          cargo check --locked --bins
+          cargo test --lib --locked
+
+      - name: Test virtual display helper (crates/vkms)
+        run: |
+          cd crates/vkms
+          cargo fmt --check
+          CARGO_TARGET_DIR=../../target cargo test --locked
+
+      - name: Check developer probes
+        run: |
+          cargo check --locked --bins \
+            --manifest-path devtools/probes/gpu-conversion/Cargo.toml \
+            --target-dir target/probes
+          gcc -fsyntax-only -Wall devtools/probes/vaapi_export_probe.c
+          gcc -fsyntax-only -Wall devtools/probes/vulkan_dmabuf_probe.c
