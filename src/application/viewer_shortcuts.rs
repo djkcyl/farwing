@@ -3,23 +3,17 @@ mod watcher;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Write},
-    path::PathBuf,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU16, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 pub(crate) use watcher::Watcher;
 #[cfg(windows)]
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
-    System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
-    UI::{
-        Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
-        WindowsAndMessaging::GetForegroundWindow,
-    },
+use windows::Win32::UI::{
+    Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW},
+    WindowsAndMessaging::GetForegroundWindow,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,9 +24,10 @@ pub(crate) enum Action {
     Performance,
     PrevScreen,
     NextScreen,
+    CleanWindow,
 }
 impl Action {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
     pub const ALL: [Self; Self::COUNT] = [
         Self::ReleaseMouse,
         Self::Fullscreen,
@@ -40,6 +35,7 @@ impl Action {
         Self::Performance,
         Self::PrevScreen,
         Self::NextScreen,
+        Self::CleanWindow,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -49,6 +45,7 @@ impl Action {
             Self::Performance => "切换性能监控",
             Self::PrevScreen => "切换上一屏",
             Self::NextScreen => "切换下一屏",
+            Self::CleanWindow => "切换无边框无 UI 模式",
         }
     }
     fn index(self) -> usize {
@@ -102,6 +99,10 @@ const DEFAULT_NEXT_SCREEN: Binding = Binding {
     key: 39,      // VK_RIGHT
     modifiers: 5, // Ctrl + Alt
 };
+const DEFAULT_CLEAN_WINDOW: Binding = Binding {
+    key: 66,      // 'B'
+    modifiers: 7, // Ctrl + Shift + Alt
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Settings {
@@ -134,6 +135,20 @@ impl<'de> Deserialize<'de> for Settings {
                 if !arr[..4].contains(&Some(DEFAULT_NEXT_SCREEN)) {
                     arr[Action::NextScreen.index()] = Some(DEFAULT_NEXT_SCREEN);
                 }
+                if !arr[..6].contains(&Some(DEFAULT_CLEAN_WINDOW)) {
+                    arr[Action::CleanWindow.index()] = Some(DEFAULT_CLEAN_WINDOW);
+                }
+                arr
+            }
+            6 => {
+                let mut arr = [None; Action::COUNT];
+                for (slot, value) in arr.iter_mut().take(6).zip(raw.bindings) {
+                    *slot = value;
+                }
+                // Upgrade legacy 6-slot configs seamlessly without causing a duplicate-binding error.
+                if !arr[..6].contains(&Some(DEFAULT_CLEAN_WINDOW)) {
+                    arr[Action::CleanWindow.index()] = Some(DEFAULT_CLEAN_WINDOW);
+                }
                 arr
             }
             Action::COUNT => raw
@@ -143,7 +158,7 @@ impl<'de> Deserialize<'de> for Settings {
             len => {
                 return Err(serde::de::Error::invalid_length(
                     len,
-                    &"4 or 6 shortcut bindings",
+                    &"4, 6 or 7 shortcut bindings",
                 ));
             }
         };
@@ -177,6 +192,7 @@ impl Default for Settings {
                 }),
                 Some(DEFAULT_PREV_SCREEN),
                 Some(DEFAULT_NEXT_SCREEN),
+                Some(DEFAULT_CLEAN_WINDOW),
             ],
         }
     }
@@ -224,7 +240,8 @@ impl Settings {
 struct Cache {
     revision: u64,
     checked: Option<Instant>,
-    bytes: Option<Vec<u8>>,
+    fingerprint: Option<(SystemTime, u64)>,
+    value: Option<serde_json::Value>,
     error: Option<String>,
 }
 struct Runtime {
@@ -264,7 +281,8 @@ fn runtime() -> &'static Runtime {
             cache: Mutex::new(Cache {
                 revision: 0,
                 checked: None,
-                bytes: None,
+                fingerprint: None,
+                value: None,
                 error: None,
             }),
         }
@@ -402,24 +420,9 @@ pub(crate) fn modifiers(m: winit::keyboard::ModifiersState) -> u8 {
         | (u8::from(m.alt_key()) << 2)
         | (u8::from(m.super_key()) << 3)
 }
-fn path() -> Result<PathBuf> {
-    let base = crate::platform::paths::local_app_data().context("无法确定本地设置目录")?;
-    ensure!(base.is_absolute(), "设置目录必须为绝对路径");
-    Ok(base.join("OpenUUYC").join("shortcuts.json"))
-}
-fn read(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut bytes = Vec::new();
-    file.take(8193).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 8192, "快捷键配置过大");
-    Ok(Some(bytes))
-}
+
 fn refresh() {
-    let revision = {
+    let (revision, fingerprint) = {
         let mut cache = runtime().cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache
             .checked
@@ -428,33 +431,43 @@ fn refresh() {
             return;
         }
         cache.checked = Some(Instant::now());
-        cache.revision
+        let fp = crate::storage::settings_fingerprint();
+        if cache.revision != 0 && cache.fingerprint == fp && cache.error.is_none() {
+            return;
+        }
+        (cache.revision, fp)
     };
-    let result = path().and_then(|p| read(&p));
-    apply_refresh(runtime(), revision, result);
+    let result = crate::storage::read_section_value("shortcuts");
+    apply_refresh(runtime(), revision, fingerprint, result);
 }
-fn apply_refresh(state: &Runtime, revision: u64, result: Result<Option<Vec<u8>>>) {
+fn apply_refresh(
+    state: &Runtime,
+    revision: u64,
+    fingerprint: Option<(SystemTime, u64)>,
+    result: Result<Option<serde_json::Value>>,
+) {
     let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
     if cache.revision != revision {
         return;
     }
     cache.revision = cache.revision.wrapping_add(1);
+    cache.fingerprint = fingerprint;
     match result {
-        Ok(bytes) => {
-            if bytes == cache.bytes && cache.error.is_none() {
+        Ok(value) => {
+            if value == cache.value && cache.error.is_none() {
                 return;
             }
-            let parsed = bytes
+            let parsed = value
                 .as_ref()
                 .map_or_else(
                     || Ok(Settings::default()),
-                    |b| serde_json::from_slice::<Settings>(b).context("快捷键配置无效"),
+                    |v| serde_json::from_value::<Settings>(v.clone()).context("快捷键配置无效"),
                 )
                 .and_then(|s| {
                     s.validate()?;
                     Ok(s)
                 });
-            cache.bytes = bytes;
+            cache.value = value;
             match parsed {
                 Ok(s) => {
                     state.store_settings(&s);
@@ -466,66 +479,19 @@ fn apply_refresh(state: &Runtime, revision: u64, result: Result<Option<Vec<u8>>>
         Err(e) => cache.error = Some(e.to_string()),
     }
 }
-#[cfg(windows)]
-struct FileGuard(HANDLE);
-#[cfg(windows)]
-impl Drop for FileGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = ReleaseMutex(self.0);
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
+fn save(expected: &Option<serde_json::Value>, settings: &Settings) -> Result<()> {
     settings.validate()?;
-    #[cfg(windows)]
-    let _guard = {
-        let handle = unsafe {
-            CreateMutexW(
-                None,
-                false,
-                windows::core::w!("Local\\OpenUUYC.Shortcuts.Settings"),
-            )
-        }?;
-        let wait = unsafe { WaitForSingleObject(handle, 3000) };
-        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            bail!("其他窗口正在保存快捷键，请稍后重试");
-        }
-        FileGuard(handle)
-    };
-    #[cfg(not(windows))]
-    let _guard = settings_lock()?;
-    let path = path()?;
-    ensure!(
-        &read(&path)? == expected,
-        "快捷键已在其他窗口修改，请点击重新载入"
-    );
-    std::fs::create_dir_all(path.parent().context("设置目录无效")?)?;
-    let bytes = serde_json::to_vec_pretty(settings)?;
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result?;
+    let encoded = crate::storage::compare_and_swap_section(
+        "shortcuts",
+        expected.as_ref(),
+        settings,
+        "快捷键已在其他窗口修改，请点击重新载入",
+    )?;
     let mut cache = runtime().cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.revision = cache.revision.wrapping_add(1);
     runtime().store_settings(settings);
-    cache.bytes = Some(bytes);
+    cache.value = Some(encoded);
+    cache.fingerprint = crate::storage::settings_fingerprint();
     cache.error = None;
     cache.checked = Some(Instant::now());
     Ok(())
@@ -535,7 +501,7 @@ fn save(expected: &Option<Vec<u8>>, settings: &Settings) -> Result<()> {
 pub(crate) struct Editor {
     draft: Option<Settings>,
     baseline: Option<Settings>,
-    expected: Option<Vec<u8>>,
+    expected: Option<serde_json::Value>,
     recording: Option<Action>,
     pending_binding: Option<Binding>,
     pending_unsupported: bool,
@@ -594,7 +560,7 @@ impl Editor {
         let s = runtime().load_settings();
         self.draft = Some(s.clone());
         self.baseline = Some(s);
-        self.expected = cache.bytes.clone();
+        self.expected = cache.value.clone();
         self.error = cache.error.clone();
     }
     pub fn draw(&mut self, ui: &mut egui::Ui) {
@@ -606,7 +572,7 @@ impl Editor {
                     .cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .bytes
+                    .value
         {
             self.reload();
         }
@@ -883,37 +849,6 @@ impl Editor {
                 }
             });
         });
-    }
-}
-
-/// The settings file is shared by every window of every running client, so the
-/// rewrite is serialized with an advisory lock beside the file itself.
-#[cfg(not(windows))]
-fn settings_lock() -> Result<std::fs::File> {
-    let path = path()?.with_extension("lock");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .context("打开快捷键配置锁")?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(anyhow::Error::new(error).context("锁定快捷键配置失败"));
-            }
-        }
-        if Instant::now() >= deadline {
-            bail!("其他窗口正在保存快捷键，请稍后重试");
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

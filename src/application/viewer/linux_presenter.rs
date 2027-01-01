@@ -23,9 +23,10 @@ use crate::features::stream_control::RemoteScreen;
 use crate::media::decoder::RenderSurface;
 use crate::platform::graphics::VideoPlacement;
 use crate::ui::chrome::{
-    WindowMoveState, WindowResizeState, cancel_pointer_operation, configure_dwm_window,
-    finish_pointer_handoff, resize_regions, set_fullscreen, title_bar_height, title_bar_panel,
-    update_nonmodal_window_resize, window_title_bar,
+    WindowMoveState, WindowResizeState, begin_borderless_resize, borderless_resize_request,
+    cancel_pointer_operation, configure_dwm_window, finish_pointer_handoff, set_fullscreen,
+    set_window_chromeless, title_bar_height, title_bar_panel, update_nonmodal_window_move,
+    window_title_bar,
 };
 use crate::ui::controls::{ViewerCaptionIcon, viewer_caption_button as caption_button};
 use crate::ui::gfx::{UiPresenter, UiTimingAudit, split_output};
@@ -58,6 +59,7 @@ pub(crate) struct ConnectingWindowsRunConfig {
     pub connection_tabs: super::connection_tabs::ConnectionTabs,
     #[allow(dead_code)]
     pub window_mode: super::ViewerWindowMode,
+    pub clean_window: bool,
     pub identity: Option<ViewerIdentity>,
     pub cancel: tokio_util::sync::CancellationToken,
     pub alias: String,
@@ -81,6 +83,9 @@ pub(super) fn run(session: NativeViewerSession) -> Result<()> {
             connection_key: format!("standalone:{alias}"),
             connection_tabs: Default::default(),
             window_mode: super::ViewerWindowMode::Separate,
+            clean_window: super::ViewerPreferences::load()
+                .map(|prefs| prefs.clean_window)
+                .unwrap_or(false),
             identity: None,
             cancel: tokio_util::sync::CancellationToken::new(),
             alias,
@@ -130,6 +135,7 @@ pub(crate) struct ConnectingWindowsRunner {
     /// while every device has its own window.
     root_visible: bool,
     audio_only: bool,
+    clean_window: bool,
     embedded: bool,
     alias: String,
     attributes: WindowAttributes,
@@ -202,24 +208,30 @@ fn draw_window_chrome(
     chrome: WindowChrome<'_>,
     mut player: Option<&mut Player>,
 ) -> bool {
+    use super::fullscreen_chrome::{COMPACT_BAR_THRESHOLD, FloatingChromeMode, clean_exit_button};
+
     let WindowChrome {
         move_state,
         resize_state,
         fullscreen: floating,
     } = chrome;
     let ctx = ui.ctx().clone();
-    if !resize_regions(ui, window, |response, direction| {
-        if response.drag_started()
-            && let Some(player) = player.as_deref_mut()
-        {
+    if let Some(direction) = borderless_resize_request(ui, window) {
+        if let Some(player) = player.as_deref_mut() {
             player.prepare_wm_drag();
         }
-        update_nonmodal_window_resize(&ctx, window, response, direction, resize_state, None);
-    }) {
-        resize_state.cancel();
+        begin_borderless_resize(&ctx, window, direction, resize_state);
     }
     let fullscreen = window.fullscreen().is_some();
-    floating.sync(fullscreen);
+    let clean_window = player.as_deref().is_some_and(|player| player.clean_window);
+    let floating_mode = if clean_window {
+        FloatingChromeMode::Clean
+    } else if fullscreen {
+        FloatingChromeMode::Fullscreen
+    } else {
+        FloatingChromeMode::Off
+    };
+    floating.sync(floating_mode);
     if let Some(player) = player.as_deref_mut() {
         // 用上一帧的浮动栏矩形判断，和 Windows 的 display_transition 一样；
         // 指针在栏上时本机接管输入，按键不再发给远端。主窗口和独立窗口都走这里。
@@ -252,7 +264,7 @@ fn draw_window_chrome(
             ),
             None => window_title_bar(ui, window, title, move_state, tooltips),
         };
-    if !fullscreen {
+    if floating_mode == FloatingChromeMode::Off {
         return title_bar_panel(ui, panel, title_bar_height(), |ui| {
             let bar = ui.available_rect_before_wrap();
             let close = caption(ui, Some(move_state), tooltips);
@@ -274,13 +286,231 @@ fn draw_window_chrome(
     let menu_open = player.stream_control_ui.open || player.privacy_panel.open;
     // 切屏、切设备期间浮动栏不收起，等待态一直看得见（Windows 传的是
     // `screen_tabs.is_pending()`，同一个判断）。
-    let pending = player.is_pending();
-    floating.show(&ctx, grabbed, menu_open, pending, |ui| {
-        let bar = ui.available_rect_before_wrap();
-        let close = caption(ui, None, true);
-        player.title_bar_controls(ui, bar, window);
-        close
-    })
+    let pending = move_state.is_active() || player.is_pending();
+    let windowed_resizable = !fullscreen && !window.is_maximized();
+    let resize_active = resize_state.is_active();
+    let mut exit_clean = false;
+    let mut close = floating.show(
+        &ctx,
+        grabbed,
+        menu_open,
+        pending,
+        windowed_resizable,
+        resize_active,
+        |ui, clean, inner_width| {
+            if !clean {
+                let bar = ui.available_rect_before_wrap();
+                let close = caption(ui, None, true);
+                player.title_bar_controls(ui, bar, window);
+                return close;
+            }
+            if inner_width < COMPACT_BAR_THRESHOLD {
+                let mut close_clicked = false;
+                ui.set_min_height(crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if clean_exit_button(ui) {
+                        exit_clean = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        close_clicked =
+                            caption_button(ui, ViewerCaptionIcon::Close, false, "关闭").clicked();
+                        if fullscreen {
+                            if caption_button(ui, ViewerCaptionIcon::Restore, false, "退出全屏")
+                                .clicked()
+                            {
+                                set_fullscreen(window, None);
+                            }
+                        } else {
+                            if caption_button(ui, ViewerCaptionIcon::Minimize, false, "最小化")
+                                .clicked()
+                            {
+                                window.set_minimized(true);
+                            }
+                            if caption_button(ui, ViewerCaptionIcon::Fullscreen, false, "切换全屏")
+                                .clicked()
+                            {
+                                toggle_fullscreen(window);
+                            }
+                        }
+                        if caption_button(
+                            ui,
+                            ViewerCaptionIcon::Quality,
+                            player.stream_control_ui.open,
+                            "画质与串流设置",
+                        )
+                        .clicked()
+                        {
+                            player.stream_control_ui.open = !player.stream_control_ui.open;
+                            if player.stream_control_ui.open {
+                                player.privacy_panel.open = false;
+                            }
+                        }
+                    });
+                });
+                return close_clicked;
+            }
+            let mut close_clicked = false;
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if clean_exit_button(ui) {
+                    exit_clean = true;
+                }
+                let remaining = ui.available_width().max(200.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(remaining, crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let bar = ui.available_rect_before_wrap();
+                        close_clicked =
+                            caption(ui, (!fullscreen).then_some(&mut *move_state), true);
+                        player.title_bar_controls(ui, bar, window);
+                    },
+                );
+            });
+            close_clicked
+        },
+    );
+    if clean_window && !exit_clean {
+        let control_snap = player.session.stream_control.snapshot();
+        let viewing_only =
+            control_snap.mouse_mode == MouseMode::View && !control_snap.mouse_pending;
+        if viewing_only && !resize_active {
+            let rect = ctx.content_rect();
+            let mut drag_rect = if windowed_resizable {
+                rect.shrink(crate::ui::chrome::RESIZE_EDGE_PX)
+            } else {
+                rect
+            };
+            if let Some(bar_rect) = floating.expanded_rect() {
+                drag_rect.min.y = drag_rect.min.y.max(bar_rect.bottom());
+            }
+            if drag_rect.is_positive() {
+                let bg = ui.new_child(egui::UiBuilder::new().max_rect(drag_rect).layer_id(
+                    egui::LayerId::new(egui::Order::Background, ui.id().with("clean-window-bg")),
+                ));
+                let response = bg.interact(
+                    drag_rect,
+                    ui.id().with("clean-window-surface"),
+                    egui::Sense::click_and_drag(),
+                );
+                let popup_open = egui::Popup::is_any_open(&ctx)
+                    || ctx.any_popup_open()
+                    || player.stream_control_ui.open
+                    || player.privacy_panel.open;
+                if !fullscreen && !popup_open {
+                    if response.drag_started() {
+                        player.prepare_wm_drag();
+                    }
+                    update_nonmodal_window_move(&ctx, window, &response, move_state);
+                } else if !floating.is_expanded() {
+                    move_state.cancel();
+                }
+                let mut open_stream_settings = false;
+                let mut toggle_mouse = false;
+                response.context_menu(|ui| {
+                    super::stream_menu::menu_style(ui);
+                    ui.set_width(crate::ui::theme::CONTEXT_MENU_WIDTH);
+                    let clean_key =
+                        crate::application::viewer_shortcuts::label(ViewerShortcut::CleanWindow);
+                    let exit_detail = if clean_key != "未绑定" {
+                        clean_key.as_str()
+                    } else {
+                        ""
+                    };
+                    if crate::ui::controls::menu_row(
+                        ui,
+                        "退出无边框无 UI 模式",
+                        exit_detail,
+                        None,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        exit_clean = true;
+                        ui.close();
+                    }
+                    if crate::ui::controls::menu_row(ui, "画质与串流设置", "", None, true, false)
+                        .clicked()
+                    {
+                        open_stream_settings = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    let fs_key =
+                        crate::application::viewer_shortcuts::label(ViewerShortcut::Fullscreen);
+                    let fs_detail = if fs_key != "未绑定" {
+                        fs_key.as_str()
+                    } else {
+                        ""
+                    };
+                    if crate::ui::controls::menu_row(
+                        ui,
+                        if fullscreen {
+                            "退出全屏"
+                        } else {
+                            "切换全屏"
+                        },
+                        fs_detail,
+                        None,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        toggle_fullscreen(window);
+                        ui.close();
+                    }
+                    if crate::ui::controls::menu_row(
+                        ui,
+                        "开启键鼠控制",
+                        "",
+                        None,
+                        control_snap.ready,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        toggle_mouse = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    let close_key =
+                        crate::application::viewer_shortcuts::label(ViewerShortcut::Close);
+                    let close_detail = if close_key != "未绑定" {
+                        close_key.as_str()
+                    } else {
+                        ""
+                    };
+                    if crate::ui::controls::menu_row(
+                        ui,
+                        "关闭窗口",
+                        close_detail,
+                        None,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                        ui.close();
+                    }
+                });
+                if open_stream_settings {
+                    player.set_clean_window(window, false);
+                    player.stream_control_ui.open = true;
+                } else if toggle_mouse {
+                    player.set_control(true);
+                }
+            }
+        }
+    }
+    if exit_clean {
+        player.set_clean_window(window, false);
+    }
+    close
 }
 
 /// What a window's frame left to do after it was handed to the GPU.
@@ -433,6 +663,7 @@ impl ConnectingWindowsRunner {
             cancel: config.cancel,
             root_visible: true,
             audio_only: false,
+            clean_window: config.clean_window,
             attributes: WindowAttributes::default()
                 .with_visible(false)
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
@@ -687,6 +918,7 @@ impl ConnectingWindowsRunner {
                             window.fullscreen(),
                         )
                     });
+                    set_window_chromeless(&window, false);
                     configure_audio_window(&window, false);
                     window.set_visible(true);
                     self.audio = Some(audio);
@@ -738,6 +970,7 @@ impl ConnectingWindowsRunner {
                             tabs,
                             requests: self.requests.clone(),
                             input_owns_connection: true,
+                            clean_window: self.clean_window,
                         },
                     ) {
                         Ok(player) => {
@@ -762,6 +995,9 @@ impl ConnectingWindowsRunner {
                         .set_alias(&self.connection_key, alias.clone());
                     self.connection_tabs
                         .set_progress(&self.connection_key, "正在重新连接");
+                    if let Some(window) = &self.window {
+                        set_window_chromeless(window, false);
+                    }
                     self.close_detached_all();
                     self.screens = None;
                     self.alias = alias.clone();
@@ -1116,6 +1352,7 @@ impl ConnectingWindowsRunner {
                             tabs: vec![id],
                             requests: self.requests.clone(),
                             input_owns_connection: false,
+                            clean_window: self.clean_window,
                         },
                     ) {
                         Ok(player) => {
@@ -1206,11 +1443,17 @@ impl ConnectingWindowsRunner {
                 player,
             );
             let menu_inset = shell.fullscreen_chrome.menu_inset(ui.ctx());
+            let floating_expanded = shell.fullscreen_chrome.is_expanded();
+            let clean_quiet = matches!(stage, DetachedStage::Playing(player) if player.clean_window && !floating_expanded && !player.stream_control_ui.open && !player.privacy_panel.open);
             match stage {
                 DetachedStage::Opening(app) => app.draw(ui),
-                DetachedStage::Playing(player) => placement = player.draw(ui, &window, menu_inset),
+                DetachedStage::Playing(player) => {
+                    placement = player.draw(ui, &window, menu_inset, floating_expanded)
+                }
             }
-            crate::ui::controls::show_notices(ui.ctx());
+            if !clean_quiet {
+                crate::ui::controls::show_notices(ui.ctx());
+            }
         });
         if finish_pointer_handoff(
             shell.input.egui_input_mut(),
@@ -1411,15 +1654,21 @@ impl ConnectingWindowsRunner {
                 player,
             );
             let menu_inset = shell.fullscreen_chrome.menu_inset(ui.ctx());
+            let floating_expanded = shell.fullscreen_chrome.is_expanded();
+            let clean_quiet = matches!(stage, Stage::Playing(player) if player.clean_window && !floating_expanded && !player.stream_control_ui.open && !player.privacy_panel.open);
             match stage {
                 Stage::Connecting(app) => match audio.as_mut() {
                     Some(audio) => close_requested |= audio.show(ui),
                     None => app.draw(ui),
                 },
-                Stage::Playing(player) => placement = player.draw(ui, &window, menu_inset),
+                Stage::Playing(player) => {
+                    placement = player.draw(ui, &window, menu_inset, floating_expanded)
+                }
                 Stage::Finished => {}
             }
-            crate::ui::controls::show_notices(ui.ctx());
+            if !clean_quiet {
+                crate::ui::controls::show_notices(ui.ctx());
+            }
         });
         if finish_pointer_handoff(
             shell.input.egui_input_mut(),
@@ -1777,6 +2026,8 @@ struct PlayerWindow {
     requests: std_mpsc::Sender<WindowRequest>,
     /// 主窗口负责整个连接的键鼠控制与解码器池；独立窗口关闭时不能动它们。
     input_owns_connection: bool,
+    /// 无边框无 UI 模式初始状态。
+    clean_window: bool,
 }
 
 /// 播放窗口向 runner 提的窗口级请求：把一块屏拖出成独立窗口、或关掉自己。
@@ -1900,6 +2151,8 @@ struct Player {
     display_aspect: Option<(u32, u32)>,
     /// Whether the window was fullscreen at the last frame.
     fullscreen: bool,
+    /// 无边框无 UI 模式：隐藏标题栏、性能浮层与常规提示，供窗口捕获使用。
+    clean_window: bool,
     /// Content area of the last frame, used to map pointer positions.
     video_rect: Option<egui::Rect>,
     pointer_in_video: bool,
@@ -1971,6 +2224,7 @@ impl Player {
             tabs,
             requests,
             input_owns_connection,
+            clean_window,
         }: PlayerWindow,
     ) -> Result<Self> {
         session.ensure_running()?;
@@ -2002,6 +2256,7 @@ impl Player {
             session.stream_control.mouse().clone(),
             owner,
         );
+        set_window_chromeless(window, clean_window);
         Ok(Self {
             shortcuts: super::linux_shortcuts::Shortcuts::new(window),
             drag,
@@ -2031,6 +2286,7 @@ impl Player {
             video_size: None,
             display_aspect: None,
             fullscreen: false,
+            clean_window,
             video_rect: None,
             pointer_in_video: false,
             last_position: None,
@@ -2563,11 +2819,28 @@ impl Player {
         }));
     }
 
+    fn set_clean_window(&mut self, window: &Arc<Window>, enabled: bool) {
+        if self.clean_window == enabled {
+            return;
+        }
+        self.clean_window = enabled;
+        set_window_chromeless(window, enabled);
+        if enabled {
+            self.stream_control_ui.open = false;
+            self.privacy_panel.open = false;
+            if !self.control().drag_drop().handoff_pending() {
+                self.release_input(window);
+            }
+        }
+        window.request_redraw();
+    }
+
     fn draw(
         &mut self,
         ui: &mut egui::Ui,
         window: &Arc<Window>,
         menu_inset: f32,
+        floating_expanded: bool,
     ) -> Option<VideoPlacement> {
         // The title bar is a panel above this ui; max_rect would include it and
         // push the first rows of the picture underneath it.
@@ -2633,6 +2906,7 @@ impl Player {
             performance_mode: self.performance_mode,
             performance_always_visible: preferences.performance_always_visible,
             intercept_shortcuts: self.intercept_shortcuts,
+            clean_window: self.clean_window,
             send_ctrl_alt_del: false,
         };
         let screen_id = self.session.screen_id();
@@ -2641,23 +2915,37 @@ impl Player {
             .current_monitor()
             .map(|monitor| (monitor.size().width, monitor.size().height));
         let output = crate::platform::output::OutputController;
-        show_stream_control_window(
-            ui.ctx(),
-            &self.session.stream_control,
-            &mut self.stream_control_ui,
-            &mut view,
-            &output,
-            screen_id,
-            local_size,
-            egui::vec2(-114.0 - menu_inset, 52.0),
-        );
-        super::privacy_panel::show_privacy_panel_window(
-            ui.ctx(),
-            &self.session.stream_control,
-            &mut self.privacy_panel,
-            None,
-            egui::vec2(-148.0 - menu_inset, 52.0),
-        );
+        let menu_top = if self.clean_window && !fullscreen && !window.is_maximized() {
+            60.0
+        } else {
+            52.0
+        };
+        let show_popovers = !self.clean_window
+            || floating_expanded
+            || self.stream_control_ui.open
+            || self.privacy_panel.open;
+        if show_popovers {
+            show_stream_control_window(
+                ui.ctx(),
+                &self.session.stream_control,
+                &mut self.stream_control_ui,
+                &mut view,
+                &output,
+                screen_id,
+                local_size,
+                egui::vec2(-114.0 - menu_inset, menu_top),
+            );
+            super::privacy_panel::show_privacy_panel_window(
+                ui.ctx(),
+                &self.session.stream_control,
+                &mut self.privacy_panel,
+                None,
+                egui::vec2(-148.0 - menu_inset, menu_top),
+            );
+        }
+        if view.clean_window != self.clean_window {
+            self.set_clean_window(window, view.clean_window);
+        }
         self.set_performance_mode(view.performance_mode);
         self.session
             .stream_control
@@ -2675,33 +2963,35 @@ impl Player {
                 .mouse()
                 .send_ctrl_alt_del(self.owner);
         }
-        if let Some(perf_action) = super::show_performance_overlay(
-            ui.ctx(),
-            &self.session.performance,
-            &self.session.stream_control.audio(),
-            self.performance_mode,
-            view.performance_always_visible,
-            self.video_rect
-                .unwrap_or_else(|| ui.available_rect_before_wrap()),
-            "linux-player",
-        ) {
-            match perf_action {
-                super::hud::PerformanceOverlayAction::Close => {
-                    self.session
-                        .stream_control
-                        .set_performance_always_visible(false);
-                }
-                super::hud::PerformanceOverlayAction::Compact => {
-                    self.set_performance_mode(PerformancePanelMode::Compact);
+        if !self.clean_window {
+            if let Some(perf_action) = super::show_performance_overlay(
+                ui.ctx(),
+                &self.session.performance,
+                &self.session.stream_control.audio(),
+                self.performance_mode,
+                view.performance_always_visible,
+                self.video_rect
+                    .unwrap_or_else(|| ui.available_rect_before_wrap()),
+                "linux-player",
+            ) {
+                match perf_action {
+                    super::hud::PerformanceOverlayAction::Close => {
+                        self.session
+                            .stream_control
+                            .set_performance_always_visible(false);
+                    }
+                    super::hud::PerformanceOverlayAction::Compact => {
+                        self.set_performance_mode(PerformancePanelMode::Compact);
+                    }
                 }
             }
-        }
-        if self.focused && !self.stream_control_ui.open && !self.privacy_panel.open {
-            super::polling_warning::show(
-                ui.ctx(),
-                self.session.stream_control.mouse(),
-                ui.available_rect_before_wrap(),
-            );
+            if self.focused && !self.stream_control_ui.open && !self.privacy_panel.open {
+                super::polling_warning::show(
+                    ui.ctx(),
+                    self.session.stream_control.mouse(),
+                    ui.available_rect_before_wrap(),
+                );
+            }
         }
         let available = !self.stream_control_ui.open
             && !self.privacy_panel.open
@@ -3805,6 +4095,7 @@ impl Player {
         match action {
             ViewerShortcut::ReleaseMouse => self.set_control(false),
             ViewerShortcut::Fullscreen => toggle_fullscreen(window),
+            ViewerShortcut::CleanWindow => self.set_clean_window(window, !self.clean_window),
             ViewerShortcut::Close => {
                 self.release_keys();
                 // 和窗口按钮一样只关这个窗口；连接还有别的窗口在播就留着。

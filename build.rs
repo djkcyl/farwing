@@ -5,13 +5,19 @@ fn main() {
         windows || target_os == "linux",
         "OpenUUYC supports Windows and Linux; {target_os} has no platform backend"
     );
+    println!("cargo:rerun-if-env-changed=OPENUUYC_BUILD_TS");
+    let build_ts = std::env::var("OPENUUYC_BUILD_TS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    println!("cargo:rustc-env=OPENUUYC_BUILD_TS={build_ts}");
+    let build_code = encode_build_code(build_ts).unwrap_or_default();
+    println!("cargo:rustc-env=OPENUUYC_BUILD_CODE={build_code}");
     if windows {
         println!("cargo:rerun-if-changed=assets/windows.rc");
         println!("cargo:rerun-if-changed=assets/windows.manifest");
         println!("cargo:rerun-if-changed=assets/icon.ico");
-        embed_resource::compile_for("assets/windows.rc", ["OpenUUYC"], embed_resource::NONE)
-            .manifest_required()
-            .expect("compile Windows application icon");
+        compile_windows_resources(build_ts);
     }
     build_neteq(windows);
     // Driver packages and virtual camera DLLs are Windows-only.
@@ -21,6 +27,55 @@ fn main() {
         bundle_vcam_dlls();
     }
     bundle_text_assets();
+}
+
+fn encode_build_code(unix_secs: u64) -> Option<String> {
+    const BUILD_EPOCH_UNIX: u64 = 1_767_225_600;
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut delta = unix_secs.checked_sub(BUILD_EPOCH_UNIX)?;
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = ALPHABET[(delta % 36) as usize];
+        delta /= 36;
+        if delta == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).ok().map(str::to_owned)
+}
+
+fn compile_windows_resources(build_ts: u64) {
+    use std::path::PathBuf;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut info = [0u8; 16];
+    info[..8].copy_from_slice(b"OUYCBT01");
+    info[8..16].copy_from_slice(&build_ts.to_le_bytes());
+    let info_path = output.join("build_info.bin");
+    std::fs::write(&info_path, info).expect("write build_info.bin");
+    let icon = std::fs::canonicalize("assets/icon.ico")
+        .expect("resolve assets/icon.ico")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let manifest = std::fs::canonicalize("assets/windows.manifest")
+        .expect("resolve assets/windows.manifest")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let info_rc = info_path.to_string_lossy().replace('\\', "/");
+    let rc_path = output.join("openuuyc.rc");
+    std::fs::write(
+        &rc_path,
+        format!(
+            "1 ICON \"{icon}\"\n\
+             1 24 \"{manifest}\"\n\
+             103 RCDATA \"{info_rc}\"\n"
+        ),
+    )
+    .expect("write generated openuuyc.rc");
+    embed_resource::compile_for(&rc_path, ["OpenUUYC"], embed_resource::NONE)
+        .manifest_required()
+        .expect("compile Windows application resources");
 }
 
 fn zstd_compress(bytes: &[u8]) -> Vec<u8> {

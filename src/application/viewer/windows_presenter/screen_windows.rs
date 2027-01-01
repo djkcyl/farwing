@@ -327,6 +327,7 @@ impl ScreenWindows {
         generation: u64,
         connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
         root_visible: bool,
+        clean_window: bool,
     ) -> Result<Self> {
         let factory = session
             .take_screen_playback()
@@ -340,6 +341,7 @@ impl ScreenWindows {
             Arc::clone(&session),
             connecting,
             connection_tabs.clone(),
+            clean_window,
         )?;
         app.set_visible(&window, root_visible);
         let catalog = factory.screens();
@@ -998,6 +1000,7 @@ impl ScreenWindows {
                                 } else {
                                     Default::default()
                                 },
+                                false,
                             )
                             .map(|app| {
                                 slot.app = Some(app);

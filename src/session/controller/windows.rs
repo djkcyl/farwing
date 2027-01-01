@@ -25,7 +25,7 @@ pub(super) struct WindowContext {
     pub stream_control: watch::Sender<Option<crate::features::stream_control::StreamControlHandle>>,
     pub target: watch::Sender<Option<ViewerTarget>>,
     pub key: String,
-    pub window_mode: crate::application::viewer::ViewerWindowMode,
+    pub viewer_preferences: crate::application::viewer::ViewerPreferences,
     pub background: Option<crate::application::wallpaper::Source>,
     pub takeover: Option<super::takeover::Approval>,
 }
@@ -134,7 +134,7 @@ pub(crate) fn start(
     id: Option<String>,
     assist: Option<crate::account::assist::AssistRequest>,
     options: ConnectionMediaOptions,
-    window_mode: crate::application::viewer::ViewerWindowMode,
+    viewer_preferences: crate::application::viewer::ViewerPreferences,
     background: Option<crate::application::wallpaper::Source>,
     takeover: Option<super::takeover::Approval>,
 ) -> ViewerHandle {
@@ -191,7 +191,7 @@ pub(crate) fn start(
         stream_control,
         target,
         key: key.clone(),
-        window_mode,
+        viewer_preferences,
         background,
         takeover,
     };

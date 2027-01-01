@@ -1,8 +1,6 @@
 //! Host-side remote speaker mute and disconnect auto-lock controls (4.51 parity).
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -13,7 +11,7 @@ const ACTION_MUTE_PERMANENT: i32 = 17;
 const ACTION_MUTE_TEMPORARY: i32 = 18;
 const ACTION_SET_AUTO_LOCK: i32 = 19;
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default)]
 struct Persisted {
     keep_mute: bool,
     mute_permanent: bool,
@@ -21,124 +19,22 @@ struct Persisted {
 }
 
 impl Persisted {
-    fn portable_dir() -> Option<PathBuf> {
-        crate::platform::paths::local_app_data()
-    }
-
-    fn base_dir() -> Option<PathBuf> {
-        if crate::platform::host_service::resident::is_owner() {
-            return crate::platform::host_service::vault::root().ok();
-        }
-        Self::portable_dir()
-    }
-
-    fn is_valid_scope(scope: &str) -> bool {
-        scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit())
-    }
-
-    fn scoped_path_in(dir: &std::path::Path, scope: &str) -> Option<PathBuf> {
-        if !Self::is_valid_scope(scope) {
-            return None;
-        }
-        Some(dir.join(format!("host-system-controls-{scope}.json")))
-    }
-
-    fn scoped_path(scope: &str) -> Option<PathBuf> {
-        let dir = Self::base_dir()?;
-        Self::scoped_path_in(&dir, scope)
-    }
-
-    fn read_from(path: &std::path::Path) -> Option<Self> {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    }
-
     fn load(scope: &str) -> Self {
-        Self::scoped_path(scope)
-            .as_deref()
-            .and_then(Self::read_from)
-            .unwrap_or_default()
-    }
-
-    fn save_in(self, dir: &std::path::Path, scope: &str) {
-        let Some(path) = Self::scoped_path_in(dir, scope) else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let Ok(bytes) = serde_json::to_vec(&self) else {
-            return;
-        };
-        let tmp = dir.join(format!(
-            ".host-sysctrl-{}.tmp",
-            uuid::Uuid::new_v4().simple()
-        ));
-        if std::fs::write(&tmp, bytes).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+        let state = super::state_store::load(scope);
+        Self {
+            keep_mute: state.keep_mute,
+            mute_permanent: state.mute_permanent,
+            auto_lock: state.auto_lock,
         }
     }
 
     fn save(self, scope: &str) {
-        let Some(dir) = Self::base_dir() else {
-            return;
-        };
-        self.save_in(&dir, scope);
+        super::state_store::update(scope, |state| {
+            state.keep_mute = self.keep_mute;
+            state.mute_permanent = self.mute_permanent;
+            state.auto_lock = self.auto_lock;
+        });
     }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn transfer_preferences(_to_service: bool) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) fn transfer_preferences(to_service: bool) -> Result<()> {
-    let Some(portable) = Persisted::portable_dir() else {
-        return Ok(());
-    };
-    let service = crate::platform::windows::host_service::vault::root()?;
-    let (from, to) = if to_service {
-        (portable, service)
-    } else {
-        (service, portable)
-    };
-    if !from.exists() {
-        return Ok(());
-    }
-    use crate::platform::windows::components::files::reject_reparse;
-    reject_reparse(&from)?;
-    for entry in std::fs::read_dir(&from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let text = name.to_string_lossy();
-        let Some(rest) = text.strip_prefix("host-system-controls-") else {
-            continue;
-        };
-        let Some(scope) = rest.strip_suffix(".json") else {
-            continue;
-        };
-        if !Persisted::is_valid_scope(scope) {
-            continue;
-        }
-        reject_reparse(&entry.path())?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(target) = Persisted::scoped_path_in(&to, scope) else {
-            continue;
-        };
-        if to_service && target.exists() {
-            continue;
-        }
-        if let Some(value) = Persisted::read_from(&entry.path()) {
-            value.save_in(&to, scope);
-        }
-    }
-    Ok(())
 }
 
 struct State {

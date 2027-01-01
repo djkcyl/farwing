@@ -1,7 +1,9 @@
 //! Win32 window manipulation behind the shared borderless chrome: DWM styling,
 //! the erase-background subclass, and pointer-captured move/resize.
-use super::{title_bar_height_pixels, window_hwnd};
+use super::{hovered_resize_direction, resize_cursor, title_bar_height_pixels, window_hwnd};
 use anyhow::Result;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -22,11 +24,42 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{Fullscreen, ResizeDirection, Window};
 
 const BACKDROP_SUBCLASS: usize = 0x4f555542;
+const SUBCLASS_FULLSCREEN: usize = 1 << 0;
+
+fn chromeless_windows() -> &'static Mutex<HashSet<isize>> {
+    static WINDOWS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    WINDOWS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn is_window_chromeless(window: &Window) -> bool {
+    let Ok(hwnd) = window_hwnd(window) else {
+        return false;
+    };
+    chromeless_windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(hwnd.0 as isize))
+}
+
+pub(crate) fn set_window_chromeless(window: &Window, chromeless: bool) {
+    if let Ok(hwnd) = window_hwnd(window) {
+        let mut set = chromeless_windows()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if chromeless {
+            set.insert(hwnd.0 as isize);
+        } else {
+            set.remove(&(hwnd.0 as isize));
+        }
+    }
+    configure_dwm_window_chromeless(window, chromeless);
+}
 
 pub(crate) fn cancel_pointer_operation(
     moving: &mut WindowMoveState,
     resizing: &mut WindowResizeState,
 ) {
+    moving.owner = None;
     if moving.start.take().is_some() | resizing.start.take().is_some() {
         let _ = unsafe { ReleaseCapture() };
     }
@@ -43,6 +76,7 @@ pub(crate) fn finish_pointer_handoff(
 }
 
 pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
+    let chromeless = is_window_chromeless(window);
     // Publish the target before winit synchronously changes styles/bounds.
     // Its undecorated WM_NCCALCSIZE path otherwise clamps an IsZoomed HWND
     // to rcWork even when the requested bounds cover the complete monitor.
@@ -50,10 +84,14 @@ pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
         tracing::warn!(%error, "prepare fullscreen client area");
     }
     window.set_fullscreen(fullscreen);
-    configure_dwm_window(window);
+    configure_dwm_window_chromeless(window, chromeless);
 }
 
 pub(crate) fn configure_dwm_window(window: &Window) {
+    configure_dwm_window_chromeless(window, is_window_chromeless(window));
+}
+
+fn configure_dwm_window_chromeless(window: &Window, chromeless: bool) {
     if let Err(error) = prepare_window_background(window, window.fullscreen().is_some()) {
         tracing::warn!(%error, "prepare window background");
     }
@@ -61,14 +99,14 @@ pub(crate) fn configure_dwm_window(window: &Window) {
         return;
     };
     let dark_mode = 1_i32;
-    let fullscreen = window.fullscreen().is_some();
+    let hide_frame = window.fullscreen().is_some() || chromeless;
     let color = crate::ui::theme::WINDOW_BORDER;
-    let border_color = if fullscreen {
+    let border_color = if hide_frame {
         DWMWA_COLOR_NONE
     } else {
         u32::from(color.r()) | (u32::from(color.g()) << 8) | (u32::from(color.b()) << 16)
     };
-    let corner = if fullscreen {
+    let corner = if hide_frame {
         DWMWCP_DONOTROUND
     } else {
         DWMWCP_ROUNDSMALL
@@ -96,13 +134,14 @@ pub(crate) fn configure_dwm_window(window: &Window) {
 }
 
 fn prepare_window_background(window: &Window, fullscreen: bool) -> Result<()> {
+    let flags = if fullscreen { SUBCLASS_FULLSCREEN } else { 0 };
     anyhow::ensure!(
         unsafe {
             SetWindowSubclass(
                 window_hwnd(window)?,
                 Some(backdrop_proc),
                 BACKDROP_SUBCLASS,
-                usize::from(fullscreen),
+                flags,
             )
             .as_bool()
         },
@@ -126,8 +165,9 @@ unsafe extern "system" fn backdrop_proc(
     data: usize,
 ) -> LRESULT {
     unsafe {
+        let fullscreen = (data & SUBCLASS_FULLSCREEN) != 0;
         match message {
-            WM_MOVING if data == 0 && lparam.0 != 0 => {
+            WM_MOVING if !fullscreen && lparam.0 != 0 => {
                 let mut cursor = POINT::default();
                 if GetCursorPos(&raw mut cursor).is_ok() {
                     let rect = &mut *(lparam.0 as *mut RECT);
@@ -140,7 +180,7 @@ unsafe extern "system" fn backdrop_proc(
                     return LRESULT(1);
                 }
             }
-            WM_NCCALCSIZE if data != 0 && wparam.0 != 0 => {
+            WM_NCCALCSIZE if fullscreen && wparam.0 != 0 => {
                 // Keep the proposed full window rectangle as the client area.
                 // Normal maximization still delegates to winit's rcWork logic.
                 return LRESULT(0);
@@ -150,6 +190,10 @@ unsafe extern "system" fn backdrop_proc(
                 return LRESULT(1);
             }
             WM_NCDESTROY => {
+                chromeless_windows()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(hwnd.0 as isize));
                 let _ = RemoveWindowSubclass(hwnd, Some(backdrop_proc), id);
             }
             _ => {}
@@ -180,10 +224,16 @@ unsafe fn paint_backdrop(hwnd: HWND, dc: HDC) {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WindowMoveState {
     start: Option<(POINT, PhysicalPosition<i32>)>,
+    owner: Option<egui::Id>,
 }
 
 impl WindowMoveState {
+    pub(crate) fn is_active(&self) -> bool {
+        self.start.is_some()
+    }
+
     pub(crate) fn cancel(&mut self) {
+        self.owner = None;
         if self.start.take().is_some() {
             let _ = unsafe { ReleaseCapture() };
         }
@@ -218,10 +268,15 @@ pub(crate) fn update_nonmodal_window_move(
         state.cancel();
         return;
     }
+    let primary_down = ctx.input(|input| input.pointer.primary_down());
+    if !primary_down && state.is_active() {
+        state.cancel();
+    }
+    if state.owner.is_some_and(|id| id != response.id) {
+        return;
+    }
     if response.double_clicked() {
-        if state.start.take().is_some() {
-            let _ = unsafe { ReleaseCapture() };
-        }
+        state.cancel();
         if window.is_resizable()
             && window
                 .enabled_buttons()
@@ -252,13 +307,13 @@ pub(crate) fn update_nonmodal_window_move(
                 window.set_outer_position(origin);
             }
             state.start = Some((cursor, origin));
+            state.owner = Some(response.id);
             tracing::debug!(x = origin.x, y = origin.y, "local title drag started");
             if let Ok(hwnd) = window_hwnd(window) {
                 unsafe { SetCapture(hwnd) };
             }
         }
     }
-    let primary_down = ctx.input(|input| input.pointer.primary_down());
     if primary_down && let Some((start_cursor, origin)) = state.start {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
@@ -283,9 +338,7 @@ pub(crate) fn update_nonmodal_window_move(
         if state.start.is_some() {
             tracing::debug!("local title drag ended");
         }
-        if state.start.take().is_some() {
-            let _ = unsafe { ReleaseCapture() };
-        }
+        state.cancel();
     }
 }
 
@@ -297,6 +350,10 @@ pub(crate) struct WindowResizeState {
 }
 
 impl WindowResizeState {
+    pub(crate) fn is_active(&self) -> bool {
+        self.start.is_some()
+    }
+
     pub(crate) fn cancel(&mut self) {
         if self.start.take().is_some() {
             let _ = unsafe { ReleaseCapture() };
@@ -312,55 +369,65 @@ struct WindowResizeStart {
     direction: ResizeDirection,
 }
 
-pub(crate) fn update_nonmodal_window_resize(
-    ctx: &egui::Context,
+pub(crate) fn update_borderless_resize(
+    ui: &mut egui::Ui,
     window: &Window,
-    response: &egui::Response,
-    direction: ResizeDirection,
     state: &mut WindowResizeState,
     aspect: Option<(u32, u32)>,
-) {
-    if response.drag_started() {
+) -> bool {
+    if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
+        state.cancel();
+        return false;
+    }
+    let ctx = ui.ctx().clone();
+    let (primary_pressed, primary_down) =
+        ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+
+    if let Some(start) = state.start {
+        if !primary_down {
+            state.cancel();
+            return false;
+        }
+        ctx.set_cursor_icon(resize_cursor(start.direction));
         let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
-            && let Ok(origin) = window.outer_position()
-        {
-            state.start = Some(WindowResizeStart {
-                cursor,
-                origin,
-                size: window.inner_size(),
-                direction,
-            });
-            if let Ok(hwnd) = window_hwnd(window) {
-                unsafe { SetCapture(hwnd) };
+        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
+            let dx = cursor.x - start.cursor.x;
+            let dy = cursor.y - start.cursor.y;
+            if dx != 0 || dy != 0 {
+                state.requested_render_size = Some(apply_absolute_resize(
+                    window,
+                    start,
+                    dx,
+                    dy,
+                    aspect,
+                    state.min_size.unwrap_or(PhysicalSize::new(640, 400)),
+                ));
+            }
+        }
+        return true;
+    }
+
+    if let Some((direction, _)) = hovered_resize_direction(ui, window) {
+        if primary_pressed {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
+                && let Ok(origin) = window.outer_position()
+            {
+                state.start = Some(WindowResizeStart {
+                    cursor,
+                    origin,
+                    size: window.inner_size(),
+                    direction,
+                });
+                ctx.stop_dragging();
+                if let Ok(hwnd) = window_hwnd(window) {
+                    unsafe { SetCapture(hwnd) };
+                }
+                return true;
             }
         }
     }
-    let primary_down = ctx.input(|input| input.pointer.primary_down());
-    if primary_down
-        && let Some(start) = state.start
-        && start.direction == direction
-    {
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
-            state.requested_render_size = Some(apply_absolute_resize(
-                window,
-                start,
-                cursor.x - start.cursor.x,
-                cursor.y - start.cursor.y,
-                aspect,
-                state.min_size.unwrap_or(PhysicalSize::new(640, 400)),
-            ));
-        }
-    }
-    if !primary_down
-        || (response.drag_stopped()
-            && state
-                .start
-                .is_some_and(|start| start.direction == direction))
-    {
-        state.cancel();
-    }
+    false
 }
 
 fn apply_absolute_resize(

@@ -228,50 +228,15 @@ pub fn open_audit_directory() -> Result<()> {
 }
 
 fn settings_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-        .context("无法解析当前用户的本地应用数据目录")?;
-    Ok(base.join("OpenUUYC"))
-}
-
-fn settings_path() -> Result<PathBuf> {
-    Ok(settings_dir()?.join("mcp-settings.json"))
+    crate::storage::user_dir()
 }
 
 pub fn load_local_settings() -> LocalMcpSettings {
-    let Ok(path) = settings_path() else {
-        return LocalMcpSettings::default();
-    };
-    let Ok(bytes) = fs::read(path) else {
-        return LocalMcpSettings::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    crate::storage::load_section("mcp").unwrap_or_default()
 }
 
 pub fn save_local_settings(settings: &LocalMcpSettings) -> Result<()> {
-    let dir = settings_dir()?;
-    fs::create_dir_all(&dir).context("创建 MCP 设置目录失败")?;
-    let path = dir.join("mcp-settings.json");
-    let tmp = dir.join(format!(
-        "mcp-settings.{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let bytes = serde_json::to_vec_pretty(settings)?;
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-    }
-    if fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path).context("原子保存 MCP 设置失败")?;
-    }
-    Ok(())
+    crate::storage::save_section("mcp", settings).context("保存 MCP 设置失败")
 }
 
 /// Structured, secret-redacted local JSONL audit log for MCP tool calls.

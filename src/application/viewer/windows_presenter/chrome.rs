@@ -7,8 +7,8 @@ use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::{ClipboardStatus, StreamControlHandle};
 use crate::platform::graphics::window_hwnd;
 use crate::ui::chrome::{
-    WindowMoveState, WindowResizeState, paint_brand_logo, title_bar_height_pixels,
-    update_nonmodal_window_move, update_nonmodal_window_resize, window_buttons,
+    WindowMoveState, WindowResizeState, borderless_resize_request, paint_brand_logo,
+    title_bar_height_pixels, update_borderless_resize, update_nonmodal_window_move, window_buttons,
 };
 use crate::ui::controls::{
     ViewerCaptionIcon as TitleIcon, ViewerCaptionState as TitleIconState,
@@ -742,10 +742,88 @@ pub(in crate::application::viewer) fn player_title_bar(
 pub(in crate::application::viewer) struct PlayerChromeAction {
     pub(in crate::application::viewer) exit_fullscreen: bool,
     pub(in crate::application::viewer) toggle_fullscreen: bool,
+    pub(in crate::application::viewer) toggle_clean_window: bool,
+    pub(in crate::application::viewer) open_stream_settings: bool,
     pub(in crate::application::viewer) close: bool,
     pub(in crate::application::viewer) one_to_one: bool,
     pub(in crate::application::viewer) toggle_mouse: bool,
     pub(in crate::application::viewer) toggle_annotation: bool,
+}
+
+pub(super) fn show_clean_toolbar(
+    ui: &mut egui::Ui,
+    inner_width: f32,
+    bar: PlayerTitleBar<'_>,
+) -> PlayerChromeAction {
+    use crate::application::viewer::fullscreen_chrome::{COMPACT_BAR_THRESHOLD, clean_exit_button};
+    if inner_width < COMPACT_BAR_THRESHOLD {
+        let mut action = PlayerChromeAction::default();
+        ui.set_min_height(crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT);
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if clean_exit_button(ui) {
+                action.toggle_clean_window = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                action.close = title_icon_button(ui, TitleIcon::Close, false, "关闭").clicked();
+                let is_fullscreen = bar.window.fullscreen().is_some();
+                if is_fullscreen {
+                    action.exit_fullscreen =
+                        title_icon_button(ui, TitleIcon::Restore, false, "退出全屏").clicked();
+                } else {
+                    if title_icon_button(ui, TitleIcon::Minimize, false, "最小化").clicked() {
+                        bar.window.set_minimized(true);
+                    }
+                    action.toggle_fullscreen =
+                        title_icon_button(ui, TitleIcon::Fullscreen, false, "切换全屏").clicked();
+                }
+                if title_icon_button(
+                    ui,
+                    TitleIcon::Quality,
+                    bar.stream_control_ui.open,
+                    "画质与串流设置",
+                )
+                .clicked()
+                {
+                    bar.stream_control_ui.open = !bar.stream_control_ui.open;
+                    if bar.stream_control_ui.open {
+                        *bar.plugin_menu_open = false;
+                        bar.privacy_panel.open = false;
+                    }
+                }
+                let one_to_one_ok = !bar.window.is_maximized()
+                    && !is_fullscreen
+                    && bar.performance.snapshot().decoded_resolution.is_some();
+                action.one_to_one = ui
+                    .add_enabled_ui(one_to_one_ok, |ui| {
+                        title_icon_button(ui, TitleIcon::OneToOne, false, "1:1 实际像素")
+                    })
+                    .inner
+                    .clicked();
+            });
+        });
+        return action;
+    }
+
+    let mut action = PlayerChromeAction::default();
+    let mut exit_clicked = false;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if clean_exit_button(ui) {
+            exit_clicked = true;
+        }
+        let remaining = ui.available_width().max(200.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(remaining, crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                action = player_title_bar(ui, bar);
+            },
+        );
+    });
+    action.toggle_clean_window |= exit_clicked;
+    action
 }
 
 pub(in crate::application::viewer) fn monitor_work_area(window: &Window) -> Option<RECT> {
@@ -786,8 +864,17 @@ fn client_limit(window: &Window, work: RECT) -> PhysicalSize<u32> {
     )
 }
 
-fn bounded_video_minimum(scale: f64, maximum: PhysicalSize<u32>) -> PhysicalSize<u32> {
-    let minimum = LogicalSize::new(760.0, 520.0).to_physical::<u32>(scale);
+fn bounded_video_minimum(
+    scale: f64,
+    maximum: PhysicalSize<u32>,
+    chromeless: bool,
+) -> PhysicalSize<u32> {
+    let minimum = if chromeless {
+        LogicalSize::new(240.0, 135.0)
+    } else {
+        LogicalSize::new(760.0, 520.0)
+    }
+    .to_physical::<u32>(scale);
     PhysicalSize::new(
         minimum.width.min(maximum.width),
         minimum.height.min(maximum.height),
@@ -798,7 +885,11 @@ pub(super) fn video_window_minimum(window: &Window) -> PhysicalSize<u32> {
     let maximum = monitor_work_area(window).map_or(PhysicalSize::new(u32::MAX, u32::MAX), |work| {
         client_limit(window, work)
     });
-    bounded_video_minimum(window.scale_factor(), maximum)
+    bounded_video_minimum(
+        window.scale_factor(),
+        maximum,
+        crate::ui::chrome::is_window_chromeless(window),
+    )
 }
 
 fn contained_position(
@@ -844,7 +935,11 @@ pub(super) fn fit_window_in_work_area(window: &Window, centered: bool) {
         return;
     };
     let maximum = client_limit(window, work);
-    window.set_min_inner_size(Some(bounded_video_minimum(window.scale_factor(), maximum)));
+    window.set_min_inner_size(Some(bounded_video_minimum(
+        window.scale_factor(),
+        maximum,
+        crate::ui::chrome::is_window_chromeless(window),
+    )));
     let size = window.inner_size();
     let target = PhysicalSize::new(
         size.width.min(maximum.width),
@@ -945,7 +1040,11 @@ pub(in crate::application::viewer) fn fit_window_to_aspect(
         2 * i64::from(origin.y) + i64::from(outer.height),
     );
     let maximum = client_limit(window, work);
-    let minimum = bounded_video_minimum(window.scale_factor(), maximum);
+    let minimum = bounded_video_minimum(
+        window.scale_factor(),
+        maximum,
+        crate::ui::chrome::is_window_chromeless(window),
+    );
     let scale = (f64::from(current.width.min(maximum.width)) / f64::from(video_width.max(1))).min(
         f64::from(maximum.height.saturating_sub(title_height).max(1))
             / f64::from(video_height.max(1)),
@@ -1004,19 +1103,12 @@ pub(in crate::application::viewer) fn resize_window_one_to_one(
 pub(in crate::application::viewer) fn borderless_resize(
     ui: &mut egui::Ui,
     window: &Window,
-    mut manual: Option<(&mut WindowResizeState, Option<(u32, u32)>)>,
+    manual: Option<(&mut WindowResizeState, Option<(u32, u32)>)>,
 ) -> Option<ResizeDirection> {
-    let ctx = ui.ctx().clone();
-    let mut requested = None;
-    let active = crate::ui::chrome::resize_regions(ui, window, |response, direction| {
-        if let Some((state, aspect)) = manual.as_mut() {
-            update_nonmodal_window_resize(&ctx, window, response, direction, state, *aspect);
-        } else if response.drag_started() {
-            requested = Some(direction);
-        }
-    });
-    if !active && let Some((state, _)) = manual.as_mut() {
-        state.cancel();
+    if let Some((state, aspect)) = manual {
+        let _ = update_borderless_resize(ui, window, state, aspect);
+        None
+    } else {
+        borderless_resize_request(ui, window)
     }
-    requested
 }

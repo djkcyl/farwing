@@ -20,7 +20,71 @@ pub const MAX_ENVELOPE_LEN: usize = 4096;
 pub const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 pub const RESOURCE_MANIFEST_ID: u16 = 101;
 pub const RESOURCE_PAYLOAD_ID: u16 = 102;
+pub const RESOURCE_BUILD_INFO_ID: u16 = 103;
+/// Custom epoch for compact build code display (`2026-01-01T00:00:00Z`).
+pub const BUILD_EPOCH_UNIX: u64 = 1_767_225_600;
+const BUILD_INFO_MAGIC: &[u8; 8] = b"OUYCBT01";
 const KEY_HEADER: &str = "OPENUUYC-ED25519-PKCS8-V1";
+
+/// Encodes a UTC Unix build timestamp (seconds) into a compact lowercase Base36
+/// code relative to `BUILD_EPOCH_UNIX` (5 chars through late 2027, 6 chars up to
+/// year 2094, lossless 1-second precision). Returns `None` for dev builds (`< epoch`).
+pub fn encode_build_code(unix_secs: u64) -> Option<String> {
+    let mut delta = unix_secs.checked_sub(BUILD_EPOCH_UNIX)?;
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = ALPHABET[(delta % 36) as usize];
+        delta /= 36;
+        if delta == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).ok().map(str::to_owned)
+}
+
+/// Decodes a compact Base36 build code back to its exact UTC Unix timestamp (seconds).
+pub fn decode_build_code(code: &str) -> Option<u64> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || trimmed.len() > 12 {
+        return None;
+    }
+    let mut delta = 0u64;
+    for b in trimmed.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => u64::from(b - b'0'),
+            b'a'..=b'z' => u64::from(b - b'a') + 10,
+            b'A'..=b'Z' => u64::from(b - b'A') + 10,
+            _ => return None,
+        };
+        delta = delta.checked_mul(36)?.checked_add(digit)?;
+    }
+    BUILD_EPOCH_UNIX.checked_add(delta)
+}
+
+/// Formats a user-facing version label, e.g. `v1.0.2-beta.26 (irzy1)`.
+pub fn format_version_display(semver: &str, build_ts: u64) -> String {
+    match encode_build_code(build_ts) {
+        Some(code) => format!("v{semver} ({code})"),
+        None => format!("v{semver}"),
+    }
+}
+
+pub fn encode_build_info_rcdata(unix_secs: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(BUILD_INFO_MAGIC);
+    out[8..16].copy_from_slice(&unix_secs.to_le_bytes());
+    out
+}
+
+pub fn parse_build_info_rcdata(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() != 16 || &bytes[..8] != BUILD_INFO_MAGIC {
+        return None;
+    }
+    Some(u64::from_le_bytes(bytes[8..16].try_into().ok()?))
+}
 
 /// Embedded 32-byte Ed25519 public key for official OpenUUYC release builds.
 /// Replaced with the initialized maintainer key; forks may override at compile

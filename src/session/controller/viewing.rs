@@ -47,8 +47,15 @@ pub(super) async fn run_viewer_window(
     } else {
         hosted.as_ref().map_or(
             crate::application::viewer::ViewerWindowMode::Separate,
-            |h| h.window_mode,
+            |h| h.viewer_preferences.window_mode,
         )
+    };
+    let clean_window = if options.audio_only {
+        false
+    } else {
+        hosted
+            .as_ref()
+            .is_some_and(|h| h.viewer_preferences.clean_window)
     };
     let (progress_sender, progress_receiver) = std::sync::mpsc::channel();
     let (viewer_sender, viewer_receiver) = std::sync::mpsc::channel();
@@ -174,6 +181,7 @@ pub(super) async fn run_viewer_window(
                 connection_tabs:
                     crate::application::viewer::connection_tabs::ConnectionTabs::default(),
                 window_mode,
+                clean_window,
                 identity,
                 cancel: cancel.clone(),
                 alias,

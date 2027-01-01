@@ -498,14 +498,16 @@ impl Manager {
         {
             self.offered = true;
             let remember = (|| -> anyhow::Result<bool> {
-                let path = std::path::PathBuf::from(
-                    std::env::var_os("LOCALAPPDATA").context("本地设置目录不可用")?,
-                )
-                .join("OpenUUYC/resident-install-prompt.seen");
-                let seen = path.exists();
+                #[derive(Default, serde::Serialize, serde::Deserialize)]
+                #[serde(default)]
+                struct Prompts {
+                    resident_install_seen: bool,
+                }
+                let mut prompts: Prompts = crate::storage::load_section("prompts")?;
+                let seen = prompts.resident_install_seen;
                 if !seen {
-                    std::fs::create_dir_all(path.parent().unwrap())?;
-                    std::fs::write(path, b"1")?;
+                    prompts.resident_install_seen = true;
+                    crate::storage::save_section("prompts", &prompts)?;
                 }
                 Ok(seen)
             })();

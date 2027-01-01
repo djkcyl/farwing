@@ -1,8 +1,9 @@
 //! Signed release package verification, pure-Rust PE RCDATA extraction, and download cache management.
 use anyhow::{Context, Result, bail, ensure};
 use openuuyc_bootstrap::release::{
-    MAX_PACKAGE_BYTES, RESOURCE_MANIFEST_ID, RESOURCE_PAYLOAD_ID, ReleaseEnvelope,
-    decompress_verified, official_public_key, verify_package_file,
+    MAX_PACKAGE_BYTES, RESOURCE_BUILD_INFO_ID, RESOURCE_MANIFEST_ID, RESOURCE_PAYLOAD_ID,
+    ReleaseEnvelope, decompress_verified, format_version_display, official_public_key,
+    parse_build_info_rcdata, verify_package_file,
 };
 use std::{
     fs::OpenOptions,
@@ -52,6 +53,59 @@ pub(crate) fn cached_package_path(version: &str) -> Result<PathBuf> {
     Ok(updates_dir()?.join(name))
 }
 
+pub(crate) fn current_build_ts() -> u64 {
+    option_env!("OPENUUYC_BUILD_TS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn current_version_display() -> String {
+    format_version_display(env!("CARGO_PKG_VERSION"), current_build_ts())
+}
+
+/// Reads the embedded `OUYCBT01` build timestamp from a native `OpenUUYC.exe`
+/// PE `RCDATA` resource purely as data (zero execution). Returns `0` for older
+/// binaries that predate embedded build timestamps.
+pub(crate) fn read_pe_build_ts(path: &Path) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        reject_reparse(parent)?;
+    }
+    reject_reparse(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .with_context(|| format!("无法打开程序文件读取构建号：{}", path.display()))?;
+    let len = file.metadata()?.len();
+    ensure!(
+        len >= 64 && len <= MAX_PACKAGE_BYTES,
+        "程序文件大小超出有效范围"
+    );
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut bytes)?;
+    Ok(read_pe_rcdata(&bytes, RESOURCE_BUILD_INFO_ID)
+        .ok()
+        .and_then(parse_build_info_rcdata)
+        .unwrap_or(0))
+}
+
+/// Compares `(semver, build_ts)` lexicographically.
+/// Higher semver always wins; within the same semver, a higher embedded build
+/// timestamp wins (allowing zero-UAC same-version rebuild upgrades while still
+/// strictly rejecting older rebuilds as downgrades).
+pub(crate) fn compare_version_and_build(
+    candidate_ver: &str,
+    candidate_ts: u64,
+    current_ver: &str,
+    current_ts: u64,
+) -> Result<std::cmp::Ordering> {
+    let cand = semver::Version::parse(candidate_ver).context("更新包版本号格式无效")?;
+    let cur = semver::Version::parse(current_ver).context("当前版本号格式无效")?;
+    Ok(cand
+        .cmp_precedence(&cur)
+        .then_with(|| candidate_ts.cmp(&current_ts)))
+}
+
 pub(crate) fn ensure_newer_version(candidate: &str, current: &str) -> Result<()> {
     let candidate = semver::Version::parse(candidate).context("更新包版本号格式无效")?;
     let current = semver::Version::parse(current).context("当前版本号格式无效")?;
@@ -62,11 +116,38 @@ pub(crate) fn ensure_newer_version(candidate: &str, current: &str) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn ensure_not_older_semver(candidate: &str, current: &str) -> Result<()> {
+    let candidate = semver::Version::parse(candidate).context("更新包版本号格式无效")?;
+    let current = semver::Version::parse(current).context("当前版本号格式无效")?;
+    ensure!(
+        candidate.cmp_precedence(&current) != std::cmp::Ordering::Less,
+        "更新包版本（v{candidate}）低于当前版本（v{current}），已拒绝免提权安装"
+    );
+    Ok(())
+}
+
 /// Verifies a signed single-file release package on disk (Ed25519 signature +
 /// full outer launcher SHA-256 + optional anti-downgrade check).
 pub(crate) fn verify_signed_package(
     path: &Path,
     min_version: Option<&str>,
+) -> Result<ReleaseEnvelope> {
+    verify_signed_package_mode(path, min_version, false)
+}
+
+/// Verifies a signed single-file release package allowing same-semver candidates
+/// (exact `(semver, build_ts) > current` is enforced on the verified native payload).
+pub(crate) fn verify_signed_package_allow_same_semver(
+    path: &Path,
+    min_version: &str,
+) -> Result<ReleaseEnvelope> {
+    verify_signed_package_mode(path, Some(min_version), true)
+}
+
+fn verify_signed_package_mode(
+    path: &Path,
+    min_version: Option<&str>,
+    allow_same_semver: bool,
 ) -> Result<ReleaseEnvelope> {
     let pubkey = official_public_key().context("当前构建未启用自动更新验签公钥")?;
     if let Some(parent) = path.parent() {
@@ -81,20 +162,25 @@ pub(crate) fn verify_signed_package(
         .with_context(|| format!("无法打开更新包：{}", path.display()))?;
     let envelope = verify_package_file(&mut file, &pubkey)?;
     if let Some(current) = min_version {
-        ensure_newer_version(&envelope.version, current)?;
+        if allow_same_semver {
+            ensure_not_older_semver(&envelope.version, current)?;
+        } else {
+            ensure_newer_version(&envelope.version, current)?;
+        }
     }
     Ok(envelope)
 }
 
 /// Used by the SYSTEM service on its own protected staging copy: verifies the
-/// Ed25519 signature, anti-downgrade constraint, full launcher SHA-256, then
-/// extracts `OUYC_PAYLOAD` purely as data (via `object::read::pe::PeFile64`)
-/// and writes the SHA-256-verified native `OpenUUYC.exe` to `destination_exe`.
+/// Ed25519 signature, anti-downgrade constraint `(semver, build_ts) > current`,
+/// full launcher SHA-256, then extracts `OUYC_PAYLOAD` purely as data and writes
+/// the SHA-256-verified native `OpenUUYC.exe` to `destination_exe`.
 pub(crate) fn verify_and_extract_native_payload(
     package_path: &Path,
     destination_exe: &Path,
     min_version: &str,
-) -> Result<ReleaseEnvelope> {
+    min_build_ts: u64,
+) -> Result<(ReleaseEnvelope, u64)> {
     let pubkey = official_public_key().context("当前构建未启用自动更新验签公钥")?;
     if let Some(parent) = package_path.parent() {
         reject_reparse(parent)?;
@@ -106,7 +192,7 @@ pub(crate) fn verify_and_extract_native_payload(
         .open(package_path)
         .with_context(|| format!("无法打开暂存更新包：{}", package_path.display()))?;
     let envelope = verify_package_file(&mut file, &pubkey)?;
-    ensure_newer_version(&envelope.version, min_version)?;
+    ensure_not_older_semver(&envelope.version, min_version)?;
     ensure!(
         envelope.launcher_bytes <= MAX_PACKAGE_BYTES,
         "更新包体积超出允许上限"
@@ -128,7 +214,29 @@ pub(crate) fn verify_and_extract_native_payload(
 
     let payload_bytes = read_pe_rcdata(&launcher, RESOURCE_PAYLOAD_ID)?;
     decompress_verified(payload_bytes, &manifest, destination_exe)?;
-    Ok(envelope)
+    let cand_ts = match read_pe_build_ts(destination_exe) {
+        Ok(ts) => ts,
+        Err(error) => {
+            let _ = std::fs::remove_file(destination_exe);
+            return Err(error);
+        }
+    };
+    let ordering = compare_version_and_build(&envelope.version, cand_ts, min_version, min_build_ts);
+    match ordering {
+        Ok(std::cmp::Ordering::Greater) => Ok((envelope, cand_ts)),
+        Ok(_) => {
+            let _ = std::fs::remove_file(destination_exe);
+            bail!(
+                "更新包版本（{}）不高于当前已安装构建（{}），已拒绝免提权安装",
+                format_version_display(&envelope.version, cand_ts),
+                format_version_display(min_version, min_build_ts),
+            );
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(destination_exe);
+            Err(error)
+        }
+    }
 }
 
 fn read_pe_rcdata(pe_bytes: &[u8], resource_id: u16) -> Result<&[u8]> {

@@ -1,7 +1,7 @@
 //! Serial notification I/O, coalesced outside the UI and media threads.
 use super::{Action, Card, Mode};
 use crate::platform::notifications::{Native, Toast, ToastAction};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::sync::{Arc, Mutex, mpsc};
 
 pub(super) enum Event {
@@ -21,27 +21,12 @@ pub(super) struct Worker {
     pub events: mpsc::Receiver<Event>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
-fn path() -> Result<std::path::PathBuf> {
-    let base = crate::platform::paths::local_app_data().context("无法确定通知设置目录")?;
-    Ok(base.join("OpenUUYC").join("notifications.json"))
-}
 fn load() -> Result<Mode> {
-    match std::fs::read(path()?) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Mode::Gui),
-        Err(e) => Err(e.into()),
-    }
+    crate::storage::load_section::<Option<Mode>>("notifications")
+        .map(|mode| mode.unwrap_or(Mode::Gui))
 }
 fn save(mode: Mode) -> Result<()> {
-    let p = path()?;
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    let tmp = p.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp, serde_json::to_vec(&mode)?)?;
-    if let Err(e) = std::fs::rename(&tmp, &p) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
+    crate::storage::save_section("notifications", &mode)
 }
 impl Worker {
     pub fn new(ctx: egui::Context) -> Self {

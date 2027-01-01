@@ -30,8 +30,8 @@ impl DeviceCenterApp {
                     );
                     ui.label(
                         RichText::new(format!(
-                            "v{}  ·  {} {}",
-                            super::super::updates::version_label(),
+                            "{}  ·  {} {}",
+                            super::super::updates::current_version_display(),
                             if cfg!(target_os = "linux") {
                                 "Linux"
                             } else {

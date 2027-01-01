@@ -332,7 +332,7 @@ pub(super) async fn gui_worker_loop(
                     device_id,
                     assist,
                     options,
-                    viewer_window_mode,
+                    viewer_preferences,
                     background,
                     takeover,
                 } => {
@@ -346,7 +346,7 @@ pub(super) async fn gui_worker_loop(
                                     device_id.clone(),
                                     assist,
                                     options,
-                                    viewer_window_mode,
+                                    viewer_preferences,
                                     background,
                                     takeover,
                                 )

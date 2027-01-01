@@ -63,6 +63,14 @@ enum Commands {
         /// 更新完成后自动重新打开控制中心界面
         #[arg(long, hide = true, requires = "silent")]
         relaunch_gui: bool,
+        #[arg(long, hide = true, requires = "silent")]
+        allow_downgrade: bool,
+        #[arg(long, hide = true, requires = "silent")]
+        preserve_pause: bool,
+        #[arg(long, hide = true, requires = "silent")]
+        elevated_worker: bool,
+        #[arg(long, hide = true, requires = "silent")]
+        owner: Option<String>,
     },
     #[cfg(windows)]
     #[command(hide = true)]
@@ -86,6 +94,10 @@ enum Commands {
     Uninstall {
         #[arg(long, hide = true)]
         parent: Option<u32>,
+        #[arg(long, hide = true)]
+        elevated_worker: bool,
+        #[command(flatten)]
+        removal: openuuyc::application::RemovalOptions,
     },
     #[cfg(windows)]
     #[command(hide = true)]
@@ -427,7 +439,12 @@ fn main() -> Result<()> {
             cli.log_file.as_deref(),
         )?)
     };
-    tracing::info!(target: "openuuyc", version = env!("CARGO_PKG_VERSION"), "application started");
+    tracing::info!(
+        target: "openuuyc",
+        version = env!("CARGO_PKG_VERSION"),
+        build = option_env!("OPENUUYC_BUILD_CODE").unwrap_or(""),
+        "application started"
+    );
     log_panics();
 
     #[cfg(windows)]
@@ -435,12 +452,27 @@ fn main() -> Result<()> {
         silent,
         no_elevate,
         relaunch_gui,
+        allow_downgrade,
+        preserve_pause,
+        elevated_worker,
+        owner,
     } = command
     {
         if !silent {
-            return openuuyc::application::update_application(false, false, false).map(|_| ());
+            return openuuyc::application::update_application(
+                false, false, false, false, false, false, None,
+            )
+            .map(|_| ());
         }
-        let result = openuuyc::application::update_application(silent, no_elevate, relaunch_gui);
+        let result = openuuyc::application::update_application(
+            silent,
+            no_elevate,
+            relaunch_gui,
+            allow_downgrade,
+            preserve_pause,
+            elevated_worker,
+            owner,
+        );
         let code = match result {
             Ok(false) => {
                 println!("更新完成");
@@ -533,7 +565,26 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Commands::ApplyServiceUpdate { .. } => unreachable!(),
         #[cfg(windows)]
-        Commands::Uninstall { parent } => openuuyc::application::uninstall_application(parent),
+        Commands::Uninstall {
+            parent,
+            elevated_worker,
+            removal,
+        } => {
+            if elevated_worker {
+                let result = openuuyc::application::uninstall_application(parent, true, removal);
+                let code = match result {
+                    Ok(false) => 0,
+                    Ok(true) => 3010,
+                    Err(error) => {
+                        tracing::error!(error=%format!("{error:#}"), "elevated application uninstall failed");
+                        openuuyc::application::update_error_code(&error)
+                    }
+                };
+                drop(_logging);
+                std::process::exit(code);
+            }
+            openuuyc::application::uninstall_application(parent, false, removal).map(|_| ())
+        }
         #[cfg(windows)]
         Commands::Component { .. } => unreachable!(),
         #[cfg(windows)]

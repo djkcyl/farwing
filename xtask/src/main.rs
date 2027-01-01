@@ -58,7 +58,18 @@ fn main() -> Result<()> {
             .parent()
             .context("xtask must be inside the project")?,
     )?;
-    let (source, version) = build(&root, options.build_directory)?;
+    let build_ts = match std::env::var("OPENUUYC_BUILD_TS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ts| ts > 0)
+    {
+        Some(ts) => ts,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("system clock before UNIX_EPOCH")?
+            .as_secs(),
+    };
+    let (source, version) = build(&root, options.build_directory, build_ts)?;
     ensure!(
         source.is_file()
             && source
@@ -137,10 +148,14 @@ fn main() -> Result<()> {
     let published = destination.join(file_name);
     fs::copy(&candidate, &published).context("publish executable (close it first if in use)")?;
 
+    let build_code = openuuyc_bootstrap::release::encode_build_code(build_ts)
+        .unwrap_or_else(|| build_ts.to_string());
     println!(
-        "EXE: {:.2} -> {:.2} MiB; output: {}",
+        "EXE: {:.2} -> {:.2} MiB; build: {} ({}); output: {}",
         original_bytes as f64 / 1048576.0,
         candidate.metadata()?.len() as f64 / 1048576.0,
+        build_code,
+        build_ts,
         published.display()
     );
     // Only this freshly created directory is removed; build and published files remain.
@@ -268,7 +283,7 @@ fn release_encoded_rustflags(root: &Path) -> OsString {
     encoded
 }
 
-fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {
+fn build(root: &Path, directory: Option<PathBuf>, build_ts: u64) -> Result<(PathBuf, String)> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let rustflags = release_encoded_rustflags(root);
     let output = command(&cargo)
@@ -284,6 +299,7 @@ fn build(root: &Path, directory: Option<PathBuf>) -> Result<(PathBuf, String)> {
         .arg("--target-dir")
         .arg(root.join(directory.unwrap_or_else(|| "target/build-release".into())))
         .env("CARGO_ENCODED_RUSTFLAGS", &rustflags)
+        .env("OPENUUYC_BUILD_TS", build_ts.to_string())
         .stderr(Stdio::inherit())
         .output()
         .context("build release executable")?;

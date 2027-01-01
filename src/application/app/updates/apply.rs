@@ -75,7 +75,7 @@ pub(super) fn apply_verified_package(package_path: &Path) -> Result<ApplyOutcome
     Ok(ApplyOutcome::ExitForUpdate)
 }
 
-fn is_legacy_service_unsupported(error: &anyhow::Error) -> bool {
+pub(crate) fn is_legacy_service_unsupported(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}");
     text.contains("unknown variant")
         || text.contains("ApplySignedUpdate")

@@ -420,10 +420,11 @@ fn handle_apply_signed_update(
     }
 
     let staged_exe = stage_dir.join("OpenUUYC.exe");
-    let envelope = package::verify_and_extract_native_payload(
+    let (envelope, candidate_build_ts) = package::verify_and_extract_native_payload(
         &staged_pkg,
         &staged_exe,
         env!("CARGO_PKG_VERSION"),
+        package::current_build_ts(),
     )?;
     let _ = std::fs::remove_file(&staged_pkg);
 
@@ -465,6 +466,7 @@ fn handle_apply_signed_update(
 
     tracing::info!(
         version = %envelope.version,
+        build_ts = candidate_build_ts,
         stage = %stage_id,
         was_resumed,
         ?relaunch_session,

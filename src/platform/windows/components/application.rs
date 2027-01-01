@@ -266,8 +266,20 @@ pub(crate) fn register() -> Result<()> {
     integration::register(true)
 }
 
+pub(crate) fn finish_user_uninstall(notification_image: &Path, remove_data: bool) -> Result<()> {
+    use crate::platform::windows::host_service::startup;
+    startup::set(false)?;
+    integration::shortcuts(false)?;
+    crate::platform::windows::notifications::unregister(notification_image)?;
+    crate::platform::windows::assist_link::disable().context("交回 uuremote:// 协助链接失败")?;
+    if remove_data {
+        data::user()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn request_uninstall(removal: super::RemovalOptions) -> Result<bool> {
-    use crate::platform::windows::host_service::{startup, vault};
+    use crate::platform::windows::host_service::vault;
     if let Some(owner) = vault::owner()? {
         ensure!(
             owner == vault::sid(std::process::id())?,
@@ -283,13 +295,7 @@ pub(crate) fn request_uninstall(removal: super::RemovalOptions) -> Result<bool> 
     if reboot {
         return Ok(true);
     }
-    startup::set(false)?;
-    integration::shortcuts(false)?;
-    crate::platform::windows::notifications::unregister(&notification_image)?;
-    crate::platform::windows::assist_link::disable().context("交回 uuremote:// 协助链接失败")?;
-    if removal.remove_data {
-        data::user()?;
-    }
+    finish_user_uninstall(&notification_image, removal.remove_data)?;
     Ok(false)
 }
 pub(crate) fn uninstall(removal: super::RemovalOptions) -> Result<bool> {

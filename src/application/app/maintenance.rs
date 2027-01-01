@@ -47,21 +47,24 @@ pub(crate) fn update_error_code(error: &anyhow::Error) -> i32 {
 
 /// CLI update uses the same notification, quiescence and rollback transaction
 /// as the GUI. No account restoration or UI startup happens on this entry path.
-pub(crate) fn update(silent: bool, no_elevate: bool, relaunch_gui: bool) -> Result<bool> {
+pub(crate) fn update(
+    silent: bool,
+    no_elevate: bool,
+    relaunch_gui: bool,
+    allow_downgrade: bool,
+    preserve_pause: bool,
+    elevated_worker: bool,
+    owner: Option<String>,
+) -> Result<bool> {
     if !silent {
         // The update command is a maintenance operation, not the launch target.
         // Never pass it on to the replacement process after successful install.
         run(false, vec!["gui".into()])?;
         return Ok(false);
     }
-    if no_elevate && !components::elevated()? {
-        return Err(UpdateExit {
-            code: 740,
-            message:
-                "静默更新需要管理员权限；请在管理员终端运行，或移除 --no-elevate 以请求 UAC 授权"
-                    .into(),
-        }
-        .into());
+    let is_elevated = components::elevated()?;
+    if elevated_worker {
+        ensure!(is_elevated, "提权更新工作进程必须以管理员权限运行");
     }
     let installed = deployment::image()?;
     if !installed.is_file() {
@@ -72,30 +75,73 @@ pub(crate) fn update(silent: bool, no_elevate: bool, relaunch_gui: bool) -> Resu
         .into());
     }
     deployment::verify_directory(installed.parent().context("安装路径无效")?)?;
+    let current_sid = host_service::vault::sid(std::process::id())?;
+    let expected_owner = owner.as_deref().unwrap_or(current_sid.as_str());
     ensure!(
-        host_service::vault::owner()?.as_deref()
-            == Some(host_service::vault::sid(std::process::id())?.as_str()),
+        host_service::vault::owner()?.as_deref() == Some(expected_owner),
         "请由安装此程序的 Windows 用户执行更新"
     );
-    let _installer = super::instance::reserve_installer().map_err(|error| UpdateExit {
-        code: 170,
-        message: error.to_string(),
-    })?;
+    let _installer = if elevated_worker {
+        None
+    } else {
+        Some(
+            super::instance::reserve_installer().map_err(|error| UpdateExit {
+                code: 170,
+                message: error.to_string(),
+            })?,
+        )
+    };
     if host_service::process::image_hash(&installed)?
         == host_service::process::image_hash(&std::env::current_exe()?)?
     {
         if relaunch_gui {
-            let _ = deployment::start_installed([std::ffi::OsString::from("gui")]);
+            relaunch_installed_gui();
         }
         return Ok(false);
     }
-    ensure!(
-        !is_downgrade(Some(&deployment::installed_version()?)),
-        "已安装较新版本；请打开更新窗口明确确认降级"
-    );
-    let reboot = update_running(true)?;
+    let installed_version = deployment::installed_version()?;
+    let installed_ts = super::updates::package::read_pe_build_ts(&installed).unwrap_or(0);
+    if !allow_downgrade {
+        ensure!(
+            !is_downgrade(Some(&installed_version), installed_ts),
+            "已安装更新的版本；请打开更新窗口明确确认降级"
+        );
+    }
+
+    if elevated_worker {
+        // Parent process owns user-level post-steps (enroll/shortcuts/GUI launch).
+        return maintain_running_elevated(None, preserve_pause, Some(expected_owner));
+    }
+
+    if !is_elevated {
+        if !allow_downgrade && try_service_signed_update(relaunch_gui)? {
+            return Ok(false);
+        }
+        if no_elevate {
+            return Err(UpdateExit {
+                code: 740,
+                message:
+                    "静默更新需要管理员权限；请在管理员终端运行，或移除 --no-elevate 以请求 UAC 授权"
+                        .into(),
+            }
+            .into());
+        }
+        let reboot = pre_elevate_update(
+            expected_owner,
+            allow_downgrade,
+            true, // CLI always preserves pause state
+        )?;
+        if relaunch_gui && !reboot {
+            relaunch_installed_gui();
+        }
+        return Ok(reboot);
+    }
+
+    // Already elevated (e.g. legacy-service UAC fallback or admin terminal):
+    let reboot = maintain_running_elevated(None, true, Some(expected_owner))?;
+    finish_user_update_steps()?;
     if relaunch_gui && !reboot {
-        let _ = deployment::start_installed([std::ffi::OsString::from("gui")]);
+        relaunch_installed_gui();
     }
     Ok(reboot)
 }
@@ -191,13 +237,36 @@ pub(crate) fn apply_service_update(
         }
     }
 }
-fn is_downgrade(installed: Option<&str>) -> bool {
-    installed
-        .and_then(|v| semver::Version::parse(v).ok())
-        .zip(semver::Version::parse(env!("CARGO_PKG_VERSION")).ok())
-        .is_some_and(|(installed, current)| installed > current)
+fn is_downgrade(installed_version: Option<&str>, installed_ts: u64) -> bool {
+    let Some(installed) = installed_version else {
+        return false;
+    };
+    matches!(
+        super::updates::package::compare_version_and_build(
+            env!("CARGO_PKG_VERSION"),
+            super::updates::package::current_build_ts(),
+            installed,
+            installed_ts,
+        ),
+        Ok(std::cmp::Ordering::Less)
+    )
 }
-pub(crate) fn uninstall(parent: Option<u32>) -> Result<()> {
+pub(crate) fn uninstall(
+    parent: Option<u32>,
+    elevated_worker: bool,
+    removal: components::RemovalOptions,
+) -> Result<bool> {
+    if elevated_worker {
+        ensure!(
+            components::elevated()?,
+            "提权卸载工作进程必须以管理员权限运行"
+        );
+        let reboot = maintain_running_elevated(Some(removal), true, None)?;
+        if removal.remove_data && !reboot {
+            deployment::purge_machine_data()?;
+        }
+        return Ok(reboot);
+    }
     if let Some(parent) = parent {
         use windows::Win32::{Foundation::*, System::Threading::*};
         ensure!(parent != std::process::id(), "无效卸载交接");
@@ -245,10 +314,10 @@ pub(crate) fn uninstall(parent: Option<u32>) -> Result<()> {
             .creation_flags(0x08000000)
             .spawn()
             .context("启动卸载程序失败")?;
-        return Ok(());
+        return Ok(false);
     }
     run(true, Vec::new())?;
-    Ok(())
+    Ok(false)
 }
 pub(crate) fn report_error(error: &anyhow::Error) {
     use windows::{
@@ -295,6 +364,10 @@ fn run(uninstall: bool, launch_arguments: Vec<std::ffi::OsString>) -> Result<()>
         deployment::verify_directory(&deployment::active_directory()?)?;
     }
     let installed_version = deployment::installed_version().ok();
+    let installed_build_ts = deployment::image()
+        .ok()
+        .and_then(|p| super::updates::package::read_pe_build_ts(&p).ok())
+        .unwrap_or(0);
     crate::ui::run(
         crate::ui::WindowConfig {
             viewport: egui::ViewportBuilder::default()
@@ -323,20 +396,27 @@ fn run(uninstall: bool, launch_arguments: Vec<std::ffi::OsString>) -> Result<()>
                 reboot_required: false,
                 finished: false,
                 installed_version,
+                installed_build_ts,
             })
         }),
     )?;
     Ok(())
 }
+#[derive(Clone, Copy)]
+enum MaintenanceOutcome {
+    Completed { reboot: bool },
+    HandedOffToService,
+}
 struct Maintenance {
     uninstall: bool,
     launch_arguments: Vec<std::ffi::OsString>,
     removal: components::RemovalOptions,
-    pending: Option<Receiver<Result<bool, String>>>,
+    pending: Option<Receiver<Result<MaintenanceOutcome, String>>>,
     error: Option<String>,
     reboot_required: bool,
     finished: bool,
     installed_version: Option<String>,
+    installed_build_ts: u64,
 }
 impl crate::ui::App for Maintenance {
     fn uses_tray(&self) -> bool {
@@ -357,13 +437,19 @@ impl crate::ui::App for Maintenance {
                 Ok(result) => {
                     self.pending = None;
                     match result {
-                        Ok(false) => {
+                        Ok(MaintenanceOutcome::HandedOffToService) => {
+                            // Detached SYSTEM service updater is replacing the files
+                            // and will launch the new GUI once this installer exits.
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            return;
+                        }
+                        Ok(MaintenanceOutcome::Completed { reboot: false }) => {
                             self.finished = true;
                             if !self.uninstall {
                                 self.open_installed(ui.ctx());
                             }
                         }
-                        Ok(true) => {
+                        Ok(MaintenanceOutcome::Completed { reboot: true }) => {
                             self.finished = true;
                             self.reboot_required = true;
                         }
@@ -378,6 +464,7 @@ impl crate::ui::App for Maintenance {
             }
         }
         use crate::ui::{controls, theme};
+        let downgrade = is_downgrade(self.installed_version.as_deref(), self.installed_build_ts);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -412,15 +499,22 @@ impl crate::ui::App for Maintenance {
                         ui.label(egui::RichText::new("当前版本").color(theme::MUTED));
                         ui.label(
                             self.installed_version
-                                .as_ref()
-                                .map(|v| format!("v{v}"))
+                                .as_deref()
+                                .map(|v| {
+                                    openuuyc_bootstrap::release::format_version_display(
+                                        v,
+                                        self.installed_build_ts,
+                                    )
+                                })
                                 .unwrap_or_else(|| "未知".into()),
                         );
                         ui.label(egui::RichText::new("→").color(theme::MUTED));
                         ui.label(egui::RichText::new("本次版本").color(theme::MUTED));
                         ui.label(
-                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .color(theme::ACCENT),
+                            egui::RichText::new(
+                                super::updates::package::current_version_display(),
+                            )
+                            .color(theme::ACCENT),
                         );
                     });
                     ui.add_space(12.);
@@ -439,12 +533,10 @@ impl crate::ui::App for Maintenance {
                     }
                 } else if self.uninstall {
                     "将断开当前连接并退出 OpenUUYC，然后移除程序、后台服务、输入驱动、快捷方式及自启动。"
+                } else if downgrade {
+                    "本次版本低于已安装版本。确认后将请求管理员授权，结束当前连接并降级程序。"
                 } else {
-                    if is_downgrade(self.installed_version.as_deref()) {
-                        "本次版本低于已安装版本。确认后将结束当前连接并降级程序。"
-                    } else {
-                        "更新将结束当前连接并关闭运行中的 OpenUUYC，完成后自动打开新版本。"
-                    }
+                    "更新将结束当前连接并关闭运行中的 OpenUUYC，完成后自动打开新版本。"
                 });
                 ui.add_space(12.);
                 if !self.finished {
@@ -523,7 +615,7 @@ impl crate::ui::App for Maintenance {
                                 Some(
                                     controls::DialogAction::new(if self.uninstall {
                                         "卸载程序"
-                                    } else if is_downgrade(self.installed_version.as_deref()) {
+                                    } else if downgrade {
                                         "降级并打开"
                                     } else {
                                         "更新并打开"
@@ -567,11 +659,14 @@ impl Maintenance {
         self.error = None;
         let uninstall = self.uninstall;
         let removal = self.removal;
+        let allow_downgrade =
+            is_downgrade(self.installed_version.as_deref(), self.installed_build_ts);
         std::thread::spawn(move || {
             let result = if !uninstall {
-                update_running(false)
+                run_interactive_update(allow_downgrade)
             } else {
-                maintain_running(Some(removal), true)
+                run_interactive_uninstall(removal)
+                    .map(|reboot| MaintenanceOutcome::Completed { reboot })
             }
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
@@ -580,15 +675,252 @@ impl Maintenance {
     }
 }
 
-fn update_running(preserve_pause: bool) -> Result<bool> {
-    maintain_running(None, preserve_pause)
+fn relaunch_installed_gui() {
+    if components::elevated().unwrap_or(false) {
+        if let Err(error) = host_service::process::launch_installed_gui_unelevated() {
+            tracing::warn!(%error, "unelevated GUI relaunch unavailable; falling back to direct launch");
+            let _ = deployment::start_installed([std::ffi::OsString::from("gui")]);
+        }
+    } else {
+        let _ = deployment::start_installed([std::ffi::OsString::from("gui")]);
+    }
 }
-/// Opening/cancelling either dialog is non-destructive. Once confirmed, both
-/// operations drain the GUI and host before taking the deployment reservation.
-fn maintain_running(
-    removal: Option<components::RemovalOptions>,
+
+fn move_replace_file(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        },
+        core::PCWSTR,
+    };
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from_w.as_ptr()),
+            PCWSTR(to_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )?;
+    }
+    Ok(())
+}
+
+/// Attempts zero-UAC update via the running SYSTEM `OpenUUYCInputService` when
+/// launched from an Ed25519-signed single-file package whose `(semver, build_ts)`
+/// is strictly newer than the installed build.
+fn try_service_signed_update(relaunch_gui: bool) -> Result<bool> {
+    let Some(origin) = crate::application::bootstrap::resource_origin() else {
+        return Ok(false);
+    };
+    if !origin.is_file() {
+        return Ok(false);
+    }
+    let installed_image = deployment::image()?;
+    if !installed_image.is_file() {
+        return Ok(false);
+    }
+    deployment::verify_directory(installed_image.parent().context("安装路径无效")?)?;
+    let current_sid = host_service::vault::sid(std::process::id())?;
+    if host_service::vault::owner()?.as_deref() != Some(current_sid.as_str()) {
+        return Ok(false);
+    }
+    if !host_service::install::running().unwrap_or(false) {
+        return Ok(false);
+    }
+    let installed_version = deployment::installed_version()?;
+    let installed_ts = super::updates::package::read_pe_build_ts(&installed_image).unwrap_or(0);
+    let Ok(envelope) = super::updates::package::verify_signed_package_allow_same_semver(
+        &origin,
+        &installed_version,
+    ) else {
+        return Ok(false);
+    };
+    let candidate_ts = super::updates::package::current_build_ts();
+    if !matches!(
+        super::updates::package::compare_version_and_build(
+            &envelope.version,
+            candidate_ts,
+            &installed_version,
+            installed_ts,
+        ),
+        Ok(std::cmp::Ordering::Greater)
+    ) {
+        return Ok(false);
+    }
+    let own_hash = host_service::process::image_hash(&std::env::current_exe()?)?;
+    if envelope.payload_sha256 != own_hash {
+        return Ok(false);
+    }
+
+    let file_name = super::updates::package::package_filename(&envelope.version);
+    let updates_dir = super::updates::package::updates_dir()?;
+    std::fs::create_dir_all(&updates_dir)?;
+    let staged = updates_dir.join(&file_name);
+    let same_file = dunce::canonicalize(&origin)
+        .ok()
+        .zip(dunce::canonicalize(&staged).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same_file {
+        let partial = updates_dir.join(format!(".stage-{}.partial", uuid::Uuid::new_v4().simple()));
+        components::files::reject_reparse(&partial)?;
+        components::files::reject_reparse(&staged)?;
+        let copy_res = (|| -> Result<()> {
+            std::fs::copy(&origin, &partial)?;
+            move_replace_file(&partial, &staged)?;
+            Ok(())
+        })();
+        if let Err(error) = copy_res {
+            let _ = std::fs::remove_file(&partial);
+            tracing::warn!(%error, "could not stage signed package for zero-UAC update; falling back to pre-elevated UAC");
+            return Ok(false);
+        }
+    }
+
+    match host_service::resident::call(host_service::resident::Request::ApplySignedUpdate {
+        file_name,
+        relaunch_gui,
+    }) {
+        Ok(host_service::resident::Reply::Done) => {
+            tracing::info!(
+                version = %envelope.version,
+                build_ts = candidate_ts,
+                relaunch_gui,
+                "signed update accepted by SYSTEM service (zero-UAC)"
+            );
+            // Close any running old GUI gracefully before this process exits so
+            // the detached SYSTEM updater can proceed cleanly once our PID exits.
+            if let Ok(Some(running)) = super::instance::running_installed() {
+                let _ = running.close(true);
+                let started = std::time::Instant::now();
+                while started.elapsed() < Duration::from_secs(5) {
+                    if super::instance::reserve_after_exit()
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Ok(true)
+        }
+        Ok(_) => {
+            tracing::warn!(
+                "unexpected reply from ApplySignedUpdate; falling back to pre-elevated UAC"
+            );
+            Ok(false)
+        }
+        Err(error) => {
+            let text = format!("{error:#}");
+            let same_semver = semver::Version::parse(&envelope.version)
+                .ok()
+                .zip(semver::Version::parse(&installed_version).ok())
+                .is_some_and(|(a, b)| a.cmp_precedence(&b) == std::cmp::Ordering::Equal);
+            if super::updates::apply::is_legacy_service_unsupported(&error)
+                || (same_semver && text.contains("不高于当前版本"))
+            {
+                tracing::info!(
+                    error = %text,
+                    "running service predates zero-UAC same-version signed update; falling back to pre-elevated UAC"
+                );
+                return Ok(false);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn finish_user_update_steps() -> Result<()> {
+    crate::account::auth::enroll_resident()?;
+    host_service::startup::configure_installation(false)?;
+    components::application::integrate_user()?;
+    if let Err(error) = components::migration::finish_user() {
+        tracing::warn!(%error, "update succeeded; legacy cleanup pending");
+    }
+    Ok(())
+}
+
+/// Requests UAC elevation BEFORE sending PrepareUpdate, closing the running GUI,
+/// or pausing the background host service, so cancelling UAC causes zero disruption
+/// and remote users never lose control before the UAC prompt appears.
+fn pre_elevate_update(
+    owner_sid: &str,
+    allow_downgrade: bool,
     preserve_pause: bool,
 ) -> Result<bool> {
+    let mut args = format!("update --silent --elevated-worker --owner {owner_sid}");
+    if allow_downgrade {
+        args.push_str(" --allow-downgrade");
+    }
+    if preserve_pause {
+        args.push_str(" --preserve-pause");
+    }
+    let reboot = components::elevate(&args, Kind::Suite)?;
+    finish_user_update_steps()?;
+    Ok(reboot)
+}
+
+fn run_interactive_update(allow_downgrade: bool) -> Result<MaintenanceOutcome> {
+    if !components::elevated()? {
+        if !allow_downgrade && try_service_signed_update(true)? {
+            return Ok(MaintenanceOutcome::HandedOffToService);
+        }
+        let installed = deployment::image()?;
+        ensure!(installed.is_file(), "尚未安装 OpenUUYC");
+        deployment::verify_directory(installed.parent().context("安装路径无效")?)?;
+        let owner_sid = host_service::vault::sid(std::process::id())?;
+        ensure!(
+            host_service::vault::owner()?.as_deref() == Some(owner_sid.as_str()),
+            "请由安装此程序的 Windows 用户执行更新"
+        );
+        let reboot = pre_elevate_update(&owner_sid, allow_downgrade, false)?;
+        return Ok(MaintenanceOutcome::Completed { reboot });
+    }
+    let owner_sid = host_service::vault::sid(std::process::id())?;
+    let reboot = maintain_running_elevated(None, false, Some(&owner_sid))?;
+    finish_user_update_steps()?;
+    Ok(MaintenanceOutcome::Completed { reboot })
+}
+
+fn run_interactive_uninstall(removal: components::RemovalOptions) -> Result<bool> {
+    if let Some(owner) = host_service::vault::owner()? {
+        ensure!(
+            owner == host_service::vault::sid(std::process::id())?,
+            "请由安装此程序的Windows用户卸载"
+        );
+        if !removal.remove_data {
+            crate::account::auth::restore_portable()?;
+        }
+    }
+    let notification_image = deployment::image()?;
+    let reboot = if components::elevated()? {
+        let reboot = maintain_running_elevated(Some(removal), true, None)?;
+        if removal.remove_data && !reboot {
+            deployment::purge_machine_data()?;
+        }
+        reboot
+    } else {
+        // Elevate BEFORE closing the old GUI or pausing the host service.
+        let args = format!("uninstall --elevated-worker{}", removal.arguments());
+        components::elevate(&args, Kind::Application)?
+    };
+    if !reboot {
+        deployment::finish_user_uninstall(&notification_image, removal.remove_data)?;
+    }
+    Ok(reboot)
+}
+
+/// Runs strictly inside an already-elevated process (never triggers a second UAC).
+/// Drains the GUI and host service, performs the Suite install or Application
+/// uninstall transaction, and rolls back cleanly on mid-flight error.
+fn maintain_running_elevated(
+    removal: Option<components::RemovalOptions>,
+    preserve_pause: bool,
+    owner: Option<&str>,
+) -> Result<bool> {
+    ensure!(components::elevated()?, "维护执行阶段必须已具备管理员权限");
     let gate = super::instance::reserve_update().map_err(|error| UpdateExit {
         code: 170,
         message: error.to_string(),
@@ -597,6 +929,7 @@ fn maintain_running(
     let mut had_window = running.is_some();
     let background = host_service::resident::managed() && host_service::install::running()?;
     let resume = background && !host_service::resident::paused()?;
+    let should_resume = !preserve_pause || !background || resume;
     let mut preparing_update = false;
     let result = (|| -> Result<bool> {
         // Announce before the old GUI's normal exit path pauses the resident.
@@ -628,12 +961,46 @@ fn maintain_running(
                 None => anyhow::bail!("运行版本仍在退出，尚未开始替换文件"),
             }
         };
-        match removal {
-            Some(removal) => {
-                components::request(Kind::Application, Operation::Uninstall, false, removal)
+        let reboot = match removal {
+            Some(removal) => components::execute(
+                Kind::Application,
+                Operation::Uninstall,
+                false,
+                None,
+                removal,
+            )?,
+            None => {
+                let owner_sid = match owner {
+                    Some(sid) => sid.to_owned(),
+                    None => host_service::vault::sid(std::process::id())?,
+                };
+                let reboot = components::execute(
+                    Kind::Suite,
+                    Operation::Install,
+                    false,
+                    Some(&owner_sid),
+                    Default::default(),
+                )?;
+                if should_resume {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match host_service::resident::call(host_service::resident::Request::Resume)
+                        {
+                            Ok(_) => break,
+                            Err(_) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "post-update service resume failed");
+                                break;
+                            }
+                        }
+                    }
+                }
+                reboot
             }
-            None => components::request_update(!preserve_pause || !background || resume),
-        }
+        };
+        Ok(reboot)
     })();
     drop(gate);
     if let Err(error) = result {
@@ -654,7 +1021,12 @@ fn maintain_running(
         };
         let image_remains = removal.is_none() || deployment::image().is_ok_and(|p| p.is_file());
         let reopened = if had_window && image_remains {
-            deployment::start_installed(std::iter::empty::<std::ffi::OsString>())
+            if let Err(err) = host_service::process::launch_installed_gui_unelevated() {
+                tracing::warn!(%err, "unelevated rollback GUI relaunch failed; falling back");
+                deployment::start_installed(std::iter::empty::<std::ffi::OsString>())
+            } else {
+                Ok(())
+            }
         } else {
             Ok(())
         };

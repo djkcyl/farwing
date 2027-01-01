@@ -66,6 +66,7 @@ pub(crate) fn open(
                 was_unlock_pending: false,
                 ime_preedit: String::new(),
                 rename_target: None,
+                kill_target: None,
                 last_grid: (120, 40),
                 pending_resize: None,
                 selecting: false,
@@ -82,6 +83,22 @@ struct RenameDialog {
     session_id: u32,
     name: String,
     focus: bool,
+}
+
+struct KillConfirmDialog {
+    session_id: u32,
+    name: String,
+    running: bool,
+}
+
+struct GridMetrics {
+    font_id: FontId,
+    cell_w: f32,
+    cell_h: f32,
+    text_y_offset: f32,
+    underline_y_offset: f32,
+    cols: u16,
+    rows: u16,
 }
 
 struct PendingResize {
@@ -103,6 +120,7 @@ struct TerminalWindow {
     was_unlock_pending: bool,
     ime_preedit: String,
     rename_target: Option<RenameDialog>,
+    kill_target: Option<KillConfirmDialog>,
     last_grid: (u16, u16),
     pending_resize: Option<PendingResize>,
     selecting: bool,
@@ -236,8 +254,9 @@ impl crate::ui::App for TerminalWindow {
             self.password_focus = true;
         }
 
-        // Rename modal.
+        // Rename & kill confirmation modals.
         self.draw_rename_modal(ui.ctx());
+        self.draw_kill_confirm_modal(ui.ctx(), &snapshot);
 
         // Gentle repaint cadence for cursor blink & resize debounce.
         let repaint_interval = if self.pending_resize.is_some() {
@@ -266,20 +285,53 @@ impl TerminalWindow {
         }
     }
 
-    fn measure_grid(&self, ui: &egui::Ui, rect: Rect) -> (FontId, f32, f32, u16, u16) {
+    fn measure_grid(&self, ui: &egui::Ui, rect: Rect) -> GridMetrics {
         let font_id = FontId::monospace(self.font_size);
-        let cell_w = ui
-            .painter()
+        let painter = ui.painter();
+        let cell_w = painter
             .layout_no_wrap("M".into(), font_id.clone(), Color32::WHITE)
             .size()
             .x
             .max(6.0);
-        let cell_h = (self.font_size * 1.32).round().max(12.0);
+        // Measure actual rasterized glyph bounds (ascender + cap + descender) instead of relying
+        // on raw font row_height, because Consolas/epaint places line_gap at the bottom of the row.
+        let sample = painter.layout_no_wrap("lMgy".into(), font_id.clone(), Color32::WHITE);
+        let glyph_bounds = sample.mesh_bounds;
+        let (glyph_top, glyph_bottom, glyph_center_y) = if glyph_bounds.is_positive() {
+            (
+                glyph_bounds.top(),
+                glyph_bounds.bottom(),
+                glyph_bounds.center().y,
+            )
+        } else {
+            let row_h = sample.size().y.max(self.font_size);
+            (0.0, row_h, row_h * 0.5)
+        };
+        let glyph_h = (glyph_bottom - glyph_top).max(1.0);
+        let cell_h = (self.font_size * 1.32)
+            .round()
+            .max((glyph_h + 4.0).ceil())
+            .max(12.0);
+        let min_offset = -glyph_top;
+        let max_offset = (cell_h - glyph_bottom).max(min_offset);
+        let text_y_offset = (cell_h * 0.5 - glyph_center_y)
+            .round()
+            .clamp(min_offset, max_offset);
+        let underline_y_offset = (text_y_offset + glyph_bottom + 0.5).clamp(1.0, cell_h - 1.0);
+
         let inner_w = (rect.width() - 16.0 - SCROLLBAR_STRIP_W).max(cell_w * 20.0);
         let inner_h = (rect.height() - 16.0).max(cell_h * 5.0);
         let cols = ((inner_w / cell_w).floor() as u16).clamp(20, 400);
         let rows = ((inner_h / cell_h).floor() as u16).clamp(5, 160);
-        (font_id, cell_w, cell_h, cols, rows)
+        GridMetrics {
+            font_id,
+            cell_w,
+            cell_h,
+            text_y_offset,
+            underline_y_offset,
+            cols,
+            rows,
+        }
     }
 
     fn can_elevate(&self, snapshot: &Snapshot) -> bool {
@@ -916,7 +968,11 @@ impl TerminalWindow {
                 .button(RichText::new("终止远端会话").color(theme::RED))
                 .clicked()
             {
-                let _ = self.handle.send(Command::KillSession(tab.session_id));
+                self.kill_target = Some(KillConfirmDialog {
+                    session_id: tab.session_id,
+                    name: tab.name.clone(),
+                    running: tab.exited.is_none(),
+                });
                 ui.close();
             }
         });
@@ -1322,9 +1378,11 @@ impl TerminalWindow {
                                                 )
                                                 .on_hover_text("终止远端进程并移除会话");
                                             if kill_btn.clicked() {
-                                                let _ = self
-                                                    .handle
-                                                    .send(Command::KillSession(session.session_id));
+                                                self.kill_target = Some(KillConfirmDialog {
+                                                    session_id: session.session_id,
+                                                    name: session.name.clone(),
+                                                    running,
+                                                });
                                             }
 
                                             if running {
@@ -1434,9 +1492,9 @@ impl TerminalWindow {
         // Measure real canvas grid on every frame (including Connecting / CheckingEnv)
         // so initial auto-Open gets the exact window dimensions instead of hardcoded 120x40.
         let avail_rect = ui.available_rect_before_wrap();
-        let (_, _, _, measured_cols, measured_rows) = self.measure_grid(ui, avail_rect);
-        self.last_grid = (measured_cols, measured_rows);
-        self.handle.set_viewport_grid(measured_cols, measured_rows);
+        let measured = self.measure_grid(ui, avail_rect);
+        self.last_grid = (measured.cols, measured.rows);
+        self.handle.set_viewport_grid(measured.cols, measured.rows);
 
         match &snapshot.phase {
             Phase::Connecting | Phase::CheckingEnv => {
@@ -1576,7 +1634,11 @@ impl TerminalWindow {
             ),
         );
 
-        let (font_id, cell_w, cell_h, cols, rows) = self.measure_grid(ui, full_rect);
+        let grid = self.measure_grid(ui, full_rect);
+        let cell_w = grid.cell_w;
+        let cell_h = grid.cell_h;
+        let cols = grid.cols;
+        let rows = grid.rows;
         self.last_grid = (cols, rows);
         self.handle.set_viewport_grid(cols, rows);
 
@@ -1599,6 +1661,7 @@ impl TerminalWindow {
         }
 
         let modal_open = self.rename_target.is_some()
+            || self.kill_target.is_some()
             || ui.ctx().memory(|m| m.top_modal_layer().is_some())
             || egui::Popup::is_any_open(ui.ctx());
 
@@ -1980,7 +2043,11 @@ impl TerminalWindow {
                         .button(RichText::new("终止当前会话").color(theme::RED))
                         .clicked()
                     {
-                        let _ = self.handle.send(Command::KillSession(sid));
+                        self.kill_target = Some(KillConfirmDialog {
+                            session_id: sid,
+                            name: tab_name.clone(),
+                            running: !tab_exited,
+                        });
                         ui.close();
                     }
                 });
@@ -2024,9 +2091,7 @@ impl TerminalWindow {
             full_rect,
             canvas,
             scrollbar_rect,
-            &font_id,
-            cell_w,
-            cell_h,
+            &grid,
             focused,
             scrollbar_hovered,
             scrollbar_active,
@@ -2086,7 +2151,11 @@ impl TerminalWindow {
                                 )
                                 .clicked()
                             {
-                                let _ = self.handle.send(Command::KillSession(tab.session_id));
+                                self.kill_target = Some(KillConfirmDialog {
+                                    session_id: tab.session_id,
+                                    name: tab.name.clone(),
+                                    running: false,
+                                });
                             }
                             if ui.add(controls::primary("重新启动")).clicked() {
                                 let _ = self.handle.send(Command::RestartTab {
@@ -2324,13 +2393,16 @@ impl TerminalWindow {
         full_rect: Rect,
         canvas: Rect,
         scrollbar_rect: Rect,
-        font_id: &FontId,
-        cell_w: f32,
-        cell_h: f32,
+        grid: &GridMetrics,
         focused: bool,
         scrollbar_hovered: bool,
         scrollbar_active: bool,
     ) {
+        let font_id = &grid.font_id;
+        let cell_w = grid.cell_w;
+        let cell_h = grid.cell_h;
+        let text_y_offset = grid.text_y_offset;
+        let underline_y_offset = grid.underline_y_offset;
         let painter = ui.painter_at(canvas);
         let default_bg = rgb(DEFAULT_BG);
 
@@ -2357,29 +2429,25 @@ impl TerminalWindow {
                 let x = canvas.left() + (cell.col as f32) * cell_w;
                 let fg = rgb(cell.fg);
                 if cell.ch != ' ' || cell.extra.is_some() {
-                    let mut buf = [0u8; 4];
-                    let text: std::borrow::Cow<'_, str> = match &cell.extra {
+                    let text = match &cell.extra {
                         Some(extra) => {
                             let mut s = String::with_capacity(4 + extra.len());
                             s.push(cell.ch);
                             s.push_str(extra);
-                            std::borrow::Cow::Owned(s)
+                            s
                         }
-                        None => std::borrow::Cow::Borrowed(cell.ch.encode_utf8(&mut buf)),
+                        None => cell.ch.to_string(),
                     };
-                    painter.text(
-                        Pos2::new(x, y + 1.0),
-                        egui::Align2::LEFT_TOP,
-                        text.as_ref(),
-                        font_id.clone(),
-                        fg,
-                    );
+                    let galley = painter.layout_no_wrap(text, font_id.clone(), fg);
+                    let cell_span_w = if cell.wide { cell_w * 2.0 } else { cell_w };
+                    let (x_off, y_adj) = cell_galley_offset(&galley, cell_span_w);
+                    painter.galley(Pos2::new(x + x_off, y + text_y_offset + y_adj), galley, fg);
                 }
                 if cell.underline {
                     let span = if cell.wide { 2.0 } else { 1.0 };
                     painter.hline(
                         x..=(x + cell_w * span),
-                        y + cell_h - 1.5,
+                        y + underline_y_offset,
                         Stroke::new(1.0, fg),
                     );
                 }
@@ -2387,7 +2455,7 @@ impl TerminalWindow {
                     let span = if cell.wide { 2.0 } else { 1.0 };
                     painter.hline(
                         x..=(x + cell_w * span),
-                        y + cell_h * 0.52,
+                        y + cell_h * 0.5,
                         Stroke::new(1.0, fg),
                     );
                 }
@@ -2426,7 +2494,10 @@ impl TerminalWindow {
                     CursorShape::Underline => {
                         painter.rect_filled(
                             Rect::from_min_size(
-                                Pos2::new(cx, cy + cell_h - 2.0),
+                                Pos2::new(
+                                    cx,
+                                    cy + (underline_y_offset - 1.0).clamp(0.0, cell_h - 2.0),
+                                ),
                                 Vec2::new(cell_w, 2.0),
                             ),
                             0.0,
@@ -2446,8 +2517,13 @@ impl TerminalWindow {
                 painter.layout_no_wrap(self.ime_preedit.clone(), font_id.clone(), Color32::WHITE);
             let pre_rect =
                 Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(galley.size().x + 4.0, cell_h));
+            let (_, y_adj) = cell_galley_offset(&galley, galley.size().x);
             painter.rect_filled(pre_rect, 2.0, theme::SELECTED);
-            painter.galley(Pos2::new(cx + 2.0, cy + 1.0), galley, Color32::WHITE);
+            painter.galley(
+                Pos2::new(cx + 2.0, cy + text_y_offset + y_adj),
+                galley,
+                Color32::WHITE,
+            );
             painter.hline(
                 pre_rect.left()..=pre_rect.right(),
                 pre_rect.bottom() - 1.0,
@@ -2618,10 +2694,94 @@ impl TerminalWindow {
             self.rename_target = None;
         }
     }
+
+    fn draw_kill_confirm_modal(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        let Some(dialog) = self.kill_target.as_ref() else {
+            return;
+        };
+        let still_exists = matches!(snapshot.phase, Phase::Ready)
+            && (snapshot
+                .sessions
+                .iter()
+                .any(|s| s.session_id == dialog.session_id)
+                || snapshot
+                    .tabs
+                    .iter()
+                    .any(|t| t.session_id == dialog.session_id));
+        if !still_exists {
+            self.kill_target = None;
+            return;
+        }
+
+        let session_id = dialog.session_id;
+        let name = dialog.name.clone();
+        let running = dialog.running;
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("terminal-kill-confirm-modal"))
+            .frame(controls::dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                cancel = controls::dialog_header(
+                    ui,
+                    if running {
+                        "终止远端终端会话？"
+                    } else {
+                        "移除已退出的终端会话？"
+                    },
+                    controls::DialogIcon::Warning,
+                    true,
+                );
+                let message = if running {
+                    format!(
+                        "将强制结束“{name}”对应的远端终端进程，并移除该会话及历史输出。如果只想关闭标签页并保持后台运行，请点击标签页上的“×”。"
+                    )
+                } else {
+                    format!("将移除已退出的终端会话“{name}”及其历史输出记录。")
+                };
+                ui.label(RichText::new(message).color(theme::MUTED).size(13.0));
+                let (accept, dismiss) = controls::dialog_actions(
+                    ui,
+                    Some(
+                        controls::DialogAction::new(if running { "终止" } else { "移除" })
+                            .danger(true),
+                    ),
+                    Some("取消"),
+                );
+                confirm = accept;
+                cancel |= dismiss;
+            });
+
+        if confirm {
+            self.kill_target = None;
+            let _ = self.handle.send(Command::KillSession(session_id));
+        } else if cancel || modal.should_close() {
+            self.kill_target = None;
+        }
+    }
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Aligns a single-cell galley to the primary monospace baseline and centers glyphs whose
+/// advance width is narrower than their terminal cell span (e.g. 1em CJK in a 2-column cell).
+///
+/// `epaint` vertically centers fallback faces by total `row_height`, which shifts high-ascent
+/// CJK fonts (such as Microsoft YaHei) downward relative to Consolas's baseline. Restoring
+/// `glyph.font_ascent - glyph.pos.y` keeps Latin, CJK, and symbol fallback glyphs on one baseline.
+fn cell_galley_offset(galley: &egui::Galley, cell_span_w: f32) -> (f32, f32) {
+    let Some(glyph) = galley.rows.first().and_then(|row| row.row.glyphs.first()) else {
+        return (0.0, 0.0);
+    };
+    let baseline_adjust = (glyph.font_ascent - glyph.pos.y).round();
+    let x_offset = if cell_span_w - glyph.advance_width > 0.25 {
+        ((cell_span_w - glyph.advance_width) * 0.5).round()
+    } else {
+        0.0
+    };
+    (x_offset, baseline_adjust)
 }
 
 fn pos_to_cell(
@@ -2784,5 +2944,57 @@ fn read_clipboard_text() -> Option<String> {
         let text = String::from_utf16_lossy(&slice[..len]);
         let _ = GlobalUnlock(hglobal);
         Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_and_latin_baselines_align_in_terminal_cell() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::ui::fonts::definitions());
+        let mut checked = false;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font_id = FontId::monospace(DEFAULT_FONT_SIZE);
+            let painter = ui.painter();
+            let cell_w = painter
+                .layout_no_wrap("M".into(), font_id.clone(), Color32::WHITE)
+                .size()
+                .x;
+            let sample = painter.layout_no_wrap("lMgy".into(), font_id.clone(), Color32::WHITE);
+            let cell_h = (DEFAULT_FONT_SIZE * 1.32)
+                .round()
+                .max((sample.mesh_bounds.height() + 4.0).ceil())
+                .max(12.0);
+            let text_y_offset = (cell_h * 0.5 - sample.mesh_bounds.center().y)
+                .round()
+                .clamp(
+                    -sample.mesh_bounds.top(),
+                    cell_h - sample.mesh_bounds.bottom(),
+                );
+
+            let latin = painter.layout_no_wrap("1".into(), font_id.clone(), Color32::WHITE);
+            let (lx, ly) = cell_galley_offset(&latin, cell_w);
+            let cjk = painter.layout_no_wrap("无".into(), font_id.clone(), Color32::WHITE);
+            let (cx, cy) = cell_galley_offset(&cjk, cell_w * 2.0);
+
+            let latin_rect = latin.mesh_bounds.translate(vec2(lx, text_y_offset + ly));
+            let cjk_rect = cjk.mesh_bounds.translate(vec2(cx, text_y_offset + cy));
+            assert!(
+                (latin_rect.center().y - cjk_rect.center().y).abs() <= 1.5,
+                "CJK center {} should align with Latin center {}",
+                cjk_rect.center().y,
+                latin_rect.center().y,
+            );
+            assert!(
+                cjk_rect.top() >= 0.0 && cjk_rect.bottom() <= cell_h,
+                "CJK rect {cjk_rect:?} should fit inside cell height {cell_h}",
+            );
+            checked = true;
+        });
+        output.textures_delta.clear();
+        assert!(checked);
     }
 }

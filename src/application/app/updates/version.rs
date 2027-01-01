@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use std::cmp::Ordering;
 
-/// Linux's release counter belongs to the package, not the base version's
-/// prerelease channel: v1.0.3-linux.2 is still a stable release.
+/// Linux's optional `-linux.<n>` counter belongs to Linux-only package rebuilds,
+/// not the base version's prerelease channel: `v1.0.3-linux.2` is still a stable
+/// release, and a unified all-platform `v1.0.3` release with Linux assets uses
+/// `linux_build = 0` so `v1.0.3` < `v1.0.3-linux.1` < `v1.0.4`.
 pub(super) struct ReleaseVersion {
     pub base: semver::Version,
     linux_build: u64,
@@ -10,15 +12,24 @@ pub(super) struct ReleaseVersion {
 
 impl ReleaseVersion {
     pub fn parse(tag: &str, linux: bool) -> Result<Self> {
+        Self::parse_for_platform(tag, linux, false)
+    }
+
+    pub fn parse_for_platform(tag: &str, linux: bool, has_linux_assets: bool) -> Result<Self> {
         let tag = tag.strip_prefix('v').unwrap_or(tag);
         let (base, linux_build) = if linux {
-            let (base, build) = tag
-                .rsplit_once("-linux.")
-                .context("缺少 Linux 发布构建号")?;
-            (base, build.parse().context("Linux 发布构建号无效")?)
+            if let Some((base, build)) = tag.rsplit_once("-linux.") {
+                let build: u64 = build.parse().context("Linux 发布构建号无效")?;
+                anyhow::ensure!(build > 0, "Linux 发布构建号必须大于 0");
+                (base, build)
+            } else if has_linux_assets {
+                (tag, 0)
+            } else {
+                anyhow::bail!("缺少 Linux 发布构建号或 Linux 安装包");
+            }
         } else {
-            // Linux packages share the repository; to Windows their tags would
-            // read as prereleases newer than the Windows one they follow.
+            // Linux hotfix packages share the repository; to Windows their tags
+            // would read as prereleases newer than the Windows release they follow.
             anyhow::ensure!(!tag.contains("-linux."), "Linux 发布不适用于本平台");
             (tag, 0)
         };
@@ -29,8 +40,10 @@ impl ReleaseVersion {
     }
 
     pub fn current(tag: &str, linux: bool) -> Result<Self> {
+        let tag = tag.strip_prefix('v').unwrap_or(tag);
         if linux && !tag.contains("-linux.") {
-            // Untagged developer builds have no published Linux build number.
+            // Unified all-platform releases (v<ver>) and untagged developer builds
+            // have no -linux.<n> suffix (linux_build = 0).
             Ok(Self {
                 base: semver::Version::parse(tag)?,
                 linux_build: 0,
@@ -68,6 +81,18 @@ mod tests {
     }
 
     #[test]
+    fn unified_release_with_linux_assets_sorts_between_previous_and_hotfix() {
+        let prev_hotfix = ReleaseVersion::parse("v1.0.2-beta.26-linux.2", true).unwrap();
+        let unified = ReleaseVersion::parse_for_platform("v1.0.2-beta.27", true, true).unwrap();
+        let next_hotfix = ReleaseVersion::parse("v1.0.2-beta.27-linux.1", true).unwrap();
+        let installed_unified = ReleaseVersion::current("1.0.2-beta.27", true).unwrap();
+        assert_eq!(unified.cmp_precedence(&prev_hotfix), Ordering::Greater);
+        assert_eq!(unified.cmp_precedence(&installed_unified), Ordering::Equal);
+        assert_eq!(next_hotfix.cmp_precedence(&unified), Ordering::Greater);
+        assert!(ReleaseVersion::parse_for_platform("v1.0.2-beta.27", true, false).is_err());
+    }
+
+    #[test]
     fn base_version_takes_precedence_over_linux_build() {
         let older = ReleaseVersion::parse("v1.0.2-beta.5-linux.99", true).unwrap();
         let newer = ReleaseVersion::parse("v1.0.2-beta.6-linux.1", true).unwrap();
@@ -75,8 +100,14 @@ mod tests {
     }
 
     #[test]
-    fn linux_candidates_require_a_valid_linux_build() {
-        for tag in ["v1.0.3", "v1.0.3-linux.bad", "v1.0.3-linux.", "bad-linux.1"] {
+    fn linux_candidates_require_a_valid_linux_build_when_no_assets() {
+        for tag in [
+            "v1.0.3",
+            "v1.0.3-linux.0",
+            "v1.0.3-linux.bad",
+            "v1.0.3-linux.",
+            "bad-linux.1",
+        ] {
             assert!(ReleaseVersion::parse(tag, true).is_err(), "{tag}");
         }
     }

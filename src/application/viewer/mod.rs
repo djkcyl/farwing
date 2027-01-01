@@ -37,7 +37,7 @@ mod input_gate;
 mod polling_warning;
 mod touch;
 mod window_mode;
-pub(crate) use window_mode::ViewerWindowMode;
+pub(crate) use window_mode::{ViewerPreferences, ViewerWindowMode};
 
 #[cfg(windows)]
 mod windows_cursor;
@@ -180,6 +180,9 @@ pub(crate) fn run_connecting_viewer_window(
             connection_key: format!("standalone:{alias}"),
             connection_tabs: ConnectionTabs::default(),
             window_mode: ViewerWindowMode::Separate,
+            clean_window: ViewerPreferences::load()
+                .map(|prefs| prefs.clean_window)
+                .unwrap_or(false),
             identity: None,
             cancel: tokio_util::sync::CancellationToken::new(),
             alias,

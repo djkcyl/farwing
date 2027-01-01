@@ -38,6 +38,9 @@ pub(in crate::application::viewer) fn run(session: NativeViewerSession) -> Resul
             connection_key: format!("standalone:{alias}"),
             connection_tabs: Default::default(),
             window_mode: crate::application::viewer::ViewerWindowMode::Separate,
+            clean_window: crate::application::viewer::ViewerPreferences::load()
+                .map(|prefs| prefs.clean_window)
+                .unwrap_or(false),
             identity: None,
             cancel: CancellationToken::new(),
             alias,
@@ -59,6 +62,7 @@ pub(crate) struct ConnectingWindowsRunConfig {
     pub connection_key: String,
     pub connection_tabs: ConnectionTabs,
     pub window_mode: crate::application::viewer::ViewerWindowMode,
+    pub clean_window: bool,
     pub identity: Option<ViewerIdentity>,
     pub cancel: CancellationToken,
     pub alias: String,
@@ -119,6 +123,7 @@ pub(crate) struct ConnectingWindowsRunner {
     cancel: CancellationToken,
     root_visible: bool,
     audio_only: bool,
+    clean_window: bool,
     separate_requested: bool,
     initial_geometry: bool,
     audio_restore_geometry: Option<(
@@ -397,6 +402,7 @@ impl ConnectingWindowsRunner {
             cancel: config.cancel,
             root_visible: true,
             audio_only: false,
+            clean_window: config.clean_window,
             separate_requested: false,
             initial_geometry: false,
             audio_restore_geometry: None,
@@ -610,9 +616,13 @@ impl ConnectingWindowsRunner {
                         .window
                         .as_ref()
                         .context("player window closed during reconnect")?;
+                    crate::ui::chrome::set_window_chromeless(window, false);
                     if !window.is_resizable() {
                         restore_video_window_constraints(window);
                         let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                    } else {
+                        window
+                            .set_min_inner_size(Some(super::chrome::video_window_minimum(window)));
                     }
                     window.set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias));
                     let (mut app, new_display) = WindowsConnectionApp::new(
@@ -670,6 +680,7 @@ impl ConnectingWindowsRunner {
             self.ui_generation,
             self.connection_tabs.clone(),
             self.root_visible,
+            self.clean_window,
         )?);
         Ok(())
     }
@@ -852,6 +863,7 @@ impl WindowsConnectionApp {
 }
 
 fn configure_audio_window(window: &Window, compact: bool) {
+    crate::ui::chrome::set_window_chromeless(window, false);
     crate::ui::chrome::set_fullscreen(window, None);
     window.set_maximized(false);
     window.set_resizable(false);

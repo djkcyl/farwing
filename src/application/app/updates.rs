@@ -129,6 +129,16 @@ pub(super) fn version_label() -> &'static str {
     version.strip_prefix('v').unwrap_or(version)
 }
 
+pub(crate) fn current_version_display() -> String {
+    let label = version_label();
+    let code = option_env!("OPENUUYC_BUILD_CODE").unwrap_or("");
+    if code.is_empty() {
+        format!("v{label}")
+    } else {
+        format!("v{label} ({code})")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReleaseInfo {
     pub version: String,
@@ -978,12 +988,14 @@ impl Drop for UpdateCheck {
     }
 }
 
-#[cfg(windows)]
 #[derive(Deserialize)]
 struct ReleaseAsset {
     name: String,
+    #[cfg(windows)]
     size: u64,
+    #[cfg(windows)]
     browser_download_url: String,
+    #[cfg(windows)]
     #[serde(default)]
     digest: Option<String>,
 }
@@ -995,9 +1007,21 @@ struct Release {
     prerelease: bool,
     body: Option<String>,
     published_at: Option<String>,
-    #[cfg(windows)]
     #[serde(default)]
     assets: Vec<ReleaseAsset>,
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_assets(assets: &[ReleaseAsset]) -> bool {
+    assets.iter().any(|asset| {
+        let name = asset.name.as_str();
+        name.ends_with(".deb") || name.ends_with("-linux.tar.zst")
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_linux_assets(_assets: &[ReleaseAsset]) -> bool {
+    false
 }
 
 async fn latest(allow_prerelease: bool) -> std::result::Result<State, CheckFailure> {
@@ -1113,8 +1137,12 @@ fn select_release(releases: Vec<Release>, current: &str, allow_prerelease: bool)
             if release.draft || release.published_at.is_none() {
                 return None;
             }
-            let version =
-                ReleaseVersion::parse(&release.tag_name, cfg!(target_os = "linux")).ok()?;
+            let version = ReleaseVersion::parse_for_platform(
+                &release.tag_name,
+                cfg!(target_os = "linux"),
+                has_linux_assets(&release.assets),
+            )
+            .ok()?;
             if !allow_prerelease && (release.prerelease || !version.base.pre.is_empty()) {
                 return None;
             }
@@ -1136,8 +1164,12 @@ fn release_state(body: &[u8], current: &str) -> Result<State> {
         !release.draft && !release.prerelease,
         "GitHub 未返回正式版本"
     );
-    let version = ReleaseVersion::parse(&release.tag_name, cfg!(target_os = "linux"))
-        .context("GitHub 正式版本号格式不正确")?;
+    let version = ReleaseVersion::parse_for_platform(
+        &release.tag_name,
+        cfg!(target_os = "linux"),
+        has_linux_assets(&release.assets),
+    )
+    .context("GitHub 正式版本号格式不正确")?;
     ensure!(version.base.pre.is_empty(), "GitHub 最新版本不是正式版本");
     state_for_release(release, version, current)
 }
@@ -1232,7 +1264,47 @@ mod tests {
             prerelease,
             body: Some("release notes".into()),
             published_at: Some("2026-10-31T00:00:00Z".into()),
+            assets: Vec::new(),
         }
+    }
+
+    fn unified_release(tag: &str, prerelease: bool) -> Release {
+        Release {
+            tag_name: tag.to_owned(),
+            draft: false,
+            prerelease,
+            body: Some("release notes".into()),
+            published_at: Some("2026-10-31T00:00:00Z".into()),
+            assets: vec![ReleaseAsset {
+                name: format!("openuuyc_{}_amd64.deb", tag.trim_start_matches('v')),
+            }],
+        }
+    }
+
+    #[test]
+    fn unified_all_platform_release_updates_linux_when_linux_assets_present() {
+        let state = select_release(
+            vec![
+                unified_release("v1.0.2-beta.27", true),
+                release("v1.0.2-beta.28", true), // Windows-only (no Linux assets)
+            ],
+            "1.0.2-beta.25-linux.1",
+            true,
+        )
+        .unwrap();
+        let State::Available { info, .. } = state else {
+            panic!("expected unified Linux update");
+        };
+        assert_eq!(info.version, "1.0.2-beta.27");
+        assert!(matches!(
+            select_release(
+                vec![unified_release("v1.0.2-beta.27", true)],
+                "1.0.2-beta.27",
+                true,
+            )
+            .unwrap(),
+            State::Current
+        ));
     }
 
     #[test]

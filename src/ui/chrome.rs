@@ -13,11 +13,13 @@ mod native;
 
 pub(crate) use native::{
     WindowMoveState, WindowResizeState, cancel_pointer_operation, configure_dwm_window,
-    finish_pointer_handoff, set_fullscreen, update_nonmodal_window_move,
-    update_nonmodal_window_resize,
+    finish_pointer_handoff, is_window_chromeless, set_fullscreen, set_window_chromeless,
+    update_borderless_resize, update_nonmodal_window_move,
 };
 // Windows positions borderless windows itself and keeps them below the work
 // area's top; X11 and Wayland window managers do that on their own.
+#[cfg(not(windows))]
+pub(crate) use native::begin_borderless_resize;
 #[cfg(windows)]
 pub(crate) use native::constrain_drag_position;
 
@@ -450,107 +452,139 @@ fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bo
     .clicked()
 }
 
-pub(crate) fn resize_regions(
+pub(crate) const RESIZE_EDGE_PX: f32 = 6.0;
+pub(crate) const RESIZE_CORNER_PX: f32 = 12.0;
+
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Used directly on Windows and via hovered_resize_direction."
+    )
+)]
+pub(super) fn resize_cursor(direction: ResizeDirection) -> egui::CursorIcon {
+    match direction {
+        ResizeDirection::North | ResizeDirection::South => egui::CursorIcon::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => egui::CursorIcon::ResizeHorizontal,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
+fn resize_hit(rect: egui::Rect, pos: egui::Pos2, chromeless: bool) -> Option<ResizeDirection> {
+    if !rect.contains(pos) {
+        return None;
+    }
+    let edge = RESIZE_EDGE_PX;
+    let corner = RESIZE_CORNER_PX;
+    let left = pos.x - rect.min.x;
+    let right = rect.max.x - pos.x;
+    let top = pos.y - rect.min.y;
+    let bottom = rect.max.y - pos.y;
+
+    let near_left = left < edge;
+    let near_right = right < edge;
+    let near_top = top < edge;
+    let near_bottom = bottom < edge;
+
+    if !near_left && !near_right && !near_top && !near_bottom {
+        if left < corner && bottom < corner {
+            return Some(ResizeDirection::SouthWest);
+        }
+        if right < corner && bottom < corner {
+            return Some(ResizeDirection::SouthEast);
+        }
+        if left < corner && top < corner {
+            return Some(ResizeDirection::NorthWest);
+        }
+        if chromeless && right < corner && top < corner {
+            return Some(ResizeDirection::NorthEast);
+        }
+        return None;
+    }
+    if (near_top && left < corner) || (near_left && top < corner) {
+        Some(ResizeDirection::NorthWest)
+    } else if (near_top && right < corner) || (near_right && top < corner) {
+        Some(ResizeDirection::NorthEast)
+    } else if (near_bottom && left < corner) || (near_left && bottom < corner) {
+        Some(ResizeDirection::SouthWest)
+    } else if (near_bottom && right < corner) || (near_right && bottom < corner) {
+        Some(ResizeDirection::SouthEast)
+    } else if near_top {
+        Some(ResizeDirection::North)
+    } else if near_bottom {
+        Some(ResizeDirection::South)
+    } else if near_left {
+        Some(ResizeDirection::West)
+    } else {
+        Some(ResizeDirection::East)
+    }
+}
+
+pub(super) fn hovered_resize_direction(
     ui: &mut egui::Ui,
     window: &Window,
-    mut handle: impl FnMut(&egui::Response, ResizeDirection),
-) -> bool {
+) -> Option<(ResizeDirection, egui::Pos2)> {
+    let ctx = ui.ctx().clone();
+    let hit_id = ui.id().with("window-resize-hit");
+    let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+    let blocked = egui::Popup::is_any_open(&ctx)
+        || ctx.any_popup_open()
+        || ctx.memory(|m| m.top_modal_layer().is_some())
+        || (!primary_pressed && ctx.dragged_id().is_some_and(|id| id != hit_id));
+    if blocked {
+        return None;
+    }
+    let pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))?;
+    let blocker_layer = egui::LayerId::new(
+        egui::Order::Foreground,
+        ui.id().with("window-resize-blocker"),
+    );
+    if ctx
+        .layer_id_at(pos)
+        .is_some_and(|layer| layer.order != egui::Order::Background && layer.id != blocker_layer.id)
+    {
+        return None;
+    }
+    let direction = resize_hit(ctx.content_rect(), pos, is_window_chromeless(window))?;
+    // Place a zero-radius foreground hit blocker directly under the cursor so
+    // underlying drag regions (title bar / clean window surface) cannot also
+    // claim this border press, without inflating the border via interact_radius.
+    let mut blocker = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(ctx.content_rect())
+            .layer_id(blocker_layer),
+    );
+    blocker.style_mut().interaction.interact_radius = 0.0;
+    let _ = blocker
+        .interact(
+            egui::Rect::from_center_size(pos, egui::vec2(2.0, 2.0)),
+            hit_id,
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(resize_cursor(direction));
+    ctx.set_cursor_icon(resize_cursor(direction));
+    Some((direction, pos))
+}
+
+pub(crate) fn borderless_resize_request(
+    ui: &mut egui::Ui,
+    window: &Window,
+) -> Option<ResizeDirection> {
     if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
-        return false;
+        return None;
     }
-    let rect = ui.max_rect();
-    // Page panels own the background layer. Keep the narrow resize handles
-    // above them so a central panel cannot swallow border gestures.
-    let resize_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layer_id(
-        egui::LayerId::new(egui::Order::Foreground, ui.id().with("window-resize")),
-    ));
-    let edge = 6.0;
-    let corner = 12.0;
-    let regions = [
-        (
-            egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.min.x + corner, rect.min.y + corner),
-            ),
-            ResizeDirection::NorthWest,
-            egui::CursorIcon::ResizeNwSe,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - corner, rect.min.y),
-                egui::pos2(rect.max.x, rect.min.y + edge),
-            ),
-            ResizeDirection::NorthEast,
-            egui::CursorIcon::ResizeNeSw,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - edge, rect.min.y + edge),
-                egui::pos2(rect.max.x, rect.min.y + corner),
-            ),
-            ResizeDirection::NorthEast,
-            egui::CursorIcon::ResizeNeSw,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x, rect.max.y - corner),
-                egui::pos2(rect.min.x + corner, rect.max.y),
-            ),
-            ResizeDirection::SouthWest,
-            egui::CursorIcon::ResizeNeSw,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - corner, rect.max.y - corner),
-                rect.max,
-            ),
-            ResizeDirection::SouthEast,
-            egui::CursorIcon::ResizeNwSe,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + corner, rect.min.y),
-                egui::pos2(rect.max.x - corner, rect.min.y + edge),
-            ),
-            ResizeDirection::North,
-            egui::CursorIcon::ResizeVertical,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + corner, rect.max.y - edge),
-                egui::pos2(rect.max.x - corner, rect.max.y),
-            ),
-            ResizeDirection::South,
-            egui::CursorIcon::ResizeVertical,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x, rect.min.y + corner),
-                egui::pos2(rect.min.x + edge, rect.max.y - corner),
-            ),
-            ResizeDirection::West,
-            egui::CursorIcon::ResizeHorizontal,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - edge, rect.min.y + corner),
-                egui::pos2(rect.max.x, rect.max.y - corner),
-            ),
-            ResizeDirection::East,
-            egui::CursorIcon::ResizeHorizontal,
-        ),
-    ];
-    for (index, (region, direction, cursor)) in regions.into_iter().enumerate() {
-        let response = resize_ui
-            .interact(region, ui.id().with(("resize", index)), egui::Sense::drag())
-            .on_hover_cursor(cursor);
-        handle(&response, direction);
+    let (direction, _) = hovered_resize_direction(ui, window)?;
+    if ui.ctx().input(|i| i.pointer.primary_pressed()) {
+        ui.ctx().stop_dragging();
+        Some(direction)
+    } else {
+        None
     }
-    true
 }
 
 pub(crate) fn title_bar_height_pixels(window: &Window) -> u32 {
-    if window.fullscreen().is_some() {
+    if window.fullscreen().is_some() || is_window_chromeless(window) {
         0
     } else {
         // Include the egui frame's padding and stroke. Round outward so a

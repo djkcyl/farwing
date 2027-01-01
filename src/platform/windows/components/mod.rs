@@ -61,7 +61,7 @@ impl RemovalOptions {
         );
         Ok(())
     }
-    pub(super) fn arguments(self) -> String {
+    pub(crate) fn arguments(self) -> String {
         [
             (self.remove_display_driver, " --remove-display-driver"),
             (self.remove_audio_driver, " --remove-audio-driver"),
@@ -304,24 +304,6 @@ pub(crate) fn request(
     allow_sas: bool,
     removal: RemovalOptions,
 ) -> Result<bool> {
-    request_with_resume(kind, operation, allow_sas, removal, true)
-}
-pub(crate) fn request_update(resume: bool) -> Result<bool> {
-    request_with_resume(
-        Kind::Suite,
-        Operation::Install,
-        false,
-        Default::default(),
-        resume,
-    )
-}
-fn request_with_resume(
-    kind: Kind,
-    operation: Operation,
-    allow_sas: bool,
-    removal: RemovalOptions,
-    resume: bool,
-) -> Result<bool> {
     removal.validate(kind, operation)?;
     ensure!(
         MAINTENANCE
@@ -335,7 +317,7 @@ fn request_with_resume(
         return application::request_uninstall(removal);
     }
     if kind == Kind::Suite {
-        return suite::request(operation, allow_sas, removal, resume);
+        return suite::request(operation, allow_sas, removal, true);
     }
     if kind == Kind::AudioDriver {
         return elevate(
@@ -370,7 +352,7 @@ fn request_with_resume(
     }
     anyhow::bail!("请使用统一安装或卸载入口")
 }
-pub(super) fn elevate(args: &str, kind: Kind) -> Result<bool> {
+pub(crate) fn elevate(args: &str, kind: Kind) -> Result<bool> {
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
     let exe: Vec<u16> = exe
         .as_os_str()

@@ -188,6 +188,12 @@ impl Screens {
     pub(crate) fn update_media_intent(&self) -> VideoConfig {
         self.base
     }
+    pub(crate) fn update_resume_screen(&self) -> Option<(i32, String)> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.screen.as_ref().or(s.suspended.as_ref()))
+            .find_map(|s| s.identity.clone().map(|identity| (s.id, identity)))
+    }
     pub(crate) fn cursor_capture(&self) -> bool {
         self.slots
             .iter()
@@ -244,7 +250,10 @@ impl Screens {
             return Ok(None);
         };
         let preparation = async {
-            let screen = self.displays.prepare(deferred.options.clone()).await?;
+            let screen = self
+                .displays
+                .prepare(deferred.options.clone(), None)
+                .await?;
             let media = self
                 .lease
                 .prepare_media(screen.clone(), deferred.encoding.gpu_compatibility)

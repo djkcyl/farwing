@@ -4,8 +4,33 @@
 //! resizing are handed to the compositor through winit's drag requests. The
 //! gesture then runs outside the application, which is why there is no cursor
 //! tracking or pointer capture here.
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use winit::dpi::PhysicalSize;
-use winit::window::{Fullscreen, ResizeDirection, Window};
+use winit::window::{Fullscreen, ResizeDirection, Window, WindowId};
+
+fn chromeless_windows() -> &'static Mutex<HashSet<WindowId>> {
+    static WINDOWS: OnceLock<Mutex<HashSet<WindowId>>> = OnceLock::new();
+    WINDOWS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn is_window_chromeless(window: &Window) -> bool {
+    chromeless_windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&window.id())
+}
+
+pub(crate) fn set_window_chromeless(window: &Window, chromeless: bool) {
+    let mut set = chromeless_windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if chromeless {
+        set.insert(window.id());
+    } else {
+        set.remove(&window.id());
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WindowMoveState {
@@ -15,10 +40,10 @@ pub(crate) struct WindowMoveState {
 }
 
 impl WindowMoveState {
-    #[allow(
-        dead_code,
-        reason = "Windows calls cancel() directly; Linux shares the state API."
-    )]
+    pub(crate) fn is_active(&self) -> bool {
+        self.handed_off
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.handed_off = false;
     }
@@ -33,6 +58,10 @@ pub(crate) struct WindowResizeState {
 }
 
 impl WindowResizeState {
+    pub(crate) fn is_active(&self) -> bool {
+        self.handed_off
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.handed_off = false;
     }
@@ -133,26 +162,44 @@ pub(crate) fn update_nonmodal_window_move(
     }
 }
 
-pub(crate) fn update_nonmodal_window_resize(
+pub(crate) fn begin_borderless_resize(
     ctx: &egui::Context,
     window: &Window,
-    response: &egui::Response,
     direction: ResizeDirection,
     state: &mut WindowResizeState,
-    _aspect: Option<(u32, u32)>,
-) {
-    // A compositor-driven resize reports its result through WindowEvent::Resized,
-    // so the aspect ratio is re-applied there rather than predicted here.
-    if response.drag_started() {
-        if !window.has_focus() {
-            tracing::debug!("skipping compositor resize on unfocused window");
-            return;
+) -> bool {
+    if !window.has_focus() {
+        tracing::debug!("skipping compositor resize on unfocused window");
+        return false;
+    }
+    match window.drag_resize_window(direction) {
+        Ok(()) => {
+            record_compositor_handoff(ctx, &mut state.handed_off);
+            true
         }
-        match window.drag_resize_window(direction) {
-            Ok(()) => record_compositor_handoff(ctx, &mut state.handed_off),
-            Err(error) => tracing::debug!(%error, "compositor refused a window resize"),
+        Err(error) => {
+            tracing::debug!(%error, "compositor refused a window resize");
+            false
         }
     }
+}
+
+pub(crate) fn update_borderless_resize(
+    ui: &mut egui::Ui,
+    window: &Window,
+    state: &mut WindowResizeState,
+    _aspect: Option<(u32, u32)>,
+) -> bool {
+    if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
+        state.cancel();
+        return false;
+    }
+    if let Some((direction, _)) = super::hovered_resize_direction(ui, window)
+        && ui.ctx().input(|i| i.pointer.primary_pressed())
+    {
+        return begin_borderless_resize(ui.ctx(), window, direction, state);
+    }
+    false
 }
 
 #[cfg(test)]

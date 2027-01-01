@@ -12,7 +12,11 @@ fn size(value: Option<&Resolution>) -> Option<(u32, u32)> {
 }
 
 impl Session {
-    pub(crate) async fn prepare(&self, options: ConnectOptions) -> Result<capture::Screen> {
+    pub(crate) async fn prepare(
+        &self,
+        options: ConnectOptions,
+        preferred_identity: Option<String>,
+    ) -> Result<capture::Screen> {
         ensure!(
             options.kind == 1 && matches!(options.connect_type, 1 | 2),
             "不支持的被控连接类型"
@@ -39,8 +43,10 @@ impl Session {
             validate_modes(&modes)?;
         }
         crate::spawn_blocking_erased(recovery::recover_abandoned).await??;
-        self.run(move |state, lease| state.prepare(options, modes, lease))
-            .await
+        self.run(move |state, lease| {
+            state.prepare(options, modes, preferred_identity.as_deref(), lease)
+        })
+        .await
     }
     pub(crate) fn initial_screen(&self, screen: &capture::Screen) -> capture::Screen {
         let state = lock(&self.state);
@@ -125,6 +131,7 @@ impl State {
         &mut self,
         options: ConnectOptions,
         modes: Vec<(u32, u32)>,
+        preferred_identity: Option<&str>,
         lease: &Lease,
     ) -> Result<capture::Screen> {
         #[cfg(windows)]
@@ -152,6 +159,7 @@ impl State {
         };
         tracing::info!(
             screens = screens.len(),
+            requested_screen_id = options.screen_id,
             forced_virtual = options.force_virtual,
             saved_virtual = self.preferences.default_virtual,
             "host initial display selection"
@@ -282,8 +290,27 @@ impl State {
             screens.iter().find(|s| s.identity == automatic.identity)
         } else if options.screen_id == -1 {
             screens.iter().find(|s| s.primary).or(screens.first())
+        } else if options.screen_id >= 0 {
+            preferred_identity
+                .and_then(|identity| {
+                    screens
+                        .iter()
+                        .find(|s| s.identity.as_deref() == Some(identity))
+                })
+                .or_else(|| screens.iter().find(|s| s.id == options.screen_id))
+                .or_else(|| {
+                    let fallback = screens.iter().find(|s| s.primary).or(screens.first());
+                    if let Some(screen) = fallback {
+                        tracing::info!(
+                            requested_screen_id = options.screen_id,
+                            fallback_screen_id = screen.id,
+                            "requested screen_id unavailable on connect; falling back to primary screen"
+                        );
+                    }
+                    fallback
+                })
         } else {
-            screens.iter().find(|s| s.id == options.screen_id)
+            None
         }
         .cloned()
         .context("请求的显示器不可用")?;

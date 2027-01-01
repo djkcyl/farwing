@@ -734,6 +734,103 @@ pub(crate) fn launch_installed_gui_for_owner(session: u32, expected_owner_sid: &
     Ok(())
 }
 
+/// Launches the installed `OpenUUYC.exe gui` under the interactive desktop shell's
+/// Medium-IL (non-elevated) user token when called from an elevated admin updater.
+pub(crate) fn launch_installed_gui_unelevated() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetShellWindow, GetWindowThreadProcessId,
+    };
+    let exe = crate::platform::windows::components::application::image()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("安装路径无效"))?;
+    crate::platform::windows::components::application::verify_directory(dir)?;
+    ensure!(exe.is_file(), "已安装程序缺失");
+    let exe_str = exe
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("已安装程序路径无效"))?;
+    let dir_str = dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("安装目录路径无效"))?;
+    ensure!(
+        !exe_str.contains('"') && !dir_str.contains('"'),
+        "已安装程序路径无效"
+    );
+
+    if !is_current_elevated().unwrap_or(false) {
+        return crate::platform::windows::components::application::start_installed([
+            std::ffi::OsString::from("gui"),
+        ]);
+    }
+
+    let _ = privilege(w!("SeImpersonatePrivilege"));
+    let shell_hwnd = unsafe { GetShellWindow() };
+    ensure!(!shell_hwnd.0.is_null(), "当前桌面 Shell 不可用");
+    let mut shell_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+    }
+    ensure!(shell_pid != 0, "无法定位桌面 Shell 进程");
+    let shell_proc =
+        Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)? });
+    let mut shell_token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(
+            shell_proc.0,
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut shell_token,
+        )?;
+    }
+    let shell_token = Handle(shell_token);
+    let mut primary = HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            shell_token.0,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        )?;
+    }
+    let primary = Handle(primary);
+
+    let mut command: Vec<u16> = format!("\"{exe_str}\" gui")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let path: Vec<u16> = exe_str.encode_utf16().chain(Some(0)).collect();
+    let cwd: Vec<u16> = dir_str.encode_utf16().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessWithTokenW(
+            primary.0,
+            LOGON_WITH_PROFILE,
+            PCWSTR(path.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR(cwd.as_ptr()),
+            &startup,
+            &mut info,
+        )?;
+    }
+    let _process = Handle(info.hProcess);
+    let _thread = Handle(info.hThread);
+    unsafe {
+        let _ = AllowSetForegroundWindow(info.dwProcessId);
+    }
+    Ok(())
+}
+
 /// Returns the root directory `Program Files\OpenUUYCComponents` for SYSTEM-only staging.
 pub(crate) fn update_staging_root() -> Result<std::path::PathBuf> {
     use windows::Win32::{

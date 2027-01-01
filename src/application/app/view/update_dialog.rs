@@ -166,7 +166,10 @@ fn render_release_modal(
                     .size(theme::SECTION)
                     .strong(),
             );
-            let mut subtitle = format!("当前版本 v{}", super::super::updates::version_label());
+            let mut subtitle = format!(
+                "当前版本 {}",
+                super::super::updates::current_version_display()
+            );
             if let Some(date) = &info.published {
                 subtitle.push_str(&format!("  ·  发布于 {date}"));
             }
