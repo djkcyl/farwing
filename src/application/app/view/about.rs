@@ -30,8 +30,8 @@ impl DeviceCenterApp {
                     );
                     ui.label(
                         RichText::new(format!(
-                            "v{}  ·  {} {}",
-                            env!("CARGO_PKG_VERSION"),
+                            "{}  ·  {} {}",
+                            crate::application::app::updates::package::current_version_display(),
                             "Windows",
                             std::env::consts::ARCH
                         ))

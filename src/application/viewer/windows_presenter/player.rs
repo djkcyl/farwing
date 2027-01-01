@@ -72,6 +72,8 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
     pub(in crate::application::viewer) egui_winit: egui_winit::State,
     pub(in crate::application::viewer) performance_mode: PerformancePanelMode,
     pub(in crate::application::viewer) intercept_shortcuts: bool,
+    pub(in crate::application::viewer) clean_window: bool,
+    cursor_in_hot_zone: bool,
     pub(in crate::application::viewer) startup_backdrop: Option<ConnectionProgressApp>,
     pub(in crate::application::viewer) connection_tabs: ConnectionTabs,
     pub(in crate::application::viewer) last_window_size: PhysicalSize<u32>,
@@ -467,6 +469,7 @@ impl ThreadedWindowsApp {
         session: Arc<NativeViewerSession>,
         connecting: WindowsConnectionApp,
         connection_tabs: ConnectionTabs,
+        clean_window: bool,
     ) -> Result<Self> {
         let title = session.title.clone();
         let performance = session.performance.clone();
@@ -474,6 +477,9 @@ impl ThreadedWindowsApp {
         let preferences = stream_control.device_preferences();
         let shutdown = Arc::clone(&session.shutdown);
         let fatal_error = Arc::clone(&session.fatal_error);
+        crate::ui::chrome::set_window_chromeless(window, clean_window);
+        let min_size = super::chrome::video_window_minimum(window);
+        window.set_min_inner_size(Some(min_size));
         let video_window = VideoWindow::new(window)?;
         let size = video_window.resize(window, window.inner_size(), None)?;
         let cpu_device = Arc::new(Mutex::new(None));
@@ -490,6 +496,8 @@ impl ThreadedWindowsApp {
             &connecting.egui_context,
         );
         let last_touch_capture_gen = mouse.touch_capture_generation();
+        let mut window_resize = WindowResizeState::default();
+        window_resize.min_size = Some(min_size);
         Ok(Self {
             fullscreen_chrome: super::fullscreen::FullscreenChrome::default(),
             drag: Some(crate::application::viewer::windows_drag::WindowDrag::new(
@@ -523,6 +531,8 @@ impl ThreadedWindowsApp {
             egui_winit: connecting.egui_winit,
             performance_mode: preferences.performance_mode,
             intercept_shortcuts: preferences.intercept_shortcuts,
+            clean_window,
+            cursor_in_hot_zone: false,
             startup_backdrop: Some(connecting.progress),
             connection_tabs,
             last_window_size: window.inner_size(),
@@ -530,7 +540,7 @@ impl ThreadedWindowsApp {
             last_aspect_video_size: None,
             display_aspect: None,
             window_move: WindowMoveState::default(),
-            window_resize: WindowResizeState::default(),
+            window_resize,
             timing_audit: connecting.timing_audit,
             renderer,
             _session: session,
@@ -612,10 +622,35 @@ impl ThreadedWindowsApp {
             }
         }
         let annotation = self.stream_control.annotation_snapshot();
+        let in_hot_zone = if let WindowEvent::CursorMoved { position, .. } = event {
+            let size = window.inner_size();
+            let scale = window.scale_factor().max(1.0);
+            let edge = 14.0 * scale;
+            let top = if self.clean_window {
+                22.0 * scale
+            } else if window.fullscreen().is_some() {
+                f64::from(crate::ui::theme::VIEWER_FULLSCREEN_HANDLE_HIT_SIZE.y) * scale
+                    + 8.0 * scale
+            } else {
+                f64::from(super::title_bar_height_pixels(window)).max(edge)
+            };
+            !(position.y > top
+                && position.x > edge
+                && position.x + edge < f64::from(size.width)
+                && position.y + edge < f64::from(size.height))
+        } else {
+            false
+        };
+        let was_in_hot_zone = self.cursor_in_hot_zone;
+        if matches!(event, WindowEvent::CursorMoved { .. }) {
+            self.cursor_in_hot_zone = in_hot_zone;
+        }
         let pure_video_cursor_move = matches!(
             event,
-            WindowEvent::CursorMoved { position, .. }
-                if !self.stream_control_ui.open
+            WindowEvent::CursorMoved { .. }
+                if !in_hot_zone
+                    && !was_in_hot_zone
+                    && !self.stream_control_ui.open
                     && !self.privacy_panel.open
                     && !self.plugin_menu_open
                     && !annotation.enabled
@@ -623,25 +658,15 @@ impl ThreadedWindowsApp {
                     && !self.stream_control.drag_drop().interactive()
                     && !self.display_transition_visible
                     && !self.screen_tabs.is_pending()
-                    && !self.egui_context.is_pointer_over_egui()
+                    && !self.window_move.is_active()
+                    && !self.window_resize.is_active()
+                    && !self.fullscreen_chrome.is_expanded()
+                    && !egui::Popup::is_any_open(&self.egui_context)
+                    && !self.egui_context.any_popup_open()
+                    && (self.clean_window || !self.egui_context.is_pointer_over_egui())
                     && !self
                         .fullscreen_chrome
                         .owns_pointer(&self.egui_context, self.mouse.grabbed())
-                    && {
-                        let size = window.inner_size();
-                        let scale = window.scale_factor().max(1.0);
-                        let edge = 12.0 * scale;
-                        let top = if window.fullscreen().is_some() {
-                            f64::from(crate::ui::theme::VIEWER_FULLSCREEN_HANDLE_HIT_SIZE.y) * scale
-                                + 8.0 * scale
-                        } else {
-                            f64::from(super::title_bar_height_pixels(window)).max(edge)
-                        };
-                        position.y > top
-                            && position.x > edge
-                            && position.x + edge < f64::from(size.width)
-                            && position.y + edge < f64::from(size.height)
-                    }
         );
         if response.repaint
             && !matches!(event, WindowEvent::RedrawRequested)
@@ -651,7 +676,9 @@ impl ThreadedWindowsApp {
         }
         match event {
             WindowEvent::ScaleFactorChanged { .. } => {
-                window.set_min_inner_size(Some(super::chrome::video_window_minimum(window)));
+                let min = super::chrome::video_window_minimum(window);
+                window.set_min_inner_size(Some(min));
+                self.window_resize.min_size = Some(min);
             }
             WindowEvent::Resized(size) => {
                 self.enforce_aspect_after_resize(window, *size);
@@ -694,10 +721,12 @@ impl ThreadedWindowsApp {
                 self.screen_tabs.cancel_drag();
                 self.mouse.release(window);
                 self.pending_aspect_size = None;
+                let minimum = self.window_resize.min_size;
                 self.window_move.cancel();
                 self.window_resize.cancel();
                 self.window_move = WindowMoveState::default();
                 self.window_resize = WindowResizeState::default();
+                self.window_resize.min_size = minimum;
                 self.stream_control_ui.open = false;
                 self.privacy_panel.open = false;
                 self.plugin_menu_open = false;
@@ -706,10 +735,13 @@ impl ThreadedWindowsApp {
                     .is_none()
                     .then(|| winit::window::Fullscreen::Borderless(window.current_monitor()));
                 set_fullscreen(window, fullscreen);
-                self.fullscreen_chrome.sync(window.fullscreen().is_some());
+                self.fullscreen_chrome.sync(self.floating_chrome_mode(window));
                 // A maximized window may keep the same outer size. Update
                 // the video origin even if no size-change event follows.
                 self.resize_targets(window, window.inner_size())?;
+            }
+            ViewerShortcut::CleanWindow => {
+                self.set_clean_window(window, !self.clean_window)?;
             }
             ViewerShortcut::Close => {
                 self.mouse.release(window);
@@ -912,15 +944,267 @@ impl ThreadedWindowsApp {
                 .device_preferences()
                 .performance_always_visible,
             intercept_shortcuts: self.intercept_shortcuts,
+            clean_window: self.clean_window,
             send_ctrl_alt_del: false,
         };
         let mut chrome_action = PlayerChromeAction::default();
         let fullscreen = window.fullscreen().is_some();
-        self.fullscreen_chrome.sync(fullscreen);
+        let floating_mode = self.floating_chrome_mode(window);
+        self.fullscreen_chrome.sync(floating_mode);
         let resize_aspect = self.current_presentation_size();
         let plugin_video_size = self.current_presentation_size();
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
+            if self.clean_window {
+                if !fullscreen {
+                    let _ = borderless_resize(
+                        ui,
+                        window,
+                        Some((&mut self.window_resize, resize_aspect)),
+                    );
+                }
+                if let Some(loading) = &mut self.startup_backdrop {
+                    loading.draw(ui);
+                    return;
+                }
+                self.display_transition_visible = false;
+                let resize_active = self.window_resize.is_active();
+                chrome_action = self.fullscreen_chrome.show(
+                    &ctx,
+                    PlayerTitleBar {
+                        screens: &mut self.screen_tabs,
+                        connections: &self.connection_tabs,
+                        window,
+                        title: &self.title,
+                        performance: &self.performance,
+                        stream_control: &self.stream_control,
+                        stream_control_ui: &mut self.stream_control_ui,
+                        privacy_panel: &mut self.privacy_panel,
+                        plugin_menu_open: &mut self.plugin_menu_open,
+                        annotation_panel_open: self.annotation.is_open(),
+                        move_state: (!fullscreen).then_some(&mut self.window_move),
+                    },
+                    self.mouse.grabbed(),
+                    resize_active,
+                );
+                let top_popover_was_open = self.stream_control_ui.open
+                    || self.privacy_panel.open
+                    || self.plugin_menu_open;
+                let menu_inset = self.fullscreen_chrome.menu_inset(&ctx);
+                let menu_top = if !fullscreen && !window.is_maximized() {
+                    60.0
+                } else {
+                    52.0
+                };
+                if top_popover_was_open || self.fullscreen_chrome.is_expanded() {
+                    show_stream_control_window(
+                        &ctx,
+                        &self.stream_control,
+                        &mut self.stream_control_ui,
+                        &mut view,
+                        &self.renderer.output,
+                        self._session.screen_id(),
+                        window
+                            .current_monitor()
+                            .map(|m| (m.size().width, m.size().height)),
+                        egui::vec2(-114.0 - menu_inset, menu_top),
+                    );
+                    show_privacy_panel_window(
+                        &ctx,
+                        &self.stream_control,
+                        &mut self.privacy_panel,
+                        window_hwnd(window).ok(),
+                        egui::vec2(-148.0 - menu_inset, menu_top),
+                    );
+                    self.renderer.plugins.window(
+                        &ctx,
+                        &mut self.plugin_menu_open,
+                        crate::application::viewer::stream_menu::menu_style,
+                        egui::vec2(-182.0 - menu_inset, menu_top),
+                    );
+                    if top_popover_was_open
+                        && (self.stream_control_ui.open
+                            || self.privacy_panel.open
+                            || self.plugin_menu_open)
+                        && !egui::Popup::is_any_open(&ctx)
+                        && !ctx.any_popup_open()
+                        && ctx.memory(|m| m.top_modal_layer().is_none())
+                        && ctx.input(|i| {
+                            i.pointer.primary_pressed() || i.pointer.secondary_pressed()
+                        })
+                        && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                        && !self
+                            .fullscreen_chrome
+                            .expanded_rect()
+                            .is_some_and(|r| r.contains(pos))
+                        && ctx
+                            .layer_id_at(pos)
+                            .is_none_or(|layer| layer.order == egui::Order::Background)
+                    {
+                        self.stream_control_ui.open = false;
+                        self.privacy_panel.open = false;
+                        self.plugin_menu_open = false;
+                    }
+                    crate::ui::controls::show_notices(&ctx);
+                }
+                let control_snap = self.stream_control.snapshot();
+                let viewing_only = control_snap.mouse_mode
+                    == crate::features::remote_input::MouseMode::View
+                    && !control_snap.mouse_pending;
+                if viewing_only && !resize_active {
+                    let rect = ctx.content_rect();
+                    let mut drag_rect = if !fullscreen && !window.is_maximized() {
+                        rect.shrink(crate::ui::chrome::RESIZE_EDGE_PX)
+                    } else {
+                        rect
+                    };
+                    if let Some(bar_rect) = self.fullscreen_chrome.expanded_rect() {
+                        drag_rect.min.y = drag_rect.min.y.max(bar_rect.bottom());
+                    }
+                    if drag_rect.is_positive() {
+                        let bg = ui.new_child(egui::UiBuilder::new().max_rect(drag_rect).layer_id(
+                            egui::LayerId::new(
+                                egui::Order::Background,
+                                ui.id().with("clean-window-bg"),
+                            ),
+                        ));
+                        let response = bg.interact(
+                            drag_rect,
+                            ui.id().with("clean-window-surface"),
+                            egui::Sense::click_and_drag(),
+                        );
+                        let popup_open = egui::Popup::is_any_open(&ctx)
+                            || ctx.any_popup_open()
+                            || self.stream_control_ui.open
+                            || self.privacy_panel.open
+                            || self.plugin_menu_open;
+                        if !fullscreen && !popup_open {
+                            crate::ui::chrome::update_nonmodal_window_move(
+                                &ctx,
+                                window,
+                                &response,
+                                &mut self.window_move,
+                            );
+                        } else if !self.fullscreen_chrome.is_expanded() {
+                            self.window_move.cancel();
+                        }
+                        response.context_menu(|ui| {
+                            crate::application::viewer::stream_menu::menu_style(ui);
+                            ui.set_width(crate::ui::theme::CONTEXT_MENU_WIDTH);
+                            let clean_key = crate::application::viewer_shortcuts::label(
+                                ViewerShortcut::CleanWindow,
+                            );
+                            let exit_detail = if clean_key != "未绑定" {
+                                clean_key.as_str()
+                            } else {
+                                ""
+                            };
+                            if crate::ui::controls::menu_row(
+                                ui,
+                                "退出无边框无 UI 模式",
+                                exit_detail,
+                                None,
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                chrome_action.toggle_clean_window = true;
+                                ui.close();
+                            }
+                            if crate::ui::controls::menu_row(
+                                ui,
+                                "画质与串流设置",
+                                "",
+                                None,
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                chrome_action.open_stream_settings = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            let one_to_one_enabled = !window.is_maximized()
+                                && !fullscreen
+                                && self.performance.snapshot().decoded_resolution.is_some();
+                            if crate::ui::controls::menu_row(
+                                ui,
+                                "1:1 实际像素",
+                                "",
+                                None,
+                                one_to_one_enabled,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                chrome_action.one_to_one = true;
+                                ui.close();
+                            }
+                            let fs_key = crate::application::viewer_shortcuts::label(
+                                ViewerShortcut::Fullscreen,
+                            );
+                            let fs_detail = if fs_key != "未绑定" {
+                                fs_key.as_str()
+                            } else {
+                                ""
+                            };
+                            if crate::ui::controls::menu_row(
+                                ui,
+                                if fullscreen { "退出全屏" } else { "切换全屏" },
+                                fs_detail,
+                                None,
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                chrome_action.toggle_fullscreen = true;
+                                ui.close();
+                            }
+                            if crate::ui::controls::menu_row(
+                                ui,
+                                "开启键鼠控制",
+                                "",
+                                None,
+                                control_snap.ready,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                chrome_action.toggle_mouse = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            let close_key = crate::application::viewer_shortcuts::label(
+                                ViewerShortcut::Close,
+                            );
+                            let close_detail = if close_key != "未绑定" {
+                                close_key.as_str()
+                            } else {
+                                ""
+                            };
+                            if crate::ui::controls::menu_row(
+                                ui,
+                                "关闭窗口",
+                                close_detail,
+                                None,
+                                true,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                chrome_action.close = true;
+                                ui.close();
+                            }
+                        });
+                    }
+                } else if resize_active || !self.fullscreen_chrome.is_expanded() {
+                    self.window_move.cancel();
+                }
+                return;
+            }
             if fullscreen {
                 chrome_action = self.fullscreen_chrome.show(
                     &ctx,
@@ -938,6 +1222,7 @@ impl ThreadedWindowsApp {
                         move_state: None,
                     },
                     self.mouse.grabbed(),
+                    false,
                 );
             } else {
                 let _ =
@@ -1191,6 +1476,15 @@ impl ThreadedWindowsApp {
         {
             self.apply_shortcut(window, ViewerShortcut::Fullscreen)?;
         }
+        if chrome_action.open_stream_settings {
+            self.set_clean_window(window, false)?;
+            self.stream_control_ui.open = true;
+            window.request_redraw();
+        } else if chrome_action.toggle_clean_window {
+            self.set_clean_window(window, !self.clean_window)?;
+        } else if view.clean_window != self.clean_window {
+            self.set_clean_window(window, view.clean_window)?;
+        }
         if chrome_action.close {
             self.mouse.release(window);
             self.close_requested = true;
@@ -1235,6 +1529,74 @@ impl ThreadedWindowsApp {
         if let Some(error) = mutex_lock(&self.fatal_error).clone() {
             bail!(error);
         }
+        Ok(())
+    }
+
+    fn floating_chrome_mode(&self, window: &Window) -> super::fullscreen::FloatingChromeMode {
+        if self.clean_window && self.startup_backdrop.is_none() {
+            super::fullscreen::FloatingChromeMode::Clean
+        } else if !self.clean_window && window.fullscreen().is_some() {
+            super::fullscreen::FloatingChromeMode::Fullscreen
+        } else {
+            super::fullscreen::FloatingChromeMode::Off
+        }
+    }
+
+    pub(in crate::application::viewer) fn set_clean_window(
+        &mut self,
+        window: &Window,
+        enabled: bool,
+    ) -> Result<()> {
+        if self.clean_window == enabled {
+            return Ok(());
+        }
+        let old_top = title_bar_height_pixels(window);
+        self.clean_window = enabled;
+        self.cancel_active_touches(window);
+        self.screen_tabs.cancel_drag();
+        self.mouse.release(window);
+        self.pending_aspect_size = None;
+        self.window_move.cancel();
+        self.window_resize.cancel();
+        if enabled {
+            self.stream_control_ui.open = false;
+            self.privacy_panel.open = false;
+            self.plugin_menu_open = false;
+            self.display_transition_visible = false;
+            self.annotation.finish();
+            egui::Popup::close_all(&self.egui_context);
+        }
+        self.fullscreen_chrome.sync(self.floating_chrome_mode(window));
+        crate::ui::chrome::set_window_chromeless(window, enabled);
+        let min_size = super::chrome::video_window_minimum(window);
+        window.set_min_inner_size(Some(min_size));
+        self.window_resize.min_size = Some(min_size);
+        if !window.is_maximized() && window.fullscreen().is_none() {
+            if self.current_presentation_size().is_some() {
+                self.fit_window_to_current_aspect(window);
+            } else {
+                let current = window.inner_size();
+                let new_top = title_bar_height_pixels(window);
+                let target_height = if enabled {
+                    current
+                        .height
+                        .saturating_sub(old_top)
+                        .max(min_size.height)
+                } else {
+                    current
+                        .height
+                        .saturating_add(new_top)
+                        .max(min_size.height)
+                };
+                let target = PhysicalSize::new(current.width.max(min_size.width), target_height);
+                if target != current {
+                    let _ = window.request_inner_size(target);
+                }
+                super::chrome::fit_window_in_work_area(window, false);
+            }
+        }
+        self.resize_targets(window, window.inner_size())?;
+        window.request_redraw();
         Ok(())
     }
 

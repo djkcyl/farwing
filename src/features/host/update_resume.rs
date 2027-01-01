@@ -26,6 +26,14 @@ struct Record {
     controller: String,
     initial: Vec<u8>,
     media: MediaIntent,
+    #[serde(default)]
+    screen: Option<(i32, String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Handoff {
+    pub options: Option<ConnectOptions>,
+    pub preferred_identity: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,7 +123,7 @@ impl Context {
         })
     }
 
-    pub(crate) fn save(&self, config: VideoConfig) -> Result<()> {
+    pub(crate) fn save(&self, config: VideoConfig, screen: Option<(i32, String)>) -> Result<()> {
         // Only settings actually accepted by the live media owner are copied.
         let record = Record {
             schema: 1,
@@ -123,20 +131,22 @@ impl Context {
             controller: self.controller.clone(),
             initial: self.initial.clone(),
             media: MediaIntent::capture(config),
+            screen,
         };
         SecretEntry::new(SERVICE, &self.scope)?.set_secret(&serde_json::to_vec(&record)?)?;
         tracing::info!(
             requested_fps = record.media.fps,
+            screen_id = record.screen.as_ref().map(|(id, _)| *id),
             "saved media intent for local update"
         );
         Ok(())
     }
 
-    pub(crate) fn take(&self, options: &ConnectOptions) -> Result<Option<ConnectOptions>> {
+    pub(crate) fn take(&self, options: &ConnectOptions) -> Result<Handoff> {
         let entry = SecretEntry::new(SERVICE, &self.scope)?;
         let bytes = match entry.get_secret() {
             Ok(bytes) => bytes,
-            Err(crate::platform::credentials::Error::NoEntry) => return Ok(None),
+            Err(crate::platform::credentials::Error::NoEntry) => return Ok(Handoff::default()),
             Err(error) => return Err(error.into()),
         };
         // Consume before use, including expired/mismatched records. Another
@@ -150,21 +160,32 @@ impl Context {
         if record.schema != 1
             || !(0..=LIFETIME_SECONDS).contains(&age)
             || record.controller != self.controller
-            || options.params.as_ref().is_none_or(|p| p.fps != 0)
         {
-            return Ok(None);
+            return Ok(Handoff::default());
         }
-        let mut restored = options.clone();
-        let initial = CaptureParams::decode(record.initial.as_slice())?;
-        record
-            .media
-            .apply(restored.params.as_mut().unwrap(), &initial)?;
-        tracing::info!(
-            requested_fps = record.media.fps,
-            fps_limit = record.media.fps_limit,
-            "restored media intent for authenticated update reconnect"
-        );
-        Ok(Some(restored))
+        let preferred_identity = record
+            .screen
+            .filter(|(saved_id, _)| options.screen_id >= 0 && *saved_id == options.screen_id)
+            .map(|(_, identity)| identity);
+        let restored = if options.params.as_ref().is_some_and(|p| p.fps == 0) {
+            let mut restored = options.clone();
+            let initial = CaptureParams::decode(record.initial.as_slice())?;
+            record
+                .media
+                .apply(restored.params.as_mut().unwrap(), &initial)?;
+            tracing::info!(
+                requested_fps = record.media.fps,
+                fps_limit = record.media.fps_limit,
+                "restored media intent for authenticated update reconnect"
+            );
+            Some(restored)
+        } else {
+            None
+        };
+        Ok(Handoff {
+            options: restored,
+            preferred_identity,
+        })
     }
 }
 

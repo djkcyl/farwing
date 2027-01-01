@@ -163,6 +163,27 @@ pub(crate) fn execute(
                     std::fs::remove_file(file)?;
                 }
             }
+            let host_dir = root.join("host");
+            if host_dir.exists() {
+                super::files::reject_reparse(&host_dir)?;
+                for entry in std::fs::read_dir(&host_dir)? {
+                    let entry = entry?;
+                    let file = entry.path();
+                    super::files::reject_reparse(&file)?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if entry.file_type()?.is_file()
+                        && name
+                            .strip_suffix(".json")
+                            .is_some_and(crate::features::host::state_store::is_valid_scope)
+                    {
+                        std::fs::remove_file(file)?;
+                    }
+                }
+                if std::fs::read_dir(&host_dir)?.next().is_none() {
+                    std::fs::remove_dir(&host_dir)?;
+                }
+            }
             std::fs::remove_file(path()?)?;
             if std::fs::read_dir(&root)?.next().is_none() {
                 std::fs::remove_dir(root)?;

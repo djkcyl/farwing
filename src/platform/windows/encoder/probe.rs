@@ -81,12 +81,7 @@ fn disk_cache_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(
-        PathBuf::from(local)
-            .join("OpenUUYC")
-            .join("encoder_probe_cache.json"),
-    )
+    Some(crate::storage::cache_dir().ok()?.join("encoder-probe.json"))
 }
 
 fn adapter_driver_version(luid: u64) -> Option<i64> {
@@ -126,21 +121,11 @@ fn load_disk_cache() -> DiskCache {
 }
 
 fn save_disk_cache(cache: &DiskCache) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
     let Some(path) = disk_cache_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(bytes) = serde_json::to_vec(cache) {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = crate::storage::atomic_write(&path, &bytes);
     }
 }
 

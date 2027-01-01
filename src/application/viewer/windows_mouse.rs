@@ -149,7 +149,11 @@ impl Target {
         let logical = egui::pos2(point.x as f32 / ppp, point.y as f32 / ppp);
         if !dragging && self.resize_edges {
             let size = egui::vec2(self.output[0] as f32 / ppp, self.output[1] as f32 / ppp);
-            if logical.x < 6.0
+            let top_edge = self.top == 0
+                && (logical.y < 6.0
+                    || (logical.y < 12.0 && (logical.x < 12.0 || logical.x >= size.x - 12.0)));
+            if top_edge
+                || logical.x < 6.0
                 || logical.x >= size.x - 6.0
                 || logical.y >= size.y - 6.0
                 || (logical.y >= size.y - 12.0 && (logical.x < 12.0 || logical.x >= size.x - 12.0))
@@ -208,7 +212,11 @@ impl Target {
         let logical = egui::pos2(client_x as f32 / ppp, client_y as f32 / ppp);
         if !dragging && self.resize_edges {
             let size = egui::vec2(self.output[0] as f32 / ppp, self.output[1] as f32 / ppp);
-            if logical.x < 6.0
+            let top_edge = self.top == 0
+                && (logical.y < 6.0
+                    || (logical.y < 12.0 && (logical.x < 12.0 || logical.x >= size.x - 12.0)));
+            if top_edge
+                || logical.x < 6.0
                 || logical.x >= size.x - 6.0
                 || logical.y >= size.y - 6.0
                 || (logical.y >= size.y - 12.0 && (logical.x < 12.0 || logical.x >= size.x - 12.0))

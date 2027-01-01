@@ -7,8 +7,9 @@ use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::{ClipboardStatus, StreamControlHandle};
 use crate::platform::graphics::window_hwnd;
 use crate::ui::chrome::{
-    WindowMoveState, WindowResizeState, paint_brand_logo, title_bar_height_pixels,
-    update_nonmodal_window_move, update_nonmodal_window_resize, window_buttons,
+    WindowMoveState, WindowResizeState, borderless_resize_request, paint_brand_logo,
+    title_bar_height_pixels, update_borderless_resize, update_nonmodal_window_move,
+    window_buttons,
 };
 use crate::ui::controls::{
     ViewerCaptionIcon as TitleIcon, ViewerCaptionState as TitleIconState,
@@ -735,6 +736,8 @@ pub(in crate::application::viewer) fn player_title_bar(
 pub(in crate::application::viewer) struct PlayerChromeAction {
     pub(in crate::application::viewer) toggle_fullscreen: bool,
     pub(in crate::application::viewer) exit_fullscreen: bool,
+    pub(in crate::application::viewer) toggle_clean_window: bool,
+    pub(in crate::application::viewer) open_stream_settings: bool,
     pub(in crate::application::viewer) close: bool,
     pub(in crate::application::viewer) one_to_one: bool,
     pub(in crate::application::viewer) toggle_mouse: bool,
@@ -779,8 +782,17 @@ fn client_limit(window: &Window, work: RECT) -> PhysicalSize<u32> {
     )
 }
 
-fn bounded_video_minimum(scale: f64, maximum: PhysicalSize<u32>) -> PhysicalSize<u32> {
-    let minimum = LogicalSize::new(760.0, 520.0).to_physical::<u32>(scale);
+fn bounded_video_minimum(
+    scale: f64,
+    maximum: PhysicalSize<u32>,
+    chromeless: bool,
+) -> PhysicalSize<u32> {
+    let minimum = if chromeless {
+        LogicalSize::new(240.0, 135.0)
+    } else {
+        LogicalSize::new(760.0, 520.0)
+    }
+    .to_physical::<u32>(scale);
     PhysicalSize::new(
         minimum.width.min(maximum.width),
         minimum.height.min(maximum.height),
@@ -791,7 +803,11 @@ pub(super) fn video_window_minimum(window: &Window) -> PhysicalSize<u32> {
     let maximum = monitor_work_area(window).map_or(PhysicalSize::new(u32::MAX, u32::MAX), |work| {
         client_limit(window, work)
     });
-    bounded_video_minimum(window.scale_factor(), maximum)
+    bounded_video_minimum(
+        window.scale_factor(),
+        maximum,
+        crate::ui::chrome::is_window_chromeless(window),
+    )
 }
 
 fn contained_position(
@@ -837,7 +853,11 @@ pub(super) fn fit_window_in_work_area(window: &Window, centered: bool) {
         return;
     };
     let maximum = client_limit(window, work);
-    window.set_min_inner_size(Some(bounded_video_minimum(window.scale_factor(), maximum)));
+    window.set_min_inner_size(Some(bounded_video_minimum(
+        window.scale_factor(),
+        maximum,
+        crate::ui::chrome::is_window_chromeless(window),
+    )));
     let size = window.inner_size();
     let target = PhysicalSize::new(
         size.width.min(maximum.width),
@@ -938,7 +958,11 @@ pub(in crate::application::viewer) fn fit_window_to_aspect(
         2 * i64::from(origin.y) + i64::from(outer.height),
     );
     let maximum = client_limit(window, work);
-    let minimum = bounded_video_minimum(window.scale_factor(), maximum);
+    let minimum = bounded_video_minimum(
+        window.scale_factor(),
+        maximum,
+        crate::ui::chrome::is_window_chromeless(window),
+    );
     let scale = (f64::from(current.width.min(maximum.width)) / f64::from(video_width.max(1))).min(
         f64::from(maximum.height.saturating_sub(title_height).max(1))
             / f64::from(video_height.max(1)),
@@ -997,19 +1021,12 @@ pub(in crate::application::viewer) fn resize_window_one_to_one(
 pub(in crate::application::viewer) fn borderless_resize(
     ui: &mut egui::Ui,
     window: &Window,
-    mut manual: Option<(&mut WindowResizeState, Option<(u32, u32)>)>,
+    manual: Option<(&mut WindowResizeState, Option<(u32, u32)>)>,
 ) -> Option<ResizeDirection> {
-    let ctx = ui.ctx().clone();
-    let mut requested = None;
-    let active = crate::ui::chrome::resize_regions(ui, window, |response, direction| {
-        if let Some((state, aspect)) = manual.as_mut() {
-            update_nonmodal_window_resize(&ctx, window, response, direction, state, *aspect);
-        } else if response.drag_started() {
-            requested = Some(direction);
-        }
-    });
-    if !active && let Some((state, _)) = manual.as_mut() {
-        state.cancel();
+    if let Some((state, aspect)) = manual {
+        let _ = update_borderless_resize(ui, window, state, aspect);
+        None
+    } else {
+        borderless_resize_request(ui, window)
     }
-    requested
 }

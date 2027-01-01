@@ -2,6 +2,8 @@
 use super::controls::{ViewerCaptionIcon as TitleIcon, viewer_caption_button as title_icon_button};
 use super::d3d11::window_hwnd;
 use anyhow::Result;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -22,6 +24,22 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{Fullscreen, ResizeDirection, Window};
 
 const BACKDROP_SUBCLASS: usize = 0x4f555542;
+const SUBCLASS_FULLSCREEN: usize = 1 << 0;
+
+fn chromeless_windows() -> &'static Mutex<HashSet<isize>> {
+    static WINDOWS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    WINDOWS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn is_window_chromeless(window: &Window) -> bool {
+    let Ok(hwnd) = window_hwnd(window) else {
+        return false;
+    };
+    chromeless_windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(hwnd.0 as isize))
+}
 
 pub(crate) struct TitleBarAlert {
     pub source: String,
@@ -360,6 +378,7 @@ fn window_buttons_impl(ui: &mut egui::Ui, window: &Window, tooltips: bool) -> bo
 }
 
 pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
+    let chromeless = is_window_chromeless(window);
     // Publish the target before winit synchronously changes styles/bounds.
     // Its undecorated WM_NCCALCSIZE path otherwise clamps an IsZoomed HWND
     // to rcWork even when the requested bounds cover the complete monitor.
@@ -367,10 +386,28 @@ pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
         tracing::warn!(%error, "prepare fullscreen client area");
     }
     window.set_fullscreen(fullscreen);
-    configure_dwm_window(window);
+    configure_dwm_window_chromeless(window, chromeless);
+}
+
+pub(crate) fn set_window_chromeless(window: &Window, chromeless: bool) {
+    if let Ok(hwnd) = window_hwnd(window) {
+        let mut set = chromeless_windows()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if chromeless {
+            set.insert(hwnd.0 as isize);
+        } else {
+            set.remove(&(hwnd.0 as isize));
+        }
+    }
+    configure_dwm_window_chromeless(window, chromeless);
 }
 
 pub(crate) fn configure_dwm_window(window: &Window) {
+    configure_dwm_window_chromeless(window, is_window_chromeless(window));
+}
+
+fn configure_dwm_window_chromeless(window: &Window, chromeless: bool) {
     if let Err(error) = prepare_window_background(window, window.fullscreen().is_some()) {
         tracing::warn!(%error, "prepare window background");
     }
@@ -378,14 +415,14 @@ pub(crate) fn configure_dwm_window(window: &Window) {
         return;
     };
     let dark_mode = 1_i32;
-    let fullscreen = window.fullscreen().is_some();
+    let hide_frame = window.fullscreen().is_some() || chromeless;
     let color = crate::ui::theme::WINDOW_BORDER;
-    let border_color = if fullscreen {
+    let border_color = if hide_frame {
         DWMWA_COLOR_NONE
     } else {
         u32::from(color.r()) | (u32::from(color.g()) << 8) | (u32::from(color.b()) << 16)
     };
-    let corner = if fullscreen {
+    let corner = if hide_frame {
         DWMWCP_DONOTROUND
     } else {
         DWMWCP_ROUNDSMALL
@@ -413,13 +450,14 @@ pub(crate) fn configure_dwm_window(window: &Window) {
 }
 
 fn prepare_window_background(window: &Window, fullscreen: bool) -> Result<()> {
+    let flags = if fullscreen { SUBCLASS_FULLSCREEN } else { 0 };
     anyhow::ensure!(
         unsafe {
             SetWindowSubclass(
                 window_hwnd(window)?,
                 Some(backdrop_proc),
                 BACKDROP_SUBCLASS,
-                usize::from(fullscreen),
+                flags,
             )
             .as_bool()
         },
@@ -443,8 +481,9 @@ unsafe extern "system" fn backdrop_proc(
     data: usize,
 ) -> LRESULT {
     unsafe {
+        let fullscreen = (data & SUBCLASS_FULLSCREEN) != 0;
         match message {
-            WM_MOVING if data == 0 && lparam.0 != 0 => {
+            WM_MOVING if !fullscreen && lparam.0 != 0 => {
                 let mut cursor = POINT::default();
                 if GetCursorPos(&raw mut cursor).is_ok() {
                     let rect = &mut *(lparam.0 as *mut RECT);
@@ -457,7 +496,7 @@ unsafe extern "system" fn backdrop_proc(
                     return LRESULT(1);
                 }
             }
-            WM_NCCALCSIZE if data != 0 && wparam.0 != 0 => {
+            WM_NCCALCSIZE if fullscreen && wparam.0 != 0 => {
                 // Keep the proposed full window rectangle as the client area.
                 // Normal maximization still delegates to winit's rcWork logic.
                 return LRESULT(0);
@@ -467,6 +506,10 @@ unsafe extern "system" fn backdrop_proc(
                 return LRESULT(1);
             }
             WM_NCDESTROY => {
+                chromeless_windows()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(hwnd.0 as isize));
                 let _ = RemoveWindowSubclass(hwnd, Some(backdrop_proc), id);
             }
             _ => {}
@@ -494,112 +537,204 @@ unsafe fn paint_backdrop(hwnd: HWND, dc: HDC) {
     }
 }
 
-pub(crate) fn resize_regions(
+pub(crate) const RESIZE_EDGE_PX: f32 = 6.0;
+pub(crate) const RESIZE_CORNER_PX: f32 = 12.0;
+
+fn resize_cursor(direction: ResizeDirection) -> egui::CursorIcon {
+    match direction {
+        ResizeDirection::North | ResizeDirection::South => egui::CursorIcon::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => egui::CursorIcon::ResizeHorizontal,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
+fn resize_hit(rect: egui::Rect, pos: egui::Pos2, chromeless: bool) -> Option<ResizeDirection> {
+    if !rect.contains(pos) {
+        return None;
+    }
+    let edge = RESIZE_EDGE_PX;
+    let corner = RESIZE_CORNER_PX;
+    let left = pos.x - rect.min.x;
+    let right = rect.max.x - pos.x;
+    let top = pos.y - rect.min.y;
+    let bottom = rect.max.y - pos.y;
+
+    let near_left = left < edge;
+    let near_right = right < edge;
+    let near_top = top < edge;
+    let near_bottom = bottom < edge;
+
+    if !near_left && !near_right && !near_top && !near_bottom {
+        if left < corner && bottom < corner {
+            return Some(ResizeDirection::SouthWest);
+        }
+        if right < corner && bottom < corner {
+            return Some(ResizeDirection::SouthEast);
+        }
+        if left < corner && top < corner {
+            return Some(ResizeDirection::NorthWest);
+        }
+        if chromeless && right < corner && top < corner {
+            return Some(ResizeDirection::NorthEast);
+        }
+        return None;
+    }
+    if (near_top && left < corner) || (near_left && top < corner) {
+        Some(ResizeDirection::NorthWest)
+    } else if (near_top && right < corner) || (near_right && top < corner) {
+        Some(ResizeDirection::NorthEast)
+    } else if (near_bottom && left < corner) || (near_left && bottom < corner) {
+        Some(ResizeDirection::SouthWest)
+    } else if (near_bottom && right < corner) || (near_right && bottom < corner) {
+        Some(ResizeDirection::SouthEast)
+    } else if near_top {
+        Some(ResizeDirection::North)
+    } else if near_bottom {
+        Some(ResizeDirection::South)
+    } else if near_left {
+        Some(ResizeDirection::West)
+    } else {
+        Some(ResizeDirection::East)
+    }
+}
+
+fn hovered_resize_direction(
     ui: &mut egui::Ui,
     window: &Window,
-    mut handle: impl FnMut(&egui::Response, ResizeDirection),
+) -> Option<(ResizeDirection, egui::Pos2)> {
+    let ctx = ui.ctx().clone();
+    let hit_id = ui.id().with("window-resize-hit");
+    let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+    let blocked = egui::Popup::is_any_open(&ctx)
+        || ctx.any_popup_open()
+        || ctx.memory(|m| m.top_modal_layer().is_some())
+        || (!primary_pressed && ctx.dragged_id().is_some_and(|id| id != hit_id));
+    if blocked {
+        return None;
+    }
+    let pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))?;
+    let blocker_layer = egui::LayerId::new(
+        egui::Order::Foreground,
+        ui.id().with("window-resize-blocker"),
+    );
+    if ctx
+        .layer_id_at(pos)
+        .is_some_and(|layer| layer.order != egui::Order::Background && layer.id != blocker_layer.id)
+    {
+        return None;
+    }
+    let direction = resize_hit(ctx.content_rect(), pos, is_window_chromeless(window))?;
+    // Place a zero-radius foreground hit blocker directly under the cursor so
+    // underlying drag regions (title bar / clean window surface) cannot also
+    // claim this border press, without inflating the border via interact_radius.
+    let mut blocker = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(ctx.content_rect())
+            .layer_id(blocker_layer),
+    );
+    blocker.style_mut().interaction.interact_radius = 0.0;
+    let _ = blocker
+        .interact(
+            egui::Rect::from_center_size(pos, egui::vec2(2.0, 2.0)),
+            hit_id,
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(resize_cursor(direction));
+    ctx.set_cursor_icon(resize_cursor(direction));
+    Some((direction, pos))
+}
+
+pub(crate) fn borderless_resize_request(
+    ui: &mut egui::Ui,
+    window: &Window,
+) -> Option<ResizeDirection> {
+    if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
+        return None;
+    }
+    let (direction, _) = hovered_resize_direction(ui, window)?;
+    if ui.ctx().input(|i| i.pointer.primary_pressed()) {
+        ui.ctx().stop_dragging();
+        Some(direction)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn update_borderless_resize(
+    ui: &mut egui::Ui,
+    window: &Window,
+    state: &mut WindowResizeState,
+    aspect: Option<(u32, u32)>,
 ) -> bool {
     if !window.is_resizable() || window.is_maximized() || window.fullscreen().is_some() {
+        state.cancel();
         return false;
     }
-    let rect = ui.max_rect();
-    // Page panels own the background layer. Keep the narrow resize handles
-    // above them so a central panel cannot swallow border gestures.
-    let resize_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layer_id(
-        egui::LayerId::new(egui::Order::Foreground, ui.id().with("window-resize")),
-    ));
-    let edge = 6.0;
-    let corner = 12.0;
-    let regions = [
-        (
-            egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.min.x + corner, rect.min.y + corner),
-            ),
-            ResizeDirection::NorthWest,
-            egui::CursorIcon::ResizeNwSe,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - corner, rect.min.y),
-                egui::pos2(rect.max.x, rect.min.y + edge),
-            ),
-            ResizeDirection::NorthEast,
-            egui::CursorIcon::ResizeNeSw,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - edge, rect.min.y + edge),
-                egui::pos2(rect.max.x, rect.min.y + corner),
-            ),
-            ResizeDirection::NorthEast,
-            egui::CursorIcon::ResizeNeSw,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x, rect.max.y - corner),
-                egui::pos2(rect.min.x + corner, rect.max.y),
-            ),
-            ResizeDirection::SouthWest,
-            egui::CursorIcon::ResizeNeSw,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - corner, rect.max.y - corner),
-                rect.max,
-            ),
-            ResizeDirection::SouthEast,
-            egui::CursorIcon::ResizeNwSe,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + corner, rect.min.y),
-                egui::pos2(rect.max.x - corner, rect.min.y + edge),
-            ),
-            ResizeDirection::North,
-            egui::CursorIcon::ResizeVertical,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + corner, rect.max.y - edge),
-                egui::pos2(rect.max.x - corner, rect.max.y),
-            ),
-            ResizeDirection::South,
-            egui::CursorIcon::ResizeVertical,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x, rect.min.y + corner),
-                egui::pos2(rect.min.x + edge, rect.max.y - corner),
-            ),
-            ResizeDirection::West,
-            egui::CursorIcon::ResizeHorizontal,
-        ),
-        (
-            egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - edge, rect.min.y + corner),
-                egui::pos2(rect.max.x, rect.max.y - corner),
-            ),
-            ResizeDirection::East,
-            egui::CursorIcon::ResizeHorizontal,
-        ),
-    ];
-    for (index, (region, direction, cursor)) in regions.into_iter().enumerate() {
-        let response = resize_ui
-            .interact(region, ui.id().with(("resize", index)), egui::Sense::drag())
-            .on_hover_cursor(cursor);
-        handle(&response, direction);
+    let ctx = ui.ctx().clone();
+    let (primary_pressed, primary_down) =
+        ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+
+    if let Some(start) = state.start {
+        if !primary_down {
+            state.cancel();
+            return false;
+        }
+        ctx.set_cursor_icon(resize_cursor(start.direction));
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
+            let dx = cursor.x - start.cursor.x;
+            let dy = cursor.y - start.cursor.y;
+            if dx != 0 || dy != 0 {
+                state.requested_render_size = Some(apply_absolute_resize(
+                    window,
+                    start,
+                    dx,
+                    dy,
+                    aspect,
+                    state.min_size.unwrap_or(PhysicalSize::new(640, 400)),
+                ));
+            }
+        }
+        return true;
     }
-    true
+
+    if let Some((direction, _)) = hovered_resize_direction(ui, window) {
+        if primary_pressed {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
+                && let Ok(origin) = window.outer_position()
+            {
+                state.start = Some(WindowResizeStart {
+                    cursor,
+                    origin,
+                    size: window.inner_size(),
+                    direction,
+                });
+                ctx.stop_dragging();
+                if let Ok(hwnd) = window_hwnd(window) {
+                    unsafe { SetCapture(hwnd) };
+                }
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WindowMoveState {
     start: Option<(POINT, PhysicalPosition<i32>)>,
+    owner: Option<egui::Id>,
 }
 
 impl WindowMoveState {
+    pub(crate) fn is_active(&self) -> bool {
+        self.start.is_some()
+    }
+
     pub(crate) fn cancel(&mut self) {
+        self.owner = None;
         if self.start.take().is_some() {
             let _ = unsafe { ReleaseCapture() };
         }
@@ -634,10 +769,15 @@ pub(crate) fn update_nonmodal_window_move(
         state.cancel();
         return;
     }
+    let primary_down = ctx.input(|input| input.pointer.primary_down());
+    if !primary_down && state.is_active() {
+        state.cancel();
+    }
+    if state.owner.is_some_and(|id| id != response.id) {
+        return;
+    }
     if response.double_clicked() {
-        if state.start.take().is_some() {
-            let _ = unsafe { ReleaseCapture() };
-        }
+        state.cancel();
         if window.is_resizable()
             && window
                 .enabled_buttons()
@@ -668,13 +808,13 @@ pub(crate) fn update_nonmodal_window_move(
                 window.set_outer_position(origin);
             }
             state.start = Some((cursor, origin));
+            state.owner = Some(response.id);
             tracing::debug!(x = origin.x, y = origin.y, "local title drag started");
             if let Ok(hwnd) = window_hwnd(window) {
                 unsafe { SetCapture(hwnd) };
             }
         }
     }
-    let primary_down = ctx.input(|input| input.pointer.primary_down());
     if primary_down && let Some((start_cursor, origin)) = state.start {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
@@ -699,14 +839,12 @@ pub(crate) fn update_nonmodal_window_move(
         if state.start.is_some() {
             tracing::debug!("local title drag ended");
         }
-        if state.start.take().is_some() {
-            let _ = unsafe { ReleaseCapture() };
-        }
+        state.cancel();
     }
 }
 
 pub(crate) fn title_bar_height_pixels(window: &Window) -> u32 {
-    if window.fullscreen().is_some() {
+    if window.fullscreen().is_some() || is_window_chromeless(window) {
         0
     } else {
         // Include the egui frame's padding and stroke. Round outward so a
@@ -727,6 +865,10 @@ pub(crate) struct WindowResizeState {
 }
 
 impl WindowResizeState {
+    pub(crate) fn is_active(&self) -> bool {
+        self.start.is_some()
+    }
+
     pub(crate) fn cancel(&mut self) {
         if self.start.take().is_some() {
             let _ = unsafe { ReleaseCapture() };
@@ -740,57 +882,6 @@ struct WindowResizeStart {
     origin: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
     direction: ResizeDirection,
-}
-
-pub(crate) fn update_nonmodal_window_resize(
-    ctx: &egui::Context,
-    window: &Window,
-    response: &egui::Response,
-    direction: ResizeDirection,
-    state: &mut WindowResizeState,
-    aspect: Option<(u32, u32)>,
-) {
-    if response.drag_started() {
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
-            && let Ok(origin) = window.outer_position()
-        {
-            state.start = Some(WindowResizeStart {
-                cursor,
-                origin,
-                size: window.inner_size(),
-                direction,
-            });
-            if let Ok(hwnd) = window_hwnd(window) {
-                unsafe { SetCapture(hwnd) };
-            }
-        }
-    }
-    let primary_down = ctx.input(|input| input.pointer.primary_down());
-    if primary_down
-        && let Some(start) = state.start
-        && start.direction == direction
-    {
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
-            state.requested_render_size = Some(apply_absolute_resize(
-                window,
-                start,
-                cursor.x - start.cursor.x,
-                cursor.y - start.cursor.y,
-                aspect,
-                state.min_size.unwrap_or(PhysicalSize::new(640, 400)),
-            ));
-        }
-    }
-    if !primary_down
-        || (response.drag_stopped()
-            && state
-                .start
-                .is_some_and(|start| start.direction == direction))
-    {
-        state.cancel();
-    }
 }
 
 fn apply_absolute_resize(

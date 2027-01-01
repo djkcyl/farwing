@@ -80,6 +80,7 @@ pub(super) struct LocalViewSettings {
     pub performance_mode: super::PerformancePanelMode,
     pub performance_always_visible: bool,
     pub intercept_shortcuts: bool,
+    pub clean_window: bool,
     pub send_ctrl_alt_del: bool,
 }
 
@@ -976,13 +977,16 @@ pub(super) fn show_stream_control_window(
                                 if share_cfg.vcam_enabled {
                                     share_parts.push("摄像头");
                                 }
+                                if view.clean_window {
+                                    share_parts.push("纯净窗口");
+                                }
                                 let share_summary = if share_parts.is_empty() {
                                     "未开启".to_owned()
                                 } else {
                                     share_parts.join(" · ")
                                 };
                                 if menu_row(ui, "画面共享", &share_summary, None, true, true)
-                                    .on_hover_text("通过 Spout2、NDI 或虚拟摄像头将当前画面共享给 OBS、会议软件等")
+                                    .on_hover_text("通过 Spout2、NDI、虚拟摄像头或无边框纯净窗口将画面共享给 OBS、会议软件等")
                                     .clicked()
                                 {
                                     state.share.initialized = false;
@@ -1198,7 +1202,38 @@ pub(super) fn show_stream_control_window(
 
                                 section_separator(ui);
 
-                                // --- 4. Shared options ---
+                                // --- 4. Borderless UI-less Window (for Window Capture) ---
+                                let clean_shortcut = crate::application::viewer_shortcuts::label(
+                                    crate::application::viewer_shortcuts::Action::CleanWindow,
+                                );
+                                let clean_hint = if clean_shortcut != "未绑定" {
+                                    format!(
+                                        "隐藏标题栏、边框及全部界面提示，便于无法使用游戏捕获的软件通过窗口捕获获取纯净画面；右键窗口或按 {clean_shortcut} 退出"
+                                    )
+                                } else {
+                                    "隐藏标题栏、边框及全部界面提示，便于无法使用游戏捕获的软件通过窗口捕获获取纯净画面；右键窗口退出".to_owned()
+                                };
+                                if switch_row(ui, "无边框无 UI 窗口", &mut view.clean_window)
+                                    .on_hover_text(&clean_hint)
+                                    .changed()
+                                    && view.clean_window
+                                {
+                                    close = true;
+                                }
+                                status_line(
+                                    ui,
+                                    MUTED,
+                                    &if clean_shortcut != "未绑定" {
+                                        format!("窗口捕获专用 · 右键窗口或按 {clean_shortcut} 退出")
+                                    } else {
+                                        "窗口捕获专用 · 右键窗口退出".to_owned()
+                                    },
+                                    false,
+                                );
+
+                                section_separator(ui);
+
+                                // --- 5. Shared options ---
                                 let mut include_effects = cfg.include_effects;
                                 if switch_row(ui, "包含视频插件效果", &mut include_effects)
                                     .on_hover_text("默认输出无 UI/HUD 的纯净原始画面；开启后包含视频滤镜插件效果")
@@ -1272,6 +1307,21 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                 }
                                 if menu_row(ui, "仅音频模式", "关闭画面", None, true, false).on_hover_text("关闭此设备会话的所有画面，继续播放声音").clicked() {
                                     handle.request_audio_only(true);
+                                    close = true;
+                                }
+                                let clean_shortcut = crate::application::viewer_shortcuts::label(
+                                    crate::application::viewer_shortcuts::Action::CleanWindow,
+                                );
+                                let clean_hint = if clean_shortcut != "未绑定" {
+                                    format!("隐藏标题栏、边框及全部界面提示，便于软件通过窗口捕获获取纯净画面；右键窗口或按 {clean_shortcut} 退出")
+                                } else {
+                                    "隐藏标题栏、边框及全部界面提示，便于软件通过窗口捕获获取纯净画面；右键窗口退出".to_owned()
+                                };
+                                if switch_row(ui, "无边框无 UI 模式", &mut view.clean_window)
+                                    .on_hover_text(&clean_hint)
+                                    .changed()
+                                    && view.clean_window
+                                {
                                     close = true;
                                 }
                                 section_separator(ui);

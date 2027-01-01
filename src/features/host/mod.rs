@@ -24,6 +24,7 @@ pub(crate) mod power;
 pub(crate) mod privacy_screen;
 mod protection;
 mod settings;
+pub(crate) mod state_store;
 pub(crate) mod system_controls;
 mod track;
 mod transport;

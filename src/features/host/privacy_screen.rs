@@ -9,13 +9,9 @@ use crate::{
     protocol::entitlements::Snapshot as EntitlementSnapshot,
     session::host_client::HostClient,
 };
-use serde::{Deserialize, Serialize};
-use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -33,7 +29,7 @@ pub(crate) const ERR_DISPLAY_SWITCH_FAILED: i32 = 505;
 pub(crate) const ERR_RDP_BLOCKED: i32 = 507;
 pub(crate) const ERR_BUSY: i32 = 513;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 struct Persisted {
     desired_type: i32,
 }
@@ -47,130 +43,23 @@ impl Default for Persisted {
 }
 
 impl Persisted {
-    fn portable_dir() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(base).join("OpenUUYC"))
-    }
-
-    fn base_dir() -> Option<PathBuf> {
-        if crate::platform::windows::host_service::resident::is_owner() {
-            return crate::platform::windows::host_service::vault::root().ok();
-        }
-        Self::portable_dir()
-    }
-
-    fn is_valid_scope(scope: &str) -> bool {
-        scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit())
-    }
-
-    fn scoped_path_in(dir: &Path, scope: &str) -> Option<PathBuf> {
-        if !Self::is_valid_scope(scope) {
-            return None;
-        }
-        Some(dir.join(format!("host-privacy-screen-{scope}.json")))
-    }
-
-    fn scoped_path(scope: &str) -> Option<PathBuf> {
-        let dir = Self::base_dir()?;
-        Self::scoped_path_in(&dir, scope)
-    }
-
-    fn read_from(path: &Path) -> Option<Self> {
-        let loaded: Self = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
-        matches!(loaded.desired_type, PS_NOT_SET | PS_NORMAL | PS_ENHANCED).then_some(loaded)
-    }
-
-    fn load_sync(scope: &str) -> Self {
-        Self::scoped_path(scope)
-            .as_deref()
-            .and_then(Self::read_from)
-            .unwrap_or_default()
-    }
-
-    fn save_sync_in(self, dir: &Path, scope: &str) {
-        let Some(path) = Self::scoped_path_in(dir, scope) else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let Ok(bytes) = serde_json::to_vec(&self) else {
-            return;
-        };
-        let tmp = dir.join(format!(
-            ".host-privacy-{}.tmp",
-            uuid::Uuid::new_v4().simple()
-        ));
-        if std::fs::write(&tmp, bytes).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
-    }
-
-    fn save_sync(self, scope: &str) {
-        let Some(dir) = Self::base_dir() else {
-            return;
-        };
-        self.save_sync_in(&dir, scope);
-    }
-
     async fn load(scope: String) -> Self {
-        crate::spawn_blocking_boxed(move || Self::load_sync(&scope))
-            .await
-            .unwrap_or_default()
+        crate::spawn_blocking_boxed(move || Self {
+            desired_type: super::state_store::load(&scope).privacy_desired_type,
+        })
+        .await
+        .unwrap_or_default()
     }
 
     async fn save(self, scope: String) {
-        let _ = crate::spawn_blocking_erased(move || self.save_sync(&scope)).await;
+        let desired_type = self.desired_type;
+        let _ = crate::spawn_blocking_erased(move || {
+            super::state_store::update(&scope, |state| {
+                state.privacy_desired_type = desired_type;
+            });
+        })
+        .await;
     }
-}
-
-pub(crate) fn transfer_preferences(to_service: bool) -> anyhow::Result<()> {
-    let Some(portable) = Persisted::portable_dir() else {
-        return Ok(());
-    };
-    let service = crate::platform::windows::host_service::vault::root()?;
-    let (from, to) = if to_service {
-        (portable, service)
-    } else {
-        (service, portable)
-    };
-    if !from.exists() {
-        return Ok(());
-    }
-    use crate::platform::windows::components::files::reject_reparse;
-    reject_reparse(&from)?;
-    for entry in std::fs::read_dir(&from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let text = name.to_string_lossy();
-        let Some(rest) = text.strip_prefix("host-privacy-screen-") else {
-            continue;
-        };
-        let Some(scope) = rest.strip_suffix(".json") else {
-            continue;
-        };
-        if !Persisted::is_valid_scope(scope) {
-            continue;
-        }
-        reject_reparse(&entry.path())?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Some(target) = Persisted::scoped_path_in(&to, scope) else {
-            continue;
-        };
-        if to_service && target.exists() {
-            continue;
-        }
-        if let Some(value) = Persisted::read_from(&entry.path()) {
-            value.save_sync_in(&to, scope);
-        }
-    }
-    Ok(())
 }
 
 struct TransitionState {

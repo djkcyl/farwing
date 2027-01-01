@@ -518,33 +518,59 @@ impl Session {
                                 }),
                             )
                         } else {
-                            let screen = displays.prepare(options.clone()).await?;
-                            display_ms = preparation_started.elapsed().as_millis();
-                            let media_started = std::time::Instant::now();
-                            let media = lease.prepare_media(screen.clone(), encoding_settings.gpu_compatibility).await?;
-                            media_ms = media_started.elapsed().as_millis();
-                            anyhow::ensure!(lease.requested(), "本次被控许可已失效");
-                            let capabilities = encoding_settings.select(&media.codecs)?;
-                            let restored = if let Some(context) = update_resume.clone() {
+                            let handoff = if let Some(context) = update_resume.clone() {
                                 let original = options.clone();
-                                match crate::spawn_blocking_erased(move || context.take(&original)).await? {
+                                match crate::spawn_blocking_erased(move || context.take(&original))
+                                    .await?
+                                {
                                     Ok(value) => value,
                                     Err(error) => {
                                         tracing::warn!(%error, "update media handoff unavailable");
-                                        None
-                                    }
-                                }
-                            } else { None };
-                            let prepared = if let Some(restored) = restored {
-                                match desktop::Prepared::new(&restored, screen.clone(), &capabilities, &remote, encoding_settings) {
-                                    Ok(prepared) => prepared,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "update media intent no longer supported by current capabilities");
-                                        desktop::Prepared::new(&options, screen, &capabilities, &remote, encoding_settings)?
+                                        Default::default()
                                     }
                                 }
                             } else {
-                                desktop::Prepared::new(&options, screen, &capabilities, &remote, encoding_settings)?
+                                Default::default()
+                            };
+                            let screen = displays
+                                .prepare(options.clone(), handoff.preferred_identity)
+                                .await?;
+                            display_ms = preparation_started.elapsed().as_millis();
+                            let media_started = std::time::Instant::now();
+                            let media = lease
+                                .prepare_media(screen.clone(), encoding_settings.gpu_compatibility)
+                                .await?;
+                            media_ms = media_started.elapsed().as_millis();
+                            anyhow::ensure!(lease.requested(), "本次被控许可已失效");
+                            let capabilities = encoding_settings.select(&media.codecs)?;
+                            let prepared = if let Some(restored) = handoff.options {
+                                match desktop::Prepared::new(
+                                    &restored,
+                                    screen.clone(),
+                                    &capabilities,
+                                    &remote,
+                                    encoding_settings,
+                                ) {
+                                    Ok(prepared) => prepared,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "update media intent no longer supported by current capabilities");
+                                        desktop::Prepared::new(
+                                            &options,
+                                            screen,
+                                            &capabilities,
+                                            &remote,
+                                            encoding_settings,
+                                        )?
+                                    }
+                                }
+                            } else {
+                                desktop::Prepared::new(
+                                    &options,
+                                    screen,
+                                    &capabilities,
+                                    &remote,
+                                    encoding_settings,
+                                )?
                             };
                             (
                                 Some(prepared.screen),

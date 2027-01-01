@@ -45,15 +45,19 @@ impl UpdateNotice {
             return Ok(());
         }
         if let Some(resume) = self.resume.clone() {
-            let (config, lease) = {
+            let (config, screen, lease) = {
                 let screens = self.screens.lock().await;
-                (screens.update_media_intent(), screens.authorization())
+                (
+                    screens.update_media_intent(),
+                    screens.update_resume_screen(),
+                    screens.authorization(),
+                )
             };
             let saved = crate::spawn_blocking_erased(move || {
                 if !lease.requested() {
                     return Ok(());
                 }
-                resume.save(config)?;
+                resume.save(config, screen)?;
                 if !lease.requested() {
                     crate::features::host::update_resume::clear(lease.display_scope())?;
                 }

@@ -301,9 +301,12 @@ fn execute(args: &[OsString], gui: bool) -> Result<i32> {
         .args(args)
         .env_remove(boot::READY_ENV)
         .env_remove(boot::ORIGIN_ENV);
-    // Only an ordinary GUI uses distribution adjacency to find portable plugins.
-    // Privileged/internal roles always derive identity from their real image.
-    if gui {
+    // Only an ordinary GUI or `update` entry uses distribution adjacency (to find
+    // portable plugins or hand off the signed single-file package for zero-UAC
+    // service updates). Privileged/internal roles always derive identity from
+    // their real image.
+    let is_update_cmd = args.iter().any(|a| a == "update");
+    if gui || is_update_cmd {
         command.env(boot::ORIGIN_ENV, &source);
     }
     let ready = if gui {

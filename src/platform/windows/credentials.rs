@@ -177,19 +177,50 @@ pub(crate) fn is_openuuyc_owned_target(target: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Enumerate metadata only (scrubbing secret blobs before free) and remove every
-/// credential owned by OpenUUYC for the current Windows user.
-pub(crate) fn delete_all_openuuyc_credentials() -> anyhow::Result<()> {
+pub(crate) fn read_target(target_name: &str) -> Result<Vec<u8>, Error> {
+    let target = to_wide_null(target_name);
+    let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
+    unsafe {
+        CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0), &mut ptr)
+            .map_err(map_win_error)?;
+    }
+    if ptr.is_null() {
+        return Err(Error::NoEntry);
+    }
+    let secret = unsafe {
+        let cred = &mut *ptr;
+        let bytes = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
+                .to_vec()
+        };
+        erase_credential_blob(cred);
+        CredFree(ptr.cast());
+        bytes
+    };
+    Ok(secret)
+}
+
+pub(crate) fn delete_target(target_name: &str) -> Result<(), Error> {
+    let target = to_wide_null(target_name);
+    unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0)) }
+        .map_err(map_win_error)
+}
+
+pub(crate) fn enumerate_matching_targets(
+    mut predicate: impl FnMut(&str) -> bool,
+) -> anyhow::Result<Vec<String>> {
     let mut count = 0u32;
     let mut creds: *mut *mut CREDENTIALW = std::ptr::null_mut();
     let enum_res = unsafe { CredEnumerateW(None, None, &mut count, &mut creds) };
     if let Err(err) = enum_res {
         if err.code() == ERROR_NOT_FOUND.to_hresult() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         return Err(anyhow::anyhow!("枚举系统凭据库失败：{err}"));
     }
-    let mut targets_to_delete = Vec::new();
+    let mut matches = Vec::new();
     unsafe {
         if !creds.is_null() {
             let slice = std::slice::from_raw_parts(creds, count as usize);
@@ -199,21 +230,26 @@ pub(crate) fn delete_all_openuuyc_credentials() -> anyhow::Result<()> {
                 }
                 let cred = &mut *cred_ptr;
                 erase_credential_blob(cred);
-                if cred.Type == CRED_TYPE_GENERIC && !cred.TargetName.is_null() {
-                    if let Ok(name) = cred.TargetName.to_string()
-                        && is_openuuyc_owned_target(&name)
-                    {
-                        targets_to_delete.push(name);
-                    }
+                if cred.Type == CRED_TYPE_GENERIC
+                    && !cred.TargetName.is_null()
+                    && let Ok(name) = cred.TargetName.to_string()
+                    && predicate(&name)
+                {
+                    matches.push(name);
                 }
             }
             CredFree(creds.cast());
         }
     }
-    for target in targets_to_delete {
-        let wide = to_wide_null(&target);
-        if let Err(err) = unsafe { CredDeleteW(PCWSTR(wide.as_ptr()), CRED_TYPE_GENERIC, Some(0)) }
-            && err.code() != ERROR_NOT_FOUND.to_hresult()
+    Ok(matches)
+}
+
+/// Enumerate metadata only (scrubbing secret blobs before free) and remove every
+/// credential owned by OpenUUYC for the current Windows user.
+pub(crate) fn delete_all_openuuyc_credentials() -> anyhow::Result<()> {
+    for target in enumerate_matching_targets(is_openuuyc_owned_target)? {
+        if let Err(err) = delete_target(&target)
+            && !matches!(err, Error::NoEntry)
         {
             return Err(anyhow::anyhow!("删除系统凭据失败：{err}"));
         }

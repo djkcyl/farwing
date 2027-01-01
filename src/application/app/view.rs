@@ -977,7 +977,8 @@ impl DeviceCenterApp {
 
     fn draw_version(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         use super::updates::State;
-        let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let short = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let current = super::updates::package::current_version_display();
         let (label, color, mut hint, destination) = match &self.updates.state {
             State::Checking => (
                 "检查中…".into(),
@@ -992,7 +993,7 @@ impl DeviceCenterApp {
                 None,
             ),
             State::Current => (
-                current.clone(),
+                short.clone(),
                 MUTED,
                 format!(
                     "当前版本 {current}，已是最新{}，点击重新检查",
@@ -1001,7 +1002,7 @@ impl DeviceCenterApp {
                 None,
             ),
             State::Ahead => (
-                current.clone(),
+                short.clone(),
                 MUTED,
                 format!(
                     "当前版本 {current} 高于 GitHub 最新{}，点击重新检查",
@@ -1010,7 +1011,7 @@ impl DeviceCenterApp {
                 None,
             ),
             State::NoRelease => (
-                current.clone(),
+                short.clone(),
                 MUTED,
                 format!(
                     "当前版本 {current}，暂无公开{}，点击重新检查",
@@ -1025,7 +1026,7 @@ impl DeviceCenterApp {
                 } else {
                     text.push_str("\n点击重试");
                 }
-                (format!("{current} !"), AMBER, text, None)
+                (format!("{short} !"), AMBER, text, None)
             }
             State::Available { info, .. } => {
                 let label = format!("↑ v{}", info.version);
@@ -1377,7 +1378,7 @@ impl DeviceCenterApp {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let original_media = self.media;
-        let original_window_mode = self.viewer_window_mode;
+        let original_viewer_preferences = self.viewer_preferences;
         ui.label(
             RichText::new("连接设置")
                 .size(crate::ui::theme::TITLE)
@@ -1397,14 +1398,14 @@ impl DeviceCenterApp {
                 |ui| {
                     egui::ComboBox::from_id_salt("viewer-window-mode")
                         .width(238.0)
-                        .selected_text(self.viewer_window_mode.label())
+                        .selected_text(self.viewer_preferences.window_mode.label())
                         .show_ui(ui, |ui| {
                             for mode in [
                                 crate::application::viewer::ViewerWindowMode::Shared,
                                 crate::application::viewer::ViewerWindowMode::Separate,
                             ] {
                                 ui.selectable_value(
-                                    &mut self.viewer_window_mode,
+                                    &mut self.viewer_preferences.window_mode,
                                     mode,
                                     mode.label(),
                                 );
@@ -1412,6 +1413,20 @@ impl DeviceCenterApp {
                         });
                 },
             );
+            let clean_shortcut = crate::application::viewer_shortcuts::label(
+                crate::application::viewer_shortcuts::Action::CleanWindow,
+            );
+            let clean_desc = if clean_shortcut != "未绑定" {
+                format!(
+                    "新连接默认隐藏标题栏、边框与全部界面提示，便于软件通过窗口捕获获取纯净画面；右键窗口或按 {clean_shortcut} 可随时切换"
+                )
+            } else {
+                "新连接默认隐藏标题栏、边框与全部界面提示，便于软件通过窗口捕获获取纯净画面；右键窗口可随时切换"
+                    .to_owned()
+            };
+            form_row(ui, "无边框无 UI 模式", &clean_desc, |ui| {
+                crate::ui::controls::switch(ui, &mut self.viewer_preferences.clean_window);
+            });
             form_row(ui, "串流帧率", "以远端实际刷新率为准", |ui| {
                 egui::ComboBox::from_id_salt("center-fps")
                     .width(238.0)
@@ -1544,11 +1559,11 @@ impl DeviceCenterApp {
                 .is_some_and(|h| h.status().session_active);
             self.center_ui.components.management(ui, active);
         });
-        if self.viewer_window_mode != original_window_mode
-            && let Err(error) = self.viewer_window_mode.save()
+        if self.viewer_preferences != original_viewer_preferences
+            && let Err(error) = self.viewer_preferences.save()
         {
-            self.viewer_window_mode = original_window_mode;
-            self.status = StatusMessage::error(format!("保存设备窗口模式失败：{error:#}"));
+            self.viewer_preferences = original_viewer_preferences;
+            self.status = StatusMessage::error(format!("保存观看窗口设置失败：{error:#}"));
         }
         if self.media != original_media {
             if let Err(error) = crate::media::preferences::save(self.media) {

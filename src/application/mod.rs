@@ -20,15 +20,36 @@ pub fn launch_installed(
 pub fn route_installed_gui() -> anyhow::Result<bool> {
     app::maintenance::route_gui().inspect_err(app::maintenance::report_error)
 }
-pub fn uninstall_application(parent: Option<u32>) -> anyhow::Result<()> {
-    app::maintenance::uninstall(parent).inspect_err(app::maintenance::report_error)
+pub fn uninstall_application(
+    parent: Option<u32>,
+    elevated_worker: bool,
+    removal: RemovalOptions,
+) -> anyhow::Result<bool> {
+    let result = app::maintenance::uninstall(parent, elevated_worker, removal);
+    if !elevated_worker {
+        result.inspect_err(app::maintenance::report_error)
+    } else {
+        result
+    }
 }
 pub fn update_application(
     silent: bool,
     no_elevate: bool,
     relaunch_gui: bool,
+    allow_downgrade: bool,
+    preserve_pause: bool,
+    elevated_worker: bool,
+    owner: Option<String>,
 ) -> anyhow::Result<bool> {
-    app::maintenance::update(silent, no_elevate, relaunch_gui)
+    app::maintenance::update(
+        silent,
+        no_elevate,
+        relaunch_gui,
+        allow_downgrade,
+        preserve_pause,
+        elevated_worker,
+        owner,
+    )
 }
 pub fn apply_service_update(
     owner: String,

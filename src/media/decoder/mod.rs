@@ -499,13 +499,7 @@ fn decoder_probe_cache_path() -> Option<std::path::PathBuf> {
     if cfg!(test) {
         return None;
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|home| std::path::PathBuf::from(home).join("AppData").join("Local"))
-        })?;
-    Some(base.join("OpenUUYC").join("decoder_probe_cache.json"))
+    Some(crate::storage::cache_dir().ok()?.join("decoder-probe.json"))
 }
 
 fn load_decoder_probe_cache(
@@ -548,12 +542,8 @@ fn load_decoder_probe_cache(
 }
 
 fn save_decoder_probe_cache(path: &std::path::Path, cache: &DecoderProbeCache) {
-    use std::sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    };
+    use std::sync::{Mutex, OnceLock};
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    static SEQ: AtomicU64 = AtomicU64::new(0);
 
     if cache.by_codec.values().all(|caps| caps.is_empty()) {
         // Official 4.51 rule (`0x180A86970`): do not persist when zero hardware codecs succeeded.
@@ -579,16 +569,8 @@ fn save_decoder_probe_cache(path: &std::path::Path, cache: &DecoderProbeCache) {
     if cache.software_av1.is_some() {
         merged.software_av1 = cache.software_av1.clone();
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    if let Ok(bytes) = serde_json::to_vec_pretty(&merged)
-        && std::fs::write(&tmp, bytes).is_ok()
-        && std::fs::rename(&tmp, path).is_err()
-    {
-        let _ = std::fs::remove_file(&tmp);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&merged) {
+        let _ = crate::storage::atomic_write(path, &bytes);
     }
 }
 

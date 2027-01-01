@@ -15,14 +15,8 @@ pub(super) fn directories() -> Result<(PathBuf, PathBuf)> {
         let base = crate::platform::windows::host_service::vault::root()?;
         return Ok((base.clone(), base.join("logs")));
     }
-    {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .context("LOCALAPPDATA must be an absolute directory")?
-            .join("OpenUUYC");
-        Ok((base.clone(), base.join("logs")))
-    }
+    let base = crate::storage::user_dir()?;
+    Ok((base.clone(), base.join("logs")))
 }
 
 fn create(path: &Path, append: bool) -> io::Result<File> {
@@ -70,38 +64,7 @@ fn rotation_lock(directory: &Path) -> io::Result<File> {
 }
 
 pub(super) fn save_config(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        let mut file = create(&temporary, false)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::{
-                Win32::Storage::FileSystem::{
-                    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-                },
-                core::PCWSTR,
-            };
-            let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(from.as_ptr()),
-                    PCWSTR(to.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }?;
-        }
-
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.context("保存日志设置")
+    crate::storage::atomic_write(path, bytes).context("保存日志设置")
 }
 
 pub(super) fn open_directory(directory: &Path) -> Result<()> {
