@@ -11,7 +11,6 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-
 pub async fn account_status_json(engine: &McpEngine) -> Result<Value> {
     let logged_in = engine.has_account();
     let (account_name, local_device_id) = match engine.authenticated_client() {
@@ -101,9 +100,7 @@ pub async fn dispatch(
         "device_list" => {
             let only_online = opt_bool(args, "only_online").unwrap_or(false);
             let mut val = device_list_json(ctx.engine, ctx.policy).await?;
-            if only_online
-                && let Some(arr) = val.get_mut("devices").and_then(Value::as_array_mut)
-            {
+            if only_online && let Some(arr) = val.get_mut("devices").and_then(Value::as_array_mut) {
                 arr.retain(|d| d.get("online").and_then(Value::as_bool) == Some(true));
                 let len = arr.len();
                 val["total"] = json!(len);
@@ -149,9 +146,7 @@ pub async fn dispatch(
             let client = ctx.engine.authenticated_client()?;
             let device = ctx.engine.resolve_device(device_id).await?;
             ctx.report_progress(0.1, Some(1.0), format!("正在发送{}请求…", action.label()));
-            let receipt = client
-                .power_owned_device(&device, action, || {})
-                .await?;
+            let receipt = client.power_owned_device(&device, action, || {}).await?;
             let summary = receipt.summary(action);
 
             let mut came_online = false;
@@ -169,7 +164,10 @@ pub async fn dispatch(
                     ctx.report_progress(
                         (0.1 + 0.85 * (step as f64 / wait_secs as f64)).min(0.95),
                         Some(1.0),
-                        format!("等待 `{}` 上线中（已等待 {step}s / {wait_secs}s）…", device.alias),
+                        format!(
+                            "等待 `{}` 上线中（已等待 {step}s / {wait_secs}s）…",
+                            device.alias
+                        ),
                     );
                     if let Ok(d) = ctx.engine.resolve_device(device_id).await
                         && d.is_connected()
@@ -223,14 +221,15 @@ pub async fn dispatch(
             }))))
         }
         "assist_connect" => {
-            let request = if let Some(uri) = opt_str(args, "invite_url").filter(|s| !s.trim().is_empty()) {
-                let parsed = crate::account::assist::AssistLink::parse(uri.trim())?;
-                crate::account::assist::AssistRequest::new(&parsed.connect_id, parsed.code)?
-            } else {
-                let connect_id = req_str(args, "connect_id")?;
-                let code = opt_str(args, "connect_code").unwrap_or("").to_owned();
-                crate::account::assist::AssistRequest::new(connect_id, code)?
-            };
+            let request =
+                if let Some(uri) = opt_str(args, "invite_url").filter(|s| !s.trim().is_empty()) {
+                    let parsed = crate::account::assist::AssistLink::parse(uri.trim())?;
+                    crate::account::assist::AssistRequest::new(&parsed.connect_id, parsed.code)?
+                } else {
+                    let connect_id = req_str(args, "connect_id")?;
+                    let code = opt_str(args, "connect_code").unwrap_or("").to_owned();
+                    crate::account::assist::AssistRequest::new(connect_id, code)?
+                };
 
             let progress_token = ctx.progress_token.clone();
             let progress_cb = std::sync::Arc::clone(&ctx.progress_cb);

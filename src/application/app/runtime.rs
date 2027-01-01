@@ -117,9 +117,9 @@ pub(super) async fn gui_worker_loop(
     mut foreground: watch::Receiver<bool>,
     resume_resident: bool,
 ) {
-    if resume_resident && crate::platform::windows::host_service::resident::managed() {
-        if let Err(error) = crate::platform::windows::host_service::resident::request(
-            crate::platform::windows::host_service::resident::Request::Resume,
+    if resume_resident && crate::platform::host_service::resident::managed() {
+        if let Err(error) = crate::platform::host_service::resident::request(
+            crate::platform::host_service::resident::Request::Resume,
         )
         .await
         {
@@ -165,7 +165,7 @@ pub(super) async fn gui_worker_loop(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut host_signal: Option<ActivePresence> = None;
     let mut presence_stopped = false;
-    let mut resident_mode = crate::platform::windows::host_service::resident::managed();
+    let mut resident_mode = crate::platform::host_service::resident::managed();
     let mut guest = guest::Guest::default();
     let mut guest_allowed = false;
 
@@ -240,10 +240,7 @@ pub(super) async fn gui_worker_loop(
         // Keep the GUI-hosted MCP engine synced with the active authenticated account and live bridge count.
         let current_gen = client.as_ref().map(|c| c.account_generation());
         if current_gen != mcp_synced_generation {
-            mcp_engine.set_gui_account(
-                client.clone(),
-                client.as_ref().map(|c| c.host.clone()),
-            );
+            mcp_engine.set_gui_account(client.clone(), client.as_ref().map(|c| c.host.clone()));
             mcp_synced_generation = current_gen;
         }
         crate::mcp::engine::update_gui_runtime_status(|s| {
@@ -270,7 +267,7 @@ pub(super) async fn gui_worker_loop(
         {
             host.assistance.touch_ui();
         }
-        let mode = crate::platform::windows::host_service::resident::managed();
+        let mode = crate::platform::host_service::resident::managed();
         if mode != resident_mode {
             stop_active_signal(&mut host_signal).await;
             guest.close().await;
@@ -287,15 +284,18 @@ pub(super) async fn gui_worker_loop(
                             .map(|c| crate::session::host_client::HostClient::from(c.clone()))
                             .or_else(|| guest.client.clone())
                     {
-                        let result =
-                            if crate::platform::windows::host_service::resident::managed() {
-                                crate::platform::windows::host_service::resident::request(
-                                crate::platform::windows::host_service::resident::Request::Assist {
-                                    account: current.generation(), action,
-                                }).await.map(|_| ())
-                            } else {
-                                current.host.assistance.act(action)
-                            };
+                        let result = if crate::platform::host_service::resident::managed() {
+                            crate::platform::host_service::resident::request(
+                                crate::platform::host_service::resident::Request::Assist {
+                                    account: current.generation(),
+                                    action,
+                                },
+                            )
+                            .await
+                            .map(|_| ())
+                        } else {
+                            current.host.assistance.act(action)
+                        };
                         if let Err(error) = result {
                             let _ = events.send(GuiEvent::HostAssistFailed {
                                 generation,
@@ -322,6 +322,7 @@ pub(super) async fn gui_worker_loop(
                             .or_else(|| guest.client.as_ref().map(|c| c.host.clone()))
                     {
                         host.persist_settings().await;
+                        crate::platform::host_service::settings_saved();
                     }
                 }
                 GuiCommand::View {
@@ -635,8 +636,8 @@ pub(super) async fn gui_worker_loop(
                 }
                 GuiCommand::PrepareExit => {
                     let update_exit = super::instance::take_update_exit();
-                    let result = if crate::platform::windows::host_service::resident::managed() {
-                        crate::platform::windows::host_service::resident::pause_for_exit()
+                    let result = if crate::platform::host_service::resident::managed() {
+                        crate::platform::host_service::resident::pause_for_exit()
                             .await
                             .map_err(|e| format!("{e:#}"))
                     } else if update_exit && let Some(current) = &client {
@@ -672,9 +673,8 @@ pub(super) async fn gui_worker_loop(
                         mcp_http = spawn_mcp_http(&mcp_engine, &next);
                     }
                     if let Err(error) = crate::mcp::policy::save_local_settings(&next) {
-                        let _ = events.send(GuiEvent::Warning(format!(
-                            "保存 MCP 设置失败：{error:#}"
-                        )));
+                        let _ =
+                            events.send(GuiEvent::Warning(format!("保存 MCP 设置失败：{error:#}")));
                     }
                     mcp_settings = next;
                 }
@@ -746,7 +746,8 @@ pub(super) async fn gui_worker_loop(
                     presence_online = false;
                     allow_load = false;
                     if let Some(client) = client.take() {
-                        logout_task = Some(crate::spawn_boxed(async move { client.logout().await }));
+                        logout_task =
+                            Some(crate::spawn_boxed(async move { client.logout().await }));
                     } else {
                         let _ = events.send(GuiEvent::LoggedOut(
                             crate::account::client::LogoutOutcome {
@@ -1053,7 +1054,9 @@ pub(super) async fn gui_worker_loop(
                     startup_media = Some(StartupMedia {
                         generation: catalog_generation,
                         cancel,
-                        task: crate::spawn_boxed(async move { host.prepare_startup(task_cancel).await }),
+                        task: crate::spawn_boxed(
+                            async move { host.prepare_startup(task_cancel).await },
+                        ),
                     });
                     startup_last = Some((catalog_generation, StartupStage::Media));
                     let _ = events.send(GuiEvent::Startup(catalog_generation, StartupStage::Media));

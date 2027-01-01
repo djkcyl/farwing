@@ -18,9 +18,7 @@ fn read_pe_section(reader: &mut (impl Read + Seek), target: &[u8]) -> Result<Opt
     ensure!(&dos[0..2] == b"MZ", "无法读取动态库结构");
     let pe_offset = u64::from(u32::from_le_bytes(dos[60..64].try_into().unwrap()));
     ensure!(
-        pe_offset
-            .checked_add(24)
-            .is_some_and(|end| end <= file_len),
+        pe_offset.checked_add(24).is_some_and(|end| end <= file_len),
         "无法读取动态库结构"
     );
     reader.seek(SeekFrom::Start(pe_offset))?;
@@ -45,7 +43,9 @@ fn read_pe_section(reader: &mut (impl Read + Seek), target: &[u8]) -> Result<Opt
     );
     reader.seek(SeekFrom::Start(table_offset))?;
     let mut table = vec![0u8; table_bytes as usize];
-    reader.read_exact(&mut table).context("无法读取动态库结构")?;
+    reader
+        .read_exact(&mut table)
+        .context("无法读取动态库结构")?;
 
     for header in table.chunks_exact(SECTION_HEADER_BYTES) {
         let raw_name = &header[0..8];
@@ -162,7 +162,11 @@ mod tests {
         assert_eq!(found.as_deref(), Some(b"hello-meta".as_slice()));
 
         let other = build_synthetic_pe(b".rdata\0\0", b"nope");
-        assert!(read_pe_section(&mut Cursor::new(other), b".oumeta").unwrap().is_none());
+        assert!(
+            read_pe_section(&mut Cursor::new(other), b".oumeta")
+                .unwrap()
+                .is_none()
+        );
 
         assert!(read_pe_section(&mut Cursor::new(b"not a pe".to_vec()), b".oumeta").is_err());
     }

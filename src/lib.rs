@@ -1,8 +1,5 @@
 //! OpenUUYC: UU protocol interoperability and Windows application composition.
 
-#[cfg(not(windows))]
-compile_error!("OpenUUYC currently supports Windows only");
-
 pub const APP_NAME: &str = "OpenUUYC";
 pub(crate) const VIEWER_TITLE_PREFIX: &str = "OpenUUYC — ";
 
@@ -59,8 +56,7 @@ where
 /// orchestration. Media capture, encode, decode, render, and audio run on
 /// dedicated OS threads, so spawning 16-20 Tokio workers wastes RAM and startup.
 pub fn build_io_runtime(thread_name: &'static str) -> std::io::Result<tokio::runtime::Runtime> {
-    let workers = std::thread::available_parallelism()
-        .map_or(2, |n| n.get().clamp(2, 4));
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .thread_name(thread_name)

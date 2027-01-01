@@ -58,8 +58,18 @@ fn current_user_pipe_identity(elevated: bool) -> Result<(String, u32, String)> {
 /// Entrypoint for `OpenUUYC.exe terminal-daemon [--elevated]`.
 pub(crate) fn run(elevated: bool) -> Result<()> {
     let (sid, session, pipe_name) = current_user_pipe_identity(elevated)?;
-    tracing::info!(session, elevated, "starting detached remote terminal daemon");
-    let result = serve_pipe(&pipe_name, &sid, session, elevated, Store::global_for(elevated));
+    tracing::info!(
+        session,
+        elevated,
+        "starting detached remote terminal daemon"
+    );
+    let result = serve_pipe(
+        &pipe_name,
+        &sid,
+        session,
+        elevated,
+        Store::global_for(elevated),
+    );
     tracing::info!(
         session,
         elevated,

@@ -1,7 +1,9 @@
 //! Registration/auth format boundary: discard prior records, never migrate them.
 use super::{IDENTITY_ACCOUNT, SERVICE, SESSION_ACCOUNT, SecretEntry, credential_store_lock};
+#[cfg(windows)]
+use crate::platform::credentials::Entry;
+use crate::platform::credentials::Error;
 use anyhow::{Context, Result};
-use crate::platform::credentials::{Entry, Error};
 use std::sync::{LazyLock, Mutex};
 
 pub(super) const ACCOUNT: &str = "registration-generation";
@@ -24,7 +26,7 @@ fn deleted(value: Result<(), Error>) -> Result<()> {
 }
 
 pub(super) fn ensure() -> Result<()> {
-    use crate::platform::windows::host_service::vault;
+    use crate::platform::host_service::vault;
     let managed = vault::applies()?;
     let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     if checked[usize::from(managed)] {
@@ -39,6 +41,9 @@ pub(super) fn ensure() -> Result<()> {
         marker.set_secret(CURRENT)?;
         tracing::info!("local registration and authentication reset for real-device registration");
     }
+    // Windows only: there the vault is shared with the user's GUI. The Linux
+    // service never touches the owner's keyring.
+    #[cfg(windows)]
     if managed && vault::sid(std::process::id())? != "S-1-5-18" {
         // SYSTEM cannot clean the enrolled user's Credential Manager. The
         // user's GUI discards those inactive portable copies once as well.

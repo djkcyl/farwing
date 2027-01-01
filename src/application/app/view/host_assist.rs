@@ -1,6 +1,8 @@
 use super::*;
-use crate::features::host::assist::{Action, MaskStyle, Mode, Passwords, Settings, WindowProtection};
-use crate::platform::windows::window_mask::{self, RunningWindow};
+use crate::features::host::assist::{
+    Action, MaskStyle, Mode, Passwords, Settings, WindowProtection,
+};
+use crate::platform::window_mask::{self, RunningWindow};
 
 pub(super) struct PasswordEditor {
     generation: u64,
@@ -239,72 +241,84 @@ fn local_card(
                 }
             });
         ui.separator();
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(theme::ASSIST_CARD_MARGIN, 10))
-            .show(ui, |ui| {
-                let wp = &settings.window_protection;
-                let scope = if wp.apply_to_all_sessions {
-                    "全部连接生效"
-                } else {
-                    "仅远程协助生效"
-                };
-                ui.horizontal(|ui| {
-                    ui.set_min_height(theme::COMPACT_HEIGHT);
-                    ui.label(RichText::new("敏感窗口保护").strong());
-                    let (summary, color) = if wp.enabled && !wp.processes.is_empty() {
-                        (
-                            format!(
-                                "{scope} · 已保护 {} 个进程 · {}",
-                                wp.processes.len(),
-                                wp.style.label()
-                            ),
-                            GREEN,
-                        )
-                    } else if wp.enabled {
-                        ("已开启 · 请添加需保护的进程".into(), AMBER)
-                    } else if !wp.processes.is_empty() {
-                        (
-                            format!("未启用 · 已选 {} 个进程（{scope}）", wp.processes.len()),
-                            MUTED,
-                        )
-                    } else {
-                        (format!("未启用 · {scope}，可遮罩敏感进程窗口"), MUTED)
-                    };
-                    let right_controls_width = 76.0 + theme::COMPACT_SWITCH_SIZE.x + 16.0;
-                    let summary_width = (ui.available_width() - right_controls_width).max(60.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(summary_width, theme::COMPACT_HEIGHT),
-                        egui::Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(summary).size(theme::SMALL).color(color),
-                                )
-                                .truncate(),
-                            );
-                        },
+        if !window_mask::SUPPORTED {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(theme::ASSIST_CARD_MARGIN, 10))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("敏感窗口保护暂仅支持 Windows 被控端")
+                            .size(theme::SMALL)
+                            .color(MUTED),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().interact_size.y = theme::COMPACT_HEIGHT;
-                        if ui
-                            .add_enabled(
-                                !saving,
-                                crate::ui::controls::secondary("管理窗口")
-                                    .min_size(vec2(76.0, theme::COMPACT_HEIGHT)),
+                });
+        } else {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(theme::ASSIST_CARD_MARGIN, 10))
+                .show(ui, |ui| {
+                    let wp = &settings.window_protection;
+                    let scope = if wp.apply_to_all_sessions {
+                        "全部连接生效"
+                    } else {
+                        "仅远程协助生效"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(theme::COMPACT_HEIGHT);
+                        ui.label(RichText::new("敏感窗口保护").strong());
+                        let (summary, color) = if wp.enabled && !wp.processes.is_empty() {
+                            (
+                                format!(
+                                    "{scope} · 已保护 {} 个进程 · {}",
+                                    wp.processes.len(),
+                                    wp.style.label()
+                                ),
+                                GREEN,
                             )
-                            .clicked()
-                        {
-                            action.open_window_protection = true;
-                        }
-                        ui.add_enabled_ui(!saving, |ui| {
-                            crate::ui::controls::compact_switch(
-                                ui,
-                                &mut action.window_protection_enabled,
-                            );
+                        } else if wp.enabled {
+                            ("已开启 · 请添加需保护的进程".into(), AMBER)
+                        } else if !wp.processes.is_empty() {
+                            (
+                                format!("未启用 · 已选 {} 个进程（{scope}）", wp.processes.len()),
+                                MUTED,
+                            )
+                        } else {
+                            (format!("未启用 · {scope}，可遮罩敏感进程窗口"), MUTED)
+                        };
+                        let right_controls_width = 76.0 + theme::COMPACT_SWITCH_SIZE.x + 16.0;
+                        let summary_width = (ui.available_width() - right_controls_width).max(60.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(summary_width, theme::COMPACT_HEIGHT),
+                            egui::Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary).size(theme::SMALL).color(color),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().interact_size.y = theme::COMPACT_HEIGHT;
+                            if ui
+                                .add_enabled(
+                                    !saving,
+                                    crate::ui::controls::secondary("管理窗口")
+                                        .min_size(vec2(76.0, theme::COMPACT_HEIGHT)),
+                                )
+                                .clicked()
+                            {
+                                action.open_window_protection = true;
+                            }
+                            ui.add_enabled_ui(!saving, |ui| {
+                                crate::ui::controls::compact_switch(
+                                    ui,
+                                    &mut action.window_protection_enabled,
+                                );
+                            });
                         });
                     });
                 });
-            });
+        }
     });
     action
 }

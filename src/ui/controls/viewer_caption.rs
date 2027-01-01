@@ -79,7 +79,7 @@ pub(crate) fn viewer_caption_button_state(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(theme::VIEWER_CAPTION_BUTTON, theme::VIEWER_CAPTION_BUTTON),
+        egui::Vec2::splat(theme::VIEWER_CAPTION_BUTTON),
         egui::Sense::click(),
     );
     let fill = if !ui.is_enabled() {
@@ -130,11 +130,7 @@ pub(crate) fn viewer_caption_button_state(
         ui.painter().circle_filled(
             rect.right_top() + egui::vec2(-5.0, 5.0),
             2.0,
-            if warning {
-                theme::AMBER
-            } else {
-                theme::ACCENT
-            },
+            if warning { theme::AMBER } else { theme::ACCENT },
         );
     }
     let response = if ui.is_enabled() {
@@ -147,6 +143,8 @@ pub(crate) fn viewer_caption_button_state(
             ViewerCaptionIcon::Minimize => "最小化",
             ViewerCaptionIcon::Maximize => "最大化",
             ViewerCaptionIcon::Restore => "还原",
+            ViewerCaptionIcon::Fullscreen => "全屏",
+            ViewerCaptionIcon::ExitFullscreen => "退出全屏",
             ViewerCaptionIcon::Close => "关闭",
             _ => "窗口操作",
         }

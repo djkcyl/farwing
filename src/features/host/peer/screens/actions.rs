@@ -280,7 +280,7 @@ impl Screens {
     }
     pub(crate) async fn enter_enhanced_privacy(
         &mut self,
-        bitmaps: crate::platform::windows::privacy_screen::ScreensaverBitmaps,
+        bitmaps: crate::platform::privacy_screen::ScreensaverBitmaps,
     ) -> Result<()> {
         let before = self.running();
         let had_active_streams = !before.streams.is_empty();

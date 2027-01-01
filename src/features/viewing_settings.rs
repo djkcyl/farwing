@@ -1,8 +1,8 @@
 //! Per-account, per-publisher viewing choices; never remote physical modes.
 //! Persisted as one local JSON file per account (`devices/<account_hash>.json`)
-//! rather than scattering non-secret preferences across Windows Credential Manager.
-use anyhow::{Context, Result, bail};
+//! rather than scattering non-secret preferences across the system credential store.
 use crate::platform::credentials::{self, Error};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -165,7 +165,7 @@ fn lock_device_settings() -> Result<DeviceSettingsGuard> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let named = crate::storage::lock_named(
-        windows::core::w!("Local\\OpenUUYC.DeviceSettings"),
+        "Local\\OpenUUYC.DeviceSettings",
         3_000,
         "其他窗口正在保存设备偏好，请稍后重试",
     )?;
@@ -179,8 +179,7 @@ fn read_account_file(path: &Path) -> Result<AccountDevicesFile> {
     let Some(bytes) = crate::storage::read_bounded(path, MAX_ACCOUNT_FILE_BYTES)? else {
         return Ok(AccountDevicesFile::default());
     };
-    let doc: AccountDevicesFile =
-        serde_json::from_slice(&bytes).context("读取设备偏好文件失败")?;
+    let doc: AccountDevicesFile = serde_json::from_slice(&bytes).context("读取设备偏好文件失败")?;
     anyhow::ensure!(doc.schema == 1, "设备偏好文件版本不受支持");
     Ok(doc)
 }
@@ -249,11 +248,10 @@ pub(crate) fn migrate_all_legacy_credentials() {
         BTreeMap::new();
     for target in targets {
         if let Some((publisher_id, kind, account_hash)) = parse_legacy_target(&target) {
-            by_account.entry(account_hash.to_owned()).or_default().push((
-                target.clone(),
-                publisher_id.to_owned(),
-                kind,
-            ));
+            by_account
+                .entry(account_hash.to_owned())
+                .or_default()
+                .push((target.clone(), publisher_id.to_owned(), kind));
         }
     }
 
@@ -667,8 +665,7 @@ impl ViewingSettingsStore {
                         handle.set_persistence_error(error);
                     }
                 }
-                if (cancelled.is_cancelled() || !changed)
-                    && !updates.has_changed().unwrap_or(false)
+                if (cancelled.is_cancelled() || !changed) && !updates.has_changed().unwrap_or(false)
                 {
                     break;
                 }

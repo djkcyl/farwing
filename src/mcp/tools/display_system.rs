@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 const MCP_ANNOTATION_OWNER: u64 = 0x4D43_505F_414E_4E4F; // "MCP_ANNO"
 
-
 pub async fn dispatch(
     ctx: &ToolContext<'_>,
     name: &str,
@@ -24,8 +23,8 @@ pub async fn dispatch(
     match name {
         "display_set_mode" => {
             let device_id = req_str(args, "device_id")?;
-            let screen_id = opt_i64(args, "screen_id")
-                .ok_or_else(|| anyhow!("缺少 screen_id"))? as i32;
+            let screen_id =
+                opt_i64(args, "screen_id").ok_or_else(|| anyhow!("缺少 screen_id"))? as i32;
             let restore_initial = opt_bool(args, "restore_initial").unwrap_or(false);
             let dpi = opt_u64(args, "dpi").map(|v| v as u32);
             let resolution = if restore_initial {
@@ -112,12 +111,8 @@ pub async fn dispatch(
                 super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
                     .await?;
             let control = sess.stream_control();
-            let before_ids: std::collections::HashSet<i32> = control
-                .snapshot()
-                .screens
-                .iter()
-                .map(|s| s.id)
-                .collect();
+            let before_ids: std::collections::HashSet<i32> =
+                control.snapshot().screens.iter().map(|s| s.id).collect();
             let origin = control
                 .snapshot()
                 .screens
@@ -125,7 +120,8 @@ pub async fn dispatch(
                 .map(|s| s.id)
                 .ok_or_else(|| anyhow!("尚未收到远端屏幕列表"))?;
 
-            control.apply_display_topology(origin, DisplayTopologyAction::Create { width, height })?;
+            control
+                .apply_display_topology(origin, DisplayTopologyAction::Create { width, height })?;
 
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
@@ -163,8 +159,8 @@ pub async fn dispatch(
         }
         "display_virtual_remove" => {
             let device_id = req_str(args, "device_id")?;
-            let screen_id = opt_i64(args, "screen_id")
-                .ok_or_else(|| anyhow!("缺少 screen_id"))? as i32;
+            let screen_id =
+                opt_i64(args, "screen_id").ok_or_else(|| anyhow!("缺少 screen_id"))? as i32;
             let sess =
                 super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
@@ -192,7 +188,8 @@ pub async fn dispatch(
                 super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
                     .await?;
             let control = sess.stream_control();
-            control.apply_display_topology(screen_id, DisplayTopologyAction::Remove { screen_id })?;
+            control
+                .apply_display_topology(screen_id, DisplayTopologyAction::Remove { screen_id })?;
 
             let deadline = Instant::now() + Duration::from_secs(12);
             while Instant::now() < deadline {
@@ -332,7 +329,9 @@ pub async fn dispatch(
                 let _ = control.annotation_clear();
                 let _ = control.annotation_toggle(false);
                 control.annotation_leave(MCP_ANNOTATION_OWNER);
-                return Ok(Some(CallToolResult::json(json!({ "ok": true, "enabled": false }))));
+                return Ok(Some(CallToolResult::json(
+                    json!({ "ok": true, "enabled": false }),
+                )));
             }
 
             if !control.annotation_snapshot().enabled {
@@ -351,7 +350,9 @@ pub async fn dispatch(
             if action == "clear" {
                 control.annotation_clear()?;
                 control.annotation_tick();
-                return Ok(Some(CallToolResult::json(json!({ "ok": true, "cleared": true }))));
+                return Ok(Some(CallToolResult::json(
+                    json!({ "ok": true, "cleared": true }),
+                )));
             }
 
             let screen_id = opt_i64(args, "screen_id")
@@ -376,7 +377,8 @@ pub async fn dispatch(
                     let x = opt_f64(args, "x").ok_or_else(|| anyhow!("box 需要 x"))? as f32;
                     let y = opt_f64(args, "y").ok_or_else(|| anyhow!("box 需要 y"))? as f32;
                     let w = opt_f64(args, "width").ok_or_else(|| anyhow!("box 需要 width"))? as f32;
-                    let h = opt_f64(args, "height").ok_or_else(|| anyhow!("box 需要 height"))? as f32;
+                    let h =
+                        opt_f64(args, "height").ok_or_else(|| anyhow!("box 需要 height"))? as f32;
                     let x2 = (x + w).clamp(0.0, 1.0);
                     let y2 = (y + h).clamp(0.0, 1.0);
                     let pts = vec![
@@ -398,9 +400,20 @@ pub async fn dispatch(
                     ensure!(raw_pts.len() >= 2, "polyline 至少需要 2 个点");
                     let mut pts = Vec::with_capacity(raw_pts.len());
                     for item in raw_pts {
-                        let px = item.get("x").and_then(Value::as_f64).ok_or_else(|| anyhow!("点缺少 x"))? as f32;
-                        let py = item.get("y").and_then(Value::as_f64).ok_or_else(|| anyhow!("点缺少 y"))? as f32;
-                        pts.push(Point { x: px.clamp(0.0, 1.0), y: py.clamp(0.0, 1.0) });
+                        let px = item
+                            .get("x")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| anyhow!("点缺少 x"))?
+                            as f32;
+                        let py = item
+                            .get("y")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| anyhow!("点缺少 y"))?
+                            as f32;
+                        pts.push(Point {
+                            x: px.clamp(0.0, 1.0),
+                            y: py.clamp(0.0, 1.0),
+                        });
                     }
                     control.annotation_begin(MCP_ANNOTATION_OWNER, screen_id, pts, style)?;
                     control.annotation_finish(MCP_ANNOTATION_OWNER);
@@ -413,7 +426,10 @@ pub async fn dispatch(
                     control.annotation_laser_move(
                         MCP_ANNOTATION_OWNER,
                         screen_id,
-                        Point { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0) },
+                        Point {
+                            x: x.clamp(0.0, 1.0),
+                            y: y.clamp(0.0, 1.0),
+                        },
                         style,
                         opts,
                     )?;
@@ -468,10 +484,19 @@ mod tests {
         assert_eq!(system_action_opcode("task_manager").unwrap(), (13, None));
         assert_eq!(system_action_opcode("mute_session").unwrap(), (14, None));
         assert_eq!(system_action_opcode("unmute_session").unwrap(), (16, None));
-        assert_eq!(system_action_opcode("mute_permanent_on").unwrap(), (17, None));
-        assert_eq!(system_action_opcode("mute_permanent_off").unwrap(), (18, None));
+        assert_eq!(
+            system_action_opcode("mute_permanent_on").unwrap(),
+            (17, None)
+        );
+        assert_eq!(
+            system_action_opcode("mute_permanent_off").unwrap(),
+            (18, None)
+        );
         assert_eq!(system_action_opcode("auto_lock_on").unwrap(), (19, Some(2)));
-        assert_eq!(system_action_opcode("auto_lock_off").unwrap(), (19, Some(1)));
+        assert_eq!(
+            system_action_opcode("auto_lock_off").unwrap(),
+            (19, Some(1))
+        );
         assert!(system_action_opcode("file_explorer").is_err());
     }
 }

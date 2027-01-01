@@ -127,13 +127,7 @@ fn run_mode_label(mode: McpRunMode) -> &'static str {
     }
 }
 
-fn copy_action_button(
-    ui: &mut egui::Ui,
-    salt: &str,
-    label: &str,
-    text: &str,
-    is_primary: bool,
-) {
+fn copy_action_button(ui: &mut egui::Ui, salt: &str, label: &str, text: &str, is_primary: bool) {
     let copied_id = ui.id().with(("mcp-copy", salt));
     let fingerprint = egui::Id::new(text);
     let copied = ui
@@ -192,8 +186,8 @@ impl DeviceCenterApp {
                 } else {
                     ("未启用".to_owned(), MUTED)
                 };
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(88.0, theme::DEVICE_STATUS_SIZE[1]), Sense::hover());
+                let (rect, _) = ui
+                    .allocate_exact_size(vec2(88.0, theme::DEVICE_STATUS_SIZE[1]), Sense::hover());
                 crate::ui::controls::device_status_badge(ui, rect, &badge_label, badge_color);
             });
         });
@@ -272,7 +266,13 @@ impl DeviceCenterApp {
                         copy_action_button(ui, "prompt", "复制配置提示词", &ai_prompt, true);
                         match self.center_ui.mcp.preview {
                             PreviewKind::Skill => {
-                                copy_action_button(ui, "skill", "复制 Skill", SKILL_MARKDOWN, false);
+                                copy_action_button(
+                                    ui,
+                                    "skill",
+                                    "复制 Skill",
+                                    SKILL_MARKDOWN,
+                                    false,
+                                );
                             }
                             PreviewKind::Prompt | PreviewKind::Json => {
                                 copy_action_button(ui, "json", "复制 JSON", &json_snippet, false);
@@ -326,10 +326,7 @@ impl DeviceCenterApp {
                             } else if !settings.http_enabled {
                                 ui.add_space(8.0);
                                 ui.label(RichText::new("本地 HTTP 未启用").small().color(AMBER));
-                                if ui
-                                    .add(crate::ui::controls::secondary("启用"))
-                                    .clicked()
-                                {
+                                if ui.add(crate::ui::controls::secondary("启用")).clicked() {
                                     settings.http_enabled = true;
                                     settings.ensure_http_token();
                                     *settings_dirty = true;
@@ -453,72 +450,90 @@ impl DeviceCenterApp {
             }
 
             if settings.http_enabled {
-                form_row(ui, "监听端口", "1024–65535，应用后立即重启监听", |ui| {
-                    let apply_clicked = ui.add(crate::ui::controls::secondary("应用")).clicked();
-                    let resp = ui.add_sized(
-                        [166.0, theme::CONTROL_HEIGHT],
-                        singleline_input(&mut self.center_ui.mcp.port_input),
-                    );
-                    if apply_clicked
-                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        if let Ok(p) = self.center_ui.mcp.port_input.trim().parse::<u16>()
-                            && p >= 1024
+                form_row(
+                    ui,
+                    "监听端口",
+                    "1024–65535，应用后立即重启监听",
+                    |ui| {
+                        let apply_clicked =
+                            ui.add(crate::ui::controls::secondary("应用")).clicked();
+                        let resp = ui.add_sized(
+                            [166.0, theme::CONTROL_HEIGHT],
+                            singleline_input(&mut self.center_ui.mcp.port_input),
+                        );
+                        if apply_clicked
+                            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
-                            if p != settings.http_port {
-                                settings.http_port = p;
-                                *settings_dirty = true;
+                            if let Ok(p) = self.center_ui.mcp.port_input.trim().parse::<u16>()
+                                && p >= 1024
+                            {
+                                if p != settings.http_port {
+                                    settings.http_port = p;
+                                    *settings_dirty = true;
+                                }
+                            } else {
+                                self.status =
+                                    StatusMessage::warning("端口必须在 1024 到 65535 之间");
+                                self.center_ui.mcp.port_input = settings.http_port.to_string();
                             }
-                        } else {
-                            self.status =
-                                StatusMessage::warning("端口必须在 1024 到 65535 之间");
-                            self.center_ui.mcp.port_input = settings.http_port.to_string();
                         }
-                    }
-                });
+                    },
+                );
 
                 let endpoint = format!("http://127.0.0.1:{}/mcp", settings.http_port);
-                form_row(ui, "接入地址", "点击即可复制本地 Endpoint", |ui| {
-                    assist_components::copy_value(
-                        ui,
-                        "mcp-endpoint",
-                        vec2(238.0, theme::CONTROL_HEIGHT),
-                        RichText::new(&endpoint)
-                            .monospace()
-                            .size(theme::COMPACT_TEXT)
-                            .color(TEXT),
-                        Some(endpoint.as_str()),
-                        "已复制地址",
-                    );
-                });
+                form_row(
+                    ui,
+                    "接入地址",
+                    "点击即可复制本地 Endpoint",
+                    |ui| {
+                        assist_components::copy_value(
+                            ui,
+                            "mcp-endpoint",
+                            vec2(238.0, theme::CONTROL_HEIGHT),
+                            RichText::new(&endpoint)
+                                .monospace()
+                                .size(theme::COMPACT_TEXT)
+                                .color(TEXT),
+                            Some(endpoint.as_str()),
+                            "已复制地址",
+                        );
+                    },
+                );
 
-                form_row(ui, "访问令牌", "点击复制，可在右侧显示或重新生成", |ui| {
-                    if assist_components::glyph(ui, Icon::Refresh, "重新生成令牌", MUTED).clicked()
-                    {
-                        settings.http_token = generate_http_token();
-                        *settings_dirty = true;
-                    }
-                    crate::ui::controls::visibility_button(
-                        ui,
-                        &mut self.center_ui.mcp.show_token,
-                    );
-                    let masked = if self.center_ui.mcp.show_token {
-                        settings.http_token.clone()
-                    } else {
-                        "••••••••••••••••".to_owned()
-                    };
-                    assist_components::copy_value(
-                        ui,
-                        "mcp-token",
-                        vec2(154.0, theme::CONTROL_HEIGHT),
-                        RichText::new(masked)
-                            .monospace()
-                            .size(theme::COMPACT_TEXT)
-                            .color(TEXT),
-                        (!settings.http_token.is_empty()).then_some(settings.http_token.as_str()),
-                        "已复制令牌",
-                    );
-                });
+                form_row(
+                    ui,
+                    "访问令牌",
+                    "点击复制，可在右侧显示或重新生成",
+                    |ui| {
+                        if assist_components::glyph(ui, Icon::Refresh, "重新生成令牌", MUTED)
+                            .clicked()
+                        {
+                            settings.http_token = generate_http_token();
+                            *settings_dirty = true;
+                        }
+                        crate::ui::controls::visibility_button(
+                            ui,
+                            &mut self.center_ui.mcp.show_token,
+                        );
+                        let masked = if self.center_ui.mcp.show_token {
+                            settings.http_token.clone()
+                        } else {
+                            "••••••••••••••••".to_owned()
+                        };
+                        assist_components::copy_value(
+                            ui,
+                            "mcp-token",
+                            vec2(154.0, theme::CONTROL_HEIGHT),
+                            RichText::new(masked)
+                                .monospace()
+                                .size(theme::COMPACT_TEXT)
+                                .color(TEXT),
+                            (!settings.http_token.is_empty())
+                                .then_some(settings.http_token.as_str()),
+                            "已复制令牌",
+                        );
+                    },
+                );
 
                 if let Some(err) = &runtime_status.http_error {
                     ui.add_space(4.0);
@@ -751,7 +766,8 @@ impl DeviceCenterApp {
                             ui.horizontal(|ui| {
                                 ui.set_min_height(48.0);
                                 let dot_color = if item.paused_by_user { AMBER } else { BLUE };
-                                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                                let (dot, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 3.5, dot_color);
 
                                 ui.vertical(|ui| {
@@ -789,8 +805,11 @@ impl DeviceCenterApp {
                                             &item.device_id,
                                         ));
                                     }
-                                    let toggle_label =
-                                        if item.paused_by_user { "交还" } else { "接管" };
+                                    let toggle_label = if item.paused_by_user {
+                                        "交还"
+                                    } else {
+                                        "接管"
+                                    };
                                     if ui
                                         .add(crate::ui::controls::secondary(toggle_label))
                                         .clicked()
@@ -857,7 +876,13 @@ impl DeviceCenterApp {
                 } else {
                     format!("失败：{}", e.summary)
                 };
-                vec![ts, e.tool.clone(), target, status, format!("{} ms", e.elapsed_ms)]
+                vec![
+                    ts,
+                    e.tool.clone(),
+                    target,
+                    status,
+                    format!("{} ms", e.elapsed_ms),
+                ]
             })
             .collect();
 

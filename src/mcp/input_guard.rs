@@ -128,10 +128,7 @@ pub fn abort_mcp_control(device_id: Option<&str>) {
             }
             None => {
                 reg.devices.clear();
-                reg.abort_callbacks
-                    .drain()
-                    .flat_map(|(_, v)| v)
-                    .collect()
+                reg.abort_callbacks.drain().flat_map(|(_, v)| v).collect()
             }
         }
     };
@@ -285,9 +282,7 @@ impl HeldInputLedger {
         down: bool,
     ) -> Result<()> {
         self.ensure_control_active(device_id, control, false)?;
-        control
-            .mouse()
-            .button(MCP_INPUT_OWNER, button_code, down);
+        control.mouse().button(MCP_INPUT_OWNER, button_code, down);
         let mut held = self.buttons.lock().unwrap_or_else(|e| e.into_inner());
         if down {
             held.insert(button_code);
@@ -340,7 +335,7 @@ impl HeldInputLedger {
     ) -> Result<()> {
         self.ensure_control_active(device_id, control, false)?;
         ensure!(
-            control.mouse().touch(MCP_INPUT_OWNER, kind, points),
+            control.mouse().touch_frame(MCP_INPUT_OWNER, kind, points),
             "触摸事件未被接受（请确认坐标在 0..=1 范围内且控制通道就绪）"
         );
         Ok(())
@@ -476,7 +471,8 @@ impl HeldInputLedger {
         tokio::time::sleep(Duration::from_millis(120)).await;
         // macOS uses Cmd+V (VK_LWIN=0x5B -> Mac Command), Windows/Linux uses Ctrl+V (0xA2).
         let mod_vk = if remote_platform == 4 { 0x5B } else { 0xA2 };
-        self.press_combo(device_id, control, &[mod_vk, 0x56]).await?;
+        self.press_combo(device_id, control, &[mod_vk, 0x56])
+            .await?;
         Ok("clipboard_paste")
     }
 
@@ -675,11 +671,10 @@ pub fn ascii_char_to_vk(ch: char) -> Option<(u16, bool)> {
     }
 }
 
-/// Reads plain Unicode text from the local Windows clipboard (synced with remote when clipboard is active).
+/// Reads plain Unicode text from the local clipboard (synced with remote when clipboard is active).
+#[cfg(windows)]
 pub fn get_local_clipboard_text() -> Result<String> {
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
 
@@ -709,7 +704,19 @@ pub fn get_local_clipboard_text() -> Result<String> {
     }
 }
 
-/// Writes plain Unicode text to the local Windows clipboard (which triggers UU clipboard sync when active).
+#[cfg(not(windows))]
+pub fn get_local_clipboard_text() -> Result<String> {
+    let mut cb =
+        arboard::Clipboard::new().map_err(|e| anyhow::anyhow!("打开本地剪贴板失败: {e}"))?;
+    match cb.get_text() {
+        Ok(text) => Ok(text),
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        Err(e) => Err(anyhow::anyhow!("读取本地剪贴板失败: {e}")),
+    }
+}
+
+/// Writes plain Unicode text to the local clipboard (which triggers UU clipboard sync when active).
+#[cfg(windows)]
 pub fn set_local_clipboard_text(text: &str) -> Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
@@ -738,4 +745,12 @@ pub fn set_local_clipboard_text(text: &str) -> Result<()> {
         let _ = CloseClipboard();
         res
     }
+}
+
+#[cfg(not(windows))]
+pub fn set_local_clipboard_text(text: &str) -> Result<()> {
+    let mut cb =
+        arboard::Clipboard::new().map_err(|e| anyhow::anyhow!("打开本地剪贴板失败: {e}"))?;
+    cb.set_text(text.to_owned())
+        .map_err(|e| anyhow::anyhow!("写入本地剪贴板失败: {e}"))
 }

@@ -1,7 +1,7 @@
 //! Optional account-owned LAN registration and WoL relay, independent of media threads.
 pub(crate) mod packet;
 pub(crate) mod setup;
-use crate::{platform::windows::wol as network, session::host_client::HostClient};
+use crate::{platform::wol as network, session::host_client::HostClient};
 use anyhow::{Result, ensure};
 use packet::{LanInfo, Target};
 use serde::{Deserialize, Serialize};
@@ -245,7 +245,9 @@ async fn run(client: HostClient, mut requests: mpsc::Receiver<Queued>, stop: Can
                         revision,
                         network_revision,
                         info,
-                        task: crate::spawn_boxed(async move { reporting_client.wol_info(payload).await }),
+                        task: crate::spawn_boxed(async move {
+                            reporting_client.wol_info(payload).await
+                        }),
                     });
                     Ok::<(), anyhow::Error>(())
                 }

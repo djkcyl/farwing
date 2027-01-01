@@ -13,9 +13,9 @@ use crate::mcp::input_guard::{
 };
 use crate::mcp::policy::{AuditLogger, PolicyConfig};
 use crate::mcp::protocol::{
-    CallToolResult, ERR_CANCELLED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
-    ERR_PERMISSION_DENIED, ERR_RESOURCE_NOT_FOUND, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, initialize_result,
+    CallToolResult, ERR_CANCELLED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PERMISSION_DENIED,
+    ERR_RESOURCE_NOT_FOUND, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    initialize_result,
 };
 use crate::mcp::video_tap::{
     CapturedFrame, HeadlessVideoTap, capture_from_gui_viewer, is_gui_viewer_registered,
@@ -152,16 +152,8 @@ impl McpDeviceSession {
         {
             term.close();
         }
-        self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(ports) = self
-            .ports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(ports) = self.ports.lock().unwrap_or_else(|e| e.into_inner()).take() {
             ports.set_enabled(false);
         }
         unregister_mcp_device_activity(&self.device_id);
@@ -462,7 +454,9 @@ impl McpEngine {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .filter(|c| c.is_active())
-            .ok_or_else(|| anyhow!("当前未登录账号或登录态已失效，请先在控制中心登录或运行 `OpenUUYC login`"))
+            .ok_or_else(|| {
+                anyhow!("当前未登录账号或登录态已失效，请先在控制中心登录或运行 `OpenUUYC login`")
+            })
     }
 
     pub(crate) fn host_handle(&self) -> Option<crate::features::host::Handle> {
@@ -569,7 +563,9 @@ impl McpEngine {
         );
 
         let takeover = if force_takeover {
-            Some(crate::session::controller::takeover::Approval::confirmed(&device))
+            Some(crate::session::controller::takeover::Approval::confirmed(
+                &device,
+            ))
         } else {
             None
         };
@@ -691,11 +687,7 @@ impl McpEngine {
         let connect_id = request.connect_id.clone();
         let options = self.media_options();
         let (data_conn, reply) = Box::pin(ControllerConnection::connect_mcp_assist(
-            &client,
-            request,
-            options,
-            reporter,
-            cancel,
+            &client, request, options, reporter, cancel,
         ))
         .await?;
 
@@ -855,7 +847,10 @@ impl McpEngine {
         let lease = guard
             .as_ref()
             .ok_or_else(|| anyhow!("未能建立无头视频抓帧管线"))?;
-        lease.tap.capture_frame(min_timestamp, timeout, cancel).await
+        lease
+            .tap
+            .capture_frame(min_timestamp, timeout, cancel)
+            .await
     }
 
     pub async fn close_session(
@@ -905,13 +900,8 @@ impl McpEngine {
 
     pub async fn shutdown(&self) {
         self.stop.cancel();
-        let all: Vec<Arc<McpDeviceSession>> = self
-            .sessions
-            .lock()
-            .await
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
+        let all: Vec<Arc<McpDeviceSession>> =
+            self.sessions.lock().await.drain().map(|(_, v)| v).collect();
         for sess in all {
             sess.shutdown().await;
         }
@@ -1150,7 +1140,10 @@ impl McpEngine {
                     Err(err) => Err((ERR_INVALID_PARAMS, format!("{err:#}"))),
                 }
             }
-            other => Err((ERR_METHOD_NOT_FOUND, format!("unknown MCP method `{other}`"))),
+            other => Err((
+                ERR_METHOD_NOT_FOUND,
+                format!("unknown MCP method `{other}`"),
+            )),
         };
 
         Some(match result {

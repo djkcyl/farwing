@@ -321,7 +321,10 @@ mod tests {
             .as_mut_slice()
             .chunks_exact(SPOUT_NAME_LEN)
             .any(|slot| slot == target);
-        assert!(found, "registered sender name must be present in SpoutSenderNames");
+        assert!(
+            found,
+            "registered sender name must be present in SpoutSenderNames"
+        );
         unregister_sender_name(&test_name);
         let still_found = map
             .as_mut_slice()
@@ -368,7 +371,9 @@ fn create_shared_texture(
     unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv)) }
         .context("create Spout2 RTV")?;
     let rtv = rtv.context("missing Spout2 RTV")?;
-    let dxgi: IDXGIResource = texture.cast().context("cast Spout2 texture to IDXGIResource")?;
+    let dxgi: IDXGIResource = texture
+        .cast()
+        .context("cast Spout2 texture to IDXGIResource")?;
     let handle = unsafe { dxgi.GetSharedHandle() }.context("query Spout2 legacy shared handle")?;
     let share_handle = handle.0 as usize as u32;
     ensure!(share_handle != 0, "Spout2 shared handle is zero");

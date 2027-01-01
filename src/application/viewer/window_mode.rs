@@ -10,6 +10,11 @@ pub(crate) enum ViewerWindowMode {
 }
 
 impl ViewerWindowMode {
+    /// Whether this platform offers the shared device window. Linux opens every
+    /// device in its own window: hiding and repositioning sibling roots, which
+    /// the shared window is made of, has no Wayland equivalent yet.
+    pub(crate) const SHARED_AVAILABLE: bool = cfg!(windows);
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Shared => "共享观看窗口",
@@ -31,7 +36,12 @@ pub(crate) struct ViewerPreferences {
 
 impl ViewerPreferences {
     pub(crate) fn load() -> Result<Self> {
-        crate::storage::load_section("viewer").context("读取观看窗口设置失败")
+        let mut prefs: Self =
+            crate::storage::load_section("viewer").context("读取观看窗口设置失败")?;
+        if !ViewerWindowMode::SHARED_AVAILABLE {
+            prefs.window_mode = ViewerWindowMode::Separate;
+        }
+        Ok(prefs)
     }
 
     pub(crate) fn save(self) -> Result<()> {

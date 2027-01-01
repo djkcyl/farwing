@@ -13,7 +13,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-
 async fn ensure_ports_handle(
     ctx: &ToolContext<'_>,
     sess: &Arc<McpDeviceSession>,
@@ -23,11 +22,7 @@ async fn ensure_ports_handle(
         !sess.is_assistance,
         "当前会话为远程协助连接，协议与安全边界不开放端口转发"
     );
-    let existing = sess
-        .ports
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let existing = sess.ports.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let handle = if let Some(h) = existing {
         h
     } else {

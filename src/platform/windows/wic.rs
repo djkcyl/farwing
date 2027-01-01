@@ -27,7 +27,9 @@ pub(crate) struct RgbaImage {
 
 impl RgbaImage {
     pub(crate) fn from_raw(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
-        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         (data.len() == expected).then_some(Self {
             width,
             height,
@@ -605,10 +607,13 @@ pub(crate) fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let q = (f32::from(quality.clamp(10, 100)) / 100.0).clamp(0.1, 1.0);
     let value = BitmapTypedValue::Create(&PropertyValue::CreateSingle(q)?, PropertyType::Single)?;
     props.Insert(&HSTRING::from("ImageQuality"), &value)?;
-    let encoder =
-        BitmapEncoder::CreateWithEncodingOptionsAsync(BitmapEncoder::JpegEncoderId()?, &stream, &props)?
-            .join()
-            .context("创建 WIC JPEG 编码器失败")?;
+    let encoder = BitmapEncoder::CreateWithEncodingOptionsAsync(
+        BitmapEncoder::JpegEncoderId()?,
+        &stream,
+        &props,
+    )?
+    .join()
+    .context("创建 WIC JPEG 编码器失败")?;
     encoder
         .SetPixelData(
             BitmapPixelFormat::Rgba8,
@@ -620,10 +625,7 @@ pub(crate) fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
             rgba,
         )
         .context("写入 JPEG 像素失败")?;
-    encoder
-        .FlushAsync()?
-        .join()
-        .context("完成 JPEG 编码失败")?;
+    encoder.FlushAsync()?.join().context("完成 JPEG 编码失败")?;
     bytes_from_stream(&stream)
 }
 
@@ -649,10 +651,7 @@ pub(crate) fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>
             rgba,
         )
         .context("写入 PNG 像素失败")?;
-    encoder
-        .FlushAsync()?
-        .join()
-        .context("完成 PNG 编码失败")?;
+    encoder.FlushAsync()?.join().context("完成 PNG 编码失败")?;
     bytes_from_stream(&stream)
 }
 

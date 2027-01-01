@@ -11,7 +11,6 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-
 pub fn session_summary_json(sess: &Arc<McpDeviceSession>) -> Value {
     let sc = sess.stream_control().snapshot();
     let native_ext = sess.peer_ext().cached_capabilities();

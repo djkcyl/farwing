@@ -505,30 +505,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             true
         }
-        WM_TIMER => {
-            match w.0 {
-                TIMER_DEBOUNCE => {
-                    disarm_timer(hwnd, TIMER_DEBOUNCE);
-                    if RENDER_DEPTH.with(Cell::get) > 0 {
-                        DEFERRED_CHANGE.with(|f| f.set(true));
-                    } else if let Err(e) = local_change() {
-                        tracing::warn!(error = %e, "local clipboard change sync failed");
-                        set_error_all(e.to_string());
-                    }
-                    true
+        WM_TIMER => match w.0 {
+            TIMER_DEBOUNCE => {
+                disarm_timer(hwnd, TIMER_DEBOUNCE);
+                if RENDER_DEPTH.with(Cell::get) > 0 {
+                    DEFERRED_CHANGE.with(|f| f.set(true));
+                } else if let Err(e) = local_change() {
+                    tracing::warn!(error = %e, "local clipboard change sync failed");
+                    set_error_all(e.to_string());
                 }
-                TIMER_RETRY_OFFER => {
-                    disarm_timer(hwnd, TIMER_RETRY_OFFER);
-                    if RENDER_DEPTH.with(Cell::get) > 0 {
-                        DEFERRED_RETRY_OFFER.with(|f| f.set(true));
-                    } else {
-                        retry_pending_offer();
-                    }
-                    true
-                }
-                _ => false,
+                true
             }
-        }
+            TIMER_RETRY_OFFER => {
+                disarm_timer(hwnd, TIMER_RETRY_OFFER);
+                if RENDER_DEPTH.with(Cell::get) > 0 {
+                    DEFERRED_RETRY_OFFER.with(|f| f.set(true));
+                } else {
+                    retry_pending_offer();
+                }
+                true
+            }
+            _ => false,
+        },
         WAKE => {
             if RENDER_DEPTH.with(Cell::get) > 0 {
                 DEFERRED_WAKE.with(|f| f.set(true));
@@ -1208,8 +1206,7 @@ fn relay_offer_to_peers(offer: &Arc<RemoteOffer>, is_files: bool) {
         }
         STATE.with(|v| {
             if let Some(v) = v.borrow_mut().as_mut() {
-                v.published
-                    .insert(peer.id, (source.clone(), links.clone()));
+                v.published.insert(peer.id, (source.clone(), links.clone()));
             }
         });
         if let Err(error) = peer.emit(
@@ -1454,9 +1451,7 @@ fn local_change() -> Result<()> {
             let before = v.tasks.len();
             v.tasks.retain(|(owner, task_id), (origin, files)| {
                 *owner != session.id
-                    || (*origin != Origin::Clipboard
-                        && *task_id != 0
-                        && !files.items.is_empty())
+                    || (*origin != Origin::Clipboard && *task_id != 0 && !files.items.is_empty())
             });
             before - v.tasks.len()
         });
@@ -1575,9 +1570,15 @@ fn memory_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
     }
 }
 enum LocalSource {
-    Local { sequence: u32, files: bool },
+    Local {
+        sequence: u32,
+        files: bool,
+    },
     Prepared(Arc<LocalFiles>),
-    Relay { offer: Arc<RemoteOffer>, files: bool },
+    Relay {
+        offer: Arc<RemoteOffer>,
+        files: bool,
+    },
 }
 impl LocalSource {
     fn relays_from(&self, session_id: u64) -> bool {
@@ -1821,48 +1822,8 @@ struct LocalFiles {
     object: Option<IDataObject>,
     relay: Option<Arc<RemoteOffer>>,
 }
-pub(super) fn safe_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.encode_utf16().count() < 260
-        && !s.contains(['\0', ':'])
-        && !s.starts_with(['\\', '/'])
-        && s.split(['\\', '/']).all(|p| {
-            !p.is_empty()
-                && p != "."
-                && p != ".."
-                && !p.ends_with(['.', ' '])
-                && !p.chars().any(|c| c < ' ' || "<>\"|?*".contains(c))
-                && !matches!(
-                    p.split('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_uppercase()
-                        .as_str(),
-                    "CON"
-                        | "PRN"
-                        | "AUX"
-                        | "NUL"
-                        | "COM1"
-                        | "COM2"
-                        | "COM3"
-                        | "COM4"
-                        | "COM5"
-                        | "COM6"
-                        | "COM7"
-                        | "COM8"
-                        | "COM9"
-                        | "LPT1"
-                        | "LPT2"
-                        | "LPT3"
-                        | "LPT4"
-                        | "LPT5"
-                        | "LPT6"
-                        | "LPT7"
-                        | "LPT8"
-                        | "LPT9"
-                )
-        })
-}
+pub(super) use super::formats::safe_name;
+
 fn collect_file(path: &Path, root: &Path, name: &str, items: &mut Vec<LocalFile>) -> Result<()> {
     collect_file_guarded(path, root, name, items, &|| true)
 }
@@ -2402,9 +2363,10 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Res
                 && let Some(offer) = &files.relay
                 && s.file_allowed()
             {
-                let item = files.items.get(r.list_index as usize).map(|f| {
-                    (f.desc.file_size, f.desc.file_attributes)
-                });
+                let item = files
+                    .items
+                    .get(r.list_index as usize)
+                    .map(|f| (f.desc.file_size, f.desc.file_attributes));
                 let offer = offer.clone();
                 let target = s.clone();
                 let started = spawn_relay_work(move || {
@@ -2420,8 +2382,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: i64, kind: ClipboardRequestKind) -> Res
                             r.flags == 2 && file_attributes & 0x10 == 0,
                             "无效的文件读取类型"
                         );
-                        let n = (r.requested_len as u64)
-                            .min(file_size.saturating_sub(r.pos_offset))
+                        let n = (r.requested_len as u64).min(file_size.saturating_sub(r.pos_offset))
                             as usize;
                         let _busy = offer.enter_read()?;
                         offer.session.read_file(
@@ -2561,30 +2522,6 @@ fn parse_descriptors(bytes: &[u8]) -> Result<Vec<ClipboardFileDescriptor>> {
         });
     }
     Ok(out)
-}
-fn descriptor_bytes(items: &[ClipboardFileDescriptor]) -> Result<Vec<u8>> {
-    ensure!(items.len() <= MAX_FILES, "文件数量过多");
-    let mut bytes = vec![0; 4 + items.len() * 592];
-    bytes[..4].copy_from_slice(&(items.len() as u32).to_le_bytes());
-    for (b, f) in bytes[4..].chunks_exact_mut(592).zip(items) {
-        ensure!(safe_name(&f.file_name), "不安全的远端文件名称");
-        let has_time = f.last_write_time != 0 && f.last_write_time <= i64::MAX as u64;
-        let flags = if has_time { 0x4064u32 } else { 0x4044u32 };
-        b[..4].copy_from_slice(&flags.to_le_bytes());
-        b[36..40].copy_from_slice(&f.file_attributes.to_le_bytes());
-        if has_time {
-            b[56..64].copy_from_slice(&f.last_write_time.to_le_bytes());
-        }
-        b[64..68].copy_from_slice(&((f.file_size >> 32) as u32).to_le_bytes());
-        b[68..72].copy_from_slice(&(f.file_size as u32).to_le_bytes());
-        for (out, c) in b[72..]
-            .chunks_exact_mut(2)
-            .zip(f.file_name.replace('/', "\\").encode_utf16())
-        {
-            out.copy_from_slice(&c.to_le_bytes());
-        }
-    }
-    Ok(bytes)
 }
 type InFlightSlot = (
     std::thread::ThreadId,
@@ -2790,12 +2727,9 @@ impl RemoteOffer {
                 .iter()
                 .find(|f| f.local == local_id)
                 .ok_or_else(|| anyhow!("远端未提供该剪贴板格式"))?;
-            let data = self
-                .session
-                .data(self.epoch, &f.wire)
-                .and_then(|d| {
-                    formats::convert(d, f, self.session.platform.load(Ordering::Acquire), false)
-                })?;
+            let data = self.session.data(self.epoch, &f.wire).and_then(|d| {
+                formats::convert(d, f, self.session.platform.load(Ordering::Acquire), false)
+            })?;
             self.valid()?;
             {
                 let mut cache = lock(&self.cached);
@@ -2994,7 +2928,13 @@ impl IDataObject_Impl for RemoteData_Impl {
             });
         }
         let mut data = if id == formats::register("FileGroupDescriptorW") {
-            descriptor_bytes(&self.offer.list().map_err(com_error)?).map_err(com_error)?
+            // 编码器在 `formats` 里：Linux 生产端答 `FileGroupDescriptorW`
+            // 时用的是同一份，两边各存一个迟早会漂。
+            formats::descriptor_bytes(
+                &self.offer.list().map_err(com_error)?,
+                "不安全的远端文件名称",
+            )
+            .map_err(com_error)?
         } else {
             if !self.offer.formats.iter().any(|f| f.local == id) {
                 return Err(DV_E_FORMATETC.into());

@@ -328,11 +328,7 @@ pub(super) fn recent_item(
             &mut text,
             text_width,
             20.0,
-            RichText::new(item.title()).color(if can_connect {
-                TEXT
-            } else {
-                theme::DISABLED
-            }),
+            RichText::new(item.title()).color(if can_connect { TEXT } else { theme::DISABLED }),
         );
         text_slot(
             &mut text,

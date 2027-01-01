@@ -99,9 +99,7 @@ impl ScreensaverDetail {
                 if preset_id.is_empty() {
                     continue;
                 }
-                let default_locale = item_obj
-                    .get("locales")
-                    .and_then(|v| v.get("default"));
+                let default_locale = item_obj.get("locales").and_then(|v| v.get("default"));
                 let image_url = default_locale
                     .and_then(|v| v.get("image"))
                     .and_then(|v| v.get("url"))
@@ -165,7 +163,8 @@ impl ScreensaverDetail {
                         (!self.selected_image_url.is_empty())
                             .then(|| self.selected_image_url.clone())
                     });
-                let vertical = (!preset.vertical_url.is_empty()).then(|| preset.vertical_url.clone());
+                let vertical =
+                    (!preset.vertical_url.is_empty()).then(|| preset.vertical_url.clone());
                 return (primary, vertical);
             }
             if !self.selected_image_url.is_empty() {
@@ -332,7 +331,10 @@ pub(crate) async fn upload_screensaver_image(
     .await
     .map_err(|_| anyhow::anyhow!("自定义屏保图片上传网络失败"))?;
     if response.status() != reqwest::StatusCode::OK {
-        bail!("自定义屏保图片上传失败 (HTTP {})", response.status().as_u16());
+        bail!(
+            "自定义屏保图片上传失败 (HTTP {})",
+            response.status().as_u16()
+        );
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -357,8 +359,8 @@ pub(crate) async fn upload_screensaver_image(
 /// NetEase public domain over standard HTTP/HTTPS without credentials or IP literals,
 /// upgrades `http` -> `https`, and clears any explicit `:80` / `:443` port.
 fn validate_netease_media_url(raw_url: &str) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(raw_url)
-        .map_err(|_| anyhow::anyhow!("invalid screensaver URL"))?;
+    let mut url =
+        reqwest::Url::parse(raw_url).map_err(|_| anyhow::anyhow!("invalid screensaver URL"))?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -377,13 +379,8 @@ fn validate_netease_media_url(raw_url: &str) -> Result<reqwest::Url> {
         bail!("screensaver URL must use an allowlisted domain name, not an IP address");
     }
     let host = host_raw.to_ascii_lowercase();
-    const ALLOWED_SUFFIXES: [&str; 5] = [
-        "netease.com",
-        "126.net",
-        "127.net",
-        "163.com",
-        "163yun.com",
-    ];
+    const ALLOWED_SUFFIXES: [&str; 5] =
+        ["netease.com", "126.net", "127.net", "163.com", "163yun.com"];
     let allowed = ALLOWED_SUFFIXES
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")));
@@ -451,8 +448,8 @@ pub(crate) async fn query_screensaver_review_status(image_url: &str) -> Result<R
     struct ReviewBody {
         review_status: i32,
     }
-    let body: ReviewBody = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("无法解析审核状态响应"))?;
+    let body: ReviewBody =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("无法解析审核状态响应"))?;
     Ok(ReviewStatus::from_code(body.review_status))
 }
 

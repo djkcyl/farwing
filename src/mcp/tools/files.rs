@@ -1,14 +1,15 @@
 //! Domain 4: Independent Remote File Transfer & Directory Management (Windows & POSIX paths).
 
 use super::{opt_bool, opt_str, opt_u64, req_str};
-use crate::features::file_transfer::service::{self as ft_svc, Command, Direction, Record, TaskState};
+use crate::features::file_transfer::service::{
+    self as ft_svc, Command, Direction, Record, TaskState,
+};
 use crate::mcp::engine::{McpDeviceSession, SessionTier, ToolContext};
 use crate::mcp::protocol::CallToolResult;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
 
 async fn ensure_files_ready(
     ctx: &ToolContext<'_>,
@@ -18,11 +19,7 @@ async fn ensure_files_ready(
         !sess.is_assistance,
         "当前会话为远程协助连接，协议与安全边界不开放后台独立文件管理器；如需向对方发送文件，请使用 clipboard_send_files（需对端开启剪贴板文件复制）"
     );
-    let existing = sess
-        .files
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let existing = sess.files.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let handle = if let Some(h) = existing {
         h
     } else {
@@ -251,10 +248,7 @@ pub async fn dispatch(
                 }
                 let snap = handle.snapshot();
                 if let Some(rec) = snap.records.iter().find(|r| r.key == key) {
-                    let bytes = snap
-                        .progress
-                        .get(&key)
-                        .map_or(rec.confirmed, |p| p.bytes);
+                    let bytes = snap.progress.get(&key).map_or(rec.confirmed, |p| p.bytes);
                     if rec.total > 0 {
                         ctx.report_progress(
                             bytes as f64,
@@ -295,7 +289,9 @@ pub async fn dispatch(
                     }
                 }
                 if Instant::now() >= deadline {
-                    bail!("等待文件传输完成超时（task_key={key}，传输仍在后台进行，可用 fs_transfer_list 查询）");
+                    bail!(
+                        "等待文件传输完成超时（task_key={key}，传输仍在后台进行，可用 fs_transfer_list 查询）"
+                    );
                 }
             }
         }

@@ -42,11 +42,8 @@ fn badge_icon() -> Result<HICON> {
         _ => 16,
     };
     let image = crate::ui::branding::tray_pixmap(size, true);
-    let png = crate::platform::image_codec::encode_png(
-        image.as_raw(),
-        image.width(),
-        image.height(),
-    )?;
+    let png =
+        crate::platform::image_codec::encode_png(image.as_raw(), image.width(), image.height())?;
     let icon = unsafe {
         CreateIconFromResourceEx(
             &png,
@@ -209,7 +206,10 @@ unsafe extern "system" fn procedure(
                     let _ = DestroyMenu(menu);
                     let request = match selected {
                         1 => Some(super::window_manager::Request::ShowMain),
-                        2 => Some(super::window_manager::Request::Exit),
+                        2 => {
+                            tracing::info!("托盘菜单选择了「退出」");
+                            Some(super::window_manager::Request::Exit)
+                        }
                         _ => None,
                     };
                     if let Some(request) = request {

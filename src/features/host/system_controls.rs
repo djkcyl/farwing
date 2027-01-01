@@ -196,7 +196,10 @@ impl SystemControls {
                 let save = {
                     let mut state = super::lock(&self.state);
                     if state.is_assistance {
-                        tracing::info!(enabled, "ignoring disconnect auto-lock mutation in assistance session");
+                        tracing::info!(
+                            enabled,
+                            "ignoring disconnect auto-lock mutation in assistance session"
+                        );
                         None
                     } else {
                         state.auto_lock = enabled;
@@ -397,21 +400,84 @@ fn apply_disconnect_controls(restore_mute: Option<bool>, should_lock: bool) {
         }
     }
     if should_lock {
-        tracing::info!("host locking workstation after remote session disconnect");
-        if let Err(error) = crate::platform::windows::host_service::process::lock_workstation() {
-            tracing::warn!(%error, "LockWorkStation on disconnect failed");
+        #[cfg(windows)]
+        {
+            tracing::info!("host locking workstation after remote session disconnect");
+            if let Err(error) = crate::platform::windows::host_service::process::lock_workstation()
+            {
+                tracing::warn!(%error, "LockWorkStation on disconnect failed");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            tracing::info!("host locking session after remote session disconnect");
+            crate::platform::privacy_screen::lock_workstation();
         }
     }
 }
 
 /// Sets the default render audio endpoint's mute state and returns its previous mute state.
+#[cfg(not(windows))]
+fn set_default_endpoint_mute(mute: bool) -> Result<bool> {
+    use anyhow::{Context, bail};
+    use std::process::Command;
+
+    if let Ok(out) = Command::new("pactl")
+        .args(["get-sink-mute", "@DEFAULT_SINK@"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let previous = text.to_ascii_lowercase().contains("yes");
+        let status = Command::new("pactl")
+            .args([
+                "set-sink-mute",
+                "@DEFAULT_SINK@",
+                if mute { "1" } else { "0" },
+            ])
+            .status()
+            .context("执行 pactl 设置静音失败")?;
+        if !status.success() {
+            bail!("pactl 设置默认输出静音失败（退出码 {:?}）", status.code());
+        }
+        return Ok(previous);
+    }
+
+    if let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let previous = text.contains("[MUTED]");
+        let status = Command::new("wpctl")
+            .args([
+                "set-mute",
+                "@DEFAULT_AUDIO_SINK@",
+                if mute { "1" } else { "0" },
+            ])
+            .status()
+            .context("执行 wpctl 设置静音失败")?;
+        if !status.success() {
+            bail!("wpctl 设置默认输出静音失败（退出码 {:?}）", status.code());
+        }
+        return Ok(previous);
+    }
+
+    bail!("未找到可用的音频静音控制命令（pactl / wpctl）")
+}
+
+/// Sets the default render audio endpoint's mute state and returns its previous mute state.
+#[cfg(windows)]
 fn set_default_endpoint_mute(mute: bool) -> Result<bool> {
     use windows::Win32::{
         Media::Audio::{
             Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole,
             eRender,
         },
-        System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        },
     };
     let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let result = (|| -> Result<bool> {

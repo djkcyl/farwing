@@ -130,7 +130,9 @@ pub(crate) async fn handle_write_text(
                     .with_context(|| format!("写入文件失败：{path}"))?;
             }
         }
-        let total_size = fs::metadata(p).map(|m| m.len()).unwrap_or(written_bytes as u64);
+        let total_size = fs::metadata(p)
+            .map(|m| m.len())
+            .unwrap_or(written_bytes as u64);
         Ok(serde_json::json!({
             "path": path,
             "written_bytes": written_bytes,

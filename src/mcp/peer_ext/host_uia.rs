@@ -44,10 +44,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_ScrollBarControlTypeId, UIA_ScrollItemPatternId, UIA_SelectionItemPatternId,
     UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
     UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TitleBarControlTypeId,
-    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
+    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW,
@@ -169,7 +169,9 @@ fn get_window_text(hwnd: HWND) -> String {
     if n <= 0 {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..n as usize]).trim().to_owned()
+    String::from_utf16_lossy(&buf[..n as usize])
+        .trim()
+        .to_owned()
 }
 
 fn get_class_name(hwnd: HWND) -> String {
@@ -385,7 +387,9 @@ pub(crate) async fn handle_focus_window(
                 "close" => {
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
-                other => bail!("无效窗口操作 `{other}`（支持 focus/restore/minimize/maximize/close）"),
+                other => {
+                    bail!("无效窗口操作 `{other}`（支持 focus/restore/minimize/maximize/close）")
+                }
             }
         }
         Ok(serde_json::json!({
@@ -542,14 +546,20 @@ fn build_cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheR
     }
 }
 
-fn cached_bool(elem: &IUIAutomationElement, prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID) -> bool {
+fn cached_bool(
+    elem: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> bool {
     unsafe { elem.GetCachedPropertyValue(prop) }
         .ok()
         .and_then(|v| bool::try_from(&v).ok())
         .unwrap_or(false)
 }
 
-fn cached_string(elem: &IUIAutomationElement, prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID) -> String {
+fn cached_string(
+    elem: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> String {
     unsafe { elem.GetCachedPropertyValue(prop) }
         .ok()
         .and_then(|v| BSTR::try_from(&v).ok())
@@ -669,15 +679,14 @@ pub(crate) async fn handle_find_elements(
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .context("初始化 Windows UI Automation 失败")?;
-        let root_elem = unsafe { automation.ElementFromHandle(hwnd) }
-            .context("读取窗口 UIA 根元素失败")?;
+        let root_elem =
+            unsafe { automation.ElementFromHandle(hwnd) }.context("读取窗口 UIA 根元素失败")?;
         let true_cond = unsafe { automation.CreateTrueCondition() }?;
         let cache_req = build_cache_request(&automation)?;
 
-        let mut arr = unsafe {
-            root_elem.FindAllBuildCache(TreeScope_Descendants, &true_cond, &cache_req)
-        }
-        .context("批量查询 UIA 子控件失败")?;
+        let mut arr =
+            unsafe { root_elem.FindAllBuildCache(TreeScope_Descendants, &true_cond, &cache_req) }
+                .context("批量查询 UIA 子控件失败")?;
         let mut total_scanned = unsafe { arr.Length() }.unwrap_or(0).max(0) as usize;
 
         // Chromium/Electron materializes its AXTree asynchronously after the first wake-up.
@@ -715,7 +724,9 @@ pub(crate) async fn handle_find_elements(
                 continue;
             }
 
-            let ctrl_type_id = unsafe { elem.CachedControlType() }.map(|t| t.0).unwrap_or(0);
+            let ctrl_type_id = unsafe { elem.CachedControlType() }
+                .map(|t| t.0)
+                .unwrap_or(0);
             let ct_name = control_type_name(ctrl_type_id);
             if let Some(ref want_ct) = ct_lower
                 && !ct_name.to_ascii_lowercase().contains(want_ct)
@@ -805,7 +816,14 @@ pub(crate) async fn handle_find_elements(
         }
 
         cache.merge_prefix('f', next_cache);
-        Ok((hwnd_u64, title, screen_id, total_scanned, truncated, results))
+        Ok((
+            hwnd_u64,
+            title,
+            screen_id,
+            total_scanned,
+            truncated,
+            results,
+        ))
     })
     .await
     .context("UIA 控件搜索线程中断")?
@@ -834,7 +852,9 @@ fn walk_uia_folded(
         return Vec::new();
     }
 
-    let ctrl_type_id = unsafe { elem.CurrentControlType() }.map(|t| t.0).unwrap_or(0);
+    let ctrl_type_id = unsafe { elem.CurrentControlType() }
+        .map(|t| t.0)
+        .unwrap_or(0);
     let ct_name = control_type_name(ctrl_type_id);
     let name = unsafe { elem.CurrentName() }
         .map(|b| b.to_string())
@@ -1026,10 +1046,10 @@ pub(crate) async fn handle_inspect_tree(
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .context("初始化 Windows UI Automation 失败")?;
-        let root_elem = unsafe { automation.ElementFromHandle(hwnd) }
-            .context("读取窗口 UIA 根元素失败")?;
-        let walker = unsafe { automation.ControlViewWalker() }
-            .context("获取 UIA ControlViewWalker 失败")?;
+        let root_elem =
+            unsafe { automation.ElementFromHandle(hwnd) }.context("读取窗口 UIA 根元素失败")?;
+        let walker =
+            unsafe { automation.ControlViewWalker() }.context("获取 UIA ControlViewWalker 失败")?;
 
         let mut counter = 0usize;
         let mut truncated = false;
@@ -1093,7 +1113,8 @@ fn find_element_by_runtime_id_fast(
     let true_cond = unsafe { automation.CreateTrueCondition() }.ok()?;
     let cache_req = unsafe { automation.CreateCacheRequest() }.ok()?;
     let _ = unsafe { cache_req.AddProperty(UIA_RuntimeIdPropertyId) };
-    let arr = unsafe { root.FindAllBuildCache(TreeScope_Descendants, &true_cond, &cache_req) }.ok()?;
+    let arr =
+        unsafe { root.FindAllBuildCache(TreeScope_Descendants, &true_cond, &cache_req) }.ok()?;
     let len = unsafe { arr.Length() }.ok()?.max(0) as usize;
     for i in 0..len.min(5000) {
         if let Ok(elem) = unsafe { arr.GetElement(i as i32) }

@@ -143,13 +143,11 @@ fn parse_map(value: &serde_json::Value) -> Map {
 
 fn embedded(controlling: bool) -> Map {
     parse_map(
-        &serde_json::from_slice(
-            if controlling {
-                include_bytes!("official_controlling_features.json").as_slice()
-            } else {
-                include_bytes!("official_features.json").as_slice()
-            },
-        )
+        &serde_json::from_slice(if controlling {
+            include_bytes!("official_controlling_features.json").as_slice()
+        } else {
+            include_bytes!("official_features.json").as_slice()
+        })
         .expect("embedded feature data"),
     )
 }
@@ -272,7 +270,9 @@ impl FeatureCatalog {
                 Ok(mut response) => match response.remove(config) {
                     Some(entry) if entry.status == 0 => {
                         let value = entry.data.and_then(|value| match value {
-                            serde_json::Value::String(text) => serde_json::from_slice(text.as_bytes()).ok(),
+                            serde_json::Value::String(text) => {
+                                serde_json::from_slice(text.as_bytes()).ok()
+                            }
                             value => Some(value),
                         });
                         state.version = entry.version;

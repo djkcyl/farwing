@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(
     non_snake_case,
     reason = "The executable uses the OpenUUYC product name."
@@ -43,6 +43,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[cfg(windows)]
     #[command(hide = true)]
     WolConfigure {
         #[arg(long)]
@@ -51,6 +52,7 @@ enum Commands {
         mac: String,
     },
     /// 使用当前程序包更新已安装版本
+    #[cfg(windows)]
     Update {
         /// 不显示更新窗口；需要管理员权限时仍请求 Windows UAC
         #[arg(long)]
@@ -70,6 +72,7 @@ enum Commands {
         #[arg(long, hide = true, requires = "silent")]
         owner: Option<String>,
     },
+    #[cfg(windows)]
     #[command(hide = true)]
     ApplyServiceUpdate {
         #[arg(long)]
@@ -83,9 +86,11 @@ enum Commands {
         #[arg(long)]
         relaunch_session: Option<u32>,
     },
+    #[cfg(windows)]
     #[command(hide = true)]
     Notification { uri: String },
     /// 打开卸载窗口，选择是否保留驱动和本机数据
+    #[cfg(windows)]
     Uninstall {
         #[arg(long, hide = true)]
         parent: Option<u32>,
@@ -94,13 +99,16 @@ enum Commands {
         #[command(flatten)]
         removal: openuuyc::application::RemovalOptions,
     },
+    #[cfg(windows)]
     #[command(hide = true)]
     Service,
+    #[cfg(windows)]
     #[command(hide = true)]
     HostResident {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(windows)]
     #[command(hide = true)]
     InputAgent {
         #[arg(long)]
@@ -108,6 +116,7 @@ enum Commands {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(windows)]
     #[command(hide = true)]
     CaptureAgent {
         #[arg(long)]
@@ -115,11 +124,13 @@ enum Commands {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(windows)]
     #[command(hide = true)]
     TerminalDaemon {
         #[arg(long)]
         elevated: bool,
     },
+    #[cfg(windows)]
     #[command(hide = true)]
     Component {
         #[arg(value_enum)]
@@ -133,8 +144,22 @@ enum Commands {
         #[command(flatten)]
         removal: openuuyc::application::RemovalOptions,
     },
+    /// 登录界面被控服务（由 systemd 与控制中心调用）
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// 登录界面向被控服务申请授权（由 GDM 登录界面启动）
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    GreeterGrant,
     #[command(hide = true)]
     DisplayRecovery { token: String },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    PrivacyRecovery,
     #[command(hide = true)]
     ProbeEncoders {
         #[arg(long)]
@@ -230,46 +255,96 @@ enum Commands {
         /// 传输策略：auto、p2p 或 relay
         #[arg(long)]
         transport: Option<media::TransportChoice>,
+        /// 设备被残留会话占用时强制接管（断开现有连接）
+        #[arg(long)]
+        force_takeover: bool,
     },
 }
 
-fn harden_dll_search_path() {
-    use windows::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
-    };
-    unsafe {
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+#[cfg(target_os = "linux")]
+#[derive(Subcommand, Clone, Copy)]
+enum ServiceAction {
+    /// 运行服务（systemd 单元）
+    Run,
+    /// 服务的子进程：在登录界面上被控
+    Host,
+    /// 以 root 安装并启用，属主是发起的用户
+    Install,
+    /// 以 root 停用并卸载
+    Uninstall,
+    /// 属主：查看服务状态
+    Status,
+    /// 属主：开启登录界面被控（先同步当前账号）
+    Enable,
+    /// 属主：关闭登录界面被控
+    Disable,
+}
+
+#[cfg(target_os = "linux")]
+fn unattended_role(command: &Commands) -> Option<openuuyc::application::UnattendedRole> {
+    use openuuyc::application::UnattendedRole;
+    match command {
+        Commands::Service { action } => Some(match action {
+            ServiceAction::Run => UnattendedRole::Run,
+            ServiceAction::Host => UnattendedRole::Host,
+            ServiceAction::Install => UnattendedRole::Install,
+            ServiceAction::Uninstall => UnattendedRole::Uninstall,
+            ServiceAction::Status => UnattendedRole::Status,
+            ServiceAction::Enable => UnattendedRole::Configure(true),
+            ServiceAction::Disable => UnattendedRole::Configure(false),
+        }),
+        Commands::GreeterGrant => Some(UnattendedRole::GreeterGrant),
+        _ => None,
     }
 }
 
+/// panic 也写进日志文件。默认钩子只打到 stderr，而桌面会话里 stderr 进
+/// journal，常被别的程序刷屏限流吞掉，进程突然消失就查不到原因。默认钩子
+/// 照样运行，终端里看到的输出不变。
+fn log_panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<非文本 panic>");
+        let thread = std::thread::current();
+        tracing::error!(
+            target: "openuuyc",
+            thread = thread.name().unwrap_or("<unnamed>"),
+            location = %info
+                .location()
+                .map_or_else(|| "<unknown>".to_owned(), ToString::to_string),
+            message,
+            backtrace = %std::backtrace::Backtrace::force_capture(),
+            "thread panicked"
+        );
+        default_hook(info);
+    }));
+}
+
+fn harden_dll_search_path() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        };
+        unsafe {
+            let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+}
 fn main() -> Result<()> {
     harden_dll_search_path();
     openuuyc::application::bootstrap::initialize()?;
     let parsed = parse_cli();
 
-    if !parsed.as_ref().is_ok_and(|cli| {
-        matches!(
-            &cli.command,
-            Some(
-                Commands::PluginHost { .. }
-                    | Commands::Notification { .. }
-                    | Commands::PluginVideoHost
-                    | Commands::DisplayRecovery { .. }
-                    | Commands::ProbeEncoders { .. }
-                    | Commands::Component { .. }
-                    | Commands::ApplyServiceUpdate { .. }
-                    | Commands::Service
-                    | Commands::HostResident { .. }
-                    | Commands::InputAgent { .. }
-                    | Commands::CaptureAgent { .. }
-                    | Commands::TerminalDaemon { .. }
-                    | Commands::Mcp {
-                        print_skill: false,
-                        ..
-                    }
-            )
-        )
-    }) {
+    if !parsed
+        .as_ref()
+        .is_ok_and(|cli| cli.command.as_ref().is_some_and(internal_role))
+    {
         attach_parent_console();
     }
     let cli = parsed.unwrap_or_else(|error| error.exit());
@@ -287,8 +362,13 @@ fn main() -> Result<()> {
         transport: None,
     });
 
+    #[cfg(windows)]
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(&command, Commands::PrivacyRecovery) {
+        return openuuyc::application::privacy_recovery();
     }
     if let Commands::ProbeEncoders {
         adapter,
@@ -339,7 +419,19 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let _logging = if matches!(command, Commands::Uninstall { .. }) {
+    #[cfg(windows)]
+    let uninstalling = matches!(command, Commands::Uninstall { .. });
+    #[cfg(target_os = "linux")]
+    let uninstalling = {
+        let role = unattended_role(&command);
+        if let Some(role) = role {
+            role.begin();
+        }
+        role.is_some_and(|role| !role.logs())
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let uninstalling = false;
+    let _logging = if uninstalling {
         None
     } else {
         Some(logging::init(
@@ -353,7 +445,9 @@ fn main() -> Result<()> {
         build = option_env!("OPENUUYC_BUILD_CODE").unwrap_or(""),
         "application started"
     );
+    log_panics();
 
+    #[cfg(windows)]
     if let Commands::Update {
         silent,
         no_elevate,
@@ -398,6 +492,7 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    #[cfg(windows)]
     if let Commands::ApplyServiceUpdate {
         owner,
         stage,
@@ -425,6 +520,7 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    #[cfg(windows)]
     if let Commands::Component {
         component,
         operation,
@@ -460,11 +556,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let result = match command {
+        #[cfg(windows)]
         Commands::WolConfigure { interface, mac } => {
             openuuyc::application::configure_wol(interface, mac)
         }
+        #[cfg(windows)]
         Commands::Update { .. } => unreachable!(),
+        #[cfg(windows)]
         Commands::ApplyServiceUpdate { .. } => unreachable!(),
+        #[cfg(windows)]
         Commands::Uninstall {
             parent,
             elevated_worker,
@@ -485,19 +585,32 @@ fn main() -> Result<()> {
             }
             openuuyc::application::uninstall_application(parent, false, removal).map(|_| ())
         }
+        #[cfg(windows)]
         Commands::Component { .. } => unreachable!(),
+        #[cfg(windows)]
         Commands::Service => openuuyc::application::host_service(),
+        #[cfg(windows)]
         Commands::HostResident { parent } => openuuyc::application::host_resident(parent),
+        #[cfg(windows)]
         Commands::InputAgent { pipe, parent } => openuuyc::application::input_agent(&pipe, parent),
+        #[cfg(windows)]
         Commands::CaptureAgent { pipe, parent } => {
             openuuyc::application::capture_agent(&pipe, parent)
         }
+        #[cfg(windows)]
         Commands::TerminalDaemon { elevated } => openuuyc::application::terminal_daemon(elevated),
+        #[cfg(target_os = "linux")]
+        Commands::Service { .. } | Commands::GreeterGrant => {
+            openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
+        }
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
+        #[cfg(target_os = "linux")]
+        Commands::PrivacyRecovery => openuuyc::application::privacy_recovery(),
         Commands::ProbeEncoders { .. } => {
             unreachable!("encoder probe worker is handled before application startup")
         }
         Commands::PluginVideoHost => openuuyc::plugins::video::host(),
+        #[cfg(windows)]
         Commands::Notification { .. } => {
             unreachable!("notification activation is handled before application startup")
         }
@@ -588,6 +701,7 @@ fn main() -> Result<()> {
             codec,
             hardware_decode,
             transport,
+            force_takeover,
         } => {
             let mut options = media::preferences::load()?;
             options.audio_only = audio_only;
@@ -605,18 +719,57 @@ fn main() -> Result<()> {
             if let Some(transport) = transport {
                 options.transport = transport;
             }
-            openuuyc::build_io_runtime("openuuyc-connect")?
-                .block_on(connect_device(device, options, device_id))
+            openuuyc::build_io_runtime("openuuyc-connect")?.block_on(connect_device(
+                device,
+                options,
+                device_id,
+                force_takeover,
+            ))
         }
     };
-    if let Err(error) = &result {
-        tracing::error!(target: "openuuyc", error = %format_args!("{error:#}"), "application stopped with an error");
+    match &result {
+        Ok(()) => tracing::info!(target: "openuuyc", "application exited"),
+        Err(error) => {
+            tracing::error!(target: "openuuyc", error = %format_args!("{error:#}"), "application stopped with an error");
+        }
     }
     drop(_instance);
+    #[cfg(target_os = "linux")]
+    if result.is_ok() {
+        drop(_logging);
+        openuuyc::application::relaunch_after_resume()?;
+    }
+    #[cfg(windows)]
     if result.is_ok() && openuuyc::application::take_installed_handoff() {
         openuuyc::application::launch_installed([std::ffi::OsString::from("gui")])?;
     }
     result
+}
+
+/// Roles the executable starts itself in, which report to their parent
+/// rather than to a console of their own.
+fn internal_role(command: &Commands) -> bool {
+    match command {
+        Commands::PluginHost { .. }
+        | Commands::PluginVideoHost
+        | Commands::DisplayRecovery { .. }
+        | Commands::ProbeEncoders { .. }
+        | Commands::Mcp {
+            print_skill: false, ..
+        } => true,
+        #[cfg(target_os = "linux")]
+        Commands::Service { .. } | Commands::GreeterGrant | Commands::PrivacyRecovery => true,
+        #[cfg(windows)]
+        Commands::Notification { .. }
+        | Commands::Component { .. }
+        | Commands::ApplyServiceUpdate { .. }
+        | Commands::Service
+        | Commands::HostResident { .. }
+        | Commands::InputAgent { .. }
+        | Commands::CaptureAgent { .. }
+        | Commands::TerminalDaemon { .. } => true,
+        _ => false,
+    }
 }
 
 /// 协议注册把链接当作第一个参数交给程序，所以根上有一个位置参数。子命令名
@@ -660,23 +813,28 @@ fn parse_cli() -> std::result::Result<Cli, clap::Error> {
 }
 
 fn attach_parent_console() {
-    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-
     // Attach before printing clap output. Explorer has no parent console;
     // inherited STARTF_USESTDHANDLES pipes/files remain redirected on attach.
     // Never allocate a console just for launching the device center or viewer.
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+    // A Linux process is started from its terminal and keeps those streams.
 }
 
 async fn connect_device(
     device: Option<String>,
     options: media::ConnectionMediaOptions,
     device_id: Option<String>,
+    force_takeover: bool,
 ) -> Result<()> {
     controller::run_saved_viewer_window(
         device.unwrap_or_else(|| device_id.clone().expect("clap requires a target")),
         options,
         device_id,
+        force_takeover,
     )
     .await
 }

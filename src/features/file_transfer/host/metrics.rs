@@ -183,7 +183,8 @@ impl Settings {
             setting.keep_mute = controls.keep_mute;
             setting.mute_permanent = controls.mute_permanent;
             setting.auto_lock = controls.auto_lock;
-            setting.private_screen = controls.private_screen_type != 1 && controls.private_screen_type != 0;
+            setting.private_screen =
+                controls.private_screen_type != 1 && controls.private_screen_type != 0;
             setting.private_screen_type = if controls.private_screen_type == 0 {
                 1
             } else {

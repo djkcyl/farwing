@@ -1,0 +1,447 @@
+name: Release
+
+# Unified all-platform release workflow:
+# - Windows x86_64 single-file launcher (`OpenUUYC-v<ver>-windows-x86_64.exe`, signed when
+#   `OPENUUYC_RELEASE_KEY` secret is configured) + `.sha256`
+# - Debian / Ubuntu 22.04+ `.deb` packages (`amd64` and `arm64`) + `.sha256`
+# - Arch / portable Linux x86_64 archive (`OpenUUYC-<ver>-x86_64-linux.tar.zst` + `.sha256`)
+#   and standalone `OpenUUYC` binary
+#
+# Tag conventions:
+# - `v<Cargo version>` (e.g. `v1.0.2-beta.27`): builds and publishes ALL platforms to one release.
+# - `v<Cargo version>-linux.<n>` (e.g. `v1.0.2-beta.27-linux.2`): Linux-only hotfix rebuild
+#   (`--latest=false` so the repository's latest release stays the main cross-platform release).
+#
+# Existing GitHub Releases (e.g. pre-created by the maintainer with hand-written notes) only
+# receive uploaded assets (`gh release upload --clobber`) and their title/notes are NEVER overwritten.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish artifacts to a GitHub Release (off = dry-run artifacts only)"
+        type: boolean
+        default: false
+      tag:
+        description: "Release tag when publishing from a branch (e.g. v1.0.2-beta.27)"
+        type: string
+        default: ""
+      windows:
+        description: "Build Windows x86_64 launcher"
+        type: boolean
+        default: true
+      linux_deb:
+        description: "Build Linux .deb packages (amd64 + arm64)"
+        type: boolean
+        default: true
+      linux_arch:
+        description: "Build Linux x86_64 archive and binary (Arch)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_linux_only: ${{ steps.meta.outputs.is_linux_only }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      deb_revision: ${{ steps.meta.outputs.deb_revision }}
+      build_ts: ${{ steps.meta.outputs.build_ts }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      build_windows: ${{ steps.meta.outputs.build_windows }}
+      build_linux_deb: ${{ steps.meta.outputs.build_linux_deb }}
+      build_linux_arch: ${{ steps.meta.outputs.build_linux_arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: Cargo.toml
+
+      - name: Resolve version, tag, and target platforms
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_WINDOWS: ${{ inputs.windows }}
+          INPUT_LINUX_DEB: ${{ inputs.linux_deb }}
+          INPUT_LINUX_ARCH: ${{ inputs.linux_arch }}
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ -z "$cargo_version" ]; then
+            echo "::error::Failed to read package.version from Cargo.toml"
+            exit 1
+          fi
+
+          build_ts=$(date -u +%s)
+          is_tag=false
+          should_publish=false
+          tag_name=""
+
+          if [[ "$REF" == refs/tags/v* ]]; then
+            is_tag=true
+            should_publish=true
+            tag_name="$REF_NAME"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_PUBLISH" == "true" ]]; then
+            if [ -z "$INPUT_TAG" ]; then
+              echo "::error::publish=true requires a non-empty tag input (e.g. v${cargo_version})"
+              exit 1
+            fi
+            is_tag=true
+            should_publish=true
+            tag_name="$INPUT_TAG"
+          fi
+
+          is_linux_only=false
+          deb_revision=0
+          version="$cargo_version"
+
+          if [ "$is_tag" = "true" ]; then
+            if [[ "$tag_name" == "v${cargo_version}" ]]; then
+              version="$cargo_version"
+              deb_revision=1
+            elif [[ "$tag_name" =~ ^v(.+)-linux\.([1-9][0-9]*)$ && "${BASH_REMATCH[1]}" == "$cargo_version" ]]; then
+              is_linux_only=true
+              version="${tag_name#v}"
+              deb_revision="1.linux${BASH_REMATCH[2]}"
+            else
+              echo "::error::Tag '${tag_name}' does not match Cargo.toml version '${cargo_version}' (expected 'v${cargo_version}' or 'v${cargo_version}-linux.<n>')"
+              exit 1
+            fi
+          fi
+
+          prerelease=false
+          if [[ "$cargo_version" == *"-alpha"* || "$cargo_version" == *"-beta"* || "$cargo_version" == *"-rc"* ]]; then
+            prerelease=true
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            build_windows="$INPUT_WINDOWS"
+            build_linux_deb="$INPUT_LINUX_DEB"
+            build_linux_arch="$INPUT_LINUX_ARCH"
+          else
+            build_windows=true
+            build_linux_deb=true
+            build_linux_arch=true
+          fi
+
+          if [ "$is_linux_only" = "true" ]; then
+            build_windows=false
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag_name=$tag_name"
+            echo "is_tag=$is_tag"
+            echo "is_linux_only=$is_linux_only"
+            echo "prerelease=$prerelease"
+            echo "deb_revision=$deb_revision"
+            echo "build_ts=$build_ts"
+            echo "should_publish=$should_publish"
+            echo "build_windows=$build_windows"
+            echo "build_linux_deb=$build_linux_deb"
+            echo "build_linux_arch=$build_linux_arch"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Cargo version: $cargo_version | Release version: $version | Tag: ${tag_name:-<dry-run>}"
+          echo "Build TS: $build_ts | Deb revision: $deb_revision | Prerelease: $prerelease | Linux-only: $is_linux_only"
+          echo "Targets -> windows=$build_windows linux_deb=$build_linux_deb linux_arch=$build_linux_arch publish=$should_publish"
+
+  windows-x86_64:
+    name: Windows x86_64
+    needs: prepare
+    if: needs.prepare.outputs.build_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x86_64
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --lib --locked
+
+      - name: Build and verify Windows single-file launcher
+        shell: pwsh
+        env:
+          OPENUUYC_BUILD_TS: ${{ needs.prepare.outputs.build_ts }}
+          SIGNING_KEY_CONTENT: ${{ secrets.OPENUUYC_RELEASE_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          nasm -v
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_KEY_CONTENT)) {
+            $keyPath = Join-Path $env:RUNNER_TEMP 'openuuyc-release-signing.key'
+            [System.IO.File]::WriteAllText($keyPath, $env:SIGNING_KEY_CONTENT, [System.Text.UTF8Encoding]::new($false))
+            $env:OPENUUYC_RELEASE_KEY = $keyPath
+            cargo dist --require-signature
+          } else {
+            Write-Host 'OPENUUYC_RELEASE_KEY secret is not configured; building unsigned Windows package.'
+            cargo dist
+          }
+
+      - name: Remove temporary signing key
+        if: always()
+        shell: pwsh
+        run: |
+          $keyPath = Join-Path $env:RUNNER_TEMP 'openuuyc-release-signing.key'
+          if (Test-Path $keyPath) {
+            Remove-Item -Force $keyPath
+          }
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exes = Get-ChildItem -Path 'target/dist' -Filter 'OpenUUYC-v*-windows-*.exe'
+          if ($exes.Count -ne 1) {
+            throw "Expected exactly one Windows dist executable, found $($exes.Count)"
+          }
+          $exe = $exes[0]
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $exe.FullName).Hash.ToLowerInvariant()
+          "$hash  $($exe.Name)`n" | Set-Content -NoNewline -Encoding Ascii -Path "$($exe.FullName).sha256"
+          Get-ChildItem -Path 'target/dist' -File | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openuuyc-windows-x86_64
+          path: |
+            target/dist/OpenUUYC-v*-windows-*.exe
+            target/dist/OpenUUYC-v*-windows-*.exe.sha256
+          if-no-files-found: error
+
+  linux-deb:
+    name: Linux deb (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.build_linux_deb == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang nasm pkg-config dpkg-dev libva-dev \
+            libasound2-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev \
+            libxcursor-dev libgl1-mesa-dev libvulkan-dev libudev-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-deb-${{ matrix.arch }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+
+      - name: Build OpenUUYC and virtual display helper
+        env:
+          OPENUUYC_BUILD_TS: ${{ needs.prepare.outputs.build_ts }}
+          OPENUUYC_RELEASE_TAG: ${{ needs.prepare.outputs.is_tag == 'true' && needs.prepare.outputs.tag_name || '' }}
+        run: |
+          cargo build --release --locked --bin OpenUUYC
+          (cd crates/vkms && CARGO_TARGET_DIR=../../target cargo build --release --locked)
+
+      - name: Test virtual display helper and probes
+        run: |
+          (cd crates/vkms && cargo fmt --check && CARGO_TARGET_DIR=../../target cargo test --locked)
+          cargo check --locked --bins \
+            --manifest-path devtools/probes/gpu-conversion/Cargo.toml \
+            --target-dir target/probes
+          gcc -fsyntax-only -Wall devtools/probes/vaapi_export_probe.c
+          gcc -fsyntax-only -Wall devtools/probes/vulkan_dmabuf_probe.c
+
+      - name: Package .deb and checksum
+        env:
+          DEB_REVISION: ${{ needs.prepare.outputs.deb_revision }}
+        run: |
+          set -euo pipefail
+          cargo deb --no-build --deb-revision "$DEB_REVISION"
+          (
+            cd target/debian
+            for deb in *.deb; do
+              sha256sum "$deb" > "${deb}.sha256"
+            done
+          )
+
+      - name: Verify package installation
+        run: |
+          sudo apt-get install -y ./target/debian/*.deb
+          OpenUUYC --version
+          dpkg-deb --info target/debian/*.deb
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openuuyc-deb-${{ matrix.arch }}
+          path: |
+            target/debian/*.deb
+            target/debian/*.deb.sha256
+          if-no-files-found: error
+
+  linux-arch:
+    name: Linux Arch / portable (x86_64)
+    needs: prepare
+    if: needs.prepare.outputs.build_linux_arch == 'true'
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Sy --noconfirm --needed archlinux-keyring
+          pacman -Su --noconfirm --needed
+          pacman -S --noconfirm --needed \
+            base-devel git pkg-config cmake clang nasm rust \
+            libva libx11 libxcb libxrandr libxi libxcursor libxfixes \
+            libxkbcommon libxkbcommon-x11 wayland libglvnd vulkan-icd-loader \
+            dbus alsa-lib openssl fuse3
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-arch-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-arch-
+
+      - name: Build OpenUUYC and virtual display helper
+        env:
+          OPENUUYC_BUILD_TS: ${{ needs.prepare.outputs.build_ts }}
+          OPENUUYC_RELEASE_TAG: ${{ needs.prepare.outputs.is_tag == 'true' && needs.prepare.outputs.tag_name || '' }}
+        run: |
+          cargo build --release --locked --bin OpenUUYC
+          (cd crates/vkms && CARGO_TARGET_DIR=../../target cargo build --release --locked)
+
+      - name: Strip and verify binary
+        run: |
+          strip target/release/OpenUUYC target/release/openuuyc-vkms
+          ./target/release/OpenUUYC --version
+
+      - name: Assemble release archive and checksum
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="OpenUUYC-${VERSION}-x86_64-linux"
+          mkdir -p "$stage"
+          install -Dm755 target/release/OpenUUYC "$stage/OpenUUYC"
+          install -Dm755 target/release/openuuyc-vkms "$stage/openuuyc-vkms"
+          install -Dm755 install-omarchy.sh "$stage/install-omarchy.sh"
+          for file in packaging/linux/openuuyc.desktop \
+            packaging/linux/60-openuuyc-uinput.rules \
+            packaging/linux/app-openuuyc.service \
+            packaging/linux/openuuyc.service \
+            packaging/linux/openuuyc-vkms.socket \
+            packaging/linux/openuuyc-vkms.service \
+            packaging/linux/openuuyc-host.service \
+            packaging/linux/openuuyc-sysusers.conf \
+            packaging/linux/openuuyc-greeter.desktop \
+            packaging/omarchy/omarchy-menu.jsonc assets/icon-256.png \
+            LICENSE THIRD_PARTY_NOTICES; do
+            install -Dm644 "$file" "$stage/$file"
+          done
+          cp -r assets/licenses "$stage/assets/licenses"
+          tar -I 'zstd -19 -T0' -cf "${stage}.tar.zst" "$stage"
+          sha256sum "${stage}.tar.zst" > "${stage}.tar.zst.sha256"
+          install -Dm755 target/release/OpenUUYC OpenUUYC
+          ls -lh "${stage}.tar.zst" "${stage}.tar.zst.sha256" OpenUUYC
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openuuyc-arch
+          path: |
+            OpenUUYC-*-x86_64-linux.tar.zst
+            OpenUUYC-*-x86_64-linux.tar.zst.sha256
+            OpenUUYC
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, windows-x86_64, linux-deb, linux-arch]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.should_publish == 'true' &&
+      (needs.windows-x86_64.result == 'success' || needs.windows-x86_64.result == 'skipped') &&
+      (needs.linux-deb.result == 'success' || needs.linux-deb.result == 'skipped') &&
+      (needs.linux-arch.result == 'success' || needs.linux-arch.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish-${{ needs.prepare.outputs.tag_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: openuuyc-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload assets to GitHub Release (preserving existing notes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag_name }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          IS_LINUX_ONLY: ${{ needs.prepare.outputs.is_linux_only }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No release artifacts found to publish"
+            exit 1
+          fi
+          ls -lh "${files[@]}"
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets without modifying title or notes."
+            gh release upload "$TAG" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            args=(--target "${GITHUB_SHA}" --title "OpenUUYC ${TAG}" --generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            if [ "$IS_LINUX_ONLY" = "true" ]; then
+              args+=(--latest=false)
+            fi
+            gh release create "$TAG" "${files[@]}" -R "$GITHUB_REPOSITORY" "${args[@]}"
+          fi

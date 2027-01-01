@@ -431,9 +431,7 @@ fn take_default<T: serde::de::DeserializeOwned + Default>(
     key: &str,
 ) -> std::result::Result<T, String> {
     match map.remove(key) {
-        Some(val) => {
-            serde_json::from_value(val).map_err(|e| format!("invalid field `{key}`: {e}"))
-        }
+        Some(val) => serde_json::from_value(val).map_err(|e| format!("invalid field `{key}`: {e}")),
         None => Ok(T::default()),
     }
 }
@@ -736,20 +734,21 @@ impl Reassembler {
 
         let chunk = decode_chunk(data)?;
         if chunk.total_chunks == 1 {
-            let env: WireEnvelope = serde_json::from_slice(chunk.payload)
-                .context("解析 OUMCP01 消息失败")?;
+            let env: WireEnvelope =
+                serde_json::from_slice(chunk.payload).context("解析 OUMCP01 消息失败")?;
             return Ok(Some((chunk.req_id, env)));
         }
 
-        let entry = self.inflight.entry(chunk.req_id).or_insert_with(|| {
-            PartialMessage {
+        let entry = self
+            .inflight
+            .entry(chunk.req_id)
+            .or_insert_with(|| PartialMessage {
                 total: chunk.total_chunks,
                 received: 0,
                 chunks: vec![None; chunk.total_chunks as usize],
                 bytes: 0,
                 created: now,
-            }
-        });
+            });
         if entry.total != chunk.total_chunks {
             self.inflight.remove(&chunk.req_id);
             bail!("OUMCP01 分片总数不一致");

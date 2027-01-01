@@ -103,7 +103,7 @@ impl Task {
         } else {
             None
         };
-        let activity = crate::platform::windows::host_service::activity::Work::new();
+        let activity = crate::platform::host_service::activity::Work::new();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let worker_progress = progress.clone();
         let snapshot = super::logging::snapshot().context("日志系统尚未初始化")?;
@@ -139,9 +139,21 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Acquire), "已取消导出");
     Ok(())
 }
+/// Not a link: a reparse point on Windows; `symlink_metadata` already
+/// reports a symbolic link as such elsewhere.
+fn plain(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !m.file_type().is_symlink()
+    }
+}
 fn regular(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && plain(&m))
 }
 struct CompressedEntry {
     name: Vec<u8>,
@@ -162,7 +174,8 @@ fn compressed_entry(name: &str, data: &[u8]) -> Result<CompressedEntry> {
     let mut crc = flate2::Crc::new();
     crc.update(data);
     let crc32 = crc.sum();
-    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(data)?;
     let compressed = encoder.finish()?;
     ensure!(
@@ -182,9 +195,8 @@ fn dos_datetime_utc() -> (u16, u16) {
     let now = chrono::Utc::now();
     let year = (now.year().clamp(1980, 2107) - 1980) as u16;
     let date = (year << 9) | ((now.month() as u16) << 5) | (now.day() as u16);
-    let time = ((now.hour() as u16) << 11)
-        | ((now.minute() as u16) << 5)
-        | ((now.second() as u16) / 2);
+    let time =
+        ((now.hour() as u16) << 11) | ((now.minute() as u16) << 5) | ((now.second() as u16) / 2);
     (time, date)
 }
 
@@ -268,7 +280,8 @@ impl<W: Write> Archive<W> {
     }
 
     fn finish(mut self) -> Result<W> {
-        let central_offset = u32::try_from(self.written).context("诊断包目录偏移超过 ZIP32 限制")?;
+        let central_offset =
+            u32::try_from(self.written).context("诊断包目录偏移超过 ZIP32 限制")?;
         let central_size =
             u32::try_from(self.central_bytes).context("诊断包目录大小超过 ZIP32 限制")?;
         let count = u16::try_from(self.records.len()).context("诊断条目数量超过 ZIP32 限制")?;
@@ -310,14 +323,14 @@ fn export(
     cancelled(cancel)?;
     super::logging::sync_written();
     let mut roots = vec![snapshot.directory.clone()];
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let path = PathBuf::from(local).join("OpenUUYC/logs");
+    if let Some(local) = crate::platform::paths::local_app_data() {
+        let path = local.join("OpenUUYC/logs");
         if path != snapshot.directory {
             roots.push(path);
         }
     }
-    if crate::platform::windows::host_service::vault::applies().unwrap_or(false) {
-        if let Ok(root) = crate::platform::windows::host_service::vault::root() {
+    if crate::platform::host_service::vault::applies().unwrap_or(false) {
+        if let Ok(root) = crate::platform::host_service::vault::root() {
             roots.push(root.join("logs"));
         }
     }
@@ -327,10 +340,7 @@ fn export(
     let mut candidates = Vec::new();
     for root in roots {
         cancelled(cancel)?;
-        use std::os::windows::fs::MetadataExt;
-        if !fs::symlink_metadata(&root)
-            .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
-        {
+        if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir() && plain(&m)) {
             continue;
         }
         let entries = match fs::read_dir(root) {
@@ -353,15 +363,18 @@ fn export(
             // Directory enumeration can retain a stale (even zero) length while
             // the logger keeps its write handle open. Capture length and identity
             // from a shared read handle, and keep it through rotation/deletion.
-            use std::os::windows::fs::OpenOptionsExt;
-            match OpenOptions::new()
-                .read(true)
-                .share_mode(1 | 2 | 4)
-                .custom_flags(0x00200000)
-                .open(&path)
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
             {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(1 | 2 | 4).custom_flags(0x00200000);
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+            match options.open(&path) {
                 Ok(file) => match file.metadata() {
-                    Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => {
+                    Ok(m) if m.is_file() && plain(&m) => {
                         let stamp = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                         candidates.push((stamp, path, m.len(), file));
                     }
@@ -375,7 +388,7 @@ fn export(
     candidates.dedup_by(|a, b| a.1 == b.1);
     progress.lock().unwrap_or_else(|e| e.into_inner()).stage = "正在读取硬件摘要".into();
     // Hardware collection is read-only and does not enumerate windows or capture content.
-    if let Ok(h) = crate::platform::windows::device_profile::Hardware::read() {
+    if let Ok(h) = crate::platform::device_profile::Hardware::read() {
         input.private_values.push(h.name);
         input.summary["hardware"] =
             json!({"os":h.os,"cpu":h.cpu,"base_board":h.base_board,"memory_mib":h.memory});
@@ -383,30 +396,33 @@ fn export(
         warnings.push("硬件摘要读取失败".into());
     }
     cancelled(cancel)?;
-    use crate::platform::windows::components::{self, Kind};
-    let mut components = serde_json::Map::new();
-    for (label, kind) in [
-        ("service", Kind::HostService),
-        ("input", Kind::InputDriver),
-        ("display", Kind::DisplayDriver),
-        ("audio", Kind::AudioDriver),
-        ("virtual_camera", Kind::VirtualCamera),
-    ] {
-        cancelled(cancel)?;
-        *progress.lock().unwrap_or_else(|e| e.into_inner()) = Progress {
-            stage: "正在检查组件状态".into(),
-            completed: components.len() as u64,
-            total: 5,
-        };
-        components.insert(
-            label.into(),
-            match components::status(kind) {
-                Ok(s) => json!({"installed":s.installed,"ready":s.ready,"status":s.label}),
-                Err(_) => json!({"status":"unavailable"}),
-            },
-        );
+    #[cfg(windows)]
+    {
+        use crate::platform::windows::components::{self, Kind};
+        let mut components = serde_json::Map::new();
+        for (label, kind) in [
+            ("service", Kind::HostService),
+            ("input", Kind::InputDriver),
+            ("display", Kind::DisplayDriver),
+            ("audio", Kind::AudioDriver),
+            ("virtual_camera", Kind::VirtualCamera),
+        ] {
+            cancelled(cancel)?;
+            *progress.lock().unwrap_or_else(|e| e.into_inner()) = Progress {
+                stage: "正在检查组件状态".into(),
+                completed: components.len() as u64,
+                total: 5,
+            };
+            components.insert(
+                label.into(),
+                match components::status(kind) {
+                    Ok(s) => json!({"installed":s.installed,"ready":s.ready,"status":s.label}),
+                    Err(_) => json!({"status":"unavailable"}),
+                },
+            );
+        }
+        input.summary["components"] = components.into();
     }
-    input.summary["components"] = components.into();
     use crate::protocol::official_version;
     input.summary["application"] = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -416,7 +432,7 @@ fn export(
         "official_reference": {"client": official_version::REFERENCE_CLIENT, "streamer": official_version::REFERENCE_SDK},
         "advertised_protocol": {"client": official_version::CLIENT, "streamer": official_version::SDK}
     });
-    for key in ["USERNAME", "USERPROFILE"] {
+    for key in ["USERNAME", "USERPROFILE", "USER", "HOME"] {
         if let Ok(value) = std::env::var(key) {
             input.private_values.push(value);
         }
@@ -590,7 +606,10 @@ mod tests {
         let mut archive = Archive::new(Vec::<u8>::new(), 4096);
         archive.required("summary.json", br#"{"ok":true}"#).unwrap();
         archive
-            .required("logs/0001/00000000000000000000.log", "你好 OpenUUYC\n".as_bytes())
+            .required(
+                "logs/0001/00000000000000000000.log",
+                "你好 OpenUUYC\n".as_bytes(),
+            )
             .unwrap();
         let big = compressed_entry("too_big.bin", &vec![0x5Au8; 4096]).unwrap();
         assert!(archive.append(big, 4096).unwrap() == false);
@@ -605,7 +624,10 @@ mod tests {
         let mut pos = 0usize;
         let expected = [
             ("summary.json", br#"{"ok":true}"#.as_slice()),
-            ("logs/0001/00000000000000000000.log", "你好 OpenUUYC\n".as_bytes()),
+            (
+                "logs/0001/00000000000000000000.log",
+                "你好 OpenUUYC\n".as_bytes(),
+            ),
         ];
         for (exp_name, exp_data) in expected {
             assert_eq!(&bytes[pos..pos + 4], b"PK\x03\x04");
@@ -617,9 +639,8 @@ mod tests {
             let name = std::str::from_utf8(&bytes[pos + 30..pos + 30 + nlen]).unwrap();
             assert_eq!(method, 8);
             assert_eq!(name, exp_name);
-            let mut dec = flate2::read::DeflateDecoder::new(
-                &bytes[pos + 30 + nlen..pos + 30 + nlen + clen],
-            );
+            let mut dec =
+                flate2::read::DeflateDecoder::new(&bytes[pos + 30 + nlen..pos + 30 + nlen + clen]);
             let mut out = Vec::new();
             dec.read_to_end(&mut out).unwrap();
             assert_eq!(out.len(), ulen);

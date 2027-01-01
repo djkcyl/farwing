@@ -27,8 +27,8 @@ use windows::Win32::Security::Authorization::{
     SetNamedSecurityInfoW,
 };
 use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR,
 };
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
@@ -268,8 +268,12 @@ pub(crate) fn status() -> Result<Status> {
 pub(crate) fn is_runtime_ready(backend: VcamBackend) -> bool {
     let dir = install_dir();
     let reg_x64 = match backend {
-        VcamBackend::MediaFoundation => registered_dll_exists(proto::MF_SOURCE_CLSID_STR, KEY_WOW64_64KEY),
-        VcamBackend::DirectShow => registered_dll_exists(proto::DSHOW_FILTER_CLSID_STR, KEY_WOW64_64KEY),
+        VcamBackend::MediaFoundation => {
+            registered_dll_exists(proto::MF_SOURCE_CLSID_STR, KEY_WOW64_64KEY)
+        }
+        VcamBackend::DirectShow => {
+            registered_dll_exists(proto::DSHOW_FILTER_CLSID_STR, KEY_WOW64_64KEY)
+        }
     };
     let Some(x64_path) = reg_x64 else {
         return false;
@@ -278,7 +282,8 @@ pub(crate) fn is_runtime_ready(backend: VcamBackend) -> bool {
         return false;
     }
     if backend == VcamBackend::DirectShow {
-        let Some(x86_path) = registered_dll_exists(proto::DSHOW_FILTER_CLSID_STR, KEY_WOW64_32KEY) else {
+        let Some(x86_path) = registered_dll_exists(proto::DSHOW_FILTER_CLSID_STR, KEY_WOW64_32KEY)
+        else {
             return false;
         };
         if !x86_path.starts_with(&dir) {
@@ -383,7 +388,13 @@ pub(crate) fn uninstall() -> Result<bool> {
 
 fn schedule_delete_on_reboot(path: &Path) {
     let wide = to_wide(&path.to_string_lossy());
-    let _ = unsafe { MoveFileExW(PCWSTR(wide.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+    let _ = unsafe {
+        MoveFileExW(
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    };
 }
 
 fn cleanup_old_vcam_dlls(dir: &Path, keep: Option<(&Path, &Path)>) {
@@ -455,9 +466,8 @@ fn apply_vcam_acl(path: &Path) -> Result<()> {
     let mut dacl_present = BOOL(0);
     let mut dacl_defaulted = BOOL(0);
     let mut dacl: *mut ACL = core::ptr::null_mut();
-    let dacl_ok = unsafe {
-        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-    };
+    let dacl_ok =
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
     let path_w = to_wide(&path.to_string_lossy());
     let set_res = if dacl_ok.is_ok() && dacl_present.as_bool() && !dacl.is_null() {
         unsafe {
@@ -619,7 +629,15 @@ fn write_dll_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let retired = path.with_extension(format!("retired-{}.dll", std::process::id()));
         let src_w = to_wide(&path.to_string_lossy());
         let dst_w = to_wide(&retired.to_string_lossy());
-        if unsafe { MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), MOVEFILE_REPLACE_EXISTING) }.is_ok() {
+        if unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        }
+        .is_ok()
+        {
             if std::fs::remove_file(&retired).is_err() {
                 schedule_delete_on_reboot(&retired);
             }
@@ -823,8 +841,16 @@ fn read_reg_string(root: HKEY, subkey: &str, value: &str, wow64: REG_SAM_FLAGS) 
     let subkey_w = to_wide(subkey);
     let value_w = to_wide(value);
     let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), Some(0), KEY_READ | wow64, &mut hkey) }
-        .is_err()
+    if unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ | wow64,
+            &mut hkey,
+        )
+    }
+    .is_err()
     {
         return None;
     }
@@ -897,9 +923,8 @@ fn write_reg_string(
     }
     .ok()
     .with_context(|| format!("创建注册表项失败：{subkey}"))?;
-    let bytes = unsafe {
-        core::slice::from_raw_parts(data_w.as_ptr().cast::<u8>(), data_w.len() * 2)
-    };
+    let bytes =
+        unsafe { core::slice::from_raw_parts(data_w.as_ptr().cast::<u8>(), data_w.len() * 2) };
     let res = unsafe {
         RegSetValueExW(
             hkey,

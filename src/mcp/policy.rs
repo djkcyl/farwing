@@ -319,7 +319,12 @@ pub fn sanitize_args(value: &Value) -> Value {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
-                if SENSITIVE_KEYS.iter().any(|s| lower == *s || lower.contains("password") || lower.contains("token") || lower.contains("secret")) {
+                if SENSITIVE_KEYS.iter().any(|s| {
+                    lower == *s
+                        || lower.contains("password")
+                        || lower.contains("token")
+                        || lower.contains("secret")
+                }) {
                     let meta = match v {
                         Value::String(s) => format!("[REDACTED len={}]", s.len()),
                         _ => "[REDACTED]".to_owned(),

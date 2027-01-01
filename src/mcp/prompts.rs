@@ -168,7 +168,9 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<(String, Vec<PromptMessage
             let connect_hint = if target.trim_start().starts_with("uuremote://") {
                 format!("`assist_connect(invite_url=\"{target}\", show_gui=true)`")
             } else {
-                format!("`assist_connect(connect_id=\"{target}\", show_gui=true)`（如对方提供了验证码则附带 `connect_code`）")
+                format!(
+                    "`assist_connect(connect_id=\"{target}\", show_gui=true)`（如对方提供了验证码则附带 `connect_code`）"
+                )
             };
             let text = format!(
                 "请使用 OpenUUYC MCP 远程协助功能协助对方排查并解决以下问题：{problem}\n\n\

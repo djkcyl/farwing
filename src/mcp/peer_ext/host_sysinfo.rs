@@ -8,8 +8,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-    TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::AF_INET;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
@@ -255,8 +254,7 @@ fn read_listening_tcp_ports(pid_to_name: &HashMap<u32, String>) -> Vec<Value> {
         return Vec::new();
     }
     let table = unsafe { &*(words.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-    let max_fit = (words.len() * 4)
-        .saturating_sub(std::mem::size_of::<u32>())
+    let max_fit = (words.len() * 4).saturating_sub(std::mem::size_of::<u32>())
         / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
     let count = (table.dwNumEntries as usize).min(max_fit).min(256);
     let rows = unsafe {

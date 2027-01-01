@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-
 async fn ensure_terminal_ready(
     ctx: &ToolContext<'_>,
     sess: &Arc<McpDeviceSession>,
@@ -147,7 +146,9 @@ pub async fn dispatch(
     match name {
         "terminal_status" => {
             let device_id = req_str(args, "device_id")?;
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             let _ = handle.send(Command::RefreshSessions);
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -157,7 +158,9 @@ pub async fn dispatch(
         "terminal_unlock" => {
             let device_id = req_str(args, "device_id")?;
             let password = req_str(args, "password")?.to_owned();
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             handle.send(Command::Unlock(password))?;
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -192,7 +195,9 @@ pub async fn dispatch(
             let cols = opt_u64(args, "cols").unwrap_or(120).clamp(20, 500) as u16;
             let rows = opt_u64(args, "rows").unwrap_or(36).clamp(5, 200) as u16;
 
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             let snap_before = handle.snapshot();
             ensure!(
@@ -217,7 +222,11 @@ pub async fn dispatch(
                     _ = tokio::time::sleep(Duration::from_millis(80)) => {}
                 }
                 let snap = handle.snapshot();
-                if let Some(tab) = snap.tabs.iter().find(|t| !existing_ids.contains(&t.session_id)) {
+                if let Some(tab) = snap
+                    .tabs
+                    .iter()
+                    .find(|t| !existing_ids.contains(&t.session_id))
+                {
                     break tab.clone();
                 }
                 if let Some(err) = snap.error
@@ -240,11 +249,13 @@ pub async fn dispatch(
         }
         "terminal_attach" => {
             let device_id = req_str(args, "device_id")?;
-            let session_id = opt_u64(args, "session_id")
-                .ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
+            let session_id =
+                opt_u64(args, "session_id").ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
             let cols = opt_u64(args, "cols").unwrap_or(120).clamp(20, 500) as u16;
             let rows = opt_u64(args, "rows").unwrap_or(36).clamp(5, 200) as u16;
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             handle.send(Command::Attach {
                 session_id,
@@ -270,11 +281,13 @@ pub async fn dispatch(
         }
         "terminal_write" => {
             let device_id = req_str(args, "device_id")?;
-            let session_id = opt_u64(args, "session_id")
-                .ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
+            let session_id =
+                opt_u64(args, "session_id").ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
             let data = req_str(args, "data")?;
             let wait_ms = opt_u64(args, "wait_ms").unwrap_or(250).min(30_000);
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             handle.send(Command::Stdin {
                 session_id,
@@ -295,17 +308,21 @@ pub async fn dispatch(
         }
         "terminal_read" => {
             let device_id = req_str(args, "device_id")?;
-            let session_id = opt_u64(args, "session_id")
-                .ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
+            let session_id =
+                opt_u64(args, "session_id").ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
             let include_history = opt_bool(args, "include_history").unwrap_or(false);
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             let snap = handle.snapshot();
             let tab = snap
                 .tabs
                 .iter()
                 .find(|t| t.session_id == session_id)
-                .ok_or_else(|| anyhow!("终端标签页 {session_id} 未打开，请先 terminal_open 或 terminal_attach"))?;
+                .ok_or_else(|| {
+                    anyhow!("终端标签页 {session_id} 未打开，请先 terminal_open 或 terminal_attach")
+                })?;
             let rt = tab.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let frame = rt.emulator.render();
             let text = if include_history {
@@ -324,9 +341,11 @@ pub async fn dispatch(
         }
         "terminal_signal" => {
             let device_id = req_str(args, "device_id")?;
-            let session_id = opt_u64(args, "session_id")
-                .ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let session_id =
+                opt_u64(args, "session_id").ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             if let Some(sig) = opt_str(args, "signal") {
                 handle.send(Command::Signal {
@@ -348,9 +367,11 @@ pub async fn dispatch(
         }
         "terminal_kill" => {
             let device_id = req_str(args, "device_id")?;
-            let session_id = opt_u64(args, "session_id")
-                .ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
-            let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false).await?;
+            let session_id =
+                opt_u64(args, "session_id").ok_or_else(|| anyhow!("缺少 session_id"))? as u32;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             handle.send(Command::KillSession(session_id))?;
             Ok(Some(CallToolResult::json(json!({
@@ -443,7 +464,9 @@ pub async fn dispatch(
             }
 
             let command = command_opt.ok_or_else(|| {
-                anyhow!("直启 `program` + `args` 需要双端 OpenUUYC（OUMCP01）；请改用 `command` 参数")
+                anyhow!(
+                    "直启 `program` + `args` 需要双端 OpenUUYC（OUMCP01）；请改用 `command` 参数"
+                )
             })?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             let snap_before = handle.snapshot();
@@ -455,7 +478,10 @@ pub async fn dispatch(
             // Spawn an isolated short-lived PTY tab with wide columns to avoid artificial wrapping.
             let existing_ids: std::collections::HashSet<u32> =
                 snap_before.tabs.iter().map(|t| t.session_id).collect();
-            let exec_tag = format!("mcp-exec-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let exec_tag = format!(
+                "mcp-exec-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
             handle.send(Command::OpenNew {
                 shell: shell.clone(),
                 name: exec_tag.clone(),
@@ -471,7 +497,11 @@ pub async fn dispatch(
                     _ = tokio::time::sleep(Duration::from_millis(60)) => {}
                 }
                 let snap = handle.snapshot();
-                if let Some(t) = snap.tabs.iter().find(|t| !existing_ids.contains(&t.session_id)) {
+                if let Some(t) = snap
+                    .tabs
+                    .iter()
+                    .find(|t| !existing_ids.contains(&t.session_id))
+                {
                     break t.clone();
                 }
                 if Instant::now() >= open_deadline {
@@ -487,13 +517,7 @@ pub async fn dispatch(
 
             let flavor = classify_shell(sess.platform, &tab.shell);
 
-            let wrapped = build_wrapped_command(
-                command,
-                cwd,
-                &start_marker,
-                &end_marker,
-                flavor,
-            );
+            let wrapped = build_wrapped_command(command, cwd, &start_marker, &end_marker, flavor);
 
             handle.send(Command::Stdin {
                 session_id: tab.session_id,
@@ -589,9 +613,7 @@ fn build_wrapped_command(
             )
         }
         ShellFlavor::Cmd => {
-            let cd_part = cwd
-                .map(|d| format!("cd /d \"{d}\" & "))
-                .unwrap_or_default();
+            let cd_part = cwd.map(|d| format!("cd /d \"{d}\" & ")).unwrap_or_default();
             format!(
                 "echo {start_marker} & {cd_part}({cmd_trimmed}) & call echo {end_marker}:%ERRORLEVEL%\r\n"
             )

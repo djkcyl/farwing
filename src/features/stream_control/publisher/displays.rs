@@ -30,7 +30,10 @@ impl DeferredCaptureSetting {
             negotiated,
         )?;
         if errors.iter().any(|e| matches!(e.error_code, -1 | -2)) {
-            tracing::debug!(?errors, "deferred capture setting rejected after video preparation");
+            tracing::debug!(
+                ?errors,
+                "deferred capture setting rejected after video preparation"
+            );
             return Ok(false);
         }
         *config = next;
@@ -473,8 +476,9 @@ pub(crate) async fn receive_session(
                                 header: request.request_header.clone(),
                                 message: message.clone(),
                             });
-                        } else if let Some(screen) =
-                            session.handshake_source().or_else(|| session.primary_screen())
+                        } else if let Some(screen) = session
+                            .handshake_source()
+                            .or_else(|| session.primary_screen())
                         {
                             let mut next = session.update_media_intent();
                             next.entitlement_quality_limit = session.entitlement_quality_limit();
@@ -531,11 +535,13 @@ pub(crate) async fn receive_session(
                     if errors.iter().all(|e| {
                         matches!(e.error_code, 0 | -3 | -6)
                             || (e.error_code == -5
-                                && serde_json::from_slice::<serde_json::Value>(e.error_detail.as_bytes())
-                                    .ok()
-                                    .is_some_and(|v| {
-                                        v.get("error_code").and_then(|c| c.as_i64()) == Some(0)
-                                    }))
+                                && serde_json::from_slice::<serde_json::Value>(
+                                    e.error_detail.as_bytes(),
+                                )
+                                .ok()
+                                .is_some_and(|v| {
+                                    v.get("error_code").and_then(|c| c.as_i64()) == Some(0)
+                                }))
                     }) {
                         // S456550/5419C0 update the connection's capture defaults
                         // even for a single-screen request. Existing other tracks

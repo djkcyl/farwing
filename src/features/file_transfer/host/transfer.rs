@@ -592,7 +592,8 @@ async fn send(rpc: &mut Rpc, v: FileTransferSendRequest) -> Result<()> {
         ensure!(confirm.resume_point <= info.size, "续传位置超过文件大小");
         let dir = root.clone();
         let item = info.clone();
-        let file = crate::spawn_blocking_erased(move || storage::open_source(&dir, &item)).await??;
+        let file =
+            crate::spawn_blocking_erased(move || storage::open_source(&dir, &item)).await??;
         let mut file = tokio::fs::File::from_std(file);
         file.seek(std::io::SeekFrom::Start(confirm.resume_point))
             .await?;

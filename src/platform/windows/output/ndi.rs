@@ -212,11 +212,7 @@ pub(crate) struct NdiSender {
 }
 
 impl NdiSender {
-    pub fn new(
-        name: &str,
-        audio_tap: Option<AudioTapReader>,
-        audio_enabled: bool,
-    ) -> Result<Self> {
+    pub fn new(name: &str, audio_tap: Option<AudioTapReader>, audio_enabled: bool) -> Result<Self> {
         let runtime = load_runtime().map_err(|msg| anyhow!(msg))?;
         let clean_name = if name.trim().is_empty() {
             "OpenUUYC".to_owned()

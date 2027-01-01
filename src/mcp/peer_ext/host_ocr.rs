@@ -152,8 +152,8 @@ fn create_ocr_engine(language: Option<&str>) -> Result<(OcrEngine, String)> {
         return Ok((engine, resolved));
     }
 
-    let langs = OcrEngine::AvailableRecognizerLanguages()
-        .context("查询系统可用 Windows OCR 语言失败")?;
+    let langs =
+        OcrEngine::AvailableRecognizerLanguages().context("查询系统可用 Windows OCR 语言失败")?;
     let count = langs.Size().unwrap_or(0);
     ensure!(count > 0, "当前 Windows 未安装任何 OCR 语言包");
     let first = langs.GetAt(0)?;
@@ -205,9 +205,7 @@ pub(crate) async fn handle_ocr(
         }
 
         let writer = DataWriter::new().context("创建 WinRT DataWriter 失败")?;
-        writer
-            .WriteBytes(&buf)
-            .context("写入 OCR 位图字节失败")?;
+        writer.WriteBytes(&buf).context("写入 OCR 位图字节失败")?;
         let ibuf = writer.DetachBuffer().context("分离 OCR 缓冲区失败")?;
         let bmp = SoftwareBitmap::CreateCopyFromBuffer(
             &ibuf,

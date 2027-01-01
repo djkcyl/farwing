@@ -410,7 +410,7 @@ impl RenderWorker {
         }
         self.frame_wake.visible.store(false, Ordering::Release);
         self.output.clear_wake();
-        *mutex_lock(&self.frame_wake.render_thread) = None;
+        self.frame_wake.remove_render_thread(&self.wake);
         let _ = self.commands.send(RenderCommand::Stop);
         self.wake.unpark();
         if let Some(thread) = self.thread.take() {

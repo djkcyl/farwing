@@ -968,14 +968,16 @@ pub(super) fn show_stream_control_window(
                                 section_separator(ui);
                                 let share_cfg = output.config();
                                 let mut share_parts = Vec::new();
-                                if share_cfg.spout_enabled {
-                                    share_parts.push("Spout");
-                                }
-                                if share_cfg.ndi_enabled {
-                                    share_parts.push("NDI");
-                                }
-                                if share_cfg.vcam_enabled {
-                                    share_parts.push("摄像头");
+                                if crate::platform::output::SUPPORTED {
+                                    if share_cfg.spout_enabled {
+                                        share_parts.push("Spout");
+                                    }
+                                    if share_cfg.ndi_enabled {
+                                        share_parts.push("NDI");
+                                    }
+                                    if share_cfg.vcam_enabled {
+                                        share_parts.push("摄像头");
+                                    }
                                 }
                                 if view.clean_window {
                                     share_parts.push("纯净窗口");
@@ -985,8 +987,13 @@ pub(super) fn show_stream_control_window(
                                 } else {
                                     share_parts.join(" · ")
                                 };
+                                let share_hover = if crate::platform::output::SUPPORTED {
+                                    "通过 Spout2、NDI、虚拟摄像头或无边框纯净窗口将画面共享给 OBS、会议软件等"
+                                } else {
+                                    "开启无边框纯净窗口，便于 OBS 或录屏软件通过窗口捕获获取无 UI 画面"
+                                };
                                 if menu_row(ui, "画面共享", &share_summary, None, true, true)
-                                    .on_hover_text("通过 Spout2、NDI、虚拟摄像头或无边框纯净窗口将画面共享给 OBS、会议软件等")
+                                    .on_hover_text(share_hover)
                                     .clicked()
                                 {
                                     state.share.initialized = false;
@@ -1092,6 +1099,7 @@ pub(super) fn show_stream_control_window(
                             .id_salt("stream-settings-share")
                             .max_height((ctx.content_rect().height() - 150.0).max(160.0))
                             .show(ui, |ui| {
+                                if crate::platform::output::SUPPORTED {
                                 // --- 1. Spout2 ---
                                 let mut spout_on = cfg.spout_enabled;
                                 if switch_row(ui, "Spout2 共享", &mut spout_on)
@@ -1201,6 +1209,7 @@ pub(super) fn show_stream_control_window(
                                 }
 
                                 section_separator(ui);
+                                }
 
                                 // --- 4. Borderless UI-less Window (for Window Capture) ---
                                 let clean_shortcut = crate::application::viewer_shortcuts::label(
@@ -1231,18 +1240,20 @@ pub(super) fn show_stream_control_window(
                                     false,
                                 );
 
-                                section_separator(ui);
+                                if crate::platform::output::SUPPORTED {
+                                    section_separator(ui);
 
-                                // --- 5. Shared options ---
-                                let mut include_effects = cfg.include_effects;
-                                if switch_row(ui, "包含视频插件效果", &mut include_effects)
-                                    .on_hover_text("默认输出无 UI/HUD 的纯净原始画面；开启后包含视频滤镜插件效果")
-                                    .changed()
-                                {
-                                    output.update_config(|c| c.include_effects = include_effects);
-                                }
-                                if cfg.any_active() {
-                                    status_line(ui, MUTED, "共享期间窗口最小化仍保持输出", false);
+                                    // --- 5. Shared options ---
+                                    let mut include_effects = cfg.include_effects;
+                                    if switch_row(ui, "包含视频插件效果", &mut include_effects)
+                                        .on_hover_text("默认输出无 UI/HUD 的纯净原始画面；开启后包含视频滤镜插件效果")
+                                        .changed()
+                                    {
+                                        output.update_config(|c| c.include_effects = include_effects);
+                                    }
+                                    if cfg.any_active() {
+                                        status_line(ui, MUTED, "共享期间窗口最小化仍保持输出", false);
+                                    }
                                 }
                             });
                     }

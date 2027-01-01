@@ -46,6 +46,11 @@ pub(crate) enum SignalFailure {
     Kicked,
     PublisherDisconnected,
     Peer(String),
+    /// The host refused this connection and said why: an OpenUUYC host's
+    /// `openuuyc_refusal` notice (the terminal, file transfer or port
+    /// forwarding is not allowed there). The same request would get the same
+    /// answer, so it is not retried, and the reason is the whole message.
+    Refused(String),
 }
 
 impl std::fmt::Display for SignalFailure {
@@ -57,6 +62,7 @@ impl std::fmt::Display for SignalFailure {
             Self::Kicked => f.write_str("signaling room was released (2005)"),
             Self::PublisherDisconnected => f.write_str("signaling publisher disconnected (2006)"),
             Self::Peer(reason) => write!(f, "media peer failed: {reason}"),
+            Self::Refused(reason) => f.write_str(reason),
         }
     }
 }

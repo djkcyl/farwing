@@ -12,6 +12,12 @@ const BADGE_COLOR: [u8; 3] = [232, 62, 74];
 
 /// Extracts the 256×256 PNG frame directly from our PE `RT_GROUP_ICON` (`#1`) resource
 /// so `OpenUUYC.exe` does not embed a duplicate 49 KB `icon-256.png` in `.rdata`.
+#[cfg(not(windows))]
+fn embedded_icon_png() -> Option<&'static [u8]> {
+    Some(include_bytes!("../../assets/icon-256.png"))
+}
+
+#[cfg(windows)]
 fn embedded_icon_png() -> Option<&'static [u8]> {
     use windows::Win32::System::LibraryLoader::{
         FindResourceW, LoadResource, LockResource, SizeofResource,
@@ -166,6 +172,13 @@ pub(crate) fn window_icon() -> winit::window::Icon {
 }
 
 pub(crate) fn set_taskbar_icon(window: &winit::window::Window) {
-    use winit::platform::windows::WindowExtWindows;
-    window.set_taskbar_icon(Some(window_icon()));
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::WindowExtWindows;
+        window.set_taskbar_icon(Some(window_icon()));
+    }
+    // X11 takes the icon from the window itself; Wayland matches the .desktop
+    // file by app id, which the event loop sets when the window is created.
+    #[cfg(not(windows))]
+    window.set_window_icon(Some(window_icon()));
 }

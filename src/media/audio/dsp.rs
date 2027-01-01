@@ -129,7 +129,8 @@ impl Resampler {
                         let fraction =
                             (fraction % self.denominator) as f32 / self.denominator as f32;
                         let start = 2 + oversample - offset;
-                        let sums = dot_interpolated(table, start, *oversample, samples, use_avx2_fma);
+                        let sums =
+                            dot_interpolated(table, start, *oversample, samples, use_avx2_fma);
                         let weights = cubic(fraction);
                         sums.map(|sum| {
                             weights[0] * sum[0]

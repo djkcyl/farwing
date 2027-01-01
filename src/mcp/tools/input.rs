@@ -16,7 +16,6 @@ use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-
 pub async fn dispatch(
     ctx: &ToolContext<'_>,
     name: &str,
@@ -250,8 +249,10 @@ pub async fn dispatch(
                         .touch(device_id, &control, 3, vec![make_pt(x, y)])?;
                 }
                 "swipe" => {
-                    let tx = opt_f64(args, "to_x").ok_or_else(|| anyhow!("swipe 需要 to_x"))? as f32;
-                    let ty = opt_f64(args, "to_y").ok_or_else(|| anyhow!("swipe 需要 to_y"))? as f32;
+                    let tx =
+                        opt_f64(args, "to_x").ok_or_else(|| anyhow!("swipe 需要 to_x"))? as f32;
+                    let ty =
+                        opt_f64(args, "to_y").ok_or_else(|| anyhow!("swipe 需要 to_y"))? as f32;
                     let duration_ms = opt_u64(args, "duration_ms").unwrap_or(220).clamp(30, 3000);
                     let steps = 12usize;
                     sess.input_ledger
@@ -305,7 +306,10 @@ pub async fn dispatch(
                             "local_clipboard_untouched": true,
                         }))));
                     }
-                    Err(err) if err.to_string().contains("CLIPBOARD_FAILED") || err.to_string().contains("CLIPBOARD_DISABLED") => {
+                    Err(err)
+                        if err.to_string().contains("CLIPBOARD_FAILED")
+                            || err.to_string().contains("CLIPBOARD_DISABLED") =>
+                    {
                         return Err(err);
                     }
                     Err(err) => {
@@ -357,7 +361,10 @@ pub async fn dispatch(
                             "local_clipboard_untouched": true,
                         }))));
                     }
-                    Err(err) if err.to_string().contains("CLIPBOARD_FAILED") || err.to_string().contains("CLIPBOARD_DISABLED") => {
+                    Err(err)
+                        if err.to_string().contains("CLIPBOARD_FAILED")
+                            || err.to_string().contains("CLIPBOARD_DISABLED") =>
+                    {
                         return Err(err);
                     }
                     Err(err) => {

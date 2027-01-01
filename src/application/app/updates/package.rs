@@ -38,9 +38,7 @@ pub(crate) fn is_valid_update_filename(name: &str) -> bool {
 }
 
 pub(crate) fn updates_dir() -> Result<PathBuf> {
-    let base = openuuyc_bootstrap::known_folder(
-        &windows::Win32::UI::Shell::FOLDERID_LocalAppData,
-    )?;
+    let base = openuuyc_bootstrap::known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)?;
     let app = base.join("OpenUUYC");
     let dir = app.join("updates");
     reject_reparse(&base)?;
@@ -243,15 +241,11 @@ pub(crate) fn verify_and_extract_native_payload(
 
 fn read_pe_rcdata(pe_bytes: &[u8], resource_id: u16) -> Result<&[u8]> {
     let u16_at = |off: usize| -> Result<u16> {
-        let s = pe_bytes
-            .get(off..off + 2)
-            .context("更新包 PE 数据截断")?;
+        let s = pe_bytes.get(off..off + 2).context("更新包 PE 数据截断")?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     };
     let u32_at = |off: usize| -> Result<u32> {
-        let s = pe_bytes
-            .get(off..off + 4)
-            .context("更新包 PE 数据截断")?;
+        let s = pe_bytes.get(off..off + 4).context("更新包 PE 数据截断")?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     };
     ensure!(
@@ -311,10 +305,7 @@ fn read_pe_rcdata(pe_bytes: &[u8], resource_id: u16) -> Result<&[u8]> {
         let id_cnt = usize::from(u16::from_le_bytes([dir[14], dir[15]]));
         let entries_off = dir_off + 16;
         let total = named + id_cnt;
-        ensure!(
-            entries_off + total * 8 <= rsrc.len(),
-            "PE 资源目录项越界"
-        );
+        ensure!(entries_off + total * 8 <= rsrc.len(), "PE 资源目录项越界");
         match target_id {
             Some(want) => {
                 for i in named..total {
@@ -345,7 +336,8 @@ fn read_pe_rcdata(pe_bytes: &[u8], resource_id: u16) -> Result<&[u8]> {
         .get(data_off as usize..data_off as usize + 16)
         .context("读取资源数据项失败")?;
     let rva = u32::from_le_bytes([data_entry[0], data_entry[1], data_entry[2], data_entry[3]]);
-    let size = u32::from_le_bytes([data_entry[4], data_entry[5], data_entry[6], data_entry[7]]) as usize;
+    let size =
+        u32::from_le_bytes([data_entry[4], data_entry[5], data_entry[6], data_entry[7]]) as usize;
     ensure!(size > 0, "更新包内嵌资源 {resource_id} 为空");
     rva_to_slice(rva, size).with_context(|| format!("定位更新包内嵌资源 {resource_id} 数据失败"))
 }

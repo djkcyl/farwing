@@ -4,13 +4,11 @@ use crate::ui::chrome::TitleBarAlert;
 
 impl DeviceCenterApp {
     pub(super) fn controlled_caption(&self) -> Option<TitleBarAlert> {
-        if let Some(alert) = self.host.as_ref().and_then(|host| {
-            caption(
-                &host.status(),
-                self.devices.as_ref(),
-                self.catalog.as_ref(),
-            )
-        }) {
+        if let Some(alert) = self
+            .host
+            .as_ref()
+            .and_then(|host| caption(&host.status(), self.devices.as_ref(), self.catalog.as_ref()))
+        {
             return Some(alert);
         }
         let supervised = crate::mcp::input_guard::active_supervised_devices();

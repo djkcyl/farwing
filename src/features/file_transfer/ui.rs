@@ -27,6 +27,7 @@ pub(crate) fn open(
             viewport,
             centered: true,
             notification: false,
+            floating: false,
             tray_on_start: false,
         },
         factory: Box::new(move |ctx, _| {
@@ -34,7 +35,7 @@ pub(crate) fn open(
             let _enter = runtime.enter();
             let handle = super::service::start(client.clone(), device.clone(), options);
             let previous = handle.snapshot();
-            let home = super::storage::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
+            let home = super::storage::known_folder(super::storage::KnownFolder::Downloads)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| ":/".into());
             let local = if !previous.local.path.is_empty() {
@@ -483,8 +484,7 @@ fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (b
                     ui.label(path.as_str());
                     let input = ui.add_sized(
                         [ui.available_width(), theme::CONTROL_HEIGHT],
-                        controls::singleline(name, theme::CONTROL_HEIGHT)
-                            .hint_text("请输入名称"),
+                        controls::singleline(name, theme::CONTROL_HEIGHT).hint_text("请输入名称"),
                     );
                     if *focus {
                         input.request_focus();

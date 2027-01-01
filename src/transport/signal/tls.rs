@@ -17,9 +17,9 @@ fn base_verifier() -> Result<Arc<WebPkiServerVerifier>> {
     if let Some(existing) = VERIFIER.get() {
         return Ok(existing.clone());
     }
-    let certs = load_windows_root_certs()?;
+    let certs = load_native_root_certs()?;
     if certs.is_empty() {
-        bail!("no native TLS root certificates in Windows ROOT store");
+        bail!("no native TLS root certificates in system store");
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(certs);
@@ -30,7 +30,19 @@ fn base_verifier() -> Result<Arc<WebPkiServerVerifier>> {
     Ok(VERIFIER.get().cloned().unwrap_or(verifier))
 }
 
-fn load_windows_root_certs() -> Result<Vec<CertificateDer<'static>>> {
+#[cfg(not(windows))]
+fn load_native_root_certs() -> Result<Vec<CertificateDer<'static>>> {
+    let loaded = rustls_native_certs::load_native_certs();
+    if loaded.certs.is_empty() {
+        if let Some(err) = loaded.errors.into_iter().next() {
+            return Err(err).context("load native TLS root certificates");
+        }
+    }
+    Ok(loaded.certs)
+}
+
+#[cfg(windows)]
+fn load_native_root_certs() -> Result<Vec<CertificateDer<'static>>> {
     use windows::Win32::Security::Cryptography::{
         CTL_USAGE, CertCloseStore, CertEnumCertificatesInStore, CertGetEnhancedKeyUsage,
         CertOpenSystemStoreW,
@@ -102,7 +114,7 @@ mod tests {
 
     #[test]
     fn windows_root_certs_load_and_build_verifier() {
-        let certs = load_windows_root_certs().expect("open Windows ROOT store");
+        let certs = load_native_root_certs().expect("load native TLS root certificates");
         assert!(!certs.is_empty(), "expected non-empty Windows ROOT certs");
         assert!(base_verifier().is_ok());
     }

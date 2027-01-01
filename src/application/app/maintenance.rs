@@ -84,10 +84,12 @@ pub(crate) fn update(
     let _installer = if elevated_worker {
         None
     } else {
-        Some(super::instance::reserve_installer().map_err(|error| UpdateExit {
-            code: 170,
-            message: error.to_string(),
-        })?)
+        Some(
+            super::instance::reserve_installer().map_err(|error| UpdateExit {
+                code: 170,
+                message: error.to_string(),
+            })?,
+        )
     };
     if host_service::process::image_hash(&installed)?
         == host_service::process::image_hash(&std::env::current_exe()?)?
@@ -380,6 +382,7 @@ fn run(uninstall: bool, launch_arguments: Vec<std::ffi::OsString>) -> Result<()>
                 .with_maximize_button(false),
             centered: true,
             notification: false,
+            floating: false,
             tray_on_start: false,
         },
         Box::new(move |ctx, _| {
@@ -759,10 +762,7 @@ fn try_service_signed_update(relaunch_gui: bool) -> Result<bool> {
         .zip(dunce::canonicalize(&staged).ok())
         .is_some_and(|(a, b)| a == b);
     if !same_file {
-        let partial = updates_dir.join(format!(
-            ".stage-{}.partial",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let partial = updates_dir.join(format!(".stage-{}.partial", uuid::Uuid::new_v4().simple()));
         components::files::reject_reparse(&partial)?;
         components::files::reject_reparse(&staged)?;
         let copy_res = (|| -> Result<()> {
@@ -807,7 +807,9 @@ fn try_service_signed_update(relaunch_gui: bool) -> Result<bool> {
             Ok(true)
         }
         Ok(_) => {
-            tracing::warn!("unexpected reply from ApplySignedUpdate; falling back to pre-elevated UAC");
+            tracing::warn!(
+                "unexpected reply from ApplySignedUpdate; falling back to pre-elevated UAC"
+            );
             Ok(false)
         }
         Err(error) => {
@@ -960,9 +962,13 @@ fn maintain_running_elevated(
             }
         };
         let reboot = match removal {
-            Some(removal) => {
-                components::execute(Kind::Application, Operation::Uninstall, false, None, removal)?
-            }
+            Some(removal) => components::execute(
+                Kind::Application,
+                Operation::Uninstall,
+                false,
+                None,
+                removal,
+            )?,
             None => {
                 let owner_sid = match owner {
                     Some(sid) => sid.to_owned(),

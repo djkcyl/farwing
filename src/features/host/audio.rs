@@ -235,14 +235,14 @@ impl Audio {
     }
     fn open(
         &self,
-        endpoint: &crate::platform::windows::loopback::Endpoint,
+        endpoint: &crate::platform::loopback::Endpoint,
         generation: u64,
         origin: Instant,
-    ) -> anyhow::Result<crate::platform::windows::loopback::Capture> {
+    ) -> anyhow::Result<crate::platform::loopback::Capture> {
         let source = self.clone();
         let clock = Mutex::new(None::<(Instant, u32)>);
         self.0.active.store(true, Ordering::Release);
-        let capture = crate::platform::windows::loopback::open(
+        let capture = crate::platform::loopback::open(
             endpoint,
             Arc::new(move |samples, at| {
                 if !source.current(generation) {
@@ -262,9 +262,9 @@ impl Audio {
                         // Advance monotonically relative to the hardware sample
                         // clock across >50ms silence pauses so multi-hour crystal
                         // drift never snaps timestamps backward into NetEq.
-                        let delta_samples =
-                            (at.saturating_duration_since(last).as_secs_f64() * f64::from(RATE))
-                                .round() as u64;
+                        let delta_samples = (at.saturating_duration_since(last).as_secs_f64()
+                            * f64::from(RATE))
+                        .round() as u64;
                         tick.wrapping_add(delta_samples.max(480) as u32)
                     }
                     None => {
@@ -291,7 +291,7 @@ impl Audio {
         Ok(capture)
     }
     pub fn run(&self) {
-        use crate::platform::windows::loopback::{Capture, Devices, Endpoint};
+        use crate::platform::loopback::{Capture, Devices, Endpoint};
         let origin = Instant::now();
         let mut choice = self.0.lease.audio_device_changes();
         let mut selected_device = choice.borrow_and_update().clone();

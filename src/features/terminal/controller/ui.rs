@@ -46,6 +46,7 @@ pub(crate) fn open(
             viewport,
             centered: true,
             notification: false,
+            floating: false,
             tray_on_start: false,
         },
         factory: Box::new(move |ctx, _| {
@@ -487,10 +488,8 @@ impl TerminalWindow {
                                     }
                                     if ready {
                                         // Crisp vector '+' button.
-                                        let (plus_rect, plus_resp) = ui.allocate_exact_size(
-                                            vec2(28.0, 28.0),
-                                            Sense::click(),
-                                        );
+                                        let (plus_rect, plus_resp) = ui
+                                            .allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                                         let plus_fill = if plus_resp.hovered() {
                                             Color32::from_rgb(36, 44, 58)
                                         } else {
@@ -512,11 +511,12 @@ impl TerminalWindow {
                                         let default_elevated =
                                             self.effective_default_elevated(snapshot);
                                         let can_elevate = self.can_elevate(snapshot);
-                                        let plus_resp = plus_resp.on_hover_text(if default_elevated {
-                                            "新建默认管理员终端 (Ctrl+Shift+T)"
-                                        } else {
-                                            "新建默认终端 (Ctrl+Shift+T)"
-                                        });
+                                        let plus_resp =
+                                            plus_resp.on_hover_text(if default_elevated {
+                                                "新建默认管理员终端 (Ctrl+Shift+T)"
+                                            } else {
+                                                "新建默认终端 (Ctrl+Shift+T)"
+                                            });
                                         if plus_resp.clicked() {
                                             let _ = self.handle.send(Command::OpenNew {
                                                 shell: String::new(),
@@ -528,10 +528,8 @@ impl TerminalWindow {
                                         }
 
                                         // Crisp vector chevron dropdown button (zero missing glyph tofu).
-                                        let (pick_rect, picker_resp) = ui.allocate_exact_size(
-                                            vec2(24.0, 28.0),
-                                            Sense::click(),
-                                        );
+                                        let (pick_rect, picker_resp) = ui
+                                            .allocate_exact_size(vec2(24.0, 28.0), Sense::click());
                                         let pick_fill = if picker_resp.hovered() {
                                             Color32::from_rgb(36, 44, 58)
                                         } else {
@@ -576,11 +574,8 @@ impl TerminalWindow {
                                                         opt.label.clone()
                                                     };
                                                     ui.horizontal(|ui| {
-                                                        let main_w = if can_elevate {
-                                                            162.0
-                                                        } else {
-                                                            216.0
-                                                        };
+                                                        let main_w =
+                                                            if can_elevate { 162.0 } else { 216.0 };
                                                         if ui
                                                             .add(
                                                                 egui::Button::new(
@@ -591,14 +586,15 @@ impl TerminalWindow {
                                                             )
                                                             .clicked()
                                                         {
-                                                            let _ =
-                                                                self.handle.send(Command::OpenNew {
+                                                            let _ = self.handle.send(
+                                                                Command::OpenNew {
                                                                     shell: opt.id.clone(),
                                                                     name: String::new(),
                                                                     cols,
                                                                     rows,
                                                                     elevated: cur_default,
-                                                                });
+                                                                },
+                                                            );
                                                             ui.close();
                                                         }
                                                         if can_elevate {
@@ -873,7 +869,14 @@ impl TerminalWindow {
             painter.hline(
                 (tab_rect.left() + 5.0)..=(tab_rect.right() - 5.0),
                 tab_rect.top() + 1.0,
-                Stroke::new(2.0, if tab.elevated { theme::AMBER } else { theme::ACCENT }),
+                Stroke::new(
+                    2.0,
+                    if tab.elevated {
+                        theme::AMBER
+                    } else {
+                        theme::ACCENT
+                    },
+                ),
             );
         }
         // Vertically centered crisp vector dot.
@@ -897,7 +900,11 @@ impl TerminalWindow {
 
         // Vector 'x' close button with hover background.
         if close_resp.hovered() {
-            painter.rect_filled(close_rect, 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+            painter.rect_filled(
+                close_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            );
         }
         paint_cross_icon(
             painter,
@@ -911,7 +918,12 @@ impl TerminalWindow {
         );
 
         let perm_tag = if tab.elevated { " · 管理员" } else { "" };
-        let tip = match (&tab.shell_label, tab.title.as_deref().filter(|t| !is_redundant_shell_path_title(t))) {
+        let tip = match (
+            &tab.shell_label,
+            tab.title
+                .as_deref()
+                .filter(|t| !is_redundant_shell_path_title(t)),
+        ) {
             (Some(sh), Some(t)) if !t.is_empty() && t != tab.name.as_str() => {
                 format!("{} ({sh}{perm_tag})\n{t}\n双击可重命名", tab.name)
             }
@@ -1114,11 +1126,9 @@ impl TerminalWindow {
                                     let main_w = if can_elevate { 154.0 } else { 208.0 };
                                     if ui
                                         .add(
-                                            egui::Button::new(
-                                                RichText::new(&opt.label).size(12.5),
-                                            )
-                                            .frame(false)
-                                            .min_size(vec2(main_w, 24.0)),
+                                            egui::Button::new(RichText::new(&opt.label).size(12.5))
+                                                .frame(false)
+                                                .min_size(vec2(main_w, 24.0)),
                                         )
                                         .clicked()
                                     {
@@ -1133,11 +1143,8 @@ impl TerminalWindow {
                                     }
                                     if can_elevate {
                                         let alt_elevated = !default_elevated;
-                                        let alt_label = if alt_elevated {
-                                            "管理员"
-                                        } else {
-                                            "普通"
-                                        };
+                                        let alt_label =
+                                            if alt_elevated { "管理员" } else { "普通" };
                                         let alt_color = if alt_elevated {
                                             theme::AMBER
                                         } else {
@@ -1239,20 +1246,21 @@ impl TerminalWindow {
                 for session in &snapshot.sessions {
                     let running = session.is_running();
                     let is_active = snapshot.active_tab == Some(session.session_id);
-                    let is_open_tab = snapshot.tabs.iter().any(|t| t.session_id == session.session_id);
+                    let is_open_tab = snapshot
+                        .tabs
+                        .iter()
+                        .any(|t| t.session_id == session.session_id);
                     let native_meta = snapshot.native_meta.get(&session.session_id);
                     let session_elevated = native_meta.is_some_and(|m| m.elevated);
                     let shell_text = native_meta
                         .and_then(|m| m.shell_label.as_deref())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| shell_badge(&session.shell));
-                    let osc_title = native_meta
-                        .and_then(|m| m.title.as_deref())
-                        .filter(|t| {
-                            !t.is_empty()
-                                && *t != session.name.as_str()
-                                && !is_redundant_shell_path_title(t)
-                        });
+                    let osc_title = native_meta.and_then(|m| m.title.as_deref()).filter(|t| {
+                        !t.is_empty()
+                            && *t != session.name.as_str()
+                            && !is_redundant_shell_path_title(t)
+                    });
 
                     let row_fill = if is_active {
                         Color32::from_rgb(29, 43, 62)
@@ -1424,13 +1432,13 @@ impl TerminalWindow {
                                 format!("{shell_text} · {state_label}")
                             };
                             let meta_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(meta_text).size(11.0).color(if session_elevated {
+                                egui::Label::new(RichText::new(meta_text).size(11.0).color(
+                                    if session_elevated {
                                         theme::AMBER
                                     } else {
                                         theme::MUTED
-                                    }),
-                                )
+                                    },
+                                ))
                                 .truncate()
                                 .sense(Sense::click()),
                             );
@@ -1594,19 +1602,32 @@ impl TerminalWindow {
             (rt.emulator.history_size(), rt.emulator.mode())
         };
         let has_scrollbar = history_size > 0;
-        let sb_w = if has_scrollbar { SCROLLBAR_STRIP_W } else { 0.0 };
+        let sb_w = if has_scrollbar {
+            SCROLLBAR_STRIP_W
+        } else {
+            0.0
+        };
         let canvas_hit_rect = Rect::from_min_max(
             full_rect.min,
-            Pos2::new((full_rect.max.x - sb_w).max(full_rect.min.x + 1.0), full_rect.max.y),
+            Pos2::new(
+                (full_rect.max.x - sb_w).max(full_rect.min.x + 1.0),
+                full_rect.max.y,
+            ),
         );
         let scrollbar_rect = Rect::from_min_max(
             Pos2::new(canvas_hit_rect.max.x, full_rect.min.y + padding),
-            Pos2::new(full_rect.max.x, (full_rect.max.y - padding).max(full_rect.min.y + padding + 1.0)),
+            Pos2::new(
+                full_rect.max.x,
+                (full_rect.max.y - padding).max(full_rect.min.y + padding + 1.0),
+            ),
         );
 
         let response = ui.allocate_rect(canvas_hit_rect, Sense::click_and_drag());
         let canvas = Rect::from_min_max(
-            Pos2::new(canvas_hit_rect.left() + padding, canvas_hit_rect.top() + padding),
+            Pos2::new(
+                canvas_hit_rect.left() + padding,
+                canvas_hit_rect.top() + padding,
+            ),
             Pos2::new(
                 (canvas_hit_rect.right() - padding).max(canvas_hit_rect.left() + padding + 1.0),
                 (canvas_hit_rect.bottom() - padding).max(canvas_hit_rect.top() + padding + 1.0),
@@ -1686,7 +1707,8 @@ impl TerminalWindow {
 
         // Mouse selection, SGR/X10 remote mouse forwarding & wheel scrolling.
         let shift_held = ui.input(|i| i.modifiers.shift);
-        let remote_mouse_active = !shift_held && mode.intersects(TermMode::MOUSE_MODE) && exited_code.is_none();
+        let remote_mouse_active =
+            !shift_held && mode.intersects(TermMode::MOUSE_MODE) && exited_code.is_none();
 
         if !modal_open {
             if ui.memory(|m| m.focused().is_none())
@@ -1755,13 +1777,22 @@ impl TerminalWindow {
                             MouseButton::WheelDown
                         };
                         let ticks = match unit {
-                            egui::MouseWheelUnit::Line => (dy.abs() / 3.0).ceil().clamp(1.0, 5.0) as usize,
-                            egui::MouseWheelUnit::Point => (dy.abs() / 40.0).ceil().clamp(1.0, 5.0) as usize,
+                            egui::MouseWheelUnit::Line => {
+                                (dy.abs() / 3.0).ceil().clamp(1.0, 5.0) as usize
+                            }
+                            egui::MouseWheelUnit::Point => {
+                                (dy.abs() / 40.0).ceil().clamp(1.0, 5.0) as usize
+                            }
                             egui::MouseWheelUnit::Page => 3,
                         };
-                        if let Some(seq) =
-                            encode_mouse(btn, MouseEventKind::Press, hover_cell.0, hover_cell.1, mods, mode)
-                        {
+                        if let Some(seq) = encode_mouse(
+                            btn,
+                            MouseEventKind::Press,
+                            hover_cell.0,
+                            hover_cell.1,
+                            mods,
+                            mode,
+                        ) {
                             for _ in 0..ticks {
                                 wheel_bytes.extend_from_slice(&seq);
                             }
@@ -1786,9 +1817,7 @@ impl TerminalWindow {
                                     l
                                 }
                             }
-                            egui::MouseWheelUnit::Page => {
-                                (dy * (rows as f32)).round() as i32
-                            }
+                            egui::MouseWheelUnit::Page => (dy * (rows as f32)).round() as i32,
                         };
                         local_lines += delta;
                     }
@@ -1806,7 +1835,8 @@ impl TerminalWindow {
             if remote_mouse_active {
                 self.selecting = false;
                 let mods = ui.input(|i| i.modifiers);
-                if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+                {
                     let (col, row, _) = pos_to_cell(pos, canvas, cell_w, cell_h, cols, rows);
                     let inside = canvas_hit_rect.contains(pos);
                     let mut mouse_bytes = Vec::new();
@@ -1837,7 +1867,9 @@ impl TerminalWindow {
                     if let Some(held) = self.mouse_pressed {
                         let still_down = ui.input(|i| match held {
                             MouseButton::Left => i.pointer.primary_down(),
-                            MouseButton::Middle => i.pointer.button_down(egui::PointerButton::Middle),
+                            MouseButton::Middle => {
+                                i.pointer.button_down(egui::PointerButton::Middle)
+                            }
                             MouseButton::Right => i.pointer.secondary_down(),
                             _ => false,
                         });
@@ -1970,8 +2002,7 @@ impl TerminalWindow {
                     if ui.button("粘贴").clicked() {
                         if let Some(text) = read_clipboard_text() {
                             let mode = {
-                                let mut guard =
-                                    rt_menu.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut guard = rt_menu.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.emulator.scroll_to_bottom();
                                 guard.emulator.mode()
                             };
@@ -2093,10 +2124,8 @@ impl TerminalWindow {
 
         // Exited session action bar at bottom of canvas.
         if let Some(code) = exited_code {
-            let bar_rect = Rect::from_min_max(
-                Pos2::new(outer_rect.min.x, full_rect.max.y),
-                outer_rect.max,
-            );
+            let bar_rect =
+                Rect::from_min_max(Pos2::new(outer_rect.min.x, full_rect.max.y), outer_rect.max);
             let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
             egui::Frame::new()
                 .fill(Color32::from_rgb(24, 29, 38))
@@ -2253,7 +2282,11 @@ impl TerminalWindow {
                             continue;
                         }
                     }
-                    if modifiers.ctrl && !modifiers.alt && key == egui::Key::Tab && snapshot.tabs.len() > 1 {
+                    if modifiers.ctrl
+                        && !modifiers.alt
+                        && key == egui::Key::Tab
+                        && snapshot.tabs.len() > 1
+                    {
                         if let Some(pos) = snapshot.tabs.iter().position(|t| t.session_id == sid) {
                             let next_idx = if modifiers.shift {
                                 (pos + snapshot.tabs.len() - 1) % snapshot.tabs.len()
@@ -2330,9 +2363,7 @@ impl TerminalWindow {
                             continue;
                         }
                     }
-                    if !exited
-                        && let Some(bytes) = encode_key(key, modifiers, mode)
-                    {
+                    if !exited && let Some(bytes) = encode_key(key, modifiers, mode) {
                         outgoing.extend(bytes);
                     }
                 }
@@ -2410,11 +2441,7 @@ impl TerminalWindow {
                     let galley = painter.layout_no_wrap(text, font_id.clone(), fg);
                     let cell_span_w = if cell.wide { cell_w * 2.0 } else { cell_w };
                     let (x_off, y_adj) = cell_galley_offset(&galley, cell_span_w);
-                    painter.galley(
-                        Pos2::new(x + x_off, y + text_y_offset + y_adj),
-                        galley,
-                        fg,
-                    );
+                    painter.galley(Pos2::new(x + x_off, y + text_y_offset + y_adj), galley, fg);
                 }
                 if cell.underline {
                     let span = if cell.wide { 2.0 } else { 1.0 };
@@ -2486,15 +2513,10 @@ impl TerminalWindow {
         if focused && !self.ime_preedit.is_empty() {
             let cx = canvas.left() + (frame.cursor.col as f32) * cell_w;
             let cy = canvas.top() + (frame.cursor.line as f32) * cell_h;
-            let galley = painter.layout_no_wrap(
-                self.ime_preedit.clone(),
-                font_id.clone(),
-                Color32::WHITE,
-            );
-            let pre_rect = Rect::from_min_size(
-                Pos2::new(cx, cy),
-                Vec2::new(galley.size().x + 4.0, cell_h),
-            );
+            let galley =
+                painter.layout_no_wrap(self.ime_preedit.clone(), font_id.clone(), Color32::WHITE);
+            let pre_rect =
+                Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(galley.size().x + 4.0, cell_h));
             let (_, y_adj) = cell_galley_offset(&galley, galley.size().x);
             painter.rect_filled(pre_rect, 2.0, theme::SELECTED);
             painter.galley(
@@ -2678,8 +2700,14 @@ impl TerminalWindow {
             return;
         };
         let still_exists = matches!(snapshot.phase, Phase::Ready)
-            && (snapshot.sessions.iter().any(|s| s.session_id == dialog.session_id)
-                || snapshot.tabs.iter().any(|t| t.session_id == dialog.session_id));
+            && (snapshot
+                .sessions
+                .iter()
+                .any(|s| s.session_id == dialog.session_id)
+                || snapshot
+                    .tabs
+                    .iter()
+                    .any(|t| t.session_id == dialog.session_id));
         if !still_exists {
             self.kill_target = None;
             return;
@@ -2744,11 +2772,7 @@ fn rgb(c: [u8; 3]) -> Color32 {
 /// CJK fonts (such as Microsoft YaHei) downward relative to Consolas's baseline. Restoring
 /// `glyph.font_ascent - glyph.pos.y` keeps Latin, CJK, and symbol fallback glyphs on one baseline.
 fn cell_galley_offset(galley: &egui::Galley, cell_span_w: f32) -> (f32, f32) {
-    let Some(glyph) = galley
-        .rows
-        .first()
-        .and_then(|row| row.row.glyphs.first())
-    else {
+    let Some(glyph) = galley.rows.first().and_then(|row| row.row.glyphs.first()) else {
         return (0.0, 0.0);
     };
     let baseline_adjust = (glyph.font_ascent - glyph.pos.y).round();
@@ -2780,11 +2804,7 @@ fn pos_to_cell(
 fn paint_menu_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.4, color);
     for dy in [-3.5, 0.0, 3.5] {
-        painter.hline(
-            (center.x - 5.0)..=(center.x + 5.0),
-            center.y + dy,
-            stroke,
-        );
+        painter.hline((center.x - 5.0)..=(center.x + 5.0), center.y + dy, stroke);
     }
 }
 
@@ -2888,11 +2908,15 @@ fn shell_badge(shell: &str) -> &'static str {
     }
 }
 
+#[cfg(not(windows))]
+fn read_clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+#[cfg(windows)]
 fn read_clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
 
@@ -2946,7 +2970,10 @@ mod tests {
                 .max(12.0);
             let text_y_offset = (cell_h * 0.5 - sample.mesh_bounds.center().y)
                 .round()
-                .clamp(-sample.mesh_bounds.top(), cell_h - sample.mesh_bounds.bottom());
+                .clamp(
+                    -sample.mesh_bounds.top(),
+                    cell_h - sample.mesh_bounds.bottom(),
+                );
 
             let latin = painter.layout_no_wrap("1".into(), font_id.clone(), Color32::WHITE);
             let (lx, ly) = cell_galley_offset(&latin, cell_w);

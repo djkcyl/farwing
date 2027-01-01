@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-
 fn parse_crop_region(args: &Value) -> Option<CropRegion> {
     let r = args.get("region")?.as_object()?;
     Some(CropRegion {
@@ -603,7 +602,9 @@ pub async fn dispatch(
             }
             let client = ctx.engine.authenticated_client()?;
             let device = ctx.engine.resolve_device(device_id).await?;
-            client.update_owned_device(&device.device_id, immediate).await?;
+            client
+                .update_owned_device(&device.device_id, immediate)
+                .await?;
             Ok(Some(CallToolResult::json(json!({
                 "device_id": device.device_id,
                 "alias": device.alias,

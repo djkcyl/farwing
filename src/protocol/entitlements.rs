@@ -48,7 +48,10 @@ impl Schedule {
             ("screen_refresh_rate", br#"{"fps":[30]}"#),
             ("screen_custom_bitrate", br#"{"max_bitrate":8000000}"#),
             ("file_transport", br#"{"max_total_speed":1000000}"#),
-            ("clipboard_file_transport", br#"{"max_total_speed":1000000}"#),
+            (
+                "clipboard_file_transport",
+                br#"{"max_total_speed":1000000}"#,
+            ),
             (
                 "screensaver",
                 br#"{"allow_custom":false,"preset_ids":["0"]}"#,

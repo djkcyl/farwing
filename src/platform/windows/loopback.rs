@@ -250,8 +250,7 @@ impl NativeCapture {
                         }
                     }
                     let now = Instant::now();
-                    let timestamp_error =
-                        flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
+                    let timestamp_error = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
                     let stamp = if !timestamp_error && qpc > 0 {
                         let mut ticks = 0;
                         let mut frequency = 0;

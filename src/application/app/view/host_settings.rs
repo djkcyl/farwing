@@ -104,9 +104,8 @@ impl DeviceCenterApp {
                         dialog.focus = true;
                     }
                     crate::features::terminal::host::auth::UnlockOutcome::Unavailable(_) => {
-                        dialog.error = Some(
-                            "无法验证当前 Windows 账户密码，请断开被控连接后再开启".into(),
-                        );
+                        dialog.error =
+                            Some("无法验证当前 Windows 账户密码，请断开被控连接后再开启".into());
                         dialog.focus = true;
                     }
                 }
@@ -139,10 +138,7 @@ impl DeviceCenterApp {
         }
         if let Some(error) = &self.notifications.error {
             ui.label(egui::RichText::new(error).color(theme::AMBER));
-            if ui
-                .add(crate::ui::controls::secondary("重试通知"))
-                .clicked()
-            {
+            if ui.add(crate::ui::controls::secondary("重试通知")).clicked() {
                 self.notifications.set_mode(mode);
             }
         }
@@ -170,7 +166,7 @@ impl DeviceCenterApp {
         }
     }
     pub(super) fn host_settings(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(!self.center_ui.components.busy(), |ui| {
+        ui.add_enabled_ui(!self.maintenance_busy(), |ui| {
             self.host_settings_controls(ui)
         });
     }
@@ -200,10 +196,17 @@ impl DeviceCenterApp {
             + if guest {
                 0
             } else {
-                [files, ports, terminal, terminal && terminal_admin, power, wol]
-                    .into_iter()
-                    .filter(|v| *v)
-                    .count()
+                [
+                    files,
+                    ports,
+                    terminal,
+                    terminal && terminal_admin,
+                    power,
+                    wol,
+                ]
+                .into_iter()
+                .filter(|v| *v)
+                .count()
             };
         let total = if guest { 3 } else { 9 };
         let id = egui::Id::new(("host-access-settings", self.login_generation));
@@ -246,21 +249,24 @@ impl DeviceCenterApp {
                             )
                             .on_disabled_hover_text("请先开启剪贴板同步");
                         });
-                        crate::ui::controls::switch_row(
-                            ui,
-                            "禁止远端操作本程序窗口",
-                            &mut block_self,
-                        )
-                        .on_hover_text(
-                            "远程协助及开启敏感窗口保护时始终生效；开启后同账号远程连接也无法通过键鼠操作 OpenUUYC 窗口（本机物理操作不受影响）",
-                        );
+                        ui.add_enabled_ui(crate::platform::window_mask::SUPPORTED, |ui| {
+                            crate::ui::controls::switch_row(
+                                ui,
+                                "禁止远端操作本程序窗口",
+                                &mut block_self,
+                            )
+                            .on_hover_text(
+                                "远程协助及开启敏感窗口保护时始终生效；开启后同账号远程连接也无法通过键鼠操作 OpenUUYC 窗口（本机物理操作不受影响）",
+                            )
+                            .on_disabled_hover_text("暂仅支持 Windows 被控端");
+                        });
                         if !guest {
                             let ui = &mut columns[1];
                             ui.label(RichText::new("系统与网络").strong());
                             crate::ui::controls::switch_row(ui, "关机和重启", &mut power);
                             crate::ui::controls::switch_row(ui, "端口转发", &mut ports);
                             crate::ui::controls::switch_row(ui, "远程终端", &mut terminal);
-                            ui.add_enabled_ui(terminal, |ui| {
+                            ui.add_enabled_ui(cfg!(windows) && terminal, |ui| {
                                 crate::ui::controls::switch_row(
                                     ui,
                                     "允许管理员权限终端",
@@ -269,7 +275,11 @@ impl DeviceCenterApp {
                                 .on_hover_text(
                                     "允许主控端在远程终端中按需开启管理员权限会话（需安装系统服务或以管理员身份运行本程序）",
                                 )
-                                .on_disabled_hover_text("请先开启远程终端");
+                                .on_disabled_hover_text(if cfg!(windows) {
+                                    "请先开启远程终端"
+                                } else {
+                                    "Linux 暂不支持管理员权限终端提权（请在终端内使用 sudo）"
+                                });
                             });
                             crate::ui::controls::switch_row(ui, "局域网唤醒协助", &mut wol);
                         }
@@ -373,14 +383,25 @@ impl DeviceCenterApp {
                 } else {
                     "遮罩所选敏感进程的远程画面，并拦截其远程键鼠与剪贴板传出".into()
                 };
-                form_row(ui, "敏感窗口保护", &subtitle, |ui| {
-                    if ui
-                        .add_enabled(!saving, crate::ui::controls::secondary("管理窗口"))
-                        .clicked()
-                    {
-                        self.open_window_protection();
-                    }
-                });
+                if crate::platform::window_mask::SUPPORTED {
+                    form_row(ui, "敏感窗口保护", &subtitle, |ui| {
+                        if ui
+                            .add_enabled(!saving, crate::ui::controls::secondary("管理窗口"))
+                            .clicked()
+                        {
+                            self.open_window_protection();
+                        }
+                    });
+                } else {
+                    form_row(
+                        ui,
+                        "敏感窗口保护",
+                        "暂仅支持 Windows 被控端",
+                        |ui| {
+                            ui.add_enabled(false, crate::ui::controls::secondary("管理窗口"));
+                        },
+                    );
+                }
             }
             if !host.is_guest() {
                 self.wol_setup_entry(ui);
@@ -559,40 +580,46 @@ impl DeviceCenterApp {
                     ui.label(RichText::new(note).small().color(theme::AMBER));
                 }
             }
-            let hags_auto = crate::platform::windows::gpu_scheduling::nvidia_hags_active();
-            form_row(
-                ui,
-                "GPU 调度",
-                if selected.gpu_compatibility {
-                    "遇到显卡驱动冻结时使用；重连后生效"
-                } else if hags_auto {
-                    "检测到 NVIDIA + Windows HAGS，将自动使用兼容调度避免驱动抢占；重连后生效"
-                } else {
-                    "改善游戏满载时的串流流畅度；重连后生效"
-                },
-                |ui| {
-                    egui::ComboBox::from_id_salt("host-gpu-scheduling")
-                        .width(238.)
-                        .selected_text(if selected.gpu_compatibility {
-                            "兼容优先"
-                        } else {
-                            "流畅优先（推荐）"
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut selected.gpu_compatibility,
-                                false,
-                                "流畅优先（推荐）",
-                            );
-                            ui.selectable_value(
-                                &mut selected.gpu_compatibility,
-                                true,
-                                "兼容优先",
-                            )
-                            .on_hover_text("降低 GPU 调度优先级以兼容部分显卡驱动，游戏满载时可能降低串流流畅度。");
-                        });
-                },
-            );
+            // Linux has no per-process GPU scheduling class to set.
+            if crate::platform::encoder::GPU_SCHEDULING {
+                #[cfg(windows)]
+                let hags_auto = crate::platform::windows::gpu_scheduling::nvidia_hags_active();
+                #[cfg(not(windows))]
+                let hags_auto = false;
+                form_row(
+                    ui,
+                    "GPU 调度",
+                    if selected.gpu_compatibility {
+                        "遇到显卡驱动冻结时使用；重连后生效"
+                    } else if hags_auto {
+                        "检测到 NVIDIA + Windows HAGS，将自动使用兼容调度避免驱动抢占；重连后生效"
+                    } else {
+                        "改善游戏满载时的串流流畅度；重连后生效"
+                    },
+                    |ui| {
+                        egui::ComboBox::from_id_salt("host-gpu-scheduling")
+                            .width(238.)
+                            .selected_text(if selected.gpu_compatibility {
+                                "兼容优先"
+                            } else {
+                                "流畅优先（推荐）"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut selected.gpu_compatibility,
+                                    false,
+                                    "流畅优先（推荐）",
+                                );
+                                ui.selectable_value(
+                                    &mut selected.gpu_compatibility,
+                                    true,
+                                    "兼容优先",
+                                )
+                                .on_hover_text("降低 GPU 调度优先级以兼容部分显卡驱动，游戏满载时可能降低串流流畅度。");
+                            });
+                    },
+                );
+            }
             let restriction = super::super::media_preferences::limits_title(
                 selected.mode,
                 (selected.codec != EncoderCodec::Automatic).then(|| selected.codec.label()),
@@ -608,14 +635,10 @@ impl DeviceCenterApp {
                                 for mode in EncoderMode::ALL {
                                     let ok = available(EncodingSettings { mode, ..selected });
                                     ui.add_enabled_ui(ok, |ui| {
-                                        ui.selectable_value(
-                                            &mut selected.mode,
-                                            mode,
-                                            mode.label(),
-                                        )
-                                        .on_disabled_hover_text(
-                                            "当前格式限制或本机显卡能力不支持此编码方式",
-                                        );
+                                        ui.selectable_value(&mut selected.mode, mode, mode.label())
+                                            .on_disabled_hover_text(
+                                                "当前格式限制或本机显卡能力不支持此编码方式",
+                                            );
                                     });
                                 }
                             });
@@ -694,7 +717,7 @@ impl DeviceCenterApp {
         ] {
             // Service maintenance intentionally stops the resident endpoint;
             // its temporary polling failure is not a settings failure.
-            if self.center_ui.components.busy() {
+            if self.maintenance_busy() {
                 crate::ui::controls::clear_notice(ui.ctx(), (source, self.login_generation));
                 continue;
             }

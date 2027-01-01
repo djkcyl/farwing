@@ -1,15 +1,14 @@
 //! Viewer caption and window geometry.
 use super::screen_windows::ScreenTabBar;
-use crate::application::viewer::{PrivacyPanelUi, StreamControlUi};
 use crate::application::viewer::connection_tabs::{ConnectionTabState, ConnectionTabs};
+use crate::application::viewer::{PrivacyPanelUi, StreamControlUi};
 use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::{ClipboardStatus, StreamControlHandle};
 use crate::platform::graphics::window_hwnd;
 use crate::ui::chrome::{
     WindowMoveState, WindowResizeState, borderless_resize_request, paint_brand_logo,
-    title_bar_height_pixels, update_borderless_resize, update_nonmodal_window_move,
-    window_buttons,
+    title_bar_height_pixels, update_borderless_resize, update_nonmodal_window_move, window_buttons,
 };
 use crate::ui::controls::{
     ViewerCaptionIcon as TitleIcon, ViewerCaptionState as TitleIconState,
@@ -341,12 +340,12 @@ pub(in crate::application::viewer) fn player_title_bar(
         bar.screens.cancel_drag();
     }
     if metrics_rect.width() > 0.0 {
-        let codec_info =
-            if stats.video_format.contains("264") || stats.video_format.contains("265") {
-                &stats.video_format
-            } else {
-                &stats.video_codec
-            };
+        let codec_info = if stats.video_format.contains("264") || stats.video_format.contains("265")
+        {
+            &stats.video_format
+        } else {
+            &stats.video_codec
+        };
         let codec = if codec_info.contains("AV1") {
             "AV1"
         } else if codec_info.contains("265") || codec_info.contains("HEVC") {
@@ -429,7 +428,10 @@ pub(in crate::application::viewer) fn player_title_bar(
             format!("隐私与安全：{error}（点击管理）")
         }
     } else if privacy_active {
-        format!("隐私与安全：已开启{}（点击管理）", control.privacy.mode.label())
+        format!(
+            "隐私与安全：已开启{}（点击管理）",
+            control.privacy.mode.label()
+        )
     } else if control.remote_mute_system && control.remote_auto_lock {
         "隐私与安全：被控端已静音 · 断开自动锁屏（点击管理）".to_owned()
     } else if control.remote_mute_system {
@@ -439,8 +441,13 @@ pub(in crate::application::viewer) fn player_title_bar(
     } else {
         "隐私屏、屏保、被控端静音与自动锁屏".to_owned()
     };
-    if title_icon_button_state(&mut actions, TitleIcon::Privacy, privacy_visual, &privacy_hint)
-        .clicked()
+    if title_icon_button_state(
+        &mut actions,
+        TitleIcon::Privacy,
+        privacy_visual,
+        &privacy_hint,
+    )
+    .clicked()
     {
         bar.privacy_panel.open = !bar.privacy_panel.open;
         if bar.privacy_panel.open {
@@ -584,8 +591,7 @@ pub(in crate::application::viewer) fn player_title_bar(
         ),
         ClipboardStatus::PausedByAnnotation => (
             TitleIconState::Standby { warning: false },
-            "剪贴板同步已开启，批注期间已暂停（关闭批注并恢复键鼠控制后生效），点击关闭"
-                .to_owned(),
+            "剪贴板同步已开启，批注期间已暂停（关闭批注并恢复键鼠控制后生效），点击关闭".to_owned(),
         ),
         ClipboardStatus::RemoteUnsupported => (
             TitleIconState::Standby { warning: true },
@@ -734,14 +740,90 @@ pub(in crate::application::viewer) fn player_title_bar(
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::application::viewer) struct PlayerChromeAction {
-    pub(in crate::application::viewer) toggle_fullscreen: bool,
     pub(in crate::application::viewer) exit_fullscreen: bool,
+    pub(in crate::application::viewer) toggle_fullscreen: bool,
     pub(in crate::application::viewer) toggle_clean_window: bool,
     pub(in crate::application::viewer) open_stream_settings: bool,
     pub(in crate::application::viewer) close: bool,
     pub(in crate::application::viewer) one_to_one: bool,
     pub(in crate::application::viewer) toggle_mouse: bool,
     pub(in crate::application::viewer) toggle_annotation: bool,
+}
+
+pub(super) fn show_clean_toolbar(
+    ui: &mut egui::Ui,
+    inner_width: f32,
+    bar: PlayerTitleBar<'_>,
+) -> PlayerChromeAction {
+    use crate::application::viewer::fullscreen_chrome::{COMPACT_BAR_THRESHOLD, clean_exit_button};
+    if inner_width < COMPACT_BAR_THRESHOLD {
+        let mut action = PlayerChromeAction::default();
+        ui.set_min_height(crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT);
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if clean_exit_button(ui) {
+                action.toggle_clean_window = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                action.close = title_icon_button(ui, TitleIcon::Close, false, "关闭").clicked();
+                let is_fullscreen = bar.window.fullscreen().is_some();
+                if is_fullscreen {
+                    action.exit_fullscreen =
+                        title_icon_button(ui, TitleIcon::Restore, false, "退出全屏").clicked();
+                } else {
+                    if title_icon_button(ui, TitleIcon::Minimize, false, "最小化").clicked() {
+                        bar.window.set_minimized(true);
+                    }
+                    action.toggle_fullscreen =
+                        title_icon_button(ui, TitleIcon::Fullscreen, false, "切换全屏").clicked();
+                }
+                if title_icon_button(
+                    ui,
+                    TitleIcon::Quality,
+                    bar.stream_control_ui.open,
+                    "画质与串流设置",
+                )
+                .clicked()
+                {
+                    bar.stream_control_ui.open = !bar.stream_control_ui.open;
+                    if bar.stream_control_ui.open {
+                        *bar.plugin_menu_open = false;
+                        bar.privacy_panel.open = false;
+                    }
+                }
+                let one_to_one_ok = !bar.window.is_maximized()
+                    && !is_fullscreen
+                    && bar.performance.snapshot().decoded_resolution.is_some();
+                action.one_to_one = ui
+                    .add_enabled_ui(one_to_one_ok, |ui| {
+                        title_icon_button(ui, TitleIcon::OneToOne, false, "1:1 实际像素")
+                    })
+                    .inner
+                    .clicked();
+            });
+        });
+        return action;
+    }
+
+    let mut action = PlayerChromeAction::default();
+    let mut exit_clicked = false;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if clean_exit_button(ui) {
+            exit_clicked = true;
+        }
+        let remaining = ui.available_width().max(200.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(remaining, crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                action = player_title_bar(ui, bar);
+            },
+        );
+    });
+    action.toggle_clean_window |= exit_clicked;
+    action
 }
 
 pub(in crate::application::viewer) fn monitor_work_area(window: &Window) -> Option<RECT> {

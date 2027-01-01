@@ -15,6 +15,11 @@ pub(crate) fn trim_end(path: &str) -> &str {
 }
 
 fn windows_root_len(path: &str) -> usize {
+    // A Linux host hands out its POSIX paths in wire shape (`\\home\\u`, see
+    // `storage::wire_path`): a single leading backslash is that host's root.
+    if path.starts_with('\\') && !path.starts_with("\\\\") {
+        return 1;
+    }
     if path.as_bytes().get(1) == Some(&b':') {
         return if path
             .as_bytes()

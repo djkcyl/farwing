@@ -1,7 +1,6 @@
 //! Device windows own their media; a workspace only selects the visible root.
 use super::*;
-use crate::application::viewer::windows_presenter::ConnectingWindowsRunConfig;
-use crate::application::viewer::windows_presenter::ConnectingWindowsRunner;
+use crate::application::viewer::presenter::{ConnectingWindowsRunConfig, ConnectingWindowsRunner};
 use crate::application::viewer::{
     ViewerWindowMode,
     connection_tabs::{ConnectionTabCommand, ConnectionTabs},
@@ -30,6 +29,7 @@ struct Group {
 struct Geometry {
     position: winit::dpi::PhysicalPosition<i32>,
     size: winit::dpi::PhysicalSize<u32>,
+    #[cfg(windows)]
     placement: Option<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>,
     maximized: bool,
     fullscreen: Option<winit::window::Fullscreen>,
@@ -39,26 +39,33 @@ impl Geometry {
         if window.is_minimized().unwrap_or(false) {
             return None;
         }
-        let placement = crate::ui::d3d11::window_hwnd(window).ok().and_then(|hwnd| {
-            let mut wp = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
-                length: std::mem::size_of::<
-                    windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT,
-                >() as u32,
-                ..Default::default()
-            };
-            unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(hwnd, &mut wp) }
+        #[cfg(windows)]
+        let placement = crate::platform::windows::graphics::window_hwnd(window)
+            .ok()
+            .and_then(|hwnd| {
+                let mut wp = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
+                    length: std::mem::size_of::<
+                        windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT,
+                    >() as u32,
+                    ..Default::default()
+                };
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(hwnd, &mut wp)
+                }
                 .ok()
                 .map(|()| wp)
-        });
+            });
         Some(Self {
             position: window.outer_position().ok()?,
             size: window.inner_size(),
+            #[cfg(windows)]
             placement,
             maximized: window.is_maximized(),
             fullscreen: window.fullscreen(),
         })
     }
     fn normal_size(&self) -> winit::dpi::PhysicalSize<u32> {
+        #[cfg(windows)]
         if (self.maximized || self.fullscreen.is_some())
             && let Some(wp) = self.placement
         {
@@ -73,19 +80,21 @@ impl Geometry {
         crate::ui::chrome::set_fullscreen(window, self.fullscreen.clone());
         if self.fullscreen.is_none() {
             if self.maximized {
+                #[cfg(windows)]
                 if let Some(mut wp) = self.placement
-                    && let Ok(hwnd) = crate::ui::d3d11::window_hwnd(window)
+                    && let Ok(hwnd) = crate::platform::windows::graphics::window_hwnd(window)
                 {
                     if window.is_maximized() && window.outer_position().ok() != Some(self.position)
                     {
                         window.set_maximized(false);
                     }
-                    wp.showCmd =
-                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
+                    wp.showCmd = windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
                     let _ = unsafe {
                         windows::Win32::UI::WindowsAndMessaging::SetWindowPlacement(hwnd, &wp)
                     };
-                } else if !window.is_maximized() {
+                    return;
+                }
+                if !window.is_maximized() {
                     window.set_outer_position(self.position);
                     window.set_maximized(true);
                 } else if window.outer_position().ok() != Some(self.position) {
@@ -351,6 +360,23 @@ impl Viewers {
             viewer.runner.window_event(event_loop, id, event);
         }
         self.retire(event_loop);
+    }
+    /// Raw motion has no WindowId. Only the focused viewer may send it;
+    /// broadcasting it would move the pointer in several remote sessions.
+    #[cfg(target_os = "linux")]
+    pub fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        device: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let Some(viewer) = self
+            .entries
+            .values_mut()
+            .find(|viewer| viewer.runner.has_focus())
+        {
+            viewer.runner.device_event(event_loop, device, event);
+        }
     }
     pub fn repaint(&mut self, event_loop: &ActiveEventLoop, event: Repaint) {
         if let Some(viewer) = self

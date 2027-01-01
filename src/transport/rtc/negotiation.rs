@@ -181,10 +181,7 @@ pub(crate) fn negotiated_mixed_kcp_version(sdp: &str) -> Result<Option<u8>> {
     let legacy = parse_attr("a=x-uuremote-mix-kcp:")?.map(|v| v.min(2));
     let transport = parse_attr("a=x-transport-mix-kcp:")?.map(|v| v.min(2));
     if let (Some(a), Some(b)) = (legacy, transport) {
-        ensure!(
-            a == b,
-            "conflicting mixed-KCP versions in SDP ({a} vs {b})"
-        );
+        ensure!(a == b, "conflicting mixed-KCP versions in SDP ({a} vs {b})");
     }
     let Some(version) = transport.or(legacy) else {
         return Ok(None);

@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use viewing::run_viewer_window;
 pub use viewing::run_saved_viewer_window;
+use viewing::run_viewer_window;
 
 pub type ConnectionProgressReporter = Arc<dyn Fn(ConnectionProgress) + Send + Sync>;
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
@@ -215,8 +215,7 @@ impl ControllerConnection {
                 }
             })?;
         let international_connect = room.international_connect;
-        let expiration = international_connect
-            .then(|| client.membership.cross_border_room());
+        let expiration = international_connect.then(|| client.membership.cross_border_room());
         let bitrate_limit = if international_connect {
             match cancellable(cancel, client.international_bitrate_limit()).await {
                 Ok(limit) => limit,
@@ -818,7 +817,9 @@ impl ControllerConnection {
 
         let handle = connection.stream_control_handle();
         handle.set_custom_bitrate_limit(bitrate_limit);
-        handle.mouse().set_keyboard_platform(reply.publisher_platform);
+        handle
+            .mouse()
+            .set_keyboard_platform(reply.publisher_platform);
 
         // Register in the isolated assistance shared pool so MCP headless video
         // taps and GUI Control Center supervision viewer can share this session
@@ -834,11 +835,8 @@ impl ControllerConnection {
 
         // Release the initial viewing lease back to the pool so the session starts
         // cleanly as a data/control holder until `screen_capture` or GUI viewer claims it.
-        let data_only = Self::from_shared(
-            Arc::clone(&connection.forwarder.session),
-            profile,
-            false,
-        )?;
+        let data_only =
+            Self::from_shared(Arc::clone(&connection.forwarder.session), profile, false)?;
         let _ = connection.close().await;
 
         if request.has_code() {
@@ -861,7 +859,12 @@ impl ControllerConnection {
         is_assistance: bool,
         options: ConnectionMediaOptions,
         cancel: &CancellationToken,
-    ) -> Result<(Self, String, VideoCodec, crate::mcp::video_tap::HeadlessVideoTap)> {
+    ) -> Result<(
+        Self,
+        String,
+        VideoCodec,
+        crate::mcp::video_tap::HeadlessVideoTap,
+    )> {
         let key = shared::key(&client.device_id(), target_device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
         let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);

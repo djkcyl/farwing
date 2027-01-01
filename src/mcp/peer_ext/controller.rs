@@ -190,7 +190,8 @@ impl Controller {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<McpPeerResponse> {
-        self.wait_channel_open(Duration::from_secs(10), cancel).await?;
+        self.wait_channel_open(Duration::from_secs(10), cancel)
+            .await?;
         let resp = self.call_raw(request, timeout, cancel).await?;
         if let McpPeerResponse::Error { code, message } = resp {
             bail!("[{code}] {message}");

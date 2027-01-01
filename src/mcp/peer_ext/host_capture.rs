@@ -145,7 +145,10 @@ fn capture_hwnd_raw(hwnd_u64: u64, policy: Option<&WindowProtection>) -> Result<
     unsafe { GetWindowRect(hwnd, &mut rect) }.context("读取窗口坐标失败")?;
     let w = (rect.right - rect.left).max(0) as u32;
     let h = (rect.bottom - rect.top).max(0) as u32;
-    ensure!(w > 0 && h > 0 && w <= 8192 && h <= 8192, "窗口尺寸无效 ({w}x{h})");
+    ensure!(
+        w > 0 && h > 0 && w <= 8192 && h <= 8192,
+        "窗口尺寸无效 ({w}x{h})"
+    );
 
     let screens = crate::features::host::capture::screens().unwrap_or_default();
     let (sid, _) = super::host_uia::find_screen_for_rect(&screens, rect);
@@ -202,7 +205,9 @@ fn capture_rect_gdi(left: i32, top: i32, width: u32, height: u32) -> Result<Vec<
         let rgba = if blt_res.is_ok() {
             read_bitmap_rgba(mem_dc, bmp, width, height)
         } else {
-            Err(anyhow::anyhow!("GDI BitBlt 截屏失败（当前可能位于锁屏/UAC 安全桌面）"))
+            Err(anyhow::anyhow!(
+                "GDI BitBlt 截屏失败（当前可能位于锁屏/UAC 安全桌面）"
+            ))
         };
         SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp.into());
@@ -286,12 +291,7 @@ unsafe fn read_bitmap_rgba(
     Ok(buf)
 }
 
-fn paint_privacy_masks(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    rects: &[window_mask::RectI],
-) {
+fn paint_privacy_masks(rgba: &mut [u8], width: u32, height: u32, rects: &[window_mask::RectI]) {
     let w = width as usize;
     let h = height as usize;
     for r in rects {
@@ -325,7 +325,11 @@ fn to_capture_options(
         } else {
             ImageFormatChoice::Jpeg
         },
-        quality: if quality == 0 { 82 } else { quality.clamp(30, 98) },
+        quality: if quality == 0 {
+            82
+        } else {
+            quality.clamp(30, 98)
+        },
         max_width: Some(max_width.unwrap_or(1280).clamp(320, 3840)),
         max_height: None,
         region: region.map(|r| (r.x, r.y, r.width, r.height)),

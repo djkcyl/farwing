@@ -65,10 +65,7 @@ impl AudioTap {
     pub fn subscribe(self: &Arc<Self>) -> AudioTapReader {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let queue = Arc::new(ArrayQueue::new(QUEUE_BLOCKS));
-        let mut guard = self
-            .consumers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < MAX_CONSUMERS {
             guard.push(Consumer {
                 id,
@@ -126,11 +123,7 @@ mod tests {
 
 impl Drop for AudioTapReader {
     fn drop(&mut self) {
-        let mut guard = self
-            .tap
-            .consumers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.tap.consumers.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|c| c.id != self.id);
         self.tap.count.store(guard.len(), Ordering::Release);
     }

@@ -369,8 +369,7 @@ impl HostIngress {
                 let (code, req_type, cur_type) = privacy_rpc
                     .handle_setting_request(req.privacy_type, &req.setting_source)
                     .await;
-                if !carrier.is_valid(&privacy_input, &privacy_target)
-                    || privacy_stop.is_cancelled()
+                if !carrier.is_valid(&privacy_input, &privacy_target) || privacy_stop.is_cancelled()
                 {
                     continue;
                 }
@@ -495,7 +494,8 @@ impl HostIngress {
                             if !carrier.is_valid(&response_input, &control_target) {
                                 continue;
                             }
-                            let result = publisher::receive_session(&mut state, &bytes, false).await;
+                            let result =
+                                publisher::receive_session(&mut state, &bytes, false).await;
                             (result, state.cursor_capture(), state.current_entitlements())
                         };
                         privacy_screen.on_cursor_capture_changed(cursor_capture);

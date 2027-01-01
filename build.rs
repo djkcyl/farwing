@@ -1,12 +1,10 @@
 fn main() {
-    assert_eq!(
-        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("windows"),
-        "OpenUUYC currently supports Windows only; other platform backends were removed"
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let windows = target_os == "windows";
+    assert!(
+        windows || target_os == "linux",
+        "OpenUUYC supports Windows and Linux; {target_os} has no platform backend"
     );
-    println!("cargo:rerun-if-changed=assets/windows.rc");
-    println!("cargo:rerun-if-changed=assets/windows.manifest");
-    println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-env-changed=OPENUUYC_BUILD_TS");
     let build_ts = std::env::var("OPENUUYC_BUILD_TS")
         .ok()
@@ -15,11 +13,19 @@ fn main() {
     println!("cargo:rustc-env=OPENUUYC_BUILD_TS={build_ts}");
     let build_code = encode_build_code(build_ts).unwrap_or_default();
     println!("cargo:rustc-env=OPENUUYC_BUILD_CODE={build_code}");
-    compile_windows_resources(build_ts);
-    build_neteq();
-    bundle_audio_driver();
-    bundle_display_and_input_drivers();
-    bundle_vcam_dlls();
+    if windows {
+        println!("cargo:rerun-if-changed=assets/windows.rc");
+        println!("cargo:rerun-if-changed=assets/windows.manifest");
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        compile_windows_resources(build_ts);
+    }
+    build_neteq(windows);
+    // Driver packages and virtual camera DLLs are Windows-only.
+    if windows {
+        bundle_audio_driver();
+        bundle_display_and_input_drivers();
+        bundle_vcam_dlls();
+    }
     bundle_text_assets();
 }
 
@@ -92,7 +98,10 @@ fn bundle_vcam_dlls() {
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("read bundled virtual camera DLL {}: {e}", path.display()));
-        assert!(!bytes.is_empty(), "bundled virtual camera DLL is empty: {name}");
+        assert!(
+            !bytes.is_empty(),
+            "bundled virtual camera DLL is empty: {name}"
+        );
         hasher.update(&bytes);
         solid.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         solid.extend_from_slice(&bytes);
@@ -239,7 +248,9 @@ fn bundle_text_assets() {
     for (header, path) in parts {
         println!("cargo:rerun-if-changed={path}");
         combined.push_str(header);
-        combined.push_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}")));
+        combined.push_str(
+            &std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}")),
+        );
     }
     std::fs::write(
         output.join("third_party_notices.zst"),
@@ -248,7 +259,7 @@ fn bundle_text_assets() {
     .unwrap();
 }
 
-fn build_neteq() {
+fn build_neteq(windows: bool) {
     let root = std::path::Path::new("vendor/webrtc_neteq");
     println!("cargo:rerun-if-changed=vendor/webrtc_neteq");
     println!("cargo:rerun-if-changed=src/media/audio/neteq_bridge.cc");
@@ -270,16 +281,23 @@ fn build_neteq() {
             .flag_if_supported("/Gy")
             .flag_if_supported("/Gw")
             .warnings(false);
-        build
-            .define("WEBRTC_WIN", None)
-            .define("NOMINMAX", None)
-            .define("WIN32_LEAN_AND_MEAN", None);
+        if windows {
+            build
+                .define("WEBRTC_WIN", None)
+                .define("NOMINMAX", None)
+                .define("WIN32_LEAN_AND_MEAN", None);
+        } else {
+            build
+                .define("WEBRTC_POSIX", None)
+                .define("WEBRTC_LINUX", None);
+        }
     }
-    cpp.cpp(true)
-        .std("c++17")
-        .define("_HAS_EXCEPTIONS", "0")
-        .flag_if_supported("/EHs-c-")
-        .flag_if_supported("/Zc:__cplusplus");
+    cpp.cpp(true).std("c++17");
+    if windows {
+        cpp.define("_HAS_EXCEPTIONS", "0")
+            .flag_if_supported("/EHs-c-")
+            .flag_if_supported("/Zc:__cplusplus");
+    }
     cpp.file("src/media/audio/neteq_bridge.cc");
     for source in sources
         .lines()
@@ -293,6 +311,10 @@ fn build_neteq() {
     }
     cpp.compile("openuuyc_neteq");
     c.compile("openuuyc_neteq_dsp");
-    println!("cargo:rustc-link-lib=winmm");
-    println!("cargo:rustc-link-lib=ws2_32");
+    if windows {
+        println!("cargo:rustc-link-lib=winmm");
+        println!("cargo:rustc-link-lib=ws2_32");
+    } else {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
 }

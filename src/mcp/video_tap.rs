@@ -14,11 +14,11 @@ use crate::media::decoder_pool::DecoderPool;
 use crate::media::selection::DecoderPreference;
 use crate::media::video_color::{ColorMatrix, RenderColor};
 use crate::media::video_format::parse_stream_format;
+use crate::platform::image_codec::{RgbaImage, resize_rgba_bilinear};
 use crate::platform::surface::D3D11Surface;
 use crate::transport::rtc::{EncodedVideoFrame, VideoFrameSink};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
-use crate::platform::image_codec::{RgbaImage, resize_rgba_bilinear};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -299,7 +299,8 @@ impl HeadlessVideoTap {
                 // Prefer software decoding for H.264/AV1 (zero GPU swapchain overhead,
                 // instant CPU RGBA8 output); automatically falls back to offscreen D3D11
                 // DXVA for H.265 or hardware-only bitstreams.
-                let preference = DecoderPreference::from_hardware(matches!(codec, VideoCodec::H265));
+                let preference =
+                    DecoderPreference::from_hardware(matches!(codec, VideoCodec::H265));
                 let candidates = DecoderCandidate::preferred(codec, preference, None);
                 let initial_decoder = candidates.into_iter().find_map(|cand| {
                     NativeVideoDecoder::open_candidate(
@@ -314,7 +315,10 @@ impl HeadlessVideoTap {
                     .ok()
                 });
                 let Some(initial_decoder) = initial_decoder else {
-                    tracing::warn!(?codec, "mcp headless video tap could not open initial decoder");
+                    tracing::warn!(
+                        ?codec,
+                        "mcp headless video tap could not open initial decoder"
+                    );
                     return;
                 };
                 let mut pool = DecoderPool::new(
@@ -419,7 +423,9 @@ impl HeadlessVideoTap {
                         if worker_waiters.load(Ordering::Acquire) > 0
                             && let Some(decoded) = batch.frames.into_iter().last()
                             && let Ok(surface) =
-                                decoded.surface.prepare(decoded.width, decoded.height, color)
+                                decoded
+                                    .surface
+                                    .prepare(decoded.width, decoded.height, color)
                             && let Ok(rgba) = render_surface_to_rgba8(
                                 &surface,
                                 decoded.width,
@@ -569,10 +575,62 @@ pub(crate) fn render_surface_to_rgba8(
             );
             Ok(bytes[..expected].to_vec())
         }
+        #[cfg(not(windows))]
+        RenderSurface::CpuNv12 {
+            data,
+            color: nv12_color,
+        } => {
+            let w = width as usize;
+            let h = height as usize;
+            let y_len = w * h;
+            let uv_len = w * h.div_ceil(2);
+            ensure!(
+                data.len() >= y_len + uv_len,
+                "CPU NV12 帧大小不足：{} < {}",
+                data.len(),
+                y_len + uv_len
+            );
+            let y_plane = &data[..y_len];
+            let uv_plane = &data[y_len..y_len + uv_len];
+            let mut out = vec![0u8; w * h * 4];
+            let coeff = YuvToRgbCoeff::new(nv12_color.full_range, nv12_color.matrix);
+            for y in 0..h {
+                let y_row = &y_plane[y * w..];
+                let uv_row = &uv_plane[(y / 2) * w..];
+                let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    let uv_idx = (x & !1).min(w.saturating_sub(2));
+                    let u = uv_row[uv_idx] as i32 - 128;
+                    let v = uv_row[uv_idx + 1] as i32 - 128;
+                    let [r, g, b] = coeff.convert(y_row[x] as i32, u, v);
+                    let off = x * 4;
+                    dst_row[off] = r;
+                    dst_row[off + 1] = g;
+                    dst_row[off + 2] = b;
+                    dst_row[off + 3] = 255;
+                }
+            }
+            Ok(out)
+        }
+        #[cfg(not(windows))]
+        RenderSurface::Dmabuf { .. } => {
+            bail!("Linux DMA-BUF 硬件解码帧暂不支持直接 MCP 读回，请使用无头模式或软件解码")
+        }
         RenderSurface::D3D11(d3d) => readback_d3d11_surface_rgba8(d3d, width, height, color),
     }
 }
 
+#[cfg(not(windows))]
+fn readback_d3d11_surface_rgba8(
+    surface: &D3D11Surface,
+    _width: u32,
+    _height: u32,
+    _color: RenderColor,
+) -> Result<Vec<u8>> {
+    match *surface {}
+}
+
+#[cfg(windows)]
 fn readback_d3d11_surface_rgba8(
     surface: &D3D11Surface,
     width: u32,
@@ -671,7 +729,10 @@ fn readback_d3d11_surface_rgba8(
                 let total_y_bytes = pitch * coded_h as usize;
                 let y_plane = unsafe { std::slice::from_raw_parts(ptr, total_y_bytes) };
                 let uv_plane = unsafe {
-                    std::slice::from_raw_parts(ptr.add(total_y_bytes), pitch * (coded_h as usize / 2))
+                    std::slice::from_raw_parts(
+                        ptr.add(total_y_bytes),
+                        pitch * (coded_h as usize / 2),
+                    )
                 };
                 let mut out = vec![0u8; w * h * 4];
                 let coeff = YuvToRgbCoeff::new(color.full_range, color.matrix);
@@ -724,7 +785,10 @@ fn readback_d3d11_surface_rgba8(
                 let total_y_bytes = pitch * coded_h as usize;
                 let y_plane = unsafe { std::slice::from_raw_parts(ptr, total_y_bytes) };
                 let uv_plane = unsafe {
-                    std::slice::from_raw_parts(ptr.add(total_y_bytes), pitch * (coded_h as usize / 2))
+                    std::slice::from_raw_parts(
+                        ptr.add(total_y_bytes),
+                        pitch * (coded_h as usize / 2),
+                    )
                 };
                 let mut out = vec![0u8; w * h * 4];
                 let coeff = YuvToRgbCoeff::new(color.full_range, color.matrix);
@@ -840,12 +904,8 @@ pub fn encode_captured_frame(
     let (crop_x, crop_y, crop_w, crop_h) = if let Some((rx, ry, rw, rh)) = options.region {
         let x = ((rx.clamp(0.0, 1.0)) * frame.width as f64).floor() as u32;
         let y = ((ry.clamp(0.0, 1.0)) * frame.height as f64).floor() as u32;
-        let w = ((rw.clamp(0.0, 1.0)) * frame.width as f64)
-            .ceil()
-            .max(1.0) as u32;
-        let h = ((rh.clamp(0.0, 1.0)) * frame.height as f64)
-            .ceil()
-            .max(1.0) as u32;
+        let w = ((rw.clamp(0.0, 1.0)) * frame.width as f64).ceil().max(1.0) as u32;
+        let h = ((rh.clamp(0.0, 1.0)) * frame.height as f64).ceil().max(1.0) as u32;
         let x = x.min(frame.width.saturating_sub(1));
         let y = y.min(frame.height.saturating_sub(1));
         let w = w.min(frame.width - x).max(1);
@@ -974,7 +1034,11 @@ fn draw_normalized_grid(img: &mut RgbaImage) {
 }
 
 /// Mean absolute pixel difference (0.0..=1.0) sampled on a coarse stride for `screen_wait_change`.
-pub fn frame_diff_ratio(a: &CapturedFrame, b: &CapturedFrame, region: Option<(f64, f64, f64, f64)>) -> f64 {
+pub fn frame_diff_ratio(
+    a: &CapturedFrame,
+    b: &CapturedFrame,
+    region: Option<(f64, f64, f64, f64)>,
+) -> f64 {
     if a.width != b.width || a.height != b.height || a.rgba.len() != b.rgba.len() {
         return 1.0;
     }
@@ -987,7 +1051,12 @@ pub fn frame_diff_ratio(a: &CapturedFrame, b: &CapturedFrame, region: Option<(f6
         let y0 = ((ry.clamp(0.0, 1.0)) * h as f64) as usize;
         let x1 = (((rx + rw).clamp(0.0, 1.0)) * w as f64).ceil() as usize;
         let y1 = (((ry + rh).clamp(0.0, 1.0)) * h as f64).ceil() as usize;
-        (x0.min(w - 1), y0.min(h - 1), x1.clamp(x0 + 1, w), y1.clamp(y0 + 1, h))
+        (
+            x0.min(w - 1),
+            y0.min(h - 1),
+            x1.clamp(x0 + 1, w),
+            y1.clamp(y0 + 1, h),
+        )
     } else {
         (0, 0, w, h)
     };

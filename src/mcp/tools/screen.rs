@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-
 pub fn screens_json(sess: &Arc<McpDeviceSession>) -> Value {
     let sc = sess.stream_control().snapshot();
     let screens: Vec<Value> = sc
@@ -107,7 +106,8 @@ pub async fn dispatch(
             let max_height = opt_u64(args, "max_height").map(|v| v as u32);
             let region = parse_region(args);
             let grid_overlay = opt_bool(args, "grid_overlay").unwrap_or(false);
-            let timeout = Duration::from_secs(opt_u64(args, "timeout_secs").unwrap_or(8).clamp(1, 30));
+            let timeout =
+                Duration::from_secs(opt_u64(args, "timeout_secs").unwrap_or(8).clamp(1, 30));
 
             // Open in DataOnly first so OpenUUYC-to-OpenUUYC native single-frame snapshots
             // complete with ZERO video RTP streaming and ZERO GPU encoder allocation!
@@ -115,8 +115,8 @@ pub async fn dispatch(
                 super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
 
-            let use_native_fast_path = hwnd.is_some()
-                || !crate::mcp::video_tap::is_gui_viewer_registered(device_id);
+            let use_native_fast_path =
+                hwnd.is_some() || !crate::mcp::video_tap::is_gui_viewer_registered(device_id);
             if use_native_fast_path
                 && let Some(caps) = sess.probe_peer_ext(false, &ctx.cancel).await
                 && (hwnd.is_some() || caps.features.iter().any(|f| f == "snapshot"))
@@ -219,7 +219,9 @@ pub async fn dispatch(
             let device_id = req_str(args, "device_id")?;
             let screen_id = opt_i64(args, "screen_id").map(|v| v as i32);
             let region = parse_region(args);
-            let threshold = opt_f64(args, "threshold").unwrap_or(0.012).clamp(0.001, 0.5);
+            let threshold = opt_f64(args, "threshold")
+                .unwrap_or(0.012)
+                .clamp(0.001, 0.5);
             let timeout_secs = opt_u64(args, "timeout_secs").unwrap_or(10).clamp(1, 60);
             let format_str = opt_str(args, "format").unwrap_or("jpeg");
             let format = ImageFormatChoice::parse(format_str)?;

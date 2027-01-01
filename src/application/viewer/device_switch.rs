@@ -172,10 +172,7 @@ impl DeviceSwitcher {
                 self.request_switch(device, window, Some(approval));
             }
         }
-        if snapshot
-            .notice_window
-            .is_none_or(|owner| owner == window)
-        {
+        if snapshot.notice_window.is_none_or(|owner| owner == window) {
             crate::ui::controls::observe_notice(
                 &response.ctx,
                 "viewer-device-switch",

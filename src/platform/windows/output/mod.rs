@@ -1,5 +1,7 @@
 //! Viewer external video/audio sharing outputs: Spout2, NDI, and Virtual Camera.
 
+pub(crate) const SUPPORTED: bool = true;
+
 pub(crate) mod ndi;
 pub(crate) mod pipeline;
 pub(crate) mod spout;
@@ -98,19 +100,11 @@ impl OutputController {
     }
 
     pub fn install_wake(&self, thread: std::thread::Thread) {
-        *self
-            .shared
-            .wake
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(thread);
+        *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
     }
 
     pub fn clear_wake(&self) {
-        *self
-            .shared
-            .wake
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn notify(&self) {
@@ -146,11 +140,7 @@ impl OutputController {
     }
 
     pub fn update_config(&self, mutate: impl FnOnce(&mut OutputConfig)) {
-        let mut cfg = self
-            .shared
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
         mutate(&mut cfg);
         let active = cfg.any_active();
         drop(cfg);
@@ -177,21 +167,13 @@ impl OutputController {
     }
 
     pub(crate) fn set_spout_status(&self, active: bool, error: Option<String>) {
-        let mut st = self
-            .shared
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut st = self.shared.status.lock().unwrap_or_else(|e| e.into_inner());
         st.spout_active = active;
         st.spout_error = error;
     }
 
     pub(crate) fn set_ndi_status(&self, active: bool, connections: i32, error: Option<String>) {
-        let mut st = self
-            .shared
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut st = self.shared.status.lock().unwrap_or_else(|e| e.into_inner());
         st.ndi_active = active;
         st.ndi_connections = connections;
         st.ndi_error = error;
@@ -203,22 +185,14 @@ impl OutputController {
         backend: Option<vcam_install::VcamBackend>,
         error: Option<String>,
     ) {
-        let mut st = self
-            .shared
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut st = self.shared.status.lock().unwrap_or_else(|e| e.into_inner());
         st.vcam_active = active;
         st.vcam_backend = backend;
         st.vcam_error = error;
     }
 
     pub(crate) fn disable_ndi_after_error(&self) {
-        let mut cfg = self
-            .shared
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.ndi_enabled = false;
         let active = cfg.any_active();
         drop(cfg);
@@ -227,11 +201,7 @@ impl OutputController {
     }
 
     pub(crate) fn disable_vcam_after_error(&self) {
-        let mut cfg = self
-            .shared
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.vcam_enabled = false;
         let active = cfg.any_active();
         drop(cfg);
@@ -241,6 +211,10 @@ impl OutputController {
 
     pub(crate) fn on_vcam_preempted(&self) {
         self.disable_vcam_after_error();
-        self.set_vcam_status(false, None, Some("虚拟摄像头已被其他观看窗口接管".to_owned()));
+        self.set_vcam_status(
+            false,
+            None,
+            Some("虚拟摄像头已被其他观看窗口接管".to_owned()),
+        );
     }
 }

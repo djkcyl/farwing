@@ -58,10 +58,17 @@ fn main() -> Result<()> {
             .parent()
             .context("xtask must be inside the project")?,
     )?;
-    let build_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("system clock before UNIX_EPOCH")?
-        .as_secs();
+    let build_ts = match std::env::var("OPENUUYC_BUILD_TS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ts| ts > 0)
+    {
+        Some(ts) => ts,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("system clock before UNIX_EPOCH")?
+            .as_secs(),
+    };
     let (source, version) = build(&root, options.build_directory, build_ts)?;
     ensure!(
         source.is_file()

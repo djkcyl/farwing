@@ -26,6 +26,7 @@ pub(crate) fn open(
             viewport,
             centered: true,
             notification: false,
+            floating: false,
             tray_on_start: false,
         },
         factory: Box::new(move |ctx, _| {
@@ -471,8 +472,8 @@ impl Editor {
                         name_resp.request_focus();
                         form.focus = false;
                     }
-                    enter_submit |= name_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    enter_submit |=
+                        name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         ui.label("协议");
                         egui::ComboBox::from_id_salt("mapping-protocol")
@@ -543,9 +544,7 @@ impl Editor {
                     if let Some(error) = &self.error {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(error)
-                                    .size(theme::SMALL)
-                                    .color(theme::RED),
+                                RichText::new(error).size(theme::SMALL).color(theme::RED),
                             )
                             .wrap(),
                         );

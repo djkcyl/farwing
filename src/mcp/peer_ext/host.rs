@@ -7,8 +7,8 @@
 
 use super::host_uia::UiaCache;
 use super::protocol::{
-    HostCapabilities, McpPeerRequest, McpPeerResponse, PROTOCOL_VERSION, Reassembler,
-    WireEnvelope, encode_chunks,
+    HostCapabilities, McpPeerRequest, McpPeerResponse, PROTOCOL_VERSION, Reassembler, WireEnvelope,
+    encode_chunks,
 };
 use crate::features::host::Lease;
 use crate::features::host::displays::Session as DisplaySession;
@@ -86,15 +86,12 @@ fn build_capabilities(lease: &Lease) -> HostCapabilities {
     let assist_temp_files = lease.assist_temp_files();
     let terminal_allowed = lease.terminal_access() || (is_assistance && assist_temp_exec);
     let file_access_allowed = lease.file_access() || (is_assistance && assist_temp_files);
-    let display_virtual_allowed =
-        !is_assistance && crate::platform::display::virtual_driver::Driver::device_instance().is_ok();
+    let display_virtual_allowed = !is_assistance
+        && crate::platform::display::virtual_driver::Driver::device_instance().is_ok();
     let interactive_desktop = interactive_desktop_available();
     let clipboard_allowed = lease.clipboard_settings().enabled && interactive_desktop;
 
-    let mut features = vec![
-        "system_snapshot".to_owned(),
-        "openuuyc_info".to_owned(),
-    ];
+    let mut features = vec!["system_snapshot".to_owned(), "openuuyc_info".to_owned()];
     if interactive_desktop {
         features.push("snapshot".to_owned());
         features.push("wait_screen_change".to_owned());
@@ -136,7 +133,9 @@ fn activity_label(req: &McpPeerRequest) -> Option<&'static str> {
         McpPeerRequest::CaptureSnapshot { .. } => Some("正在截取画面"),
         McpPeerRequest::WaitScreenChange { .. } => Some("正在等待画面变化"),
         McpPeerRequest::ExecProcess { .. } => Some("正在执行命令"),
-        McpPeerRequest::ClipboardGet | McpPeerRequest::ClipboardSet { .. } => Some("正在访问剪贴板"),
+        McpPeerRequest::ClipboardGet | McpPeerRequest::ClipboardSet { .. } => {
+            Some("正在访问剪贴板")
+        }
         McpPeerRequest::UiListWindows { .. }
         | McpPeerRequest::UiInspectTree { .. }
         | McpPeerRequest::UiFindElements { .. } => Some("正在识别界面控件"),
@@ -205,8 +204,7 @@ async fn run_host_worker(
     let uia_cache = Arc::new(UiaCache::default());
     let user_proxy: Arc<tokio::sync::Mutex<Option<super::host_agent::UserProxy>>> =
         Arc::new(tokio::sync::Mutex::new(None));
-    let active_activities: Arc<Mutex<Vec<(u64, &'static str)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let active_activities: Arc<Mutex<Vec<(u64, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
     // Track ephemeral virtual displays created by this MCP session: screen_id -> identity.
     let ephemeral_displays: Arc<tokio::sync::Mutex<HashMap<i32, String>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -244,14 +242,7 @@ async fn run_host_worker(
             let _activity_guard =
                 ActivityGuard::enter(req_id, activity_label(&request), &act_c, &lease_c);
             let resp = dispatch_request(
-                request,
-                &lease_c,
-                &conn_c,
-                &disp_c,
-                &eph_c,
-                &uia_c,
-                &proxy_c,
-                req_cancel,
+                request, &lease_c, &conn_c, &disp_c, &eph_c, &uia_c, &proxy_c, req_cancel,
             )
             .await;
             drop(_activity_guard);
@@ -616,11 +607,7 @@ async fn dispatch_request(
                 return file_denied_resp(lease);
             }
             match super::host_fs::handle_read_text(
-                path,
-                start_line,
-                max_lines,
-                tail_lines,
-                max_bytes,
+                path, start_line, max_lines, tail_lines, max_bytes,
             )
             .await
             {

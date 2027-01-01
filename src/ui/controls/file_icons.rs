@@ -158,7 +158,11 @@ pub(crate) fn paint(p: &Painter, rect: Rect, name: &str, entry_type: i32, marker
                 }
                 Kind::Code => {
                     p.add(Shape::line(
-                        vec![c + vec2(-1.5, -1.5), c + vec2(-3.8, 1.), c + vec2(-1.5, 3.5)],
+                        vec![
+                            c + vec2(-1.5, -1.5),
+                            c + vec2(-3.8, 1.),
+                            c + vec2(-1.5, 3.5),
+                        ],
                         s,
                     ));
                     p.add(Shape::line(

@@ -262,7 +262,7 @@ impl StreamControlHandle {
             })
     }
 
-    pub(crate) fn topology_frame_presented(&self, screen_id: i32, received_at: Instant) {
+    pub(crate) fn topology_frame_presented(&self, screen_id: i32, received_at: Instant) -> bool {
         let mut state = lock(&self.shared);
         if state.topology.status.pending
             && state.topology.status.reported
@@ -279,6 +279,9 @@ impl StreamControlHandle {
             tracing::info!(screen_id, sequence = ?state.topology.status.sequence, "display topology presentation resumed");
             drop(state);
             self.mouse.repaint();
+            true
+        } else {
+            false
         }
     }
 
@@ -562,9 +565,11 @@ impl StreamControlHandle {
                 let mut error = None;
                 for item in &result.errors {
                     if item.error_code == -5 {
-                        match serde_json::from_slice::<serde_json::Value>(item.error_detail.as_bytes())
-                            .ok()
-                            .and_then(|v| v.get("error_code").and_then(|x| x.as_i64()))
+                        match serde_json::from_slice::<serde_json::Value>(
+                            item.error_detail.as_bytes(),
+                        )
+                        .ok()
+                        .and_then(|v| v.get("error_code").and_then(|x| x.as_i64()))
                         {
                             Some(0) => {}
                             Some(code) => error = Some(format!("超级屏转换未完成（{code}）")),

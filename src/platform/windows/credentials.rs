@@ -3,9 +3,9 @@
 use std::fmt;
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
 use windows::Win32::Security::Credentials::{
-    CRED_FLAGS, CRED_MAX_CREDENTIAL_BLOB_SIZE,
-    CRED_MAX_GENERIC_TARGET_NAME_LENGTH, CRED_MAX_USERNAME_LENGTH, CRED_PERSIST_ENTERPRISE,
-    CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
+    CRED_FLAGS, CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_MAX_GENERIC_TARGET_NAME_LENGTH,
+    CRED_MAX_USERNAME_LENGTH, CRED_PERSIST_ENTERPRISE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW,
+    CredEnumerateW, CredFree, CredReadW, CredWriteW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -94,8 +94,13 @@ impl Entry {
         let target = to_wide_null(&self.target_name);
         let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe {
-            CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0), &mut ptr)
-                .map_err(map_win_error)?;
+            CredReadW(
+                PCWSTR(target.as_ptr()),
+                CRED_TYPE_GENERIC,
+                Some(0),
+                &mut ptr,
+            )
+            .map_err(map_win_error)?;
         }
         if ptr.is_null() {
             return Err(Error::NoEntry);
@@ -181,8 +186,13 @@ pub(crate) fn read_target(target_name: &str) -> Result<Vec<u8>, Error> {
     let target = to_wide_null(target_name);
     let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
     unsafe {
-        CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0), &mut ptr)
-            .map_err(map_win_error)?;
+        CredReadW(
+            PCWSTR(target.as_ptr()),
+            CRED_TYPE_GENERIC,
+            Some(0),
+            &mut ptr,
+        )
+        .map_err(map_win_error)?;
     }
     if ptr.is_null() {
         return Err(Error::NoEntry);
@@ -267,7 +277,9 @@ mod tests {
         assert!(is_openuuyc_owned_target("current.com.openuuyc.session"));
         assert!(is_openuuyc_owned_target("dev1.com.openuuyc.wallpaper"));
         assert!(is_openuuyc_owned_target("uuid.com.openuuyc.host.guest"));
-        assert!(is_openuuyc_owned_target("scope.com.openuuyc.host.update-resume"));
+        assert!(is_openuuyc_owned_target(
+            "scope.com.openuuyc.host.update-resume"
+        ));
         for ns in [
             "assist",
             "viewing",

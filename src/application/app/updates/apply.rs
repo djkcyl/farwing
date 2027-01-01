@@ -20,8 +20,7 @@ pub(super) enum ApplyOutcome {
 }
 
 pub(super) fn apply_verified_package(package_path: &Path) -> Result<ApplyOutcome> {
-    let envelope =
-        package::verify_signed_package(package_path, Some(env!("CARGO_PKG_VERSION")))?;
+    let envelope = package::verify_signed_package(package_path, Some(env!("CARGO_PKG_VERSION")))?;
     let file_name = package_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -45,12 +44,10 @@ pub(super) fn apply_verified_package(package_path: &Path) -> Result<ApplyOutcome
             );
         }
         if host_service::install::running().unwrap_or(false) {
-            match host_service::resident::call(
-                host_service::resident::Request::ApplySignedUpdate {
-                    file_name,
-                    relaunch_gui: true,
-                },
-            ) {
+            match host_service::resident::call(host_service::resident::Request::ApplySignedUpdate {
+                file_name,
+                relaunch_gui: true,
+            }) {
                 Ok(host_service::resident::Reply::Done) => {
                     tracing::info!(
                         version = %envelope.version,
@@ -100,11 +97,7 @@ fn launch_pre_elevated_updater(package_path: &Path) -> Result<()> {
         core::{PCWSTR, w},
     };
     let canonical = dunce::canonicalize(package_path)?;
-    let exe: Vec<u16> = canonical
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let exe: Vec<u16> = canonical.as_os_str().encode_wide().chain(Some(0)).collect();
     let args: Vec<u16> = "update --silent --relaunch-gui"
         .encode_utf16()
         .chain(Some(0))
@@ -118,7 +111,8 @@ fn launch_pre_elevated_updater(package_path: &Path) -> Result<()> {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }.context("未能启动管理员更新程序（可能已取消 UAC 授权）")?;
+    unsafe { ShellExecuteExW(&mut info) }
+        .context("未能启动管理员更新程序（可能已取消 UAC 授权）")?;
     if !info.hProcess.is_invalid() {
         let handle = info.hProcess;
         let _ = unsafe { WaitForSingleObject(handle, INFINITE) };

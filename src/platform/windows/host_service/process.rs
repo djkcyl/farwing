@@ -771,9 +771,8 @@ pub(crate) fn launch_installed_gui_unelevated() -> Result<()> {
         GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
     }
     ensure!(shell_pid != 0, "无法定位桌面 Shell 进程");
-    let shell_proc = Handle(unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)?
-    });
+    let shell_proc =
+        Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)? });
     let mut shell_token = HANDLE::default();
     unsafe {
         OpenProcessToken(
@@ -888,9 +887,8 @@ pub(crate) fn cleanup_update_staging() {
 
 fn is_running_as_system() -> bool {
     static IS_SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS_SYSTEM.get_or_init(|| {
-        super::vault::sid(std::process::id()).ok().as_deref() == Some("S-1-5-18")
-    })
+    *IS_SYSTEM
+        .get_or_init(|| super::vault::sid(std::process::id()).ok().as_deref() == Some("S-1-5-18"))
 }
 
 fn windows_dir() -> std::path::PathBuf {

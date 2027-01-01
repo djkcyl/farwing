@@ -37,7 +37,10 @@ impl Default for ScopedState {
 
 impl ScopedState {
     fn sanitize(mut self) -> Self {
-        if !matches!(self.privacy_desired_type, PS_NOT_SET | PS_NORMAL | PS_ENHANCED) {
+        if !matches!(
+            self.privacy_desired_type,
+            PS_NOT_SET | PS_NORMAL | PS_ENHANCED
+        ) {
             self.privacy_desired_type = PS_NOT_SET;
         }
         self
@@ -69,8 +72,8 @@ pub(crate) fn is_valid_scope(scope: &str) -> bool {
 }
 
 fn base_dir() -> Option<PathBuf> {
-    if crate::platform::windows::host_service::resident::is_owner() {
-        return crate::platform::windows::host_service::vault::root().ok();
+    if crate::platform::host_service::resident::is_owner() {
+        return crate::platform::host_service::vault::root().ok();
     }
     crate::storage::user_dir().ok()
 }
@@ -152,7 +155,7 @@ pub(super) fn update(scope: &str, edit: impl FnOnce(&mut ScopedState)) {
 }
 
 fn collect_scopes(dir: &Path) -> Result<BTreeSet<String>> {
-    use crate::platform::windows::components::files::reject_reparse;
+    use crate::platform::host_service::reject_reparse;
     let mut scopes = BTreeSet::new();
     let host_dir = dir.join("host");
     if host_dir.exists() {
@@ -196,7 +199,7 @@ pub(crate) fn transfer_preferences(to_service: bool) -> Result<()> {
     let Ok(portable) = crate::storage::user_dir() else {
         return Ok(());
     };
-    let service = crate::platform::windows::host_service::vault::root()?;
+    let service = crate::platform::host_service::vault::root()?;
     let (from, to) = if to_service {
         (portable, service)
     } else {
@@ -205,7 +208,7 @@ pub(crate) fn transfer_preferences(to_service: bool) -> Result<()> {
     if !from.exists() {
         return Ok(());
     }
-    use crate::platform::windows::components::files::reject_reparse;
+    use crate::platform::host_service::reject_reparse;
     reject_reparse(&from)?;
     let target_host = to.join("host");
     if target_host.exists() {

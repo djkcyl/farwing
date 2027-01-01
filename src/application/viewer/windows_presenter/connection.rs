@@ -621,9 +621,8 @@ impl ConnectingWindowsRunner {
                         restore_video_window_constraints(window);
                         let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
                     } else {
-                        window.set_min_inner_size(Some(super::chrome::video_window_minimum(
-                            window,
-                        )));
+                        window
+                            .set_min_inner_size(Some(super::chrome::video_window_minimum(window)));
                     }
                     window.set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias));
                     let (mut app, new_display) = WindowsConnectionApp::new(
@@ -743,7 +742,7 @@ impl WindowsConnectionApp {
         );
         let surface_writer = crate::platform::surface::D3D11SurfaceWriter::new()?;
         let (renderer_device, renderer_context) = surface_writer.create_renderer_device()?;
-        let presenter = UiPresenter::new(window, renderer_device, renderer_context)?;
+        let presenter = UiPresenter::from_device(window, renderer_device, renderer_context)?;
         Ok((
             Self {
                 connection_tabs: Default::default(),
@@ -767,7 +766,8 @@ impl WindowsConnectionApp {
         window: &Window,
         event: &WindowEvent,
     ) -> Result<()> {
-        let response = crate::ui::windows::on_egui_window_event(&mut self.egui_winit, window, event);
+        let response =
+            crate::ui::windows::on_egui_window_event(&mut self.egui_winit, window, event);
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             window.request_redraw();
         }
@@ -834,14 +834,15 @@ impl WindowsConnectionApp {
                     .iter()
                     .any(|cmd| matches!(cmd, egui::ViewportCommand::Close))
             });
-        crate::ui::windows::handle_egui_platform_output(&mut self.egui_winit, window, platform_output);
-        let layout_elapsed = started.elapsed();
-        let presented = self.presenter.render_or_recover(
+        crate::ui::windows::handle_egui_platform_output(
+            &mut self.egui_winit,
             window,
-            &self.egui_context,
-            renderer_output,
-            false,
-        )?;
+            platform_output,
+        );
+        let layout_elapsed = started.elapsed();
+        let presented =
+            self.presenter
+                .render_or_recover(window, &self.egui_context, renderer_output, false)?;
         if self.allow_show && presented.ready() && window.is_visible() == Some(false) {
             window.set_visible(true);
         }

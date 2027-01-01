@@ -211,7 +211,13 @@ impl Drop for Wallpapers {
 }
 
 fn decode(bytes: Vec<u8>) -> Result<crate::platform::image_codec::RgbaImage> {
-    crate::platform::image_codec::decode_rgba(&bytes, 8192, 8192, 16 * 1024 * 1024, Some((960, 540)))
+    crate::platform::image_codec::decode_rgba(
+        &bytes,
+        8192,
+        8192,
+        16 * 1024 * 1024,
+        Some((960, 540)),
+    )
 }
 
 fn color_image(pixels: &crate::platform::image_codec::RgbaImage) -> egui::ColorImage {

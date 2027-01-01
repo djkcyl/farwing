@@ -83,7 +83,8 @@ impl ShmWriter {
     fn open_existing(name: &str) -> Option<Self> {
         let wide = to_wide(name);
         let mapping =
-            unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr())) }.ok()?;
+            unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr())) }
+                .ok()?;
         let view =
             unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, proto::TOTAL_SHM_SIZE) };
         if view.Value.is_null() {
@@ -188,7 +189,9 @@ impl VirtualCameraSender {
             anyhow::bail!("尚未安装虚拟摄像头组件，请先在控制中心「设置 → 服务管理」中安装");
         };
         if !is_runtime_ready(backend) {
-            anyhow::bail!("虚拟摄像头组件需要更新，请先在控制中心「设置 → 服务管理」中更新后再开启");
+            anyhow::bail!(
+                "虚拟摄像头组件需要更新，请先在控制中心「设置 → 服务管理」中更新后再开启"
+            );
         }
         claim_owner(owner_id);
         let session = match backend {
@@ -214,7 +217,14 @@ impl VirtualCameraSender {
         is_owner(self.owner_id)
     }
 
-    pub fn submit_nv12(&mut self, width: u32, height: u32, fps_num: u32, fps_den: u32, nv12: &[u8]) {
+    pub fn submit_nv12(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        nv12: &[u8],
+    ) {
         if !self.still_owner() {
             return;
         }

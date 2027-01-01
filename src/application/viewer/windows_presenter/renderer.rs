@@ -7,8 +7,9 @@ use super::swapchain::{
 use crate::application::viewer::{DecodedVideoFrame, mutex_lock};
 use crate::media::decoder::RenderSurface;
 use crate::media::video_color::RenderColor;
-use crate::platform::graphics::{create_backbuffer, nonzero_size};
+use crate::platform::graphics::create_backbuffer;
 use crate::platform::output::pipeline::OutputPipeline;
+use crate::ui::gfx::nonzero_size;
 use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -710,7 +711,11 @@ impl D3D11Presenter {
             RenderSurface::CpuRgba8(pixels) => {
                 let expected = usize::try_from(frame.width)
                     .ok()
-                    .and_then(|w| usize::try_from(frame.height).ok().and_then(|h| w.checked_mul(h)))
+                    .and_then(|w| {
+                        usize::try_from(frame.height)
+                            .ok()
+                            .and_then(|h| w.checked_mul(h))
+                    })
                     .context("CPU decoded dimensions overflow")?;
                 if pixels.len() < expected {
                     bail!("CPU decoded surface is shorter than its dimensions");
@@ -866,7 +871,9 @@ impl D3D11Presenter {
                     let applied = s.applied_revision.load(Ordering::Acquire);
                     let failed = s.video_failed.load(Ordering::Acquire);
                     t.iter()
-                        .filter(|t| t.revision == applied && (t.source == 0 || failed != t.revision))
+                        .filter(|t| {
+                            t.revision == applied && (t.source == 0 || failed != t.revision)
+                        })
                         .cloned()
                         .collect::<Vec<_>>()
                 })
@@ -885,7 +892,9 @@ impl D3D11Presenter {
                 self.analysis_at,
             );
         }
-        if self.analysis_new && output.any_active() && (self.effects.is_none() || !output.include_effects())
+        if self.analysis_new
+            && output.any_active()
+            && (self.effects.is_none() || !output.include_effects())
         {
             output.submit(
                 &self.device,
@@ -1040,7 +1049,8 @@ impl D3D11Presenter {
             self.ready = false;
         }
         let elapsed = started.elapsed();
-        if elapsed >= Duration::from_millis(50) || (status != windows::core::HRESULT(0) && !occluded)
+        if elapsed >= Duration::from_millis(50)
+            || (status != windows::core::HRESULT(0) && !occluded)
         {
             tracing::warn!(
                 elapsed_ms = elapsed.as_secs_f64() * 1000.0,
@@ -1095,9 +1105,8 @@ impl D3D11Presenter {
                 self.hdr_output_unavailable = true;
                 self.resize_backbuffer(size, DXGI_FORMAT_B8G8R8A8_UNORM)?;
                 if let Ok(chain) = self.swap_chain.cast::<IDXGISwapChain3>() {
-                    let _ = unsafe {
-                        chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
-                    };
+                    let _ =
+                        unsafe { chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) };
                 }
                 tracing::warn!(%error, "HDR color space unavailable after resize; fell back to SDR");
             }

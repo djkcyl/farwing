@@ -6,7 +6,6 @@ use crate::platform::windows::host_service::process;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT};
-use windows::core::BOOL;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -18,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
+use windows::core::BOOL;
 
 pub(crate) const MAX_MASK_RECTS: usize = 32;
 const MOTION_LEAD_CAP_PX: i32 = 12;
@@ -126,7 +126,12 @@ pub(crate) fn subtract_rect(subject: RectI, occluder: RectI, out: &mut Vec<RectI
     };
     // Top strip
     if cut.top > subject.top {
-        out.push(RectI::new(subject.left, subject.top, subject.right, cut.top));
+        out.push(RectI::new(
+            subject.left,
+            subject.top,
+            subject.right,
+            cut.top,
+        ));
     }
     // Bottom strip
     if cut.bottom < subject.bottom {
@@ -224,6 +229,8 @@ impl MaskPayload {
     }
 }
 
+pub(crate) const SUPPORTED: bool = true;
+
 #[derive(Clone, Debug)]
 pub(crate) struct RunningWindow {
     pub process_name: String,
@@ -272,10 +279,7 @@ impl Tracker {
 fn query_process_identity(pid: u32) -> Option<(String, String)> {
     let path = process::image(pid).ok()?;
     let full = path.to_string_lossy().to_ascii_lowercase();
-    let file = path
-        .file_name()?
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    let file = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     Some((full, file))
 }
 
@@ -317,8 +321,7 @@ fn is_shadow_class(class: &str) -> bool {
 }
 
 fn is_xaml_island_class(class: &str) -> bool {
-    class == "XamlExplorerHostIslandWindow"
-        || class.starts_with("XamlExplorerHostIslandWindow_")
+    class == "XamlExplorerHostIslandWindow" || class.starts_with("XamlExplorerHostIslandWindow_")
 }
 
 fn is_non_occluding_shell_class(class: &str) -> bool {
@@ -583,7 +586,10 @@ pub(crate) fn compute_screen_mask(
 
         if is_direct || is_preview {
             let key = entry.hwnd.0 as isize;
-            let prev = tracker.last_rects.insert(key, (bounds, now)).map(|(r, _)| r);
+            let prev = tracker
+                .last_rects
+                .insert(key, (bounds, now))
+                .map(|(r, _)| r);
             if let Some(prev_rect) = prev {
                 if prev_rect != bounds {
                     tracker
@@ -721,7 +727,9 @@ pub(crate) fn enumerate_running_windows() -> Vec<RunningWindow> {
         if copied <= 0 {
             continue;
         }
-        let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_owned();
+        let title = String::from_utf16_lossy(&buf[..copied as usize])
+            .trim()
+            .to_owned();
         if title.is_empty() {
             continue;
         }

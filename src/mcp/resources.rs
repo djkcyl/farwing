@@ -44,7 +44,10 @@ pub async fn list_resources(engine: &McpEngine) -> Vec<ResourceDefinition> {
         list.push(ResourceDefinition {
             uri: format!("uuyc://sessions/{}/screens", sess.device_id),
             name: format!("{} Screens", sess.alias),
-            description: Some("Remote monitor topology, resolutions, DPI, and virtual/super screen capabilities".into()),
+            description: Some(
+                "Remote monitor topology, resolutions, DPI, and virtual/super screen capabilities"
+                    .into(),
+            ),
             mime_type: Some("application/json".into()),
         });
     }
@@ -68,13 +71,17 @@ pub fn list_resource_templates() -> Vec<ResourceTemplateDefinition> {
         ResourceTemplateDefinition {
             uri_template: "uuyc://sessions/{device_id}/screens".into(),
             name: "Session Screens".into(),
-            description: Some("Monitor layout and display capabilities for an active session".into()),
+            description: Some(
+                "Monitor layout and display capabilities for an active session".into(),
+            ),
             mime_type: Some("application/json".into()),
         },
         ResourceTemplateDefinition {
             uri_template: "uuyc://sessions/{device_id}/terminal/{tab_id}".into(),
             name: "Terminal Screen".into(),
-            description: Some("Clean rendered plain-text screen of an open remote terminal tab".into()),
+            description: Some(
+                "Clean rendered plain-text screen of an open remote terminal tab".into(),
+            ),
             mime_type: Some("text/plain".into()),
         },
         ResourceTemplateDefinition {

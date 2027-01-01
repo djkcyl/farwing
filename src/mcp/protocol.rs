@@ -255,7 +255,11 @@ impl CallToolResult {
         }
     }
 
-    pub fn image_with_metadata(mime_type: impl Into<String>, base64_data: String, meta: Value) -> Self {
+    pub fn image_with_metadata(
+        mime_type: impl Into<String>,
+        base64_data: String,
+        meta: Value,
+    ) -> Self {
         let text = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string());
         Self {
             content: vec![

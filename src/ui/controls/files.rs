@@ -155,7 +155,8 @@ pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Respo
                 theme::MUTED
             },
         );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
         response.on_hover_text(label).on_disabled_hover_text(label)
     })
     .inner
@@ -340,7 +341,8 @@ pub(crate) fn file_row(
     );
     text(ui, cols[2].shrink2(vec2(8., 0.)), size, theme::MUTED, true);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
     if elided {
         response.on_hover_text(name)
     } else {

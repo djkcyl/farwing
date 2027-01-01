@@ -146,9 +146,8 @@ impl Controller {
             ..rate
         };
         let quality_changed = old.quality != effective.quality;
-        let explicit_control_changed = quality_changed
-            || old.quality_target != effective.quality_target
-            || max_fps_changed;
+        let explicit_control_changed =
+            quality_changed || old.quality_target != effective.quality_target || max_fps_changed;
         let cadence_fps_changed = old.fps != effective.fps;
         let control_changed = explicit_control_changed || cadence_fps_changed;
         if control_changed {

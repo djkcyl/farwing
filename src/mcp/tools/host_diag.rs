@@ -10,7 +10,6 @@ use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-
 pub async fn dispatch(
     ctx: &ToolContext<'_>,
     name: &str,
@@ -18,8 +17,7 @@ pub async fn dispatch(
 ) -> Result<Option<CallToolResult>> {
     match name {
         "host_status" => {
-            let resident_managed =
-                crate::platform::windows::host_service::resident::managed();
+            let resident_managed = crate::platform::host_service::resident::managed();
             let host = ctx.engine.host_handle();
             let data = if let Some(h) = host {
                 let s = h.status();
@@ -74,6 +72,7 @@ pub async fn dispatch(
             }))))
         }
         "diag_local_codecs" => {
+            #[cfg(windows)]
             let adapters: Vec<Value> =
                 crate::platform::surface::D3D11SurfaceWriter::hardware_adapter_fingerprints()
                     .unwrap_or_default()
@@ -87,6 +86,8 @@ pub async fn dispatch(
                         })
                     })
                     .collect();
+            #[cfg(not(windows))]
+            let adapters: Vec<Value> = Vec::new();
 
             let mut sw_matrix = Vec::new();
             for codec in [
@@ -139,11 +140,7 @@ pub async fn dispatch(
                     bail!("本地诊断包导出已取消");
                 }
                 let prog = task.progress();
-                ctx.report_progress(
-                    prog.fraction() as f64,
-                    Some(1.0),
-                    prog.stage,
-                );
+                ctx.report_progress(prog.fraction() as f64, Some(1.0), prog.stage);
                 match task.receiver.try_recv() {
                     Ok(Ok(done)) => break done,
                     Ok(Err(err)) => bail!("本地诊断包导出失败：{err}"),

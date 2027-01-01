@@ -210,12 +210,9 @@ fn drag_notice_row(ui: &mut egui::Ui, text: &str, error: bool, action: Option<&s
                 )
                 .clicked();
         } else {
-            clicked = crate::ui::controls::close_button(
-                ui,
-                "关闭",
-                crate::ui::controls::COMPACT_HEIGHT,
-            )
-            .clicked();
+            clicked =
+                crate::ui::controls::close_button(ui, "关闭", crate::ui::controls::COMPACT_HEIGHT)
+                    .clicked();
         }
     });
     clicked

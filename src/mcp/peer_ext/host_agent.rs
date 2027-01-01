@@ -60,10 +60,7 @@ impl UserProxy {
             pipe.peer_pid(true)? == agent.pid,
             "MCP 用户代理进程身份不匹配"
         );
-        ensure!(
-            pipe.peer_session(true)? == session_id,
-            "MCP 用户会话已切换"
-        );
+        ensure!(pipe.peer_session(true)? == session_id, "MCP 用户会话已切换");
         Ok(Self {
             pipe,
             agent,
@@ -125,37 +122,38 @@ pub(crate) async fn call_persistent(
 ) -> Result<McpPeerResponse> {
     let mut guard = slot.lock().await;
     let existing = guard.take();
-    let result = crate::spawn_blocking_erased(move || -> (Option<UserProxy>, Result<McpPeerResponse>) {
-        let proxy = match existing {
-            Some(p) if p.is_healthy() => p,
-            Some(stale) => {
-                stale.close();
-                match UserProxy::connect(&cancel) {
+    let result =
+        crate::spawn_blocking_erased(move || -> (Option<UserProxy>, Result<McpPeerResponse>) {
+            let proxy = match existing {
+                Some(p) if p.is_healthy() => p,
+                Some(stale) => {
+                    stale.close();
+                    match UserProxy::connect(&cancel) {
+                        Ok(p) => p,
+                        Err(e) => return (None, Err(e)),
+                    }
+                }
+                None => match UserProxy::connect(&cancel) {
                     Ok(p) => p,
                     Err(e) => return (None, Err(e)),
+                },
+            };
+            match proxy.exchange(
+                request,
+                window_protection,
+                input_window_protection,
+                timeout,
+                &cancel,
+            ) {
+                Ok(resp) => (Some(proxy), Ok(resp)),
+                Err(err) => {
+                    proxy.close();
+                    (None, Err(err))
                 }
             }
-            None => match UserProxy::connect(&cancel) {
-                Ok(p) => p,
-                Err(e) => return (None, Err(e)),
-            },
-        };
-        match proxy.exchange(
-            request,
-            window_protection,
-            input_window_protection,
-            timeout,
-            &cancel,
-        ) {
-            Ok(resp) => (Some(proxy), Ok(resp)),
-            Err(err) => {
-                proxy.close();
-                (None, Err(err))
-            }
-        }
-    })
-    .await
-    .context("MCP 用户代理调度线程中断")?;
+        })
+        .await
+        .context("MCP 用户代理调度线程中断")?;
     *guard = result.0;
     result.1
 }
@@ -485,8 +483,10 @@ async fn execute_in_user_session(
             tail_lines,
             max_bytes,
         } => {
-            match super::host_fs::handle_read_text(path, start_line, max_lines, tail_lines, max_bytes)
-                .await
+            match super::host_fs::handle_read_text(
+                path, start_line, max_lines, tail_lines, max_bytes,
+            )
+            .await
             {
                 Ok(res) => McpPeerResponse::FileRead(res),
                 Err(err) => err_resp("FS_FAILED", err),
@@ -497,12 +497,10 @@ async fn execute_in_user_session(
             content,
             append,
             create_dirs,
-        } => {
-            match super::host_fs::handle_write_text(path, content, append, create_dirs).await {
-                Ok(data) => McpPeerResponse::Ok { data },
-                Err(err) => err_resp("FS_FAILED", err),
-            }
-        }
+        } => match super::host_fs::handle_write_text(path, content, append, create_dirs).await {
+            Ok(data) => McpPeerResponse::Ok { data },
+            Err(err) => err_resp("FS_FAILED", err),
+        },
         McpPeerRequest::FsSearch {
             root,
             name_pattern,

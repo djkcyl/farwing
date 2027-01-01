@@ -93,26 +93,27 @@ impl Hevc {
                 0..=31 => {
                     const SLICE_HEADER_PREFIX_BYTES: usize = 1024;
                     let payload = &nal[2..];
-                    let parse_slice = |rbsp: &[u8]| -> Result<(u8, u8, SliceSegmentHeader, Option<u16>)> {
-                        let mut bits = BitReader::new(rbsp);
-                        let is_first = bits.u1()?;
-                        if (16..=23).contains(&header.nal_unit_type) {
-                            bits.u1()?;
-                        }
-                        let id = bits.ue()?;
-                        ensure!(id <= 63, "invalid HEVC PPS id");
-                        let pps_id = id as u8;
-                        let p = self.pps.get(&pps_id).context("missing HEVC PPS")?;
-                        let s = self.sps.get(&p.sps_id).context("missing HEVC SPS")?;
-                        let sh = SliceSegmentHeader::parse(rbsp, header.nal_unit_type, s, p)?;
-                        let rps_bits = if first.is_none() {
-                            ensure!(is_first != 0, "missing first HEVC slice");
-                            Some(inline_rps_bits(rbsp, header.nal_unit_type, s, p)?)
-                        } else {
-                            None
+                    let parse_slice =
+                        |rbsp: &[u8]| -> Result<(u8, u8, SliceSegmentHeader, Option<u16>)> {
+                            let mut bits = BitReader::new(rbsp);
+                            let is_first = bits.u1()?;
+                            if (16..=23).contains(&header.nal_unit_type) {
+                                bits.u1()?;
+                            }
+                            let id = bits.ue()?;
+                            ensure!(id <= 63, "invalid HEVC PPS id");
+                            let pps_id = id as u8;
+                            let p = self.pps.get(&pps_id).context("missing HEVC PPS")?;
+                            let s = self.sps.get(&p.sps_id).context("missing HEVC SPS")?;
+                            let sh = SliceSegmentHeader::parse(rbsp, header.nal_unit_type, s, p)?;
+                            let rps_bits = if first.is_none() {
+                                ensure!(is_first != 0, "missing first HEVC slice");
+                                Some(inline_rps_bits(rbsp, header.nal_unit_type, s, p)?)
+                            } else {
+                                None
+                            };
+                            Ok((is_first, pps_id, sh, rps_bits))
                         };
-                        Ok((is_first, pps_id, sh, rps_bits))
-                    };
                     let (is_first, pps_id, sh, rps_bits) =
                         if payload.len() > SLICE_HEADER_PREFIX_BYTES {
                             let prefix =

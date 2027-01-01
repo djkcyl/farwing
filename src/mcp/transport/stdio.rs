@@ -177,10 +177,9 @@ pub async fn run_stdio(
 
         tasks.spawn(crate::box_fut(async move {
             let progress_tx = out.clone();
-            let progress_cb: Arc<dyn Fn(JsonRpcNotification) + Send + Sync> =
-                Arc::new(move |n| {
-                    let _ = progress_tx.send(OutgoingMessage::Notification(n));
-                });
+            let progress_cb: Arc<dyn Fn(JsonRpcNotification) + Send + Sync> = Arc::new(move |n| {
+                let _ = progress_tx.send(OutgoingMessage::Notification(n));
+            });
 
             let response = disp
                 .handle_request(&cid, &clabel, &pol, request, req_cancel, progress_cb)
@@ -202,11 +201,7 @@ pub async fn run_stdio(
     // If shutdown was triggered (e.g. Ctrl+C), cancel in-flight requests;
     // on normal stdin EOF, allow already-queued requests to finish and flush cleanly.
     if shutdown.is_cancelled() {
-        for (_, tok) in inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-        {
+        for (_, tok) in inflight.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             tok.cancel();
         }
     }

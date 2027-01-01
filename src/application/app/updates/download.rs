@@ -250,7 +250,8 @@ async fn download_and_verify(
 
     // Reuse an already-downloaded, fully signature-verified package on disk.
     if final_path.is_file()
-        && let Ok(env) = package::verify_signed_package(&final_path, Some(env!("CARGO_PKG_VERSION")))
+        && let Ok(env) =
+            package::verify_signed_package(&final_path, Some(env!("CARGO_PKG_VERSION")))
         && env.version == spec.version
     {
         return Ok(final_path);

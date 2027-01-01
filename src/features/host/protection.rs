@@ -298,7 +298,8 @@ impl Budget {
         if self.state == 2 {
             if delay || pressure || recovery_queue_paused {
                 self.recovery_safe = None;
-            } else if now.saturating_duration_since(self.recovery_tick) >= Duration::from_millis(500)
+            } else if now.saturating_duration_since(self.recovery_tick)
+                >= Duration::from_millis(500)
             {
                 self.recovery_tick = now;
                 let demand = self.demand.max(self.rates.rtx + self.rates.fec);

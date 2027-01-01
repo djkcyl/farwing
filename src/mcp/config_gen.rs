@@ -124,19 +124,29 @@ pub fn build_ai_setup_prompt(
 ) -> String {
     let json_snippet = build_mcp_json(exe_path, opts, settings);
     let profile_desc = match opts.profile {
-        PermissionProfile::Readonly => "readonly（只读模式：仅查询设备、截屏、读终端、列目录与批注）",
-        PermissionProfile::Operator => "operator（标准操作员模式：远程终端、文件传输、端口转发、远程协助连接与发文件、截屏、键鼠触摸、虚拟屏与批注；不含删文件/关机重启/强抢会话/隐私屏）",
-        PermissionProfile::Admin => "admin（完整管理员模式：包含全部 78 个工具，含双端 OpenUUYC 原生扩展、UIA/原生 OCR、远程协助、删文件、关机/重启、强制接管、提权终端与隐私屏）",
+        PermissionProfile::Readonly => {
+            "readonly（只读模式：仅查询设备、截屏、读终端、列目录与批注）"
+        }
+        PermissionProfile::Operator => {
+            "operator（标准操作员模式：远程终端、文件传输、端口转发、远程协助连接与发文件、截屏、键鼠触摸、虚拟屏与批注；不含删文件/关机重启/强抢会话/隐私屏）"
+        }
+        PermissionProfile::Admin => {
+            "admin（完整管理员模式：包含全部 78 个工具，含双端 OpenUUYC 原生扩展、UIA/原生 OCR、远程协助、删文件、关机/重启、强制接管、提权终端与隐私屏）"
+        }
     };
 
     let transport_block = match opts.transport {
         McpTransport::Stdio => {
             let args = build_cli_args(opts, settings);
             let mode_note = match opts.mode {
-                McpRunMode::Auto => "auto（检测到控制中心运行时自动协同共享会话并支持 GUI 实时围观/接管，未运行时自动无头独立运行）",
+                McpRunMode::Auto => {
+                    "auto（检测到控制中心运行时自动协同共享会话并支持 GUI 实时围观/接管，未运行时自动无头独立运行）"
+                }
                 McpRunMode::Attach => "attach（仅协同已运行的控制中心）",
                 McpRunMode::Standalone => "standalone（纯无头独立进程）",
-                McpRunMode::GuiHost => "gui-host（若控制中心未运行则自动后台拉起托盘宿主再协同接入）",
+                McpRunMode::GuiHost => {
+                    "gui-host（若控制中心未运行则自动后台拉起托盘宿主再协同接入）"
+                }
             };
             format!(
                 "- 传输方式：stdio（本地命令行 MCP）\n\

@@ -259,9 +259,11 @@ pub(crate) fn execute(
             (Kind::Suite, operation) => suite::execute(operation, owner, allow_sas, removal),
             (Kind::AudioDriver, operation) => super::virtual_audio::install::execute(operation),
             (Kind::VirtualCamera, operation) => super::output::vcam_install::execute(operation),
-            (Kind::VirtualCameraCompat, Operation::Install) => super::output::vcam_install::install(
-                super::output::vcam_install::VcamBackend::DirectShow,
-            ),
+            (Kind::VirtualCameraCompat, Operation::Install) => {
+                super::output::vcam_install::install(
+                    super::output::vcam_install::VcamBackend::DirectShow,
+                )
+            }
             (Kind::VirtualCameraCompat, Operation::Uninstall) => {
                 super::output::vcam_install::uninstall()
             }

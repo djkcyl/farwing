@@ -205,8 +205,7 @@ impl Manager {
                 },
             );
         }
-        let check_failed =
-            self.status.is_none() && self.error.is_some() && self.pending.is_none();
+        let check_failed = self.status.is_none() && self.error.is_some() && self.pending.is_none();
         let label = if check_failed {
             "检查失败"
         } else {
@@ -298,7 +297,9 @@ impl Manager {
             }
             if installed && self.is_win11 == Some(true) {
                 let (switch_label, switch_kind) = match self.vcam_backend {
-                    Some(VcamBackend::MediaFoundation) => ("切至兼容模式", Kind::VirtualCameraCompat),
+                    Some(VcamBackend::MediaFoundation) => {
+                        ("切至兼容模式", Kind::VirtualCameraCompat)
+                    }
                     _ => ("切回 Win11 原生", Kind::VirtualCamera),
                 };
                 if ui

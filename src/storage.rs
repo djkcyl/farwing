@@ -12,6 +12,7 @@ use std::{
     },
     time::SystemTime,
 };
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
@@ -44,11 +45,7 @@ impl Default for SettingsDocument {
 }
 
 pub(crate) fn user_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("AppData\\Local"))
-        })
+    let base = crate::platform::paths::require_local_app_data()
         .context("无法确定当前用户的本地设置目录")?;
     ensure!(base.is_absolute(), "本地设置目录必须为绝对路径");
     Ok(base.join(crate::APP_NAME))
@@ -107,6 +104,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+#[cfg(windows)]
 fn replace_file(from: &Path, to: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -122,8 +120,15 @@ fn replace_file(from: &Path, to: &Path) -> Result<()> {
     .context("原子替换配置文件失败")
 }
 
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).context("原子替换配置文件失败")
+}
+
+#[cfg(windows)]
 pub(crate) struct NamedLock(HANDLE);
 
+#[cfg(windows)]
 impl Drop for NamedLock {
     fn drop(&mut self) {
         unsafe {
@@ -133,12 +138,11 @@ impl Drop for NamedLock {
     }
 }
 
-pub(crate) fn lock_named(
-    name: windows::core::PCWSTR,
-    timeout_ms: u32,
-    busy_message: &str,
-) -> Result<NamedLock> {
-    let handle = unsafe { CreateMutexW(None, false, name) }?;
+#[cfg(windows)]
+pub(crate) fn lock_named(name: &str, timeout_ms: u32, busy_message: &str) -> Result<NamedLock> {
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }?;
     let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         unsafe {
@@ -147,6 +151,48 @@ pub(crate) fn lock_named(
         bail!("{busy_message}");
     }
     Ok(NamedLock(handle))
+}
+
+#[cfg(not(windows))]
+pub(crate) struct NamedLock(#[allow(dead_code)] File);
+
+#[cfg(not(windows))]
+pub(crate) fn lock_named(name: &str, timeout_ms: u32, busy_message: &str) -> Result<NamedLock> {
+    use std::time::{Duration, Instant};
+    let sanitized: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = locks_dir()?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{sanitized}.lock"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("打开配置锁文件失败：{}", path.display()))?;
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(NamedLock(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(anyhow::Error::new(error).context("锁定配置文件失败"));
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("{busy_message}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn process_settings_mutex() -> &'static Mutex<()> {
@@ -164,7 +210,7 @@ fn lock_settings() -> Result<SettingsGuard> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let named = lock_named(
-        windows::core::w!("Local\\OpenUUYC.UserSettings"),
+        "Local\\OpenUUYC.UserSettings",
         SETTINGS_LOCK_TIMEOUT_MS,
         "其他窗口正在保存设置，请稍后重试",
     )?;
@@ -307,7 +353,9 @@ pub(crate) fn read_section_value(key: &str) -> Result<Option<serde_json::Value>>
 
 pub(crate) fn load_section<T: DeserializeOwned + Default>(key: &str) -> Result<T> {
     match read_section_value(key)? {
-        Some(value) => serde_json::from_value(value).with_context(|| format!("解析配置段 {key} 失败")),
+        Some(value) => {
+            serde_json::from_value(value).with_context(|| format!("解析配置段 {key} 失败"))
+        }
         None => Ok(T::default()),
     }
 }

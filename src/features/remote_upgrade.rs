@@ -236,8 +236,7 @@ impl RemoteUpgrade {
                     if let Err(error) = result {
                         let mut state = this.state();
                         if state.started.is_none() {
-                            state.notice =
-                                Some((window, format!("延后安装结果未确认：{error:#}")));
+                            state.notice = Some((window, format!("延后安装结果未确认：{error:#}")));
                         }
                     }
                     ctx.request_repaint();
